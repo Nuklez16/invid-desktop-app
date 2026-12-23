@@ -99,8 +99,13 @@ pub struct ShareView {
     /// Why this device may not share now; `None` when it may.
     pub refusal: Option<String>,
     pub local: Local,
-    /// Other people whose share is arriving, decrypted, now.
+    /// Other people whose share is arriving, decrypted, now, the one
+    /// that started most recently last.
     pub sharers: Vec<u64>,
+    /// Those of `sharers` whose share was already on when this device
+    /// arrived in the channel: it started within [`ALREADY_ON`] of joining
+    /// or reconnecting. Their card says "is sharing", not "started".
+    pub already: Vec<u64>,
     /// Whose share is shown (this person's own for a preview).
     pub watching: Option<u64>,
     /// Further shares shown at once, each in its own area
@@ -253,6 +258,25 @@ impl ShareView {
         }
     }
 
+    /// `user`'s share arrives (`native.share` active), `since_arrival`
+    /// after this device joined or rejoined the channel. A share already
+    /// arriving keeps its place and how it is counted.
+    pub(crate) fn started(&mut self, user: u64, since_arrival: Option<std::time::Duration>) {
+        if self.sharers.contains(&user) {
+            return;
+        }
+        self.sharers.push(user);
+        if since_arrival.is_some_and(|d| d <= ALREADY_ON) {
+            self.already.push(user);
+        }
+    }
+
+    /// `user`'s share stopped arriving.
+    pub(crate) fn ended(&mut self, user: u64) {
+        self.sharers.retain(|id| *id != user);
+        self.already.retain(|id| *id != user);
+    }
+
     /// Whose shares this device shows: watched, tiled or popped out.
     fn shown(&self, me: u64) -> std::collections::BTreeSet<u64> {
         (self.watching.iter().chain(&self.tiles))
@@ -261,6 +285,10 @@ impl ShareView {
             .collect()
     }
 }
+
+/// A share that starts arriving this soon after joining or reconnecting
+/// was already on: the group announces the shares it has as it opens.
+pub const ALREADY_ON: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The most viewers kept for one share.
 const MAX_VIEWERS: usize = 1000;
@@ -574,6 +602,32 @@ mod tests {
             grant: Some(true),
             channel: Some(true),
         }
+    }
+
+    #[test]
+    fn a_share_starting_within_3_seconds_of_arriving_was_already_on() {
+        use std::time::Duration;
+        let mut share = ShareView::default();
+        // Announced as the group opened, 1 s after joining.
+        share.started(7, Some(Duration::from_secs(1)));
+        // Exactly 3 s still counts; later is a new share.
+        share.started(8, Some(Duration::from_secs(3)));
+        share.started(9, Some(Duration::from_millis(3_001)));
+        // Not in a channel this device arrived in.
+        share.started(10, None);
+        assert_eq!(share.sharers, [7, 8, 9, 10]);
+        assert_eq!(share.already, [7, 8]);
+        // Announced again later: it keeps its place and stays already on.
+        share.started(7, Some(Duration::from_secs(60)));
+        assert_eq!(share.sharers, [7, 8, 9, 10]);
+        assert_eq!(share.already, [7, 8]);
+        // It ends, then starts again long after: a new share.
+        share.ended(7);
+        assert_eq!(share.sharers, [8, 9, 10]);
+        assert_eq!(share.already, [8]);
+        share.started(7, Some(Duration::from_secs(60)));
+        assert_eq!(share.sharers, [8, 9, 10, 7]);
+        assert_eq!(share.already, [8]);
     }
 
     #[test]

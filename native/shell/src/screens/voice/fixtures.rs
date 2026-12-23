@@ -345,7 +345,7 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
         "voice-server" | "voice-switcher" => {
             (servers(), Some(live(Some(server_view()), None)), None)
         }
-        "voice-watch" | "voice-watch-queue" | "voice-watch-viewer" | "voice-watch-join" => {
+        "voice-watch" | "voice-watch-queue" | "voice-watch-viewer" => {
             let mut view = server_view();
             view.voice.watch = Box::new(watch_view(state));
             (servers(), Some(live(Some(view), None)), None)
@@ -647,7 +647,7 @@ pub fn states() -> Vec<&'static str> {
 }
 
 /// Watch together in Lobby: ben (this device) in control, or ana with ben
-/// watching, or ana's session ben hasn't joined.
+/// watching. (`voice-watch-join`, a session not joined, is in `scenes`.)
 fn watch_view(state: &str) -> invid_core::watch::View {
     use invid_core::watch::{Item, Session, View};
     let item = |id: &str, media: &str, title: &str, by: u64| Item {
@@ -681,7 +681,6 @@ fn watch_view(state: &str) -> invid_core::watch::View {
     };
     let (controller, viewers) = match state {
         "voice-watch-viewer" => (ANA, vec![ANA, BEN]),
-        "voice-watch-join" => (ANA, vec![ANA]),
         _ => (BEN, vec![BEN, ANA]),
     };
     View {
@@ -702,18 +701,6 @@ fn watch_view(state: &str) -> invid_core::watch::View {
         }),
         can_start: true,
         can_take: false,
-        notices: if state == "voice-watch-join" {
-            vec![invid_core::watch::Notice {
-                serial: 1,
-                channel: "lobby".into(),
-                started: true,
-                user: ANA,
-                title: "Ranked scrim highlights — week 12".into(),
-                item: "w1".into(),
-            }]
-        } else {
-            Vec::new()
-        },
         ..Default::default()
     }
 }

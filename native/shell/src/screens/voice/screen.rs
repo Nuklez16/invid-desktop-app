@@ -151,6 +151,9 @@ pub struct VoiceScreen {
     pane_ended: Option<Ended>,
     pub(super) fields: Fields,
     pub(super) drag: super::sidebar::Drag,
+    /// Which member row, and which of its buttons, the pointer is on: a
+    /// row doesn't read the profile ahead while the pointer is on a button.
+    pub(super) row_hover: std::rc::Rc<super::sidebar::RowHover>,
     /// Redraws once a second while a countdown shows.
     ticker: Option<Task<()>>,
     /// While someone's client info is open: whose, and the task that
@@ -338,6 +341,7 @@ impl VoiceScreen {
             pane_ended: None,
             fields,
             drag: Default::default(),
+            row_hover: Default::default(),
             ticker: None,
             info_poll: None,
             focus: cx.focus_handle(),

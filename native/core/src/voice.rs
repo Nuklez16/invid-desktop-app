@@ -510,6 +510,9 @@ struct Session<'a> {
     rejoin: Option<Rejoin>,
     /// Going back was asked: what to say if the server refuses.
     rejoining: Option<Rejoin>,
+    /// When this device last joined, rejoined or was moved into its voice
+    /// channel: shares arriving soon after were already on.
+    arrived: Option<Instant>,
     /// A roster whose devices are not all listed yet, and when to give up.
     roster: Option<(Value, Instant)>,
     /// Channels, categories and grants arrive separately: when an
@@ -684,6 +687,7 @@ impl Session<'_> {
             self.sharing.stop(share);
         }
         share.sharers.clear();
+        share.already.clear();
         share.watching = None;
         share.tiles.clear();
         share.viewers.clear();
@@ -694,7 +698,7 @@ impl Session<'_> {
 
     fn end_remote_share(&mut self, user: u64) -> Result<(), Error> {
         let share = &mut self.view.voice.share;
-        share.sharers.retain(|id| *id != user);
+        share.ended(user);
         share.arriving.remove(&user);
         let watching = share.watching == Some(user);
         let tiled = share.tiles.contains(&user);
@@ -1778,6 +1782,7 @@ impl Session<'_> {
         let password = self.asked_password.take();
         if reply["ok"] == true {
             self.end_shares();
+            self.arrived = Some(Instant::now());
             // The server tells the new channel's viewers before its answer.
             self.early_viewed();
             self.password = password.map(|p| (channel.clone(), p));
@@ -2160,6 +2165,7 @@ impl Session<'_> {
             "moved" => match event["channelId"].as_str() {
                 Some(channel) => {
                     self.end_shares();
+                    self.arrived = Some(Instant::now());
                     self.password = None;
                     self.asked_password = None;
                     self.asked = None;
@@ -2256,9 +2262,8 @@ impl Session<'_> {
                     return Ok(());
                 };
                 let share = &mut self.view.voice.share;
-                share.sharers.retain(|id| *id != user);
                 if event["active"] == true {
-                    share.sharers.push(user);
+                    share.started(user, self.arrived.map(|at| at.elapsed()));
                     // The engine opens a viewer only when asked, and a new
                     // group starts without one.
                     if share.watching == Some(user) || share.tiles.contains(&user) {
@@ -2511,6 +2516,7 @@ impl Connected {
                 until: Instant::now() + SETTLE,
             }),
             rejoining: None,
+            arrived: None,
             roster: None,
             settling: None,
             text,

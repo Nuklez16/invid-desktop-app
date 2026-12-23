@@ -259,9 +259,12 @@ pub struct Chat {
     pub stage: Entity<Stage>,
     /// Watch together, under the shares.
     pub together: Entity<super::together::Together>,
-    /// When each Watch together notice was first shown: they go after
-    /// [`NOTICE_FOR`].
-    notices_seen: std::cell::RefCell<std::collections::HashMap<u64, std::time::Instant>>,
+    /// Shares and Watch together as the chat follows them, for its cards
+    /// and lines.
+    live: model::LiveMemory,
+    /// When each plain line above the message box was first shown: they go
+    /// after [`model::LINE_FOR`].
+    lines_seen: HashMap<model::LineKey, Instant>,
     log_seen: usize,
     /// The connection the notices and the log's marks are from: a new one
     /// numbers them from 1 again.
@@ -411,7 +414,8 @@ impl Chat {
             unseen: 0,
             stage,
             together,
-            notices_seen: Default::default(),
+            live: Default::default(),
+            lines_seen: Default::default(),
             log_seen: 0,
             connection: Default::default(),
             log_prefs: Default::default(),
@@ -446,10 +450,13 @@ impl Chat {
             return;
         };
         if self.connection.follow(view.voice.connection) {
-            self.notices_seen.borrow_mut().clear();
+            self.lines_seen.clear();
             // A new connection never brings back an unread line.
             self.unread_line = UnreadLine::Off;
         }
+        // Followed while the chat isn't drawn too, so what ends meanwhile
+        // is told.
+        self.follow_live(view);
         // A new log numbers from 1 again. A reconnect that carried the log
         // on keeps what was seen and cleared of it.
         if self.log_source != view.board.log.source {
@@ -3998,6 +4005,7 @@ impl Chat {
             })
             .collect();
         let typing = lines::typing_text(&typing);
+        let live = self.live_above_box(view, cx);
         // As Discord's: the width of the message box, a heading for emoji,
         // and each match after its picture.
         let session = self.session.clone();
@@ -4195,6 +4203,7 @@ impl Chat {
                         d.child(div().text_color(theme::WARN).child(n))
                     }),
             )
+            .children(live)
             .child(
                 div()
                     .relative()
@@ -4423,8 +4432,6 @@ impl Render for Chat {
                 }))
             });
         let composer = self.composer_box(&view, window, cx);
-        let notices = self.watch_notices(&view, &shown, cx);
-        let composer = div().flex().flex_col().children(notices).child(composer);
         let panel = self
             .panel
             .map(|p| super::panels::render(self, p, &view, window, cx));
@@ -4647,71 +4654,445 @@ impl Render for Chat {
     }
 }
 
-/// How long a Watch together notice stays in the chat.
-const NOTICE_FOR: std::time::Duration = std::time::Duration::from_secs(120);
+/// A run of a chat line's text, and how it is drawn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Run {
+    /// Secondary text.
+    Plain,
+    /// A person's name, or "You're in control.".
+    Strong,
+    /// A title, and the rest of a "You're in control" line.
+    Title,
+}
+
+/// A line's text from its runs, with the highlights that draw them.
+fn runs_text(
+    runs: &[(Run, String)],
+) -> (String, Vec<(std::ops::Range<usize>, gpui::HighlightStyle)>) {
+    let mut text = String::new();
+    let mut highlights = Vec::new();
+    for (run, words) in runs {
+        let at = text.len();
+        text.push_str(words);
+        let style = match run {
+            Run::Plain => continue,
+            Run::Strong => gpui::HighlightStyle {
+                color: Some(theme::colour(theme::TEXT)),
+                font_weight: Some(FontWeight::SEMIBOLD),
+                ..Default::default()
+            },
+            Run::Title => gpui::HighlightStyle {
+                color: Some(theme::colour(theme::TEXT_2)),
+                ..Default::default()
+            },
+        };
+        highlights.push((at..text.len(), style));
+    }
+    (text, highlights)
+}
+
+/// What the person in a "control" line other than yours is.
+fn control_person(control: &invid_core::watch::Control) -> Option<u64> {
+    use invid_core::watch::Control;
+    match *control {
+        Control::HandedTo { to } | Control::Moved { to } => Some(to),
+        Control::TakenBy { who } => Some(who),
+        _ => None,
+    }
+}
+
+/// The runs of a line about who is in control: "You're in control." in
+/// semibold, or the other person's name.
+fn control_runs(control: &invid_core::watch::Control, view: &View) -> Vec<(Run, String)> {
+    const YOURS: &str = "You're in control.";
+    let text = control.text(|id| super::stage::name_of(view, id));
+    if let Some(rest) = text.strip_prefix(YOURS) {
+        return vec![(Run::Strong, YOURS.into()), (Run::Title, rest.into())];
+    }
+    let name = control_person(control).map(|id| super::stage::name_of(view, id));
+    match name.as_deref().and_then(|n| text.find(n).map(|at| (n, at))) {
+        Some((name, at)) => vec![
+            (Run::Plain, text[..at].into()),
+            (Run::Strong, name.into()),
+            (Run::Plain, text[at + name.len()..].into()),
+        ],
+        None => vec![(Run::Plain, text)],
+    }
+}
 
 impl Chat {
-    /// "ana started watching …" lines for the channel on screen, newest
-    /// last, with Join while this device isn't watching. Not kept.
-    fn watch_notices(&self, view: &View, shown: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// Shares and Watch together, as the chat follows them: what appeared,
+    /// ended and was told since the last look.
+    fn follow_live(&mut self, view: &View) -> model::LiveCards {
+        let watched = super::stage::watched(view);
+        let now = live_now(view, &watched);
+        self.live.follow(&now);
+        self.live.cards(&now)
+    }
+
+    /// Opens what a card or the channel list's button stands for.
+    pub fn open_live(&mut self, live: model::Live, cx: &mut Context<Self>) {
+        match live {
+            model::Live::Share(user) => self.stage.update(cx, |s, cx| s.open(user, cx)),
+            model::Live::Together => self.together.update(cx, |t, cx| t.join(cx)),
+        }
+    }
+
+    /// What goes above the message box: the newest plain lines, then the
+    /// cards for what is live and not open here, the newest nearest the
+    /// box. Nothing while nothing is live or told.
+    fn live_above_box(&mut self, view: &View, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let cards = self.follow_live(view);
+        let watched = super::stage::watched(view);
+        let now = live_now(view, &watched);
         let watch = &view.voice.watch;
-        let me = view.board.standing.me;
-        let watching = watch.session.as_ref().is_some_and(|s| s.watching(me));
-        let live = watch.session.is_some();
-        let now = std::time::Instant::now();
-        let mut seen = self.notices_seen.borrow_mut();
-        let fresh: Vec<_> = watch
-            .notices
+        // Every line there is, then the newest that are still fresh.
+        let mut lines: HashMap<model::LineKey, AnyElement> = HashMap::new();
+        for (key, line) in self.live.lines(&now) {
+            lines.insert(key, self.live_line(key, &line, view, cx));
+        }
+        for message in watch
+            .control
             .iter()
-            .filter(|n| n.channel == shown)
-            .filter(|n| now.duration_since(*seen.entry(n.serial).or_insert(now)) < NOTICE_FOR)
-            .collect();
-        let count = fresh.len();
-        fresh
-            .into_iter()
-            .skip(count.saturating_sub(3))
-            .map(|n| {
-                let who = super::stage::name_of(view, n.user);
-                let what = if n.started {
-                    "started watching"
-                } else {
-                    "added"
-                };
+            .filter(|m| view.voice.channel.as_deref() == Some(m.channel.as_str()))
+        {
+            let key = model::LineKey::Control(message.serial);
+            let yours = message.control.yours();
+            let icon = match message.control {
+                invid_core::watch::Control::Started => "smart_display",
+                _ => "swap_horiz",
+            };
+            lines.insert(
+                key,
+                line_row(key, icon, control_runs(&message.control, view), yours, None),
+            );
+        }
+        let keys: Vec<model::LineKey> = lines.keys().copied().collect();
+        let fresh = model::fresh_lines(&keys, &mut self.lines_seen, Instant::now());
+        let mut out: Vec<AnyElement> = Vec::new();
+        if !fresh.is_empty() {
+            out.push(
                 div()
                     .flex()
-                    .items_center()
-                    .gap(theme::sp(8.))
-                    .mx(theme::sp(20.))
-                    .mb(theme::sp(6.))
+                    .flex_col()
+                    .gap(theme::sp(4.))
+                    .pb(theme::sp(8.))
+                    .children(fresh.into_iter().filter_map(|k| lines.remove(&k)))
+                    .into_any_element(),
+            );
+        }
+        if cards.cards.is_empty() {
+            return out;
+        }
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .gap(theme::sp(12.))
+            .pb(theme::sp(12.));
+        if cards.more > 0 {
+            column = column.child(
+                div()
+                    .id("vlive-more")
+                    .debug_selector(|| "vlive-more".into())
+                    .role(gpui::Role::Status)
+                    .px(theme::sp(4.))
                     .text_size(theme::TEXT_META)
+                    .line_height(gpui::relative(1.5))
                     .text_color(theme::TEXT_3)
+                    .child(if cards.more == 1 {
+                        "1 more is live".to_string()
+                    } else {
+                        format!("{} more are live", cards.more)
+                    }),
+            );
+        }
+        for card in &cards.cards {
+            column = column.child(self.live_card(card, view, cx));
+        }
+        out.push(column.into_any_element());
+        out
+    }
+
+    /// A plain line about a share or Watch together.
+    fn live_line(
+        &self,
+        key: model::LineKey,
+        line: &model::LiveLine,
+        view: &View,
+        _cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use model::LiveLine;
+        let name = |id: u64| super::stage::name_of(view, id);
+        let (icon, runs) = match line {
+            LiveLine::WatchStarted { who, title } => (
+                "smart_display",
+                vec![
+                    (Run::Strong, name(*who)),
+                    (Run::Plain, " started Watch together: ".into()),
+                    (Run::Title, title.clone()),
+                ],
+            ),
+            LiveLine::Added { who, title } => (
+                "playlist_play",
+                vec![
+                    (Run::Strong, name(*who)),
+                    (Run::Plain, " added ".into()),
+                    (Run::Title, title.clone()),
+                ],
+            ),
+            LiveLine::ShareEnded { who } => (
+                "cast",
+                vec![
+                    (Run::Strong, name(*who)),
+                    (Run::Plain, " stopped sharing".into()),
+                ],
+            ),
+            LiveLine::WatchEnded { title } => (
+                "smart_display",
+                match title {
+                    Some(title) => vec![
+                        (Run::Plain, "Watch together ended: ".into()),
+                        (Run::Title, title.clone()),
+                    ],
+                    None => vec![(Run::Plain, "Watch together ended.".into())],
+                },
+            ),
+        };
+        // Step 4 puts Show queue after an "added" line, for someone
+        // watching.
+        let action: Option<AnyElement> = None;
+        line_row(key, icon, runs, false, action)
+    }
+
+    /// A card for a share or Watch together: one button, its icon, three
+    /// lines and Open.
+    fn live_card(&self, card: &model::LiveCard, view: &View, cx: &mut Context<Self>) -> AnyElement {
+        let who = super::stage::name_of(view, card.who);
+        let (id, icon, label, first, second, third) = match card.live {
+            model::Live::Share(user) => {
+                let watching = super::viewers::watching(view, user);
+                (
+                    format!("vlive-share-{user}"),
+                    "cast",
+                    format!("Open {who}'s screen"),
+                    if card.lead == model::Lead::Sharing {
+                        " is sharing"
+                    } else {
+                        " started sharing"
+                    },
+                    format!("{who}'s screen"),
+                    match watching {
+                        Some(names) => format!("Live · {}", super::viewers::label(names.len())),
+                        None => "Live".to_string(),
+                    },
+                )
+            }
+            model::Live::Together => {
+                let session = view.voice.watch.session.as_ref();
+                let current = session.and_then(|s| s.current.as_ref());
+                let provider = current
+                    .and_then(|i| i.provider())
+                    .map(invid_core::watch::Provider::label);
+                let count = session.map_or(0, |s| s.viewers.len());
+                let third = match (provider, count) {
+                    (Some(p), 0) => p.to_string(),
+                    (Some(p), n) => format!("{p} · {}", super::viewers::label(n)),
+                    (None, 0) => "Watch together".to_string(),
+                    (None, n) => super::viewers::label(n),
+                };
+                (
+                    "vlive-watch".to_string(),
+                    "smart_display",
+                    "Open Watch together".to_string(),
+                    if card.lead == model::Lead::Started {
+                        " started Watch together"
+                    } else {
+                        " is in control of Watch together"
+                    },
+                    current.map_or("Nothing playing".into(), |i| i.title.clone()),
+                    third,
+                )
+            }
+        };
+        let (lead, highlights) =
+            runs_text(&[(Run::Strong, who.clone()), (Run::Plain, first.into())]);
+        let full = card.full;
+        let live = card.live;
+        let group = SharedString::from(format!("{id}-group"));
+        let debug = id.clone();
+        let open_label = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(theme::sp(4.))
+            .h(theme::CONTROL)
+            .px(theme::sp(16.))
+            .rounded(theme::RADIUS_CONTROL)
+            .text_size(theme::TEXT_BODY)
+            .font_weight(FontWeight::SEMIBOLD)
+            .map(|d| {
+                if full {
+                    d.bg(theme::MUTED_FILL).text_color(theme::DISABLED)
+                } else {
+                    d.bg(theme::ACCENT)
+                        .text_color(theme::WHITE)
+                        .group_hover(group.clone(), |s| s.bg(theme::ACCENT_HOVER))
+                }
+            })
+            .child(Icon::new("play_arrow").size(theme::sp(20.)).color(if full {
+                theme::DISABLED
+            } else {
+                theme::WHITE
+            }))
+            .child("Open");
+        div()
+            .id(SharedString::from(id))
+            .debug_selector(move || debug)
+            .group(group)
+            .keyboard()
+            .role(gpui::Role::Button)
+            .aria_label(SharedString::from(label))
+            .aria_description(SharedString::from(if full {
+                format!("{lead}. {second}. {third}. {FULL}")
+            } else {
+                format!("{lead}. {second}. {third}")
+            }))
+            .flex()
+            .items_center()
+            .gap(theme::sp(12.))
+            .p(theme::sp(12.))
+            .rounded(theme::RADIUS_PANEL)
+            .border_1()
+            .border_color(theme::BORDER)
+            .bg(theme::SURFACE)
+            .map(|d| {
+                if full {
+                    d.cursor(gpui::CursorStyle::OperationNotAllowed)
+                        .tooltip(crate::ui::tooltip(FULL))
+                } else {
+                    d.cursor_pointer()
+                        .hover(|s| s.border_color(theme::CONTROL_BORDER))
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_live(live, cx)))
+                }
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(theme::CONTROL_LG)
+                    .rounded(theme::RADIUS_CONTROL)
+                    .bg(theme::ACCENT_TINT)
                     .child(
-                        Icon::new("smart_display")
-                            .size(theme::sp(16.))
-                            .color(theme::ACCENT),
+                        Icon::new(icon)
+                            .size(theme::sp(24.))
+                            .color(theme::ACCENT_TEXT),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(theme::TEXT_META)
+                            .line_height(gpui::relative(1.5))
+                            .text_color(theme::TEXT_3)
+                            .child(StyledText::new(lead).with_highlights(highlights)),
                     )
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
                             .truncate()
-                            .child(format!("{who} {what} {}", n.title)),
+                            .text_size(theme::TEXT_BODY)
+                            .line_height(gpui::relative(1.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::TEXT)
+                            .child(second),
                     )
-                    .when(live && !watching, |d| {
-                        d.child(
-                            Button::new(("watch-notice-join", n.serial as usize), "Join")
-                                .small()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.session
-                                        .read(cx)
-                                        .send(Command::Together(invid_core::watch::Op::Join));
-                                })),
-                        )
-                    })
-                    .into_any_element()
-            })
-            .collect()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(theme::TEXT_META)
+                            .line_height(gpui::relative(1.5))
+                            .text_color(theme::TEXT_3)
+                            .child(third),
+                    ),
+            )
+            .child(open_label)
+            .into_any_element()
     }
+}
+
+/// Why a share's card can't open it.
+const FULL: &str = "Up to 8 screen shares can be shown at once.";
+
+/// What is live in `view`'s voice channel, for [`model::LiveMemory`].
+fn live_now<'a>(view: &'a View, watched: &'a [u64]) -> model::LiveNow<'a> {
+    let share = &view.voice.share;
+    let watch = &view.voice.watch;
+    model::LiveNow {
+        me: view.board.standing.me,
+        connection: view.voice.connection,
+        channel: view.voice.channel.as_deref(),
+        sharers: &share.sharers,
+        already: &share.already,
+        watched,
+        watch_channel: watch.channel.as_deref(),
+        session: watch.session.as_ref(),
+        notices: &watch.notices,
+    }
+}
+
+/// One plain line above the message box: an icon and its text, with an
+/// action after it. A "You're in control" line (`tinted`) has the accent's
+/// tint behind it. Screen readers hear each as a status.
+fn line_row(
+    key: model::LineKey,
+    icon: &'static str,
+    runs: Vec<(Run, String)>,
+    tinted: bool,
+    action: Option<AnyElement>,
+) -> AnyElement {
+    let (text, highlights) = runs_text(&runs);
+    let id = match key {
+        model::LineKey::Notice(n) => format!("vline-notice-{n}"),
+        model::LineKey::Ended(n) => format!("vline-ended-{n}"),
+        model::LineKey::Control(n) => format!("vline-control-{n}"),
+    };
+    let debug = id.clone();
+    div()
+        .id(SharedString::from(id))
+        .debug_selector(move || debug)
+        .role(gpui::Role::Status)
+        .aria_label(SharedString::from(text.clone()))
+        .flex()
+        .items_center()
+        .gap(theme::sp(8.))
+        .min_h(theme::sp(32.))
+        .px(theme::sp(if tinted { 12. } else { 4. }))
+        .rounded(theme::RADIUS_PANEL)
+        .when(tinted, |d| d.bg(theme::ACCENT_TINT))
+        .text_size(theme::TEXT_CONTROL)
+        .line_height(gpui::relative(1.5))
+        .text_color(theme::TEXT_3)
+        .child(Icon::new(icon).size(theme::sp(16.)).color(if tinted {
+            theme::ACCENT_TEXT
+        } else {
+            theme::TEXT_3
+        }))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(StyledText::new(text).with_highlights(highlights)),
+        )
+        .children(action)
+        .into_any_element()
 }
 
 /// The link in a `/watch` command, or `None` if `body` isn't one.
@@ -4859,6 +5240,115 @@ mod tests {
         let asked = chat.read_with(cx, |c, cx| c.session.read(cx).together.borrow().clone());
         assert!(asked.is_empty());
         assert_eq!(text(&chat, cx), "/watch stop");
+    }
+
+    /// Changes the fixture's view, as the core would, and redraws.
+    fn change(chat: &Entity<Chat>, cx: &mut VisualTestContext, f: impl FnOnce(&mut View)) {
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, cx| {
+                f(s.live.as_mut().unwrap().view.as_mut().unwrap());
+                cx.notify();
+            })
+        });
+        frame(cx);
+    }
+
+    fn shown_asked(
+        chat: &Entity<Chat>,
+        cx: &mut VisualTestContext,
+    ) -> Vec<(Option<u64>, bool, bool)> {
+        chat.read_with(cx, |c, cx| c.session.read(cx).shown_asked.borrow().clone())
+    }
+
+    #[gpui::test]
+    fn a_share_card_opens_the_share_and_comes_back_after_leaving_it(cx: &mut TestAppContext) {
+        use super::super::fixtures::BEN;
+        let (chat, cx) = open_in("share-card", cx);
+        frame(cx);
+        let card = cx.debug_bounds("vlive-share-2").expect("ben's card");
+        cx.simulate_click(card.center(), gpui::Modifiers::none());
+        // Nothing was watched: ben's share is the first.
+        assert_eq!(shown_asked(&chat, cx), [(Some(BEN), false, true)]);
+        // Open: the card goes. Left: it comes back.
+        change(&chat, cx, |v| v.voice.share.watching = Some(BEN));
+        assert!(cx.debug_bounds("vlive-share-2").is_none());
+        change(&chat, cx, |v| v.voice.share.watching = None);
+        assert!(cx.debug_bounds("vlive-share-2").is_some());
+    }
+
+    #[gpui::test]
+    fn cards_show_while_another_text_channel_is_read(cx: &mut TestAppContext) {
+        let (chat, cx) = open_in("share-and-watch-cards", cx);
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, cx| s.select("gaming".into(), cx))
+        });
+        frame(cx);
+        assert_eq!(
+            chat.read_with(cx, |c, cx| c.session.read(cx).shown()),
+            Some("gaming".into())
+        );
+        assert!(cx.debug_bounds("vlive-share-3").is_some());
+        assert!(cx.debug_bounds("vlive-watch").is_some());
+    }
+
+    #[gpui::test]
+    fn a_second_share_opens_beside_the_first_and_none_past_eight(cx: &mut TestAppContext) {
+        use super::super::fixtures::BEN;
+        use super::super::scenes::CARA;
+        let (chat, cx) = open_in("share-card-two", cx);
+        change(&chat, cx, |v| v.voice.share.watching = Some(BEN));
+        let card = cx.debug_bounds("vlive-share-3").expect("cara's card");
+        cx.simulate_click(card.center(), gpui::Modifiers::none());
+        assert_eq!(shown_asked(&chat, cx), [(Some(CARA), true, true)]);
+        // Eight shown: Open is off.
+        change(&chat, cx, |v| {
+            v.voice.share.sharers.extend(10..17);
+            v.voice.share.tiles = (10..17).collect();
+        });
+        let card = cx.debug_bounds("vlive-share-3").expect("cara's card");
+        cx.simulate_click(card.center(), gpui::Modifiers::none());
+        assert_eq!(shown_asked(&chat, cx).len(), 1);
+    }
+
+    #[gpui::test]
+    fn the_watch_together_card_joins_it(cx: &mut TestAppContext) {
+        use invid_core::watch::Op;
+        cx.update(|cx| cx.set_global(super::super::together::NoPlayer));
+        let (chat, cx) = open_in("voice-watch-join", cx);
+        frame(cx);
+        let card = cx.debug_bounds("vlive-watch").expect("the card");
+        cx.simulate_click(card.center(), gpui::Modifiers::none());
+        let asked = chat.read_with(cx, |c, cx| c.session.read(cx).together.borrow().clone());
+        assert_eq!(asked, [Op::Join]);
+    }
+
+    #[gpui::test]
+    fn more_than_two_live_collapse_into_a_line(cx: &mut TestAppContext) {
+        let (chat, cx) = open_in("share-and-watch-cards", cx);
+        change(&chat, cx, |v| v.voice.share.sharers.push(2));
+        // Cara's share, the oldest, has no card now.
+        assert!(cx.debug_bounds("vlive-share-3").is_none());
+        assert!(cx.debug_bounds("vlive-watch").is_some());
+        assert!(cx.debug_bounds("vlive-share-2").is_some());
+        assert!(cx.debug_bounds("vlive-more").is_some());
+    }
+
+    #[gpui::test]
+    fn an_ended_share_and_a_control_change_are_lines(cx: &mut TestAppContext) {
+        use invid_core::watch::{Control, ControlMessage};
+        let (chat, cx) = open_in("share-card", cx);
+        frame(cx);
+        change(&chat, cx, |v| {
+            v.voice.share.sharers.clear();
+            v.voice.watch.control.push(ControlMessage {
+                serial: 1,
+                channel: "lobby".into(),
+                control: Control::Moved { to: 3 },
+            });
+        });
+        assert!(cx.debug_bounds("vlive-share-2").is_none());
+        assert!(cx.debug_bounds("vline-ended-1").is_some());
+        assert!(cx.debug_bounds("vline-control-1").is_some());
     }
 
     /// The fixture's server offers Watch together.

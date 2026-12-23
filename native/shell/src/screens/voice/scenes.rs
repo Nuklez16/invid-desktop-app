@@ -122,6 +122,11 @@ pub const SCENES: &[&str] = &[
     // while a link is typed.
     "voice-link-preview",
     "voice-link-preview-composer",
+    // Streams and Watch together: the cards over the message box (C1, C4,
+    // C3 in docs/local/streams-watch-together/screens).
+    "share-card",
+    "share-card-two",
+    "share-and-watch-cards",
 ];
 
 /// The messages with a wide and a small link preview picture in
@@ -434,6 +439,64 @@ fn share_view() -> View {
     view.voice.share.watching = Some(BEN);
     view.voice.share.viewers.insert(BEN, vec![ANA, CARA]);
     view.voice.speaking = Vec::new();
+    view
+}
+
+/// Ana in Lobby, watching nothing, with cards for what is live: ben's
+/// Watch together (C2), ben's share (C1), ben's and cara's (C4), or
+/// cara's share and then ben's Watch together (C3).
+fn cards_view(state: &str) -> View {
+    let mut view = share_view();
+    as_me(&mut view, ANA);
+    let share = &mut view.voice.share;
+    share.watching = None;
+    share.viewers.clear();
+    share.sharers = match state {
+        "share-card" => vec![BEN],
+        "share-card-two" => vec![BEN, CARA],
+        "share-and-watch-cards" => vec![CARA],
+        _ => Vec::new(),
+    };
+    // A viewer the channel list doesn't show, so the counts match.
+    const DANA: u64 = 4;
+    if share.sharers.contains(&BEN) {
+        share.viewers.insert(BEN, vec![CARA, DANA]);
+    }
+    if share.sharers.contains(&CARA) {
+        share.viewers.insert(CARA, vec![BEN]);
+    }
+    if matches!(state, "voice-watch-join" | "share-and-watch-cards") {
+        use invid_core::watch::{Item, Notice, Session};
+        let title = "Ranked scrim highlights — week 12";
+        view.community.server.features.push("watch".into());
+        view.voice.watch = Box::new(invid_core::watch::View {
+            channel: Some("lobby".into()),
+            session: Some(Session {
+                controller_id: BEN,
+                viewers: vec![BEN, CARA],
+                current: Some(Item {
+                    id: "w1".into(),
+                    provider: "youtube".into(),
+                    media_id: "M7lc1UVf-VE".into(),
+                    url: "https://www.youtube.com/watch?v=M7lc1UVf-VE".into(),
+                    title: title.into(),
+                    added_by: BEN,
+                }),
+                playing: true,
+                ..Default::default()
+            }),
+            can_start: true,
+            notices: vec![Notice {
+                serial: 1,
+                channel: "lobby".into(),
+                started: true,
+                user: BEN,
+                title: title.into(),
+                item: "w1".into(),
+            }],
+            ..Default::default()
+        });
+    }
     view
 }
 
@@ -786,6 +849,9 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
     let outage = || vec![saved("Outage Server", "127.0.0.1:37589")];
     let lobby = Some("lobby");
     let (saved, live_now, ended) = match state {
+        "voice-watch-join" | "share-card" | "share-card-two" | "share-and-watch-cards" => {
+            (fns(), Some(live(cards_view(state), None)), None)
+        }
         "share-viewers"
         | "share-volume"
         | "share-full"

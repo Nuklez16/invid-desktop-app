@@ -2597,3 +2597,634 @@ mod tests {
         assert_eq!(s.len(), 32 * 3 - 1);
     }
 }
+
+// ---- Screen shares and Watch together in the chat ------------------------------
+
+/// Something live in this device's voice channel that a chat card opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Live {
+    /// A person's screen share.
+    Share(u64),
+    Together,
+}
+
+/// How a card's first line starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lead {
+    /// "ben started sharing", "ben started Watch together".
+    Started,
+    /// "ben is sharing": the share was on when this device arrived.
+    Sharing,
+    /// "ben is in control of Watch together": no notice of its start.
+    InControl,
+}
+
+/// A card above the message box, with Open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveCard {
+    pub live: Live,
+    /// The person in line 1.
+    pub who: u64,
+    pub lead: Lead,
+    /// Open can't be pressed: as many shares are shown as can be.
+    pub full: bool,
+}
+
+/// The cards to draw, oldest first (the newest nearest the message box),
+/// and how many more are live without one ("2 more are live").
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiveCards {
+    pub cards: Vec<LiveCard>,
+    pub more: usize,
+}
+
+/// The most cards drawn at once.
+pub const LIVE_CARDS: usize = 2;
+
+/// A plain line in the chat about a screen share or Watch together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LiveLine {
+    /// "ben started Watch together: title", to someone already watching.
+    WatchStarted { who: u64, title: String },
+    /// "ana added title". Show queue goes after it (step 4).
+    Added { who: u64, title: String },
+    /// "ben stopped sharing".
+    ShareEnded { who: u64 },
+    /// "Watch together ended: title"; no title when nothing played.
+    WatchEnded { title: Option<String> },
+}
+
+/// Which chat line a key is, so lines of each kind keep their own numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum LineKey {
+    /// A `watch.notice`, by its serial.
+    Notice(u64),
+    /// Something the chat saw end, numbered by [`LiveMemory`].
+    Ended(u64),
+    /// A line about who is in control, by its serial.
+    Control(u64),
+}
+
+/// How long a plain line stays in the chat.
+pub const LINE_FOR: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The most plain lines shown at once, control lines counted.
+pub const LINES: usize = 3;
+
+/// What is live in the channel now, as the chat needs it.
+pub struct LiveNow<'a> {
+    pub me: u64,
+    pub connection: u64,
+    /// This device's voice channel.
+    pub channel: Option<&'a str>,
+    /// Others' shares arriving, the newest last, and those already on.
+    pub sharers: &'a [u64],
+    pub already: &'a [u64],
+    /// The shares shown here.
+    pub watched: &'a [u64],
+    /// The channel Watch together's state is for, and the session.
+    pub watch_channel: Option<&'a str>,
+    pub session: Option<&'a invid_core::watch::Session>,
+    pub notices: &'a [invid_core::watch::Notice],
+}
+
+impl LiveNow<'_> {
+    fn session(&self) -> Option<&invid_core::watch::Session> {
+        self.session
+            .filter(|_| self.channel.is_some() && self.watch_channel == self.channel)
+    }
+}
+
+/// What the chat remembers of shares and Watch together between frames:
+/// when each first appeared (for the cards' order), what ended (for the
+/// lines), and how each notice was taken when first seen.
+#[derive(Debug, Default)]
+pub struct LiveMemory {
+    /// Followed once: the first look keeps the notices already there.
+    begun: bool,
+    connection: u64,
+    channel: Option<String>,
+    /// When each live thing was first seen, in a count of appearances.
+    order: HashMap<Live, u64>,
+    appeared: u64,
+    /// The last title Watch together played, for its ended line.
+    title: Option<String>,
+    /// Notices up to this serial belong to an earlier visit or session.
+    floor: u64,
+    /// Each notice's line, decided when it was first seen.
+    decided: HashMap<u64, Option<LiveLine>>,
+    /// What ended, numbered, oldest first.
+    ended: Vec<(u64, LiveLine)>,
+    ends: u64,
+}
+
+/// How many ended lines are remembered; more than are ever shown.
+const ENDED_KEPT: usize = 8;
+
+impl LiveMemory {
+    /// Follows what is live now: what appeared and ended since the last
+    /// look, and how new notices read.
+    pub fn follow(&mut self, now: &LiveNow) {
+        let latest = now.notices.iter().map(|n| n.serial).max().unwrap_or(0);
+        if self.connection != now.connection || self.channel.as_deref() != now.channel {
+            // Another visit: nothing seen before it ends in its lines.
+            let first = !self.begun;
+            *self = Self {
+                begun: true,
+                connection: now.connection,
+                channel: now.channel.map(str::to_owned),
+                floor: if first { 0 } else { latest },
+                ends: self.ends,
+                ..Default::default()
+            };
+        }
+        if now.channel.is_none() {
+            return;
+        }
+        // Ended since the last look.
+        let mut gone: Vec<Live> = (self.order.keys().copied())
+            .filter(|live| match live {
+                Live::Share(user) => !now.sharers.contains(user),
+                Live::Together => now.session().is_none(),
+            })
+            .collect();
+        gone.sort_by_key(|live| self.order[live]);
+        for live in gone {
+            self.order.remove(&live);
+            let line = match live {
+                Live::Share(who) => LiveLine::ShareEnded { who },
+                Live::Together => {
+                    // The next session's notice is a newer one.
+                    self.floor = self.floor.max(latest);
+                    LiveLine::WatchEnded {
+                        title: self.title.take(),
+                    }
+                }
+            };
+            self.ends += 1;
+            self.ended.push((self.ends, line));
+        }
+        if self.ended.len() > ENDED_KEPT {
+            self.ended.drain(..self.ended.len() - ENDED_KEPT);
+        }
+        // Appeared since the last look, shares in the order they started.
+        let appearing = (now.sharers.iter())
+            .filter(|user| **user != now.me)
+            .map(|user| Live::Share(*user))
+            .chain(now.session().map(|_| Live::Together));
+        for live in appearing {
+            if !self.order.contains_key(&live) {
+                self.appeared += 1;
+                self.order.insert(live, self.appeared);
+            }
+        }
+        if let Some(item) = now.session().and_then(|s| s.current.as_ref()) {
+            self.title = Some(item.title.clone());
+        }
+        // Each new notice in this channel, as it reads when first seen.
+        let watching = now.session().is_some_and(|s| s.watching(now.me));
+        self.decided
+            .retain(|serial, _| now.notices.iter().any(|n| n.serial == *serial));
+        for n in now.notices {
+            if n.serial <= self.floor || Some(n.channel.as_str()) != now.channel {
+                continue;
+            }
+            self.decided.entry(n.serial).or_insert_with(|| {
+                if !n.started {
+                    Some(LiveLine::Added {
+                        who: n.user,
+                        title: n.title.clone(),
+                    })
+                } else if watching && n.user != now.me {
+                    Some(LiveLine::WatchStarted {
+                        who: n.user,
+                        title: n.title.clone(),
+                    })
+                } else {
+                    // Its card says it, or the control line does.
+                    None
+                }
+            });
+        }
+    }
+
+    /// The cards for what is live now, after [`LiveMemory::follow`]: a
+    /// share of someone else's not shown here, and Watch together while
+    /// this device isn't watching it.
+    pub fn cards(&self, now: &LiveNow) -> LiveCards {
+        if now.channel.is_none() {
+            return LiveCards::default();
+        }
+        let full = now.watched.len() >= invid_core::share::MAX_TILES;
+        let mut cards: Vec<(u64, LiveCard)> = Vec::new();
+        for user in now.sharers {
+            if *user == now.me || now.watched.contains(user) {
+                continue;
+            }
+            cards.push((
+                self.order.get(&Live::Share(*user)).copied().unwrap_or(0),
+                LiveCard {
+                    live: Live::Share(*user),
+                    who: *user,
+                    lead: if now.already.contains(user) {
+                        Lead::Sharing
+                    } else {
+                        Lead::Started
+                    },
+                    full,
+                },
+            ));
+        }
+        if let Some(session) = now.session().filter(|s| !s.watching(now.me)) {
+            // Who started this session, by its newest notice.
+            let started = (now.notices.iter().rev())
+                .find(|n| {
+                    n.started && n.serial > self.floor && Some(n.channel.as_str()) == now.channel
+                })
+                .map(|n| n.user);
+            cards.push((
+                self.order.get(&Live::Together).copied().unwrap_or(0),
+                LiveCard {
+                    live: Live::Together,
+                    who: started.unwrap_or(session.controller_id),
+                    lead: if started.is_some() {
+                        Lead::Started
+                    } else {
+                        Lead::InControl
+                    },
+                    full: false,
+                },
+            ));
+        }
+        cards.sort_by_key(|(order, _)| *order);
+        let more = cards.len().saturating_sub(LIVE_CARDS);
+        LiveCards {
+            cards: cards.into_iter().skip(more).map(|(_, card)| card).collect(),
+            more,
+        }
+    }
+
+    /// The plain lines there are, keyed, oldest first within each kind.
+    pub fn lines(&self, now: &LiveNow) -> Vec<(LineKey, LiveLine)> {
+        if now.channel.is_none() {
+            return Vec::new();
+        }
+        let mut notices: Vec<(LineKey, LiveLine)> = (self.decided.iter())
+            .filter_map(|(serial, line)| Some((LineKey::Notice(*serial), line.clone()?)))
+            .collect();
+        notices.sort_by_key(|(key, _)| *key);
+        notices.extend(
+            (self.ended.iter()).map(|(serial, line)| (LineKey::Ended(*serial), line.clone())),
+        );
+        notices
+    }
+}
+
+/// Of the lines there are, those to show at `now`: each stays
+/// [`LINE_FOR`] from when it was first seen (`seen`, kept by the caller),
+/// and only the newest [`LINES`] show, oldest first. Lines no longer
+/// there are forgotten.
+pub fn fresh_lines(
+    keys: &[LineKey],
+    seen: &mut HashMap<LineKey, std::time::Instant>,
+    now: std::time::Instant,
+) -> Vec<LineKey> {
+    seen.retain(|key, _| keys.contains(key));
+    let mut fresh: Vec<(std::time::Instant, LineKey)> = keys
+        .iter()
+        .map(|key| (*seen.entry(*key).or_insert(now), *key))
+        .filter(|(at, _)| now.duration_since(*at) < LINE_FOR)
+        .collect();
+    fresh.sort();
+    let skip = fresh.len().saturating_sub(LINES);
+    fresh.into_iter().skip(skip).map(|(_, key)| key).collect()
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use invid_core::watch::{Item, Notice, Session};
+
+    const ME: u64 = 1;
+    const BEN: u64 = 2;
+    const CARA: u64 = 3;
+
+    struct World {
+        channel: Option<&'static str>,
+        sharers: Vec<u64>,
+        already: Vec<u64>,
+        watched: Vec<u64>,
+        session: Option<Session>,
+        notices: Vec<Notice>,
+        connection: u64,
+    }
+
+    impl World {
+        fn new() -> Self {
+            Self {
+                channel: Some("lobby"),
+                sharers: Vec::new(),
+                already: Vec::new(),
+                watched: Vec::new(),
+                session: None,
+                notices: Vec::new(),
+                connection: 1,
+            }
+        }
+
+        fn now(&self) -> LiveNow<'_> {
+            LiveNow {
+                me: ME,
+                connection: self.connection,
+                channel: self.channel,
+                sharers: &self.sharers,
+                already: &self.already,
+                watched: &self.watched,
+                watch_channel: Some("lobby"),
+                session: self.session.as_ref(),
+                notices: &self.notices,
+            }
+        }
+
+        fn look(&self, memory: &mut LiveMemory) -> (LiveCards, Vec<LiveLine>) {
+            let now = self.now();
+            memory.follow(&now);
+            let lines = memory.lines(&now).into_iter().map(|(_, l)| l).collect();
+            (memory.cards(&now), lines)
+        }
+
+        fn notice(&mut self, started: bool, user: u64, title: &str) {
+            let serial = self.notices.last().map_or(1, |n| n.serial + 1);
+            self.notices.push(Notice {
+                serial,
+                channel: "lobby".into(),
+                started,
+                user,
+                title: title.into(),
+                item: String::new(),
+            });
+        }
+    }
+
+    fn session(controller: u64, viewers: &[u64], title: Option<&str>) -> Session {
+        Session {
+            controller_id: controller,
+            viewers: viewers.to_vec(),
+            current: title.map(|t| Item {
+                title: t.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn shown(cards: &LiveCards) -> Vec<Live> {
+        cards.cards.iter().map(|c| c.live).collect()
+    }
+
+    #[test]
+    fn a_share_has_a_card_until_it_is_open_and_again_after_leaving_it() {
+        let mut memory = LiveMemory::default();
+        let mut world = World::new();
+        world.sharers = vec![BEN];
+        let (cards, _) = world.look(&mut memory);
+        assert_eq!(
+            cards.cards,
+            [LiveCard {
+                live: Live::Share(BEN),
+                who: BEN,
+                lead: Lead::Started,
+                full: false,
+            }]
+        );
+        // Opened: gone. Left: back.
+        world.watched = vec![BEN];
+        assert!(world.look(&mut memory).0.cards.is_empty());
+        world.watched.clear();
+        assert_eq!(shown(&world.look(&mut memory).0), [Live::Share(BEN)]);
+    }
+
+    #[test]
+    fn no_card_for_your_own_share_nor_outside_voice() {
+        let mut memory = LiveMemory::default();
+        let mut world = World::new();
+        world.sharers = vec![ME];
+        assert!(world.look(&mut memory).0.cards.is_empty());
+        world.sharers = vec![BEN];
+        world.channel = None;
+        assert!(world.look(&mut memory).0.cards.is_empty());
+    }
+
+    #[test]
+    fn a_share_already_on_on_arrival_is_sharing() {
+        let mut memory = LiveMemory::default();
+        let mut world = World::new();
+        world.sharers = vec![BEN];
+        world.already = vec![BEN];
+        assert_eq!(world.look(&mut memory).0.cards[0].lead, Lead::Sharing);
+    }
+
+    #[test]
+    fn watch_together_has_a_card_until_joined_and_again_after_leaving() {
+        let mut memory = LiveMemory::default();
+        let mut world = World::new();
+        world.session = Some(session(BEN, &[BEN, CARA], Some("Highlights")));
+        world.notice(true, BEN, "Highlights");
+        let (cards, lines) = world.look(&mut memory);
+        assert_eq!(
+            cards.cards,
+            [LiveCard {
+                live: Live::Together,
+                who: BEN,
+                lead: Lead::Started,
+                full: false,
+            }]
+        );
+        // Its start is on the card, not a line.
+        assert!(lines.is_empty());
+        world.session = Some(session(BEN, &[BEN, CARA, ME], Some("Highlights")));
+        assert!(world.look(&mut memory).0.cards.is_empty());
+        world.session = Some(session(BEN, &[BEN, CARA], Some("Highlights")));
+        assert_eq!(shown(&world.look(&mut memory).0), [Live::Together]);
+    }
+
+    #[test]
+    fn watch_together_with_no_notice_says_who_is_in_control() {
+        let mut memory = LiveMemory::default();
+        let mut world = World::new();
+        world.session = Some(session(CARA, &[CARA], None));
+        let card = world.look(&mut memory).0.cards[0];
+        assert_eq!((card.who, card.lead), (CARA, Lead::InControl));
+        // A later session's card isn't credited to the first one's notice.
+        world.notice(true, BEN, "First");
+        world.look(&mut memory);
+        world.session = None;
+        world.look(&mut memory);
+        world.session = Some(session(CARA, &[CARA], None));
+        let card = world.look(&mut memory).0.cards[0];
+        assert_eq!((card.who, card.lead), (CARA, Lead::InControl));
+    }
+
+    #[test]
+    fn cards_show_whichever_text_channel_is_read() {
+        // Nothing here depends on the text channel on screen: the cards
+        // follow the voice channel alone.
+        let mut memory = LiveMemory::default();
+        let mut world = World::new();
+        world.sharers = vec![BEN];
+        world.session = Some(session(CARA, &[CARA], None));
+        assert_eq!(world.look(&mut memory).0.cards.len(), 2);
+        // Watch together's state for another channel isn't this one's.
+        let mut now = world.now();
+        now.watch_channel = Some("gaming");
+        memory.follow(&now);
+        assert_eq!(shown(&memory.cards(&now)), [Live::Share(BEN)]);
+    }
+
+    #[test]
+    fn more_than_two_collapse_into_a_count_newest_nearest_the_box() {
+        let mut memory = LiveMemory::default();
+        let mut world = World::new();
+        world.sharers = vec![BEN];
+        world.look(&mut memory);
+        world.session = Some(session(CARA, &[CARA], None));
+        world.look(&mut memory);
+        world.sharers = vec![BEN, CARA];
+        let (cards, _) = world.look(&mut memory);
+        assert_eq!(shown(&cards), [Live::Together, Live::Share(CARA)]);
+        assert_eq!(cards.more, 1);
+        world.sharers = vec![BEN, CARA, 4, 5];
+        let (cards, _) = world.look(&mut memory);
+        assert_eq!(shown(&cards), [Live::Share(4), Live::Share(5)]);
+        assert_eq!(cards.more, 3);
+    }
+
+    #[test]
+    fn open_is_off_with_eight_shares_shown() {
+        let mut memory = LiveMemory::default();
+        let mut world = World::new();
+        world.sharers = (10..19).collect();
+        world.watched = (10..17).collect();
+        assert!(!world.look(&mut memory).0.cards[0].full);
+        world.watched = (10..18).collect();
+        let (cards, _) = world.look(&mut memory);
+        assert_eq!(shown(&cards), [Live::Share(18)]);
+        assert!(cards.cards[0].full);
+        // Watch together opens whatever the shares.
+        world.session = Some(session(CARA, &[CARA], None));
+        let (cards, _) = world.look(&mut memory);
+        assert!(!cards.cards[1].full);
+    }
+
+    #[test]
+    fn what_ends_while_here_gets_a_line_and_leaving_says_nothing() {
+        let mut memory = LiveMemory::default();
+        let mut world = World::new();
+        world.sharers = vec![BEN, ME];
+        world.session = Some(session(CARA, &[CARA, ME], Some("Highlights")));
+        world.look(&mut memory);
+        world.sharers = vec![ME];
+        world.session = None;
+        let (cards, lines) = world.look(&mut memory);
+        assert!(cards.cards.is_empty());
+        assert_eq!(
+            lines,
+            [
+                LiveLine::ShareEnded { who: BEN },
+                LiveLine::WatchEnded {
+                    title: Some("Highlights".into())
+                }
+            ]
+        );
+        // Your own share ending says nothing here.
+        world.sharers.clear();
+        assert_eq!(world.look(&mut memory).1.len(), 2);
+        // Leaving voice isn't an end, and forgets what was told.
+        world.sharers = vec![BEN];
+        world.look(&mut memory);
+        world.channel = None;
+        world.sharers.clear();
+        assert!(world.look(&mut memory).1.is_empty());
+        world.channel = Some("lobby");
+        assert!(world.look(&mut memory).1.is_empty());
+    }
+
+    #[test]
+    fn notices_read_as_lines_by_what_was_true_when_they_came() {
+        let mut memory = LiveMemory::default();
+        let mut world = World::new();
+        world.session = Some(session(BEN, &[BEN, ME], Some("One")));
+        world.look(&mut memory);
+        // Already watching: its start is a line. Your own start isn't.
+        world.notice(true, BEN, "Two");
+        world.notice(true, ME, "Three");
+        world.notice(false, CARA, "Four");
+        assert_eq!(
+            world.look(&mut memory).1,
+            [
+                LiveLine::WatchStarted {
+                    who: BEN,
+                    title: "Two".into()
+                },
+                LiveLine::Added {
+                    who: CARA,
+                    title: "Four".into()
+                }
+            ]
+        );
+        // Leaving later doesn't change how they read.
+        world.session = Some(session(BEN, &[BEN], Some("One")));
+        assert_eq!(world.look(&mut memory).1.len(), 2);
+        // A notice for another channel isn't this one's.
+        world.notices.push(Notice {
+            serial: 9,
+            channel: "gaming".into(),
+            started: false,
+            user: CARA,
+            title: "Elsewhere".into(),
+            item: String::new(),
+        });
+        assert_eq!(world.look(&mut memory).1.len(), 2);
+    }
+
+    #[test]
+    fn a_reconnect_or_another_channel_starts_afresh() {
+        let mut memory = LiveMemory::default();
+        let mut world = World::new();
+        world.notice(false, CARA, "Old");
+        assert_eq!(world.look(&mut memory).1.len(), 1);
+        world.connection = 2;
+        assert!(world.look(&mut memory).1.is_empty());
+        world.notice(false, CARA, "New");
+        assert_eq!(world.look(&mut memory).1.len(), 1);
+    }
+
+    #[test]
+    fn lines_go_after_two_minutes_and_only_the_newest_three_show() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut seen = HashMap::new();
+        let keys = [LineKey::Notice(1), LineKey::Control(1)];
+        assert_eq!(fresh_lines(&keys, &mut seen, start), keys);
+        let later = start + Duration::from_secs(60);
+        let keys = [
+            LineKey::Notice(1),
+            LineKey::Control(1),
+            LineKey::Notice(2),
+            LineKey::Ended(1),
+        ];
+        assert_eq!(
+            fresh_lines(&keys, &mut seen, later),
+            [LineKey::Control(1), LineKey::Notice(2), LineKey::Ended(1)]
+        );
+        // The first two go at two minutes; the others stay.
+        let gone = start + LINE_FOR;
+        assert_eq!(
+            fresh_lines(&keys, &mut seen, gone),
+            [LineKey::Notice(2), LineKey::Ended(1)]
+        );
+        // A line no longer there is forgotten.
+        fresh_lines(&[LineKey::Ended(1)], &mut seen, gone);
+        assert_eq!(seen.len(), 1);
+    }
+}

@@ -405,6 +405,25 @@ impl Stage {
         });
     }
 
+    /// Opens `user`'s share, as its card in the chat and its LIVE badge in
+    /// the channel list do: the first share shown is watched, the others
+    /// are tiles beside it. Nothing happens when as many are shown as can
+    /// be, or when it already shows.
+    pub fn open(&mut self, user: u64, cx: &mut Context<Self>) {
+        let Some(view) = self.session.read(cx).connected_view() else {
+            return;
+        };
+        let watched = watched(view);
+        if watched.contains(&user) {
+            // Already open. Step 5 makes it the large one here.
+            return;
+        }
+        if watched.len() >= invid_core::share::MAX_TILES {
+            return;
+        }
+        self.watch(user, true, watched.is_empty(), cx);
+    }
+
     /// Stops watching `user`'s share, wherever it shows.
     pub fn stop_watching(&mut self, user: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.full.as_ref().is_some_and(|f| f.user == user) {
@@ -741,19 +760,11 @@ impl Render for Stage {
         // Your own preview stays for the share popover.
         keep_only(&[watched.as_slice(), &[me]].concat());
         self.drawn.keep(&watched);
-        let sharers: Vec<(u64, String)> = (share.sharers.iter())
-            .filter(|u| **u != me)
-            .map(|u| (*u, name_of(&view, *u)))
-            .collect();
-        if !in_channel || (sharers.is_empty() && watched.is_empty()) {
+        if !in_channel || watched.is_empty() {
             self.poll = None;
             return div().into_any_element();
         }
-        if !watched.is_empty() {
-            self.follow(cx);
-        } else {
-            self.poll = None;
-        }
+        self.follow(cx);
         let full_view = self.full_view(&view, window, cx);
         // `.stage`: equal columns, at most 55% of the column; a tile's
         // video at most 46% of the window's height.
@@ -1016,33 +1027,6 @@ impl Render for Stage {
                 });
             row = row.child(tile);
             let _ = is_first;
-        }
-        // Shares not watched yet.
-        let waiting: Vec<&(u64, String)> = sharers
-            .iter()
-            .filter(|(u, _)| !watched.contains(u))
-            .collect();
-        if !waiting.is_empty() {
-            let max = invid_core::share::MAX_TILES;
-            let room = watched.len() < max;
-            let mut list = div().flex().flex_col().gap(theme::sp(6.)).justify_center();
-            for (user, name) in waiting {
-                let user = *user;
-                let none_yet = watched.is_empty();
-                list = list.child(
-                    Button::new(
-                        ("vstage-watch", user as usize),
-                        format!("Watch {name}'s screen"),
-                    )
-                    .small()
-                    .icon("cast")
-                    .disabled(!room)
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.watch(user, true, none_yet, cx)),
-                    ),
-                );
-            }
-            row = row.child(list);
         }
         row.children(full_view).into_any_element()
     }

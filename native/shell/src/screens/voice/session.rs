@@ -234,6 +234,11 @@ pub struct VoiceSession {
     /// Watch together requests asked for, for tests.
     #[cfg(test)]
     pub together: std::cell::RefCell<Vec<invid_core::watch::Op>>,
+    /// Shares asked to be shown or no longer, for tests: whose, whether
+    /// as a tile (`Command::Tile`) rather than the first (`Command::Watch`),
+    /// and whether shown.
+    #[cfg(test)]
+    pub shown_asked: std::cell::RefCell<Vec<(Option<u64>, bool, bool)>>,
     #[cfg(test)]
     pub joins: std::cell::RefCell<Vec<String>>,
     #[cfg(test)]
@@ -315,6 +320,8 @@ impl VoiceSession {
             deletes: Default::default(),
             #[cfg(test)]
             together: Default::default(),
+            #[cfg(test)]
+            shown_asked: Default::default(),
             #[cfg(test)]
             joins: Default::default(),
             #[cfg(test)]
@@ -644,6 +651,20 @@ impl VoiceSession {
         #[cfg(test)]
         if let Command::Together(op) = &command {
             self.together.borrow_mut().push(op.clone());
+        }
+        #[cfg(test)]
+        match &command {
+            Command::Watch { user, .. } => {
+                self.shown_asked
+                    .borrow_mut()
+                    .push((*user, false, user.is_some()));
+            }
+            Command::Tile { user, shown, .. } => {
+                self.shown_asked
+                    .borrow_mut()
+                    .push((Some(*user), true, *shown));
+            }
+            _ => {}
         }
         #[cfg(test)]
         if let Command::Preview(on) = &command {

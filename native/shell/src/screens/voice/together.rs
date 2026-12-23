@@ -192,6 +192,26 @@ impl Together {
         self.session.read(cx).connected_view()
     }
 
+    /// Joins the session in this device's voice channel, as its card in
+    /// the chat and its icon in the channel list do; a player closed or
+    /// failed before opens again. Nothing happens while already watching.
+    pub fn join(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.view(cx) else {
+            return;
+        };
+        let me = view.board.standing.me;
+        let Some(session) = view.voice.watch.session.as_ref() else {
+            return;
+        };
+        if session.watching(me) {
+            // Already open. Step 5 makes it the large one here.
+            return;
+        }
+        self.dismissed = false;
+        self.unavailable = None;
+        self.ask(Op::Join, cx);
+    }
+
     fn ask(&self, op: Op, cx: &App) {
         self.session.read(cx).send(Command::Together(op));
     }
@@ -716,7 +736,12 @@ impl Render for Together {
             *self.area.borrow_mut() = None;
             return div().into_any_element();
         };
-        let watching = session.watching(me);
+        if !session.watching(me) {
+            // Its card in the chat joins it.
+            *self.area.borrow_mut() = None;
+            self.full = false;
+            return div().into_any_element();
+        }
         let controller = session.controller_id == me;
         let controller_name = stage::name_of(&view, session.controller_id);
         let current = session.current.clone();
@@ -780,30 +805,6 @@ impl Render for Together {
             .border_b_1()
             .border_color(theme::BORDER)
             .bg(theme::SUNKEN);
-        if !watching {
-            *self.area.borrow_mut() = None;
-            self.full = false;
-            let viewers = session.viewers.len();
-            return card
-                .child(
-                    header.child(
-                        Button::new("watch-join", "Join")
-                            .primary()
-                            .small()
-                            .icon("play_arrow")
-                            .title(format!(
-                                "Watch with {viewers} {}",
-                                if viewers == 1 { "other" } else { "others" }
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dismissed = false;
-                                this.unavailable = None;
-                                this.ask(Op::Join, cx);
-                            })),
-                    ),
-                )
-                .into_any_element();
-        }
         let player = self.player_area(&current, window, cx);
         let controls = self.controls(&view, &session, controller, cx);
         if self.full {
