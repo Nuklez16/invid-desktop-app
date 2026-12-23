@@ -222,7 +222,7 @@ fn invites_view(list: Vec<invid_core::invite::Invite>) -> View {
     view
 }
 
-/// Live, used-up, expired and revoked invites, as the server orders them.
+/// Live, used-up, paused, expired and revoked invites, as the server orders them.
 fn invites_made() -> Vec<invid_core::invite::Invite> {
     use invid_core::invite::Invite;
     let now = super::session::now_ms();
@@ -237,6 +237,7 @@ fn invites_made() -> Vec<invid_core::invite::Invite> {
         max_uses: None,
         uses: 0,
         revoked: false,
+        paused: None,
     };
     vec![
         Invite {
@@ -257,6 +258,11 @@ fn invites_made() -> Vec<invid_core::invite::Invite> {
             max_uses: Some(1),
             uses: 1,
             ..invite(3, ANA, "ana")
+        },
+        Invite {
+            uses: 2,
+            paused: Some(invid_core::invite::Pause::Permission),
+            ..invite(6, EVE, "eve")
         },
         Invite {
             expires_at: Some(now - hour),

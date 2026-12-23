@@ -20,7 +20,7 @@ use gpui::{
 };
 use invid_core::{
     community::{Kind, Request},
-    invite::{HOURS, Invite, State},
+    invite::{HOURS, Invite, Pause, State},
     session::View,
 };
 
@@ -61,6 +61,13 @@ pub fn ends(invite: &Invite, now: u64) -> String {
         (State::Revoked, _) => "Revoked".into(),
         (State::Expired, _) => "Expired".into(),
         (State::UsedUp, _) => "Used up".into(),
+        (State::Paused(why), _) => match why {
+            Pause::Banned => "Not working: its maker was banned",
+            Pause::Left => "Not working: its maker left the server",
+            Pause::Permission => "Not working: its maker can no longer create invites",
+            Pause::Other => "Not working for now",
+        }
+        .into(),
         (State::Live, None) => "Never expires".into(),
         (State::Live, Some(at)) => format!("Expires in {}", time_left(at.saturating_sub(now))),
     }
@@ -570,9 +577,11 @@ impl Render for InviteEditor {
                 .text_color(theme::TEXT_3)
                 .child("You're not connected to this server now.");
         };
-        // Revoked from the list below: its link is no use any more.
+        // Revoked from the list below, or paused: its link is no use now.
         if let (Some(made), Some(list)) = (&self.made, &view.community.invites)
-            && list.iter().any(|i| i.token == made.token && i.revoked)
+            && list
+                .iter()
+                .any(|i| i.token == made.token && (i.revoked || i.paused.is_some()))
         {
             self.made = None;
         }
@@ -631,8 +640,9 @@ fn row(
     parts.push(used(invite));
     parts.push(ends(invite, now));
     let link = (state == State::Live).then(|| url(view, invite)).flatten();
-    // One used up still lets back in those who came with it.
-    let revocable = matches!(state, State::Live | State::UsedUp);
+    // One used up still lets back in those who came with it, and a paused
+    // one works again once its maker could make it.
+    let revocable = matches!(state, State::Live | State::UsedUp | State::Paused(_));
     let token = invite.token.clone();
     let whose = if invite.creator == view.board.standing.me {
         "your invite".to_owned()
@@ -759,6 +769,7 @@ mod tests {
             max_uses,
             uses,
             revoked: false,
+            paused: None,
         }
     }
 
@@ -778,6 +789,19 @@ mod tests {
         assert_eq!(ends(&invite(None, None, 9), 5), "Never expires");
         assert_eq!(ends(&invite(Some(5), Some(1), 1), 5), "Expired");
         assert_eq!(ends(&invite(None, Some(1), 1), 5), "Used up");
+        for (why, words) in [
+            (Pause::Banned, "Not working: its maker was banned"),
+            (Pause::Left, "Not working: its maker left the server"),
+            (
+                Pause::Permission,
+                "Not working: its maker can no longer create invites",
+            ),
+            (Pause::Other, "Not working for now"),
+        ] {
+            let mut paused = invite(None, None, 0);
+            paused.paused = Some(why);
+            assert_eq!(ends(&paused, 5), words);
+        }
         assert_eq!(used(&invite(None, Some(10), 3)), "3 of 10 uses");
         assert_eq!(used(&invite(None, Some(1), 0)), "0 of 1 use");
         assert_eq!(used(&invite(None, None, 1)), "1 use");

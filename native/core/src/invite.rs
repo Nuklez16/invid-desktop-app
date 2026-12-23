@@ -171,6 +171,21 @@ pub struct Invite {
     pub max_uses: Option<u32>,
     pub uses: u32,
     pub revoked: bool,
+    /// Why it does not work for now, if so.
+    pub paused: Option<Pause>,
+}
+
+/// Why nobody can use an invite until its maker could make it again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pause {
+    /// Its maker is banned.
+    Banned,
+    /// Its maker left the server.
+    Left,
+    /// Its maker may no longer make invites.
+    Permission,
+    /// A reason this version doesn't know.
+    Other,
 }
 
 /// Whether an invite still lets new people in, and why not.
@@ -179,6 +194,8 @@ pub enum State {
     Live,
     /// Those who came with it can still come back.
     UsedUp,
+    /// Lets nobody in, those who came with it included, but may work again.
+    Paused(Pause),
     Expired,
     Revoked,
 }
@@ -196,6 +213,12 @@ impl Invite {
             max_uses: count(&v["maxUses"]),
             uses: count(&v["uses"]).unwrap_or(0),
             revoked: v["revoked"] == true,
+            paused: v["paused"].as_str().map(|why| match why {
+                "banned" => Pause::Banned,
+                "left" => Pause::Left,
+                "permission" => Pause::Permission,
+                _ => Pause::Other,
+            }),
         })
     }
 
@@ -204,6 +227,8 @@ impl Invite {
             State::Revoked
         } else if self.expires_at.is_some_and(|at| at <= now_ms) {
             State::Expired
+        } else if let Some(why) = self.paused {
+            State::Paused(why)
         } else if self.max_uses.is_some_and(|max| self.uses >= max) {
             State::UsedUp
         } else {
@@ -764,6 +789,16 @@ pub(crate) mod tests {
             (json!({"maxUses":5,"uses":5}), State::UsedUp),
             (json!({"maxUses":5,"uses":5,"expiresAt":1}), State::Expired),
             (json!({"revoked":true,"expiresAt":1}), State::Revoked),
+            (json!({"paused":null}), State::Live),
+            (json!({"paused":"banned"}), State::Paused(Pause::Banned)),
+            (json!({"paused":"left"}), State::Paused(Pause::Left)),
+            (
+                json!({"paused":"permission","maxUses":5,"uses":5}),
+                State::Paused(Pause::Permission),
+            ),
+            (json!({"paused":"new"}), State::Paused(Pause::Other)),
+            (json!({"paused":"left","expiresAt":1}), State::Expired),
+            (json!({"paused":"left","revoked":true}), State::Revoked),
         ] {
             assert_eq!(one(change.clone()).unwrap().state(100), state, "{change}");
         }
