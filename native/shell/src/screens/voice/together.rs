@@ -14,7 +14,7 @@
 //! open or the voice screen isn't showing. On Linux it is its own window.
 
 use super::{
-    model::{self, ColumnPart},
+    model::{self, ColumnPart, Remedy},
     pane::{self, Others, Pane, Side, SmallTile, Swap, Video},
     session::VoiceSession,
     stage,
@@ -31,9 +31,9 @@ use crate::{
     },
 };
 use gpui::{
-    AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, Context, Entity, FocusHandle, FontWeight,
-    Global, IntoElement, Pixels, ScrollHandle, SharedString, Subscription, Task, Window, anchored,
-    canvas, deferred, div, point, prelude::*, px, relative,
+    AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, Context, Entity, EventEmitter,
+    FocusHandle, FontWeight, Global, IntoElement, Pixels, ScrollHandle, SharedString, Subscription,
+    Task, Window, anchored, canvas, deferred, div, point, prelude::*, px, relative,
 };
 use invid_core::{
     session::View,
@@ -55,6 +55,11 @@ const SMALL_PLAYER: f32 = 200.;
 pub struct AppMode(pub Entity<AppState>);
 
 impl Global for AppMode {}
+
+/// Add a link was pressed: the chat puts `/watch ` in the message box.
+pub struct AddLink;
+
+impl EventEmitter<AddLink> for Together {}
 
 #[cfg(windows)]
 fn voice_shown(cx: &App) -> bool {
@@ -160,7 +165,7 @@ pub struct Together {
     born: Instant,
     /// The item whose end this device told.
     ended: Option<String>,
-    /// Why the current item doesn't play here.
+    /// The player's error code for the current item, which doesn't play here.
     error: Option<String>,
     /// Linux: the person closed the player window; it opens again on Show.
     dismissed: bool,
@@ -430,7 +435,7 @@ impl Together {
                 })
             })
             .map_err(|_| "The window isn't ready.".to_string())?
-            .map_err(|_| "Install Microsoft Edge WebView2 to watch together.".to_string())?;
+            .map_err(|_| model::NEEDS_WEBVIEW2.to_string())?;
         embedded.set_visible(false);
         self.shown = false;
         self.watch_visibility(cx);
@@ -541,7 +546,7 @@ impl Together {
                 }
             }
             Event::Error(code) => {
-                self.error = Some(error_words(&code));
+                self.error = Some(code);
                 cx.notify();
             }
             Event::UserPlay(ms) | Event::UserPause(ms) | Event::UserSeek(ms) if controller => {
@@ -565,6 +570,8 @@ impl Together {
                 self._events = None;
                 self.page_up = false;
                 self.loaded = None;
+                // A new player may play it.
+                self.error = None;
                 match why {
                     Some(why) => self.unavailable = Some(couldnt_start(&why)),
                     None => self.dismissed = true,
@@ -749,6 +756,48 @@ impl Together {
         } else {
             self.follow(cx);
         }
+        cx.notify();
+    }
+
+    /// Why there is no video to show, if there is none.
+    fn cant_play(&self, view: &View) -> Option<model::CantPlay> {
+        let session = view.voice.watch.session.as_ref()?;
+        let theirs = (session.controller_id != view.board.standing.me)
+            .then(|| stage::name_of(view, session.controller_id));
+        model::together_cant_play(model::TogetherNow {
+            item: session.current.is_some(),
+            controller: theirs.as_deref(),
+            unavailable: self.unavailable.as_deref(),
+            error: self.error.as_deref(),
+        })
+    }
+
+    /// The button under why it can't play.
+    fn remedy(&self, remedy: Remedy, cx: &mut Context<Self>) -> AnyElement {
+        match remedy {
+            Remedy::Skip => pane::remedy_button(
+                "watch-notice-skip",
+                remedy,
+                "Skip to the next in the queue",
+                cx.listener(|this, _, _, cx| this.ask(Op::Skip, cx)),
+            ),
+            Remedy::AddLink => pane::remedy_button(
+                "watch-add-link",
+                remedy,
+                "Add a link with /watch",
+                cx.listener(|this, _, window, cx| {
+                    // The message box isn't drawn in full screen.
+                    this.leave_full(window, cx);
+                    cx.emit(AddLink);
+                }),
+            ),
+            Remedy::TryAgain => pane::remedy_button(
+                "watch-retry",
+                remedy,
+                "Try again to start the player",
+                cx.listener(|this, _, window, cx| this.show_player(raise_token(window), cx)),
+            ),
+        }
     }
 
     /// Forgets the choice about the queue once this device has left the
@@ -780,10 +829,9 @@ impl Together {
     /// The player has a window of its own, so its pane holds only the box
     /// that says so.
     pub fn in_own_window(&self, cx: &App) -> bool {
-        let playing = (self.view(cx))
-            .and_then(|v| v.voice.watch.session.as_ref())
-            .is_some_and(|s| s.current.is_some());
-        !embedded() && playing && self.unavailable.is_none() && self.error.is_none()
+        !embedded()
+            && (self.view(cx))
+                .is_some_and(|v| v.voice.watch.session.is_some() && self.cant_play(v).is_none())
     }
 
     /// Opens or closes the queue, for as long as this session is watched.
@@ -878,6 +926,20 @@ impl Together {
         cx.notify();
     }
 
+    /// As if the player couldn't start (`unavailable`, in words) or had
+    /// told `error`, for previews.
+    #[cfg(any(test, feature = "preview"))]
+    pub fn cant_play_for_preview(
+        &mut self,
+        unavailable: Option<&str>,
+        error: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.unavailable = unavailable.map(Into::into);
+        self.error = error.map(Into::into);
+        cx.notify();
+    }
+
     /// As if the player had said how long the item is, for previews.
     #[cfg(any(test, feature = "preview"))]
     pub fn heard_for_preview(&mut self, duration: u64, cx: &mut Context<Self>) {
@@ -913,7 +975,6 @@ fn raise_token(window: &Window) -> Option<String> {
     }
 }
 
-/// The player's error, in words.
 /// Why the player couldn't start, as it said; WebKitGTK only when that is
 /// what was missing.
 fn couldnt_start(why: &str) -> String {
@@ -922,18 +983,6 @@ fn couldnt_start(why: &str) -> String {
         return format!("The Watch together player couldn't start. {why}");
     }
     format!("The Watch together player couldn't start: {why}")
-}
-
-fn error_words(code: &str) -> String {
-    match code {
-        "youtube-101" | "youtube-150" | "youtube-153" => {
-            "Its owner doesn't allow it to play outside YouTube.".into()
-        }
-        "youtube-100" => "This video was removed or made private.".into(),
-        "youtube-2" | "youtube-5" => "YouTube couldn't play this video.".into(),
-        "unreachable" => "The player couldn't reach the site.".into(),
-        _ => "This can't be played here.".into(),
-    }
 }
 
 /// "1:05" or "1:02:03".
@@ -1008,7 +1057,7 @@ impl Together {
         } else {
             self.queue_panel(width, cx)
         };
-        let mut video = self.player_area(&current, false, cx);
+        let mut video = self.player_area(view, false, cx);
         let buttons = [others.button.take(), others.chat.take()];
         let queue_side = queue.open().then(|| {
             let place = match (&video, queue) {
@@ -1113,7 +1162,8 @@ impl Together {
 
     /// Watch together as a small tile: the player's box over the bar. The
     /// web view follows its box there. Where the player has a window of
-    /// its own, the tile is the bar alone, with Show player.
+    /// its own, the tile is the bar alone, with Show player, unless it can't
+    /// play: the box over the bar then says why.
     pub fn small_tile(
         &mut self,
         view: &View,
@@ -1122,19 +1172,13 @@ impl Together {
     ) -> Option<AnyElement> {
         let current = view.voice.watch.session.as_ref()?.current.clone();
         let tip = current.as_ref().map(|item| item.title.clone().into());
-        let has_item = current.is_some();
-        let (video, extra) = if embedded() {
-            let (Video::Frame(player) | Video::Note(player)) = self.player_area(&current, true, cx);
+        // Why it can't play needs the box, wherever the player is.
+        let (video, extra) = if embedded() || self.cant_play(view).is_some() {
+            let (Video::Frame(player) | Video::Note(player)) = self.player_area(view, true, cx);
             (Some((SMALL_PLAYER, player)), None)
         } else {
             let show = IconButton::new("tile-show-player", "open_in_new", "Show player")
                 .icon_size(theme::sp(18.))
-                // Why it isn't playing, if it couldn't start.
-                .title(
-                    self.unavailable
-                        .clone()
-                        .unwrap_or_else(|| "Show player".into()),
-                )
                 .on_click(
                     cx.listener(|this, _, window, cx| this.show_player(raise_token(window), cx)),
                 );
@@ -1142,7 +1186,7 @@ impl Together {
                 .debug_selector(|| "tile-show-player".into())
                 .child(show)
                 .into_any_element();
-            (None, has_item.then_some(show))
+            (None, Some(show))
         };
         let tile = SmallTile {
             key: "watch".into(),
@@ -1165,34 +1209,12 @@ impl Together {
     /// the small tile the column may scroll the box partly out of sight;
     /// the web view isn't clipped to the column, so it hides until all of
     /// its box shows.
-    fn player_area(
-        &mut self,
-        current: &Option<WatchItem>,
-        small: bool,
-        cx: &mut Context<Self>,
-    ) -> Video {
-        if current.is_none() {
-            return Video::Frame(
-                pane::notice(
-                    "playlist_play",
-                    "The queue is empty. Add a link with /watch.",
-                )
-                .into_any_element(),
-            );
-        }
-        if let Some(why) = self.unavailable.clone() {
-            return Video::Frame(
-                pane::notice("warning", why)
-                    .child(Button::new("watch-retry", "Try again").small().on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.show_player(raise_token(window), cx)
-                        }),
-                    ))
-                    .into_any_element(),
-            );
-        }
-        if let Some(why) = self.error.clone() {
-            return Video::Frame(pane::notice("warning", why).into_any_element());
+    fn player_area(&mut self, view: &View, small: bool, cx: &mut Context<Self>) -> Video {
+        if let Some(state) = self.cant_play(view) {
+            // Nothing is laid out for the web view to follow, so it hides
+            // (`place`): it would cover the words.
+            let button = state.remedy.map(|r| self.remedy(r, cx));
+            return Video::Frame(pane::notice(&state, small, button));
         }
         if embedded() {
             let area = self.area.clone();
@@ -1219,11 +1241,13 @@ impl Together {
         } else {
             "Playing in its own window."
         };
+        let show = Button::new("watch-show", "Show player")
+            .small()
+            .on_click(cx.listener(|this, _, window, cx| this.show_player(raise_token(window), cx)));
         Video::Note(pane::own_window(
+            "open_in_new",
             text,
-            Button::new("watch-show", "Show player").small().on_click(
-                cx.listener(|this, _, window, cx| this.show_player(raise_token(window), cx)),
-            ),
+            [show.into_any_element()],
         ))
     }
 
@@ -2061,10 +2085,86 @@ pub(super) mod tests {
         assert!(together.read_with(cx, |t, _| t.full()));
     }
 
-    #[test]
-    fn player_errors_in_words() {
-        assert!(error_words("youtube-150").contains("outside YouTube"));
-        assert!(error_words("youtube-100").contains("removed"));
-        assert_eq!(error_words("x"), "This can't be played here.");
+    fn blocked(together: &Entity<Together>, cx: &mut gpui::VisualTestContext) {
+        together.update(cx, |t, cx| t.heard(Event::Error("youtube-150".into()), cx));
+        frame(cx);
+    }
+
+    #[gpui::test]
+    fn a_blocked_video_hides_the_player_until_the_next_plays(cx: &mut gpui::TestAppContext) {
+        EMBEDDED.set(true);
+        let (together, session, cx) = open("voice-watch", cx);
+        page_up(&together, cx);
+        frame(cx);
+        let video = area(&together, cx).expect("the video");
+        let before = told(&together, cx);
+        blocked(&together, cx);
+        // No place for the web view, which would cover the words; the
+        // player is kept, and told nothing.
+        assert!(area(&together, cx).is_none());
+        assert!(cx.debug_bounds("pane-notice").is_some());
+        assert_eq!(told(&together, cx), before);
+        click("watch-notice-skip", cx);
+        assert_eq!(asked(&session, cx), [Op::Skip]);
+        change(&session, cx, |s| s.current = Some(s.queue.remove(0)));
+        // The same player, given the next.
+        let after = told(&together, cx);
+        assert_eq!(after[..before.len()], before);
+        assert!(matches!(&after[before.len()], Play::Load(l) if l.media_id == "aqz-KE-bpKQ"));
+        assert!(cx.debug_bounds("pane-notice").is_none());
+        assert_eq!(area(&together, cx), Some(video));
+    }
+
+    #[gpui::test]
+    fn only_the_person_in_control_gets_skip_and_add_a_link(cx: &mut gpui::TestAppContext) {
+        use super::super::fixtures::{ANA, BEN};
+        let (together, session, cx) = open("voice-watch-viewer", cx);
+        blocked(&together, cx);
+        assert!(cx.debug_bounds("pane-notice").is_some());
+        assert!(cx.debug_bounds("watch-notice-skip").is_none());
+        // Handed over: the button comes.
+        change(&session, cx, |s| s.controller_id = ANA);
+        assert!(cx.debug_bounds("watch-notice-skip").is_some());
+        change(&session, cx, |s| {
+            s.current = None;
+            s.queue.clear();
+        });
+        assert!(cx.debug_bounds("watch-notice-skip").is_none());
+        assert!(cx.debug_bounds("watch-add-link").is_some());
+        change(&session, cx, |s| s.controller_id = BEN);
+        assert!(cx.debug_bounds("watch-add-link").is_none());
+        assert!(cx.debug_bounds("pane-notice").is_some());
+    }
+
+    #[gpui::test]
+    fn try_again_starts_the_player(cx: &mut gpui::TestAppContext) {
+        EMBEDDED.set(true);
+        let (together, _, cx) = open("voice-watch", cx);
+        together.update(cx, |t, cx| {
+            t.player.borrow_mut().take();
+            t.unavailable = Some(model::NEEDS_WEBVIEW2.into());
+            cx.notify();
+        });
+        frame(cx);
+        assert!(area(&together, cx).is_none());
+        click("watch-retry", cx);
+        assert!(together.read_with(cx, |t, _| t.player.borrow().is_some()));
+        assert!(cx.debug_bounds("watch-retry").is_none());
+        assert!(area(&together, cx).is_some());
+    }
+
+    #[gpui::test]
+    fn a_closed_player_window_offers_show_player_after_an_error(cx: &mut gpui::TestAppContext) {
+        if embedded() {
+            return;
+        }
+        let (together, _, cx) = open("voice-watch", cx);
+        page_up(&together, cx);
+        blocked(&together, cx);
+        assert!(together.read_with(cx, |t, cx| !t.in_own_window(cx)));
+        together.update(cx, |t, cx| t.heard(Event::Closed(None), cx));
+        frame(cx);
+        assert!(together.read_with(cx, |t, cx| t.dismissed && t.in_own_window(cx)));
+        assert!(cx.debug_bounds("pane-notice").is_none());
     }
 }

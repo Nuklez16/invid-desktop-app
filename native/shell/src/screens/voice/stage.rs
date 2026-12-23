@@ -6,7 +6,7 @@
 //! number of views read without taking it: the pane or tile, the
 //! full-screen view, picture-in-picture and the share popover's preview.
 use super::{
-    model,
+    model::{self, CantPlay, Remedy},
     pane::{self, Others, Pane, SmallTile, Swap, Video},
     pip::Pip,
     session::VoiceSession,
@@ -36,6 +36,10 @@ const SMALL_VIDEO: f32 = 169.;
 
 /// How long full screen's controls stay after the pointer stops.
 const CONTROLS_LINGER: Duration = Duration::from_millis(2500);
+
+/// The most a share tried again is taken as still open while it stops and
+/// starts.
+const RESTART: Duration = Duration::from_secs(2);
 
 // ---- The newest pictures ------------------------------------------------------
 
@@ -86,8 +90,7 @@ fn failures() -> &'static Mutex<HashMap<u64, String>> {
 }
 
 /// Notes (or with `None`, clears) why `user`'s share can't be shown.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn set_failure(user: u64, why: Option<&str>) {
+pub(super) fn set_failure(user: u64, why: Option<&str>) {
     if let Ok(mut failures) = failures().lock() {
         match why {
             Some(why) => failures.insert(user, format!("This screen share can't be shown. {why}")),
@@ -97,11 +100,16 @@ fn set_failure(user: u64, why: Option<&str>) {
     GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
-/// What a tile without a picture says: why it can't show one, or that
+/// What a share without a picture says: why it can't show one, or that
 /// it waits for the first.
-pub fn waiting_text(user: u64, name: &str) -> String {
+fn cant_show(user: u64, name: &str) -> CantPlay {
     let failed = failures().lock().ok().and_then(|f| f.get(&user).cloned());
-    failed.unwrap_or_else(|| format!("Waiting for {name}'s screen…"))
+    model::share_cant_show(name, failed.as_deref())
+}
+
+/// Its words alone, for the share's own window.
+pub fn waiting_text(user: u64, name: &str) -> String {
+    cant_show(user, name).words
 }
 
 /// A decoded BGRA picture from a viewer thread, made drawable there. One
@@ -309,6 +317,8 @@ pub struct Stage {
     /// The share whose volume slider shows whatever the pointer does
     /// (previews).
     volume_shown: Option<u64>,
+    /// The share being tried again, and since when ([`Stage::watched`]).
+    restarted: Option<(u64, Instant)>,
     poll: Option<Task<()>>,
     seen: u64,
     _observe: Subscription,
@@ -326,6 +336,7 @@ impl Stage {
             focus: cx.focus_handle(),
             pip: None,
             volume_shown: None,
+            restarted: None,
             poll: None,
             seen: 0,
             _observe: observe,
@@ -346,7 +357,12 @@ impl Stage {
                     let now = generation();
                     let frozen = stage.session.read(cx).frozen.is_some();
                     let controls = stage.full.as_ref().is_some_and(|f| f.controls(frozen));
-                    if now != stage.seen || controls != stage.controls_drawn {
+                    let settled = (stage.restarted.as_ref())
+                        .is_some_and(|(_, since)| since.elapsed() >= RESTART);
+                    if settled {
+                        stage.restarted = None;
+                    }
+                    if settled || now != stage.seen || controls != stage.controls_drawn {
                         stage.seen = now;
                         cx.notify();
                     }
@@ -394,6 +410,38 @@ impl Stage {
         self.watch(user, true, watched.is_empty(), cx);
     }
 
+    /// The shares shown here ([`watched`]), with one that stopped only to
+    /// start again: it keeps its place, its own window and full screen.
+    pub fn watched(&self, view: &View) -> Vec<u64> {
+        let mut watched = watched(view);
+        if let Some((user, since)) = self.restarted
+            && since.elapsed() < RESTART
+            && !watched.contains(&user)
+            && view.voice.share.sharers.contains(&user)
+        {
+            watched.push(user);
+        }
+        watched
+    }
+
+    /// Try again: stops watching `user`'s share and starts again, as the
+    /// first share or a further one, whichever it was.
+    pub fn try_again(&mut self, user: u64, cx: &mut Context<Self>) {
+        let Some(view) = self.session.read(cx).connected_view() else {
+            return;
+        };
+        if !watched(view).contains(&user) {
+            return;
+        }
+        let first = view.voice.share.watching == Some(user);
+        self.restarted = Some((user, Instant::now()));
+        self.watch(user, false, first, cx);
+        self.watch(user, true, first, cx);
+        // It waits for a picture again.
+        set_failure(user, None);
+        cx.notify();
+    }
+
     /// Stops watching `user`'s share, wherever it shows.
     pub fn stop_watching(&mut self, user: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.full.as_ref().is_some_and(|f| f.user == user) {
@@ -405,6 +453,7 @@ impl Stage {
     /// Stops watching `user`'s share, from a view without this window
     /// (picture-in-picture's close). Full screen ends at the next draw.
     pub fn unwatch(&mut self, user: u64, cx: &mut Context<Self>) {
+        self.restarted = None;
         self.close_pip_of(user, cx);
         let first = self
             .session
@@ -572,7 +621,7 @@ impl Stage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let picture = self.picture(user, name);
+        let picture = self.picture(user, name, false, cx);
         let focus =
             (!full).then(|| crate::ui::focus::handle(("vstage-focus", user as usize), window, cx));
         let ring = focus
@@ -615,19 +664,61 @@ impl Stage {
 
     /// The share's newest picture, letterboxed in the room it gets, or why
     /// there is none.
-    fn picture(&mut self, user: u64, name: &str) -> AnyElement {
+    fn picture(
+        &mut self,
+        user: u64,
+        name: &str,
+        small: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         match self.drawn.picture(user) {
             Some(p) => img(p)
                 .size_full()
                 .object_fit(ObjectFit::Contain)
                 .into_any_element(),
-            None => div()
-                .p(theme::sp(12.))
-                .text_size(theme::TEXT_META)
-                .text_color(theme::TEXT_3)
-                .child(waiting_text(user, name))
-                .into_any_element(),
+            None => {
+                let state = cant_show(user, name);
+                let button = (state.remedy).map(|r| self.remedy(r, user, name, cx));
+                pane::notice(&state, small, button)
+            }
         }
+    }
+
+    /// The button under why `user`'s share can't be shown.
+    fn remedy(&self, remedy: Remedy, user: u64, name: &str, cx: &mut Context<Self>) -> AnyElement {
+        pane::remedy_button(
+            format!("share-retry-{user}"),
+            remedy,
+            format!("Try again to show {name}'s screen"),
+            cx.listener(move |this, _, _, cx| {
+                // The press isn't one on the video, which twice in a row
+                // changes full screen.
+                cx.stop_propagation();
+                this.try_again(user, cx);
+            }),
+        )
+    }
+
+    /// The box in the place of a share in its own window. Without a
+    /// picture there, it says why.
+    fn in_own_window(&self, user: u64, name: &str, cx: &mut Context<Self>) -> AnyElement {
+        let state = latest(user).is_none().then(|| cant_show(user, name));
+        let show = Button::new(
+            SharedString::from(format!("vstage-return-{user}")),
+            "Show here",
+        )
+        .small()
+        .title(format!("Show {name}'s screen here"))
+        .on_click(cx.listener(|this, _, _, cx| this.return_from_pip(cx)))
+        .into_any_element();
+        let retry = (state.as_ref())
+            .and_then(|s| s.remedy)
+            .map(|r| self.remedy(r, user, name, cx));
+        let (icon, words) = state.map_or(
+            ("open_in_new", "Playing in its own window.".to_owned()),
+            |s| (s.icon, s.words),
+        );
+        pane::own_window(icon, words, retry.into_iter().chain([show]))
     }
 
     /// `user`'s share as a pane: above the chat, with `others` beside its
@@ -655,13 +746,7 @@ impl Stage {
         let key = if full { "vfull" } else { "vstage" };
         let id = |what: &str| SharedString::from(format!("{key}-{what}-{user}"));
         let video = if in_pip {
-            Video::Note(pane::own_window(
-                "Playing in its own window.",
-                Button::new(id("return"), "Show here")
-                    .small()
-                    .title(format!("Show {name}'s screen here"))
-                    .on_click(cx.listener(|this, _, _, cx| this.return_from_pip(cx))),
-            ))
+            Video::Note(self.in_own_window(user, &name, cx))
         } else {
             Video::Frame(self.video(user, &name, full, window, cx))
         };
@@ -797,7 +882,7 @@ impl Stage {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(self.picture(user, &name))
+                .child(self.picture(user, &name, true, cx))
                 .into_any_element();
             (SMALL_VIDEO, picture)
         });

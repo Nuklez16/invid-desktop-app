@@ -3521,6 +3521,246 @@ pub fn stop_question(people: usize, queued: usize, ends: bool) -> String {
     }
 }
 
+// ---- When there is no video to show ---------------------------------------------
+
+/// Why Watch together can't play on a Windows without WebView2.
+#[cfg_attr(not(any(windows, test, feature = "preview")), allow(dead_code))]
+pub const NEEDS_WEBVIEW2: &str = "Install Microsoft Edge WebView2 to watch together.";
+
+/// What the button under the words does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Remedy {
+    /// The next in the queue, for everyone.
+    Skip,
+    /// `/watch ` in the message box, as + › Watch together.
+    AddLink,
+    /// Start the player, or the share, again.
+    TryAgain,
+}
+
+/// Said in the video's place when there is no video to show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CantPlay {
+    pub icon: &'static str,
+    pub words: String,
+    pub remedy: Option<Remedy>,
+}
+
+/// What decides whether Watch together can play here.
+#[derive(Clone, Copy, Debug)]
+pub struct TogetherNow<'a> {
+    /// The session has a current item.
+    pub item: bool,
+    /// Who is in control, when it isn't you.
+    pub controller: Option<&'a str>,
+    /// Why the player couldn't start, in words.
+    pub unavailable: Option<&'a str>,
+    /// The player's error code for the current item.
+    pub error: Option<&'a str>,
+}
+
+/// Why Watch together shows no video, if it can't. An empty queue comes
+/// before a player that couldn't start: there is nothing to play yet.
+pub fn together_cant_play(now: TogetherNow) -> Option<CantPlay> {
+    let yours = |remedy| now.controller.is_none().then_some(remedy);
+    if !now.item {
+        return Some(CantPlay {
+            icon: "playlist_play",
+            words: match now.controller {
+                None => "The queue is empty. Add a link with /watch.".into(),
+                Some(name) => format!("The queue is empty. {name} can add a link."),
+            },
+            remedy: yours(Remedy::AddLink),
+        });
+    }
+    if let Some(why) = now.unavailable {
+        return Some(CantPlay {
+            icon: "warning",
+            words: why.to_owned(),
+            remedy: Some(Remedy::TryAgain),
+        });
+    }
+    let code = now.error?;
+    let words = error_words(code);
+    Some(CantPlay {
+        icon: "warning",
+        words: match now.controller {
+            Some(name) if blocked(code) => format!("{words} {name} can skip it."),
+            _ => words.into(),
+        },
+        remedy: yours(Remedy::Skip),
+    })
+}
+
+/// What a share without a picture says: that it waits for the first, or
+/// why it can't be shown.
+pub fn share_cant_show(name: &str, failure: Option<&str>) -> CantPlay {
+    match failure {
+        Some(why) => CantPlay {
+            icon: "warning",
+            words: why.to_owned(),
+            remedy: Some(Remedy::TryAgain),
+        },
+        None => CantPlay {
+            icon: "cast",
+            words: format!("Waiting for {name}'s screen…"),
+            remedy: None,
+        },
+    }
+}
+
+/// YouTube's codes for a video that plays only on its own site.
+fn blocked(code: &str) -> bool {
+    matches!(code, "youtube-101" | "youtube-150" | "youtube-153")
+}
+
+/// The player's error, in words.
+fn error_words(code: &str) -> &'static str {
+    match code {
+        code if blocked(code) => "Its owner doesn't allow it to play outside YouTube.",
+        "youtube-100" => "This video was removed or made private.",
+        "youtube-2" | "youtube-5" => "YouTube couldn't play this video.",
+        "unreachable" => "The player couldn't reach the site.",
+        _ => "This can't be played here.",
+    }
+}
+
+#[cfg(test)]
+mod cant_play_tests {
+    use super::*;
+
+    const PLAYS: TogetherNow = TogetherNow {
+        item: true,
+        controller: None,
+        unavailable: None,
+        error: None,
+    };
+    const BENS: TogetherNow = TogetherNow {
+        controller: Some("ben"),
+        ..PLAYS
+    };
+
+    fn says(now: TogetherNow) -> (&'static str, String, Option<Remedy>) {
+        let state = together_cant_play(now).expect("a reason");
+        (state.icon, state.words, state.remedy)
+    }
+
+    #[test]
+    fn nothing_is_said_while_it_plays() {
+        assert_eq!(together_cant_play(PLAYS), None);
+        assert_eq!(together_cant_play(BENS), None);
+    }
+
+    #[test]
+    fn a_blocked_video_is_skipped_by_the_person_in_control() {
+        for code in ["youtube-101", "youtube-150", "youtube-153"] {
+            let error = Some(code);
+            assert_eq!(
+                says(TogetherNow { error, ..PLAYS }),
+                (
+                    "warning",
+                    "Its owner doesn't allow it to play outside YouTube.".into(),
+                    Some(Remedy::Skip)
+                )
+            );
+            assert_eq!(
+                says(TogetherNow { error, ..BENS }),
+                (
+                    "warning",
+                    "Its owner doesn't allow it to play outside YouTube. ben can skip it.".into(),
+                    None
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn any_other_error_is_in_words() {
+        for (code, words) in [
+            ("youtube-100", "This video was removed or made private."),
+            ("youtube-2", "YouTube couldn't play this video."),
+            ("youtube-5", "YouTube couldn't play this video."),
+            ("unreachable", "The player couldn't reach the site."),
+            ("soundcloud", "This can't be played here."),
+        ] {
+            let error = Some(code);
+            let expected = |remedy| ("warning", words.to_owned(), remedy);
+            assert_eq!(
+                says(TogetherNow { error, ..PLAYS }),
+                expected(Some(Remedy::Skip))
+            );
+            assert_eq!(says(TogetherNow { error, ..BENS }), expected(None));
+        }
+    }
+
+    #[test]
+    fn an_empty_queue_says_who_can_add_a_link() {
+        // Whatever the player said before.
+        for (unavailable, error) in [(None, None), (Some(NEEDS_WEBVIEW2), Some("youtube-150"))] {
+            let empty = |now| TogetherNow {
+                item: false,
+                unavailable,
+                error,
+                ..now
+            };
+            assert_eq!(
+                says(empty(PLAYS)),
+                (
+                    "playlist_play",
+                    "The queue is empty. Add a link with /watch.".into(),
+                    Some(Remedy::AddLink)
+                )
+            );
+            assert_eq!(
+                says(empty(BENS)),
+                (
+                    "playlist_play",
+                    "The queue is empty. ben can add a link.".into(),
+                    None
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_player_that_couldnt_start_is_tried_again_by_anyone() {
+        for now in [PLAYS, BENS] {
+            assert_eq!(
+                says(TogetherNow {
+                    unavailable: Some(NEEDS_WEBVIEW2),
+                    ..now
+                }),
+                (
+                    "warning",
+                    "Install Microsoft Edge WebView2 to watch together.".into(),
+                    Some(Remedy::TryAgain)
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_share_waits_or_says_why_it_cant_be_shown() {
+        assert_eq!(
+            share_cant_show("ben", None),
+            CantPlay {
+                icon: "cast",
+                words: "Waiting for ben's screen…".into(),
+                remedy: None
+            }
+        );
+        let why = "This screen share can't be shown. The video codec couldn't start.";
+        assert_eq!(
+            share_cant_show("ben", Some(why)),
+            CantPlay {
+                icon: "warning",
+                words: why.into(),
+                remedy: Some(Remedy::TryAgain)
+            }
+        );
+    }
+}
+
 #[cfg(test)]
 mod pane_tests {
     use super::*;

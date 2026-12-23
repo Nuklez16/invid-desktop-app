@@ -140,6 +140,19 @@ pub const SCENES: &[&str] = &[
     // with it hidden (F3, F4). Larger windows show no difference.
     "voice-watch-small",
     "voice-watch-small-no-chat",
+    // When it can't play (G2): with ana in control and with ben, and with
+    // Windows' WebView2 missing; then ben's share, waited for and failed.
+    "voice-watch-blocked",
+    "voice-watch-blocked-viewer",
+    "voice-watch-empty",
+    "voice-watch-empty-viewer",
+    "voice-watch-webview2",
+    "share-waiting",
+    "share-failed",
+    // The same in a share's own window's box, and in small tiles.
+    "share-pip-failed",
+    "both-watch-blocked",
+    "both-share-failed",
 ];
 
 /// The messages with a wide and a small link preview picture in
@@ -925,11 +938,21 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         | "both-watch-large"
         | "both-share-large"
         | "voice-watch-small"
-        | "voice-watch-small-no-chat" => (fns(), Some(live(watch_scene_view(state), None)), None),
+        | "voice-watch-small-no-chat"
+        | "voice-watch-blocked"
+        | "voice-watch-blocked-viewer"
+        | "voice-watch-empty"
+        | "voice-watch-empty-viewer"
+        | "voice-watch-webview2"
+        | "both-watch-blocked"
+        | "both-share-failed" => (fns(), Some(live(watch_scene_view(state), None)), None),
         "share-viewers"
         | "share-volume"
         | "share-full"
         | "share-pip"
+        | "share-waiting"
+        | "share-failed"
+        | "share-pip-failed"
         | "share-sharing-viewers"
         | "voice-share-reduced"
         | "voice-watching-lossy"
@@ -1733,7 +1756,14 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             "voice-share-reduced" | "voice-watching-lossy" | "voice-unstable"
         )
     {
-        if let Some(frame) = screen_frame() {
+        if matches!(
+            state,
+            "share-failed" | "share-pip-failed" | "both-share-failed"
+        ) {
+            super::stage::set_failure(BEN, Some("The video codec couldn't start."));
+        } else if state != "share-waiting"
+            && let Some(frame) = screen_frame()
+        {
             super::stage::put(BEN, frame);
         }
         if let Some(frame) = solid(1280, 720, [0x50, 0x30, 0x20, 0xff]) {
@@ -1746,7 +1776,9 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
                 s.point_at(BEN);
                 cx.notify();
             }),
-            "share-pip" => stage.update(cx, |s, cx| s.pop_out(BEN, window, cx)),
+            "share-pip" | "share-pip-failed" => {
+                stage.update(cx, |s, cx| s.pop_out(BEN, window, cx))
+            }
             "share-sharing-viewers" => {
                 let bar = screen.read(cx).bar().clone();
                 bar.update(cx, |b, cx| b.open_share(window, cx));
@@ -1803,18 +1835,34 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         | "both-watch-large"
         | "both-share-large"
         | "voice-watch-small"
-        | "voice-watch-small-no-chat" => {
+        | "voice-watch-small-no-chat"
+        | "voice-watch-blocked"
+        | "voice-watch-blocked-viewer"
+        | "voice-watch-empty"
+        | "voice-watch-empty-viewer"
+        | "voice-watch-webview2"
+        | "both-watch-blocked"
+        | "both-share-failed" => {
             let panes = screen.read(cx).chat().read(cx).panes.clone();
             if state == "voice-watch-small-no-chat" {
                 panes.update(cx, |p, cx| p.choose_chat(false, cx));
             }
-            if state == "both-share-large" {
+            if matches!(state, "both-share-large" | "both-watch-blocked") {
                 panes.update(cx, |p, cx| p.make_large(super::model::Live::Share(BEN), cx));
             }
             let together = panes.read(cx).together.clone();
             together.update(cx, |t, cx| {
-                // The preview has no player to say how long the item is.
-                t.heard_for_preview(600_000, cx);
+                match state {
+                    "voice-watch-blocked" | "voice-watch-blocked-viewer" | "both-watch-blocked" => {
+                        t.cant_play_for_preview(None, Some("youtube-150"), cx)
+                    }
+                    "voice-watch-webview2" => {
+                        t.cant_play_for_preview(Some(super::model::NEEDS_WEBVIEW2), None, cx)
+                    }
+                    "voice-watch-empty" | "voice-watch-empty-viewer" => {}
+                    // The preview has no player to say how long the item is.
+                    _ => t.heard_for_preview(600_000, cx),
+                }
                 // The queue is closed in E1 and E3 to E7, though it fits;
                 // E2 and F1 have it as it starts.
                 if state != "voice-watch-queue" && !state.starts_with("both-") {

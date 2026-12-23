@@ -348,8 +348,14 @@ impl Chat {
             let _ = weak.update(cx, |chat, cx| chat.scrolled(top, bottom, cx));
         });
         let panes = cx.new(|cx| Panes::new(session.clone(), cx));
+        let together = panes.read(cx).together.clone();
         let subscriptions = vec![
             cx.observe(&session, |this: &mut Self, _, cx| this.sync(cx)),
+            cx.subscribe_in(
+                &together,
+                window,
+                |this, _, _: &super::together::AddLink, window, cx| this.ask_for_link(window, cx),
+            ),
             cx.subscribe_in(&composer, window, Self::composer_event),
             cx.subscribe_in(&search, window, |this, _, event: &FieldEvent, _, cx| {
                 if matches!(event, FieldEvent::Submit) {
@@ -1146,10 +1152,7 @@ impl Chat {
         if watch {
             items.push(
                 Item::action("Watch together", move |window, cx| {
-                    this.update(cx, |c, cx| {
-                        c.composer.update(cx, |f, cx| f.set_value("/watch ", cx));
-                        window.focus(&c.composer.focus_handle(cx), cx);
-                    })
+                    this.update(cx, |c, cx| c.ask_for_link(window, cx))
                 })
                 .icon("smart_display"),
             );
@@ -1162,6 +1165,16 @@ impl Chat {
             None if keyboard => crate::ui::context_menu::open_from_keyboard(at, items, window, cx),
             None => crate::ui::context_menu::open(at, items, window, cx),
         }
+    }
+
+    /// `/watch ` in the message box, ready for a link: + › Watch together,
+    /// and Add a link where its video would be. A hidden chat shows first.
+    fn ask_for_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat_hidden {
+            self.panes.update(cx, |p, cx| p.choose_chat(true, cx));
+        }
+        self.composer.update(cx, |f, cx| f.set_value("/watch ", cx));
+        window.focus(&self.composer.focus_handle(cx), cx);
     }
 
     /// What the `+` menu offers here: files and voice messages, polls, and
@@ -5764,6 +5777,30 @@ mod tests {
         assert_eq!(marked(cx), None);
         press("pane-chat", cx);
         assert_eq!(marked(cx), Some(900));
+    }
+
+    #[gpui::test]
+    fn add_a_link_readies_the_message_box(cx: &mut TestAppContext) {
+        let (chat, cx) = open_sized("voice-watch-empty", (940., 600.), 1., cx);
+        press("watch-add-link", cx);
+        assert_eq!(text(&chat, cx), "/watch ");
+        cx.simulate_input("youtu.be");
+        assert_eq!(text(&chat, cx), "/watch youtu.be");
+        // Hidden, the chat shows first.
+        press("pane-chat", cx);
+        assert!(hidden(&chat, cx));
+        press("watch-add-link", cx);
+        assert!(!hidden(&chat, cx));
+        assert!(cx.debug_bounds("vbox").is_some());
+        cx.simulate_input("x");
+        assert_eq!(text(&chat, cx), "/watch x");
+        // Full screen has no message box: it is left.
+        press("watch-full", cx);
+        assert!(cx.debug_bounds("vbox").is_none());
+        press("watch-add-link", cx);
+        assert!(cx.debug_bounds("vbox").is_some());
+        cx.simulate_input("y");
+        assert_eq!(text(&chat, cx), "/watch y");
     }
 
     /// The channel on screen, with the keyboard in its message box.

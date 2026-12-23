@@ -9,7 +9,7 @@ use super::{
     model::{self, ChatPart, ColumnPart, Holds, Live, Room},
     pane::{self, Others, Swap},
     session::VoiceSession,
-    stage::{self, Stage},
+    stage::Stage,
     together::{self, Together},
 };
 use crate::{theme, ui::IconButton};
@@ -51,11 +51,11 @@ pub struct Panes {
 
 /// What is open on this device: the shares it watches, and Watch together
 /// while it is one of its viewers.
-fn open_now(view: &View) -> Vec<Live> {
+fn open_now(view: &View, stage: &Stage) -> Vec<Live> {
     if view.voice.channel.is_none() {
         return Vec::new();
     }
-    let shares = stage::watched(view).into_iter().map(Live::Share);
+    let shares = stage.watched(view).into_iter().map(Live::Share);
     let together = together::watching(view).then_some(Live::Together);
     shares.chain(together).collect()
 }
@@ -92,9 +92,9 @@ impl Panes {
 
     /// Takes in what is open now. What was opened or ended may have come
     /// from anywhere: a card, the chat's commands, the server.
-    fn follow(&mut self, view: &View) {
+    fn follow(&mut self, view: &View, cx: &App) {
         // Another became large: its video shows, not the column over it.
-        if self.layout.follow(&open_now(view)) {
+        if self.layout.follow(&open_now(view, self.stage.read(cx))) {
             self.others_open = false;
             self.uncover();
         }
@@ -106,7 +106,7 @@ impl Panes {
     /// Makes `live` the large one, if it is open.
     pub fn make_large(&mut self, live: Live, cx: &mut Context<Self>) {
         if let Some(view) = self.session.read(cx).connected_view().cloned() {
-            self.follow(&view);
+            self.follow(&view, cx);
         }
         self.layout.make_large(live);
         self.others_open = false;
@@ -120,7 +120,7 @@ impl Panes {
         let Some(view) = self.session.read(cx).connected_view() else {
             return;
         };
-        if open_now(view).contains(&live) {
+        if open_now(view, self.stage.read(cx)).contains(&live) {
             return self.make_large(live, cx);
         }
         match live {
@@ -177,7 +177,7 @@ impl Panes {
     /// drawn: how the chat shows, or nothing while nothing is open.
     pub fn arrange(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<Room> {
         let view = self.session.read(cx).connected_view().cloned()?;
-        self.follow(&view);
+        self.follow(&view, cx);
         let Some(large) = self.layout.large() else {
             self.chat_choice = None;
             self.room = Room::default();
@@ -389,7 +389,7 @@ impl Render for Panes {
         self.settle_full(large, window, cx);
         let watched = (view.as_ref())
             .filter(|v| v.voice.channel.is_some())
-            .map(stage::watched)
+            .map(|v| self.stage.read(cx).watched(v))
             .unwrap_or_default();
         self.stage
             .update(cx, |s, cx| s.prepare(view.as_ref(), &watched, window, cx));
@@ -450,6 +450,7 @@ mod tests {
     use super::super::{
         fixtures::{ANA, BEN},
         scenes::CARA,
+        stage,
         together::tests::*,
     };
     use super::*;
@@ -713,5 +714,80 @@ mod tests {
         assert_eq!(large(&panes, cx), Some(Live::Share(BEN)));
         assert_eq!(at("tile-watch", cx).size.height, px(38.));
         click("tile-show-player", cx);
+    }
+
+    #[gpui::test]
+    fn small_tiles_say_why_they_show_nothing(cx: &mut TestAppContext) {
+        for embedded in [true, false] {
+            let (_, together, session, cx) = both(cx);
+            EMBEDDED.set(embedded);
+            click("tile-swap-share-2", cx);
+            together.update(cx, |t, cx| {
+                t.cant_play_for_preview(None, Some("youtube-150"), cx)
+            });
+            frame(cx);
+            // The box is there wherever the player is, with the words and
+            // the button inside it.
+            let tile = at("tile-watch", cx);
+            assert_eq!(tile.size, size(px(300.), px(238.)));
+            assert!(area(&together, cx).is_none());
+            let words = at("pane-notice", cx);
+            assert!(words.top() > tile.top() && words.left() > tile.left());
+            click("watch-notice-skip", cx);
+            assert_eq!(asked(&session, cx), [Op::Skip]);
+        }
+    }
+
+    #[gpui::test]
+    fn trying_a_share_again_keeps_its_place(cx: &mut TestAppContext) {
+        const DEE: u64 = 9_000_010;
+        let (panes, _, session, cx) = both(cx);
+        change(&session, cx, |v| {
+            v.voice.share.sharers.push(DEE);
+            v.voice.share.tiles = [DEE].into_iter().collect();
+        });
+        assert_eq!(large(&panes, cx), Some(Live::Share(DEE)));
+        // Waiting has no button.
+        assert!(cx.debug_bounds("share-retry-9000010").is_none());
+        // The process has one store of failures, and other tests' stages
+        // clear it of people they don't show: until a frame has it.
+        for _ in 0..100 {
+            stage::set_failure(DEE, Some("The video codec couldn't start."));
+            frame(cx);
+            if cx.debug_bounds("share-retry-9000010").is_some() {
+                break;
+            }
+        }
+        let button = at("share-retry-9000010", cx);
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        assert_eq!(
+            shares_asked(&session, cx),
+            [(Some(DEE), true, false), (Some(DEE), true, true)]
+        );
+        frame(cx);
+        assert!(cx.debug_bounds("share-retry-9000010").is_none());
+        // Stopped, not yet started: it stays the large one.
+        change(&session, cx, |v| v.voice.share.tiles.clear());
+        assert_eq!(large(&panes, cx), Some(Live::Share(DEE)));
+        change(&session, cx, |v| {
+            v.voice.share.tiles = [DEE].into_iter().collect()
+        });
+        assert_eq!(large(&panes, cx), Some(Live::Share(DEE)));
+        // Left, it goes at once.
+        let stage = panes.read_with(cx, |p, _| p.stage.clone());
+        stage.update_in(cx, |s, window, cx| s.stop_watching(DEE, window, cx));
+        change(&session, cx, |v| v.voice.share.tiles.clear());
+        assert_eq!(large(&panes, cx), Some(Live::Together));
+    }
+
+    #[gpui::test]
+    fn the_first_share_is_tried_again_as_the_first(cx: &mut TestAppContext) {
+        let (panes, _, session, cx) = both(cx);
+        let stage = panes.read_with(cx, |p, _| p.stage.clone());
+        stage.update(cx, |s, cx| s.try_again(BEN, cx));
+        assert_eq!(
+            shares_asked(&session, cx),
+            [(None, false, false), (Some(BEN), false, true)]
+        );
     }
 }

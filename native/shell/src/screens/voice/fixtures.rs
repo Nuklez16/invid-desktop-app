@@ -643,7 +643,7 @@ pub fn states() -> Vec<&'static str> {
 
 /// Watch together in Lobby, ana (this device) and ben watching: ana in
 /// control, or ben in `voice-watch-viewer`. Three items wait in the queue,
-/// added by ana. The scenes (in `scenes`,
+/// added by ana; in `voice-watch-empty` nothing is left. The scenes (in `scenes`,
 /// as is `voice-watch-join`) put it in their view.
 pub(super) fn watch_view(state: &str) -> invid_core::watch::View {
     use invid_core::watch::{Item, Session, View};
@@ -673,24 +673,30 @@ pub(super) fn watch_view(state: &str) -> invid_core::watch::View {
         ),
     ];
     let (controller, viewers) = match state {
-        "voice-watch-viewer" => (BEN, vec![BEN, ANA]),
+        "voice-watch-viewer" | "voice-watch-blocked-viewer" | "voice-watch-empty-viewer" => {
+            (BEN, vec![BEN, ANA])
+        }
         _ => (ANA, vec![ANA, BEN]),
     };
+    // Everything played, nothing waiting (G2).
+    let empty = state.starts_with("voice-watch-empty");
     View {
         channel: Some("lobby".into()),
         session: Some(Session {
             controller_id: controller,
             viewers,
-            current: Some(item(
-                "w1",
-                "M7lc1UVf-VE",
-                "Ranked scrim highlights — week 12",
-                controller,
-            )),
+            current: (!empty).then(|| {
+                item(
+                    "w1",
+                    "M7lc1UVf-VE",
+                    "Ranked scrim highlights — week 12",
+                    controller,
+                )
+            }),
             playing: false,
-            position_ms: 83_000,
+            position_ms: if empty { 0 } else { 83_000 },
             at_ms: 0,
-            queue,
+            queue: if empty { Vec::new() } else { queue },
         }),
         can_start: true,
         can_take: false,

@@ -7,10 +7,10 @@
 //! returns the element, which its owner may decorate (full screen's keys)
 //! or wrap (drawn over the window). With more than one thing open, the
 //! others are small tiles ([`SmallTile`]) in the large one's pane.
-use super::model::{self, ChatPart, Room};
+use super::model::{self, CantPlay, ChatPart, Remedy, Room};
 use crate::{
     theme,
-    ui::{Icon, IconButton, Scrollbar, Slider, context_menu, focus, tooltip},
+    ui::{Button, Icon, IconButton, Scrollbar, Slider, context_menu, focus, tooltip},
 };
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Div, ElementId, FocusHandle, FontWeight, IntoElement,
@@ -332,8 +332,12 @@ impl Pane {
 }
 
 /// What a [`Video::Note`] box says: "Playing in its own window." or why
-/// not, over a button to bring it back.
-pub fn own_window(text: impl Into<SharedString>, button: impl IntoElement) -> AnyElement {
+/// not, under `icon` and over `buttons` (one brings it back).
+pub fn own_window(
+    icon: &'static str,
+    text: impl Into<SharedString>,
+    buttons: impl IntoIterator<Item = AnyElement>,
+) -> AnyElement {
     div()
         .size_full()
         .flex()
@@ -341,34 +345,90 @@ pub fn own_window(text: impl Into<SharedString>, button: impl IntoElement) -> An
         .items_center()
         .justify_center()
         .gap(theme::sp(4.))
+        .px(theme::sp(12.))
         .text_size(theme::TEXT_META)
         .line_height(relative(1.5))
         .text_color(theme::TEXT_3)
+        .child(Icon::new(icon).size(theme::sp(20.)).color(theme::TEXT_3))
+        .child(div().max_w_full().truncate().child(text.into()))
         .child(
-            Icon::new("open_in_new")
-                .size(theme::sp(20.))
-                .color(theme::TEXT_3),
+            div()
+                .flex()
+                .gap(theme::sp(8.))
+                .pt(theme::sp(4.))
+                .children(buttons),
         )
-        .child(text.into())
-        .child(div().pt(theme::sp(4.)).child(button))
         .into_any_element()
 }
 
-/// Why the video can't show, in its box: an icon over the words. Add a
-/// button as a child where one helps.
-pub fn notice(icon: &'static str, text: impl Into<SharedString>) -> Div {
+/// Why there is no video, in its box: an icon over the words, over a
+/// button where one helps. Smaller in a small tile, whose box is low.
+pub fn notice(state: &CantPlay, small: bool, button: Option<AnyElement>) -> AnyElement {
+    let words = SharedString::from(state.words.clone());
+    // Words from the system may be longer than the box holds.
+    let long = state.words.chars().count() > 150;
     div()
         .size_full()
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(theme::sp(8.))
+        .gap(theme::sp(if small { 8. } else { 12. }))
         .p(theme::sp(12.))
-        .text_size(theme::TEXT_META)
-        .text_color(theme::TEXT_3)
-        .child(Icon::new(icon).size(theme::sp(28.)).color(theme::TEXT_3))
-        .child(div().text_center().child(text.into()))
+        .child(
+            Icon::new(state.icon)
+                .size(theme::sp(28.))
+                .color(theme::TEXT_3),
+        )
+        .child(
+            div()
+                .id("pane-notice")
+                .debug_selector(|| "pane-notice".into())
+                .role(gpui::Role::Status)
+                .aria_label(words.clone())
+                .max_w(theme::sp(280.))
+                .text_center()
+                .text_size(if small {
+                    theme::TEXT_META
+                } else {
+                    theme::TEXT_CONTROL
+                })
+                .line_height(relative(1.5))
+                .text_color(theme::TEXT_2)
+                .line_clamp(4)
+                .when(long, |d| d.tooltip(tooltip(words.clone())))
+                .child(words),
+        )
+        .children(button)
+        .into_any_element()
+}
+
+/// The button a [`CantPlay`] asks for, small, with its icon.
+pub fn remedy_button(
+    id: impl Into<SharedString>,
+    remedy: Remedy,
+    title: impl Into<SharedString>,
+    press: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let id = id.into();
+    let selector = id.to_string();
+    let (icon, label) = match remedy {
+        Remedy::Skip => ("skip_next", "Skip"),
+        Remedy::AddLink => ("add", "Add a link"),
+        Remedy::TryAgain => ("refresh", "Try again"),
+    };
+    div()
+        .flex_none()
+        .debug_selector(move || selector)
+        .child(
+            Button::new(id, label)
+                .small()
+                .icon(icon)
+                .icon_size(theme::sp(16.))
+                .title(title)
+                .on_click(press),
+        )
+        .into_any_element()
 }
 
 /// How a share arrives, at the controls row's left: "30 fps · 0% loss ·
