@@ -16,6 +16,7 @@ pub mod media;
 pub mod menus;
 pub mod model;
 pub mod mute;
+pub mod pane;
 pub mod panels;
 pub mod pictures;
 pub mod pip;

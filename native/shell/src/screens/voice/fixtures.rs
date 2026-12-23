@@ -345,11 +345,6 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
         "voice-server" | "voice-switcher" => {
             (servers(), Some(live(Some(server_view()), None)), None)
         }
-        "voice-watch" | "voice-watch-queue" | "voice-watch-viewer" => {
-            let mut view = server_view();
-            view.voice.watch = Box::new(watch_view(state));
-            (servers(), Some(live(Some(view), None)), None)
-        }
         "voice-bar-muted"
         | "voice-bar-muted-hover"
         | "voice-bar-deafened"
@@ -646,9 +641,11 @@ pub fn states() -> Vec<&'static str> {
         .collect()
 }
 
-/// Watch together in Lobby: ben (this device) in control, or ana with ben
-/// watching. (`voice-watch-join`, a session not joined, is in `scenes`.)
-fn watch_view(state: &str) -> invid_core::watch::View {
+/// Watch together in Lobby, ana (this device) and ben watching: ana in
+/// control, or ben in `voice-watch-viewer`. Three items wait in the queue
+/// in `voice-watch-queue` and `voice-watch-stop`. The scenes (in `scenes`,
+/// as is `voice-watch-join`) put it in their view.
+pub(super) fn watch_view(state: &str) -> invid_core::watch::View {
     use invid_core::watch::{Item, Session, View};
     let item = |id: &str, media: &str, title: &str, by: u64| Item {
         id: id.into(),
@@ -658,7 +655,7 @@ fn watch_view(state: &str) -> invid_core::watch::View {
         title: title.into(),
         added_by: by,
     };
-    let queue = if state == "voice-watch-queue" {
+    let queue = if matches!(state, "voice-watch-queue" | "voice-watch-stop") {
         vec![
             item("w2", "aqz-KE-bpKQ", "Big Buck Bunny 60fps 4K", BEN),
             Item {
@@ -680,8 +677,8 @@ fn watch_view(state: &str) -> invid_core::watch::View {
         Vec::new()
     };
     let (controller, viewers) = match state {
-        "voice-watch-viewer" => (ANA, vec![ANA, BEN]),
-        _ => (BEN, vec![BEN, ANA]),
+        "voice-watch-viewer" => (BEN, vec![BEN, ANA]),
+        _ => (ANA, vec![ANA, BEN]),
     };
     View {
         channel: Some("lobby".into()),

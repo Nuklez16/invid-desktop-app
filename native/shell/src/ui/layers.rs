@@ -160,6 +160,22 @@ pub fn highest(window: &Window, cx: &App) -> Option<Z> {
         .max_by_key(|z| z.priority())
 }
 
+/// Whether `window` has a live layer open other than `own` (the right-click
+/// menu left out, as in [`highest`]): something that may be drawn where a
+/// view that registered `own` shows.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn others_open(window: &Window, cx: &App, own: Option<&Layer>) -> bool {
+    let id = window.window_handle().window_id();
+    cx.try_global::<Stack>().is_some_and(|stack| {
+        stack.entries.iter().any(|e| {
+            e.window == id
+                && e.alive.strong_count() > 0
+                && e.kind != Z::Menu
+                && own.is_none_or(|own| own.id != e.id)
+        })
+    })
+}
+
 /// Forgets layers whose owners went away without closing them, giving focus
 /// back if it was lost with them. The root view calls this every frame.
 pub fn sweep(window: &mut Window, cx: &mut App) {
@@ -186,5 +202,21 @@ mod tests {
         assert_eq!(newest(entries.into_iter(), 'b'), Some(2));
         assert_eq!(newest(entries[..1].iter().copied(), 'b'), None);
         assert_eq!(newest(entries[3..].iter().copied(), 'a'), None);
+    }
+
+    #[gpui::test]
+    fn a_layer_does_not_cover_its_own_view(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, cx| {
+            assert!(!others_open(window, cx, None));
+            let own = Layer::open(Z::Viewer, None, window, cx, |_, _| {});
+            assert!(!others_open(window, cx, Some(&own)));
+            assert!(others_open(window, cx, None));
+            let dialog = Layer::open(Z::Dialog, None, window, cx, |_, _| {});
+            assert!(others_open(window, cx, Some(&own)));
+            dialog.close(window, cx);
+            assert!(!others_open(window, cx, Some(&own)));
+            own.close(window, cx);
+        });
     }
 }

@@ -179,6 +179,7 @@ preview`.
 the lavapipe Vulkan driver into `native/target/preview/<state>-<W>x<H>.png`
 (all states at 1440x900 by default). Compare with the reference at the same
 size; the JSON next to each reference gives element boxes to check against.
+`INVID_PREVIEW_PLAYER=1` lets Watch together's player start, `INVID_PREVIEW_SCALE=150` sets the interface size, and `INVID_PREVIEW_EMBEDDED=1` lays Watch together out as on Windows (the video box and full screen button, with no player) so E1 and E3 to E6 can be captured on Linux.
 
 ## Known differences from 1.0.0
 

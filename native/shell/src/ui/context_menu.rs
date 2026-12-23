@@ -398,6 +398,31 @@ pub fn open_above(
     }
 }
 
+/// Opens a button's menu under it, its top right corner 4px below the
+/// button's bottom right, as a "More" (⋯) button's menu opens.
+pub fn open_under(
+    under: gpui::Bounds<Pixels>,
+    items: Vec<Item>,
+    keyboard: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    show(
+        gpui::point(
+            under.right(),
+            under.bottom() + sp(4.).to_pixels(window.rem_size()),
+        ),
+        items,
+        keyboard,
+        None,
+        window,
+        cx,
+    );
+    if let Some(open) = cx.default_global::<Host>().open.as_mut() {
+        open.corner = gpui::Anchor::TopRight;
+    }
+}
+
 impl ContextMenu {
     pub fn replace_items(&mut self, items: Vec<Item>, cx: &mut Context<Self>) {
         self.items = items;

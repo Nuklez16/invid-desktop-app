@@ -1,5 +1,5 @@
-//! Watch together in the voice screen: the session's card, its player, its
-//! controls and its queue, under the screen shares.
+//! Watch together in the voice screen: its pane (`pane.rs`) with the
+//! player, its controls and its queue, under the screen shares.
 //!
 //! The server's state is the truth (`invid_core::watch`). This device's
 //! player follows it: the item, playing or paused, and the position. Small
@@ -12,13 +12,19 @@
 //! window draws above everything, so it hides while a menu or dialog is
 //! open or the voice screen isn't showing. On Linux it is its own window.
 
-use super::{session::VoiceSession, stage};
+use super::{
+    model,
+    pane::{self, Pane, Video},
+    session::VoiceSession,
+    stage,
+};
 use crate::{
     state::AppState,
-    theme,
+    theme::{self, Z},
     ui::{
-        Button, Icon, IconButton,
+        Button, Confirm, ConfirmDialog, IconButton,
         context_menu::{self, Item},
+        layers::Layer,
         slider::Slider,
         toast::{self, Toast},
     },
@@ -35,7 +41,7 @@ use invid_core::{
 };
 use invid_watch::{Command as Play, Event, Load};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -55,6 +61,22 @@ fn voice_shown(cx: &App) -> bool {
 pub struct NoPlayer;
 
 impl Global for NoPlayer {}
+
+/// Whether the player shows in the pane, as on Windows (a web view laid
+/// over the video box), rather than in a window of its own.
+#[cfg(not(any(test, feature = "preview")))]
+const fn embedded() -> bool {
+    cfg!(windows)
+}
+
+/// Previews on Linux lay Watch together out as on Windows with
+/// `INVID_PREVIEW_EMBEDDED=1` (nothing plays: no player is made).
+#[cfg(any(test, feature = "preview"))]
+fn embedded() -> bool {
+    static ONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(windows)
+        || *ONE.get_or_init(|| std::env::var("INVID_PREVIEW_EMBEDDED").is_ok_and(|v| v == "1"))
+}
 
 /// What of the session the player was last given: the item, playing, and
 /// the line its position runs on (where it was at the server's 0 while
@@ -129,9 +151,21 @@ pub struct Together {
     dismissed: bool,
     /// Linux: the player couldn't start at all.
     unavailable: Option<String>,
+    /// The player's volume, 0 to 100, for this device only.
     volume: u8,
+    /// Muted, for this device only; unmuting goes back to `volume`.
+    muted: bool,
     /// Filling the voice screen in place of the chat.
     full: bool,
+    /// While full: Escape leaves it, when the key reaches the app (not
+    /// while the player's web view has the keyboard).
+    full_layer: Option<Layer>,
+    /// The window went full screen for this, so leaving undoes it.
+    full_made: bool,
+    /// "Stop for everyone?" is open.
+    stopping: bool,
+    /// Where the ⋯ button was last laid out, for its menu.
+    more_at: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Where the tile's player area was last laid out, for the web view.
     area: Rc<RefCell<Option<Bounds<Pixels>>>>,
     /// The web view is shown (Windows).
@@ -166,7 +200,12 @@ impl Together {
             dismissed: false,
             unavailable: None,
             volume: 100,
+            muted: false,
             full: false,
+            full_layer: None,
+            full_made: false,
+            stopping: false,
+            more_at: Rc::new(Cell::new(None)),
             area: Rc::new(RefCell::new(None)),
             shown: false,
             window: None,
@@ -265,7 +304,7 @@ impl Together {
                 start_ms: now,
                 playing,
             }));
-            self.run(Play::Volume(self.volume));
+            self.run(Play::Volume(self.heard_volume()));
             self.loaded = Some(item.id.clone());
             self.error = None;
             self.heard = None;
@@ -401,10 +440,12 @@ impl Together {
     #[cfg(windows)]
     fn place(&mut self, cx: &mut Context<Self>) {
         let Some(window) = self.window else { return };
+        // Its own full screen's layer doesn't cover it; a menu or dialog
+        // opened over full screen does.
+        let own = self.full_layer.as_ref();
         let covered = cx
             .update_window(window, |_, window, cx| {
-                crate::ui::layers::highest(window, cx).is_some()
-                    || context_menu::is_open(window, cx)
+                crate::ui::layers::others_open(window, cx, own) || context_menu::is_open(window, cx)
             })
             .unwrap_or(true);
         let area = *self.area.borrow();
@@ -580,16 +621,104 @@ impl Together {
         toast::show(Toast::danger("Watch together", refusal.words), cx);
     }
 
+    /// What the player is told to play at: nothing while muted.
+    fn heard_volume(&self) -> u8 {
+        if self.muted { 0 } else { self.volume }
+    }
+
+    /// The slider: a level unmutes.
     fn set_volume(&mut self, volume: u8, cx: &mut Context<Self>) {
         self.volume = volume;
+        self.muted = false;
         self.run(Play::Volume(volume));
         cx.notify();
     }
 
+    /// The volume icon: mutes, or goes back to the level before.
+    fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        self.muted = !self.muted;
+        self.run(Play::Volume(self.heard_volume()));
+        cx.notify();
+    }
+
     fn toggle_full(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.full = !self.full;
-        if self.full != window.is_fullscreen() {
+        if self.full {
+            self.leave_full(window, cx);
+        } else {
+            self.enter_full(window, cx);
+        }
+    }
+
+    /// Fills the window with the pane (Windows: the web view follows).
+    fn enter_full(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.full {
+            return;
+        }
+        let this = cx.entity().downgrade();
+        self.full_layer = Some(Layer::open(
+            Z::Viewer,
+            None,
+            window,
+            cx,
+            move |window, cx| {
+                let _ = this.update(cx, |t, cx| t.leave_full(window, cx));
+            },
+        ));
+        self.full = true;
+        self.full_made = !window.is_fullscreen();
+        if self.full_made {
             window.toggle_fullscreen();
+        }
+        cx.notify();
+    }
+
+    /// Back above the chat, and the window as it was before.
+    fn leave_full(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.full {
+            return;
+        }
+        self.full = false;
+        if let Some(layer) = self.full_layer.take() {
+            layer.close(window, cx);
+        }
+        if self.full_made && window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
+        self.full_made = false;
+        cx.notify();
+    }
+
+    /// Leaves full screen once this frame is drawn: what it showed went.
+    fn settle_full(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stopping = false;
+        if self.full {
+            let this = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                let _ = this.update(cx, |t, cx| t.leave_full(window, cx));
+            });
+        }
+    }
+
+    /// Leave: stops watching here; the others carry on.
+    fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_full(window, cx);
+        self.ask(Op::Leave, cx);
+    }
+
+    /// "Stop for everyone" confirmed: what `Session::stop` gives for this
+    /// server.
+    fn stop_for_everyone(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stopping = false;
+        self.leave_full(window, cx);
+        let ops = self
+            .view(cx)
+            .and_then(|v| {
+                let ends = v.community.server.has(invid_core::watch::STOP);
+                Some(v.voice.watch.session.as_ref()?.stop(ends))
+            })
+            .unwrap_or_default();
+        for op in ops {
+            self.ask(op, cx);
         }
         cx.notify();
     }
@@ -606,44 +735,82 @@ impl Together {
         }
     }
 
-    fn hand_over_menu(
-        &mut self,
-        at: gpui::Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(view) = self.view(cx) else { return };
+    /// The ⋯ menu: for the person in control, hand control to each other
+    /// viewer, then Stop for everyone; for someone who may take control,
+    /// Take control.
+    fn menu_items(&self, cx: &mut Context<Self>) -> Vec<Item> {
+        let Some(view) = self.view(cx) else {
+            return Vec::new();
+        };
         let me = view.board.standing.me;
         let Some(session) = view.voice.watch.session.as_ref() else {
-            return;
+            return Vec::new();
         };
-        let session_entity = self.session.clone();
-        let items: Vec<Item> = session
-            .viewers
-            .iter()
+        let this = cx.entity().downgrade();
+        if session.controller_id != me {
+            if !view.voice.watch.can_take {
+                return Vec::new();
+            }
+            return vec![
+                Item::action("Take control", move |_, cx| {
+                    let _ = this.update(cx, |t, cx| t.ask(Op::Take, cx));
+                })
+                .icon("swap_horiz"),
+            ];
+        }
+        let mut items: Vec<Item> = (session.viewers.iter())
             .filter(|u| **u != me)
             .map(|u| {
-                let (user, s) = (*u, session_entity.clone());
+                let (user, this) = (*u, this.clone());
                 Item::action(
                     format!("Hand control to {}", stage::name_of(view, user)),
                     move |_, cx| {
-                        s.read(cx).send(Command::Together(Op::HandOver(user)));
+                        let _ = this.update(cx, |t, cx| t.ask(Op::HandOver(user), cx));
                     },
                 )
                 .icon("swap_horiz")
             })
             .collect();
+        if !items.is_empty() {
+            items.push(Item::Separator);
+        }
+        items.push(
+            Item::action("Stop for everyone", move |_, cx| {
+                let _ = this.update(cx, |t, cx| {
+                    t.stopping = true;
+                    cx.notify();
+                });
+            })
+            .icon("stop")
+            .danger(true),
+        );
+        items
+    }
+
+    /// Opens the ⋯ menu under its button.
+    pub fn open_menu(&mut self, keyboard: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.menu_items(cx);
         if items.is_empty() {
-            toast::show(
-                Toast::info(
-                    "Watch together",
-                    "Nobody else is watching to hand control to.",
-                ),
-                cx,
-            );
             return;
         }
-        context_menu::open(at, items, window, cx);
+        match self.more_at.get() {
+            Some(under) => context_menu::open_under(under, items, keyboard, window, cx),
+            None => context_menu::open(window.mouse_position(), items, window, cx),
+        }
+    }
+
+    /// The question before Stop for everyone, for previews.
+    #[cfg(any(test, feature = "preview"))]
+    pub fn ask_to_stop(&mut self, cx: &mut Context<Self>) {
+        self.stopping = true;
+        cx.notify();
+    }
+
+    /// As if the player had said how long the item is, for previews.
+    #[cfg(any(test, feature = "preview"))]
+    pub fn heard_for_preview(&mut self, duration: u64, cx: &mut Context<Self>) {
+        self.heard = Some(Heard { duration });
+        cx.notify();
     }
 }
 
@@ -722,7 +889,7 @@ impl Render for Together {
             });
         }
         let Some(view) = self.view(cx).cloned() else {
-            self.full = false;
+            self.settle_full(window, cx);
             return div().into_any_element();
         };
         let watch = &view.voice.watch;
@@ -732,17 +899,20 @@ impl Render for Together {
             .clone()
             .filter(|_| view.voice.channel.is_some())
         else {
-            self.full = false;
+            self.settle_full(window, cx);
             *self.area.borrow_mut() = None;
             return div().into_any_element();
         };
         if !session.watching(me) {
             // Its card in the chat joins it.
             *self.area.borrow_mut() = None;
-            self.full = false;
+            self.settle_full(window, cx);
             return div().into_any_element();
         }
         let controller = session.controller_id == me;
+        if !controller {
+            self.stopping = false;
+        }
         let controller_name = stage::name_of(&view, session.controller_id);
         let current = session.current.clone();
         let title: SharedString = current
@@ -758,224 +928,204 @@ impl Render for Together {
         } else {
             format!("{controller_name} is in control")
         };
-        let header = div()
-            .flex()
-            .items_center()
-            .gap(theme::sp(8.))
-            .child(
-                Icon::new("smart_display")
-                    .size(theme::sp(20.))
-                    .color(theme::ACCENT),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_size(theme::TEXT_CONTROL)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .truncate()
-                            .child(title.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme::TEXT_META)
-                            .text_color(theme::TEXT_3)
-                            .truncate()
-                            .child(if provider.is_empty() {
-                                format!("Watch together · {in_control}")
-                            } else {
-                                format!("Watch together · {provider} · {in_control}")
-                            }),
-                    ),
-            );
-        let card = div()
-            .id("watch-together")
-            .role(gpui::Role::Region)
-            .aria_label("Watch together")
-            .flex()
-            .flex_col()
-            .flex_none()
-            .gap(theme::sp(10.))
-            .px(theme::sp(16.))
-            .py(theme::sp(12.))
-            .border_b_1()
-            .border_color(theme::BORDER)
-            .bg(theme::SUNKEN);
-        let player = self.player_area(&current, window, cx);
+        let subtitle = if provider.is_empty() {
+            format!("Watch together · {in_control}")
+        } else {
+            format!("Watch together · {provider} · {in_control}")
+        };
+        let video = self.player_area(&current, window, cx);
         let controls = self.controls(&view, &session, controller, cx);
+        let mut pane = Pane::new(
+            "watch-together",
+            "Watch together",
+            "smart_display",
+            title,
+            subtitle,
+            video,
+        )
+        .controls(controls)
+        .full(self.full);
+        if controller || watch.can_take {
+            let this = cx.entity().downgrade();
+            pane = pane.action(pane::more_button(
+                "watch-more",
+                "More Watch together options",
+                self.more_at.clone(),
+                move |keyboard, window, cx| {
+                    let _ = this.update(cx, |t, cx| t.open_menu(keyboard, window, cx));
+                },
+                cx,
+            ));
+        }
+        let pane = pane.action(
+            div().debug_selector(|| "watch-leave".into()).child(
+                Button::new("watch-leave", "Leave")
+                    .small()
+                    .title("Stop watching; the others carry on")
+                    .on_click(cx.listener(|this, _, window, cx| this.leave(window, cx))),
+            ),
+        );
+        let ends = view.community.server.has(invid_core::watch::STOP);
+        let dialog = self.stopping.then(|| {
+            ConfirmDialog::new(
+                "watch-stop",
+                Confirm {
+                    title: "Stop for everyone?".into(),
+                    body: model::stop_question(session.viewers.len(), session.queue.len(), ends)
+                        .into(),
+                    label: "Stop for everyone".into(),
+                },
+                {
+                    let this = cx.entity().downgrade();
+                    move |_: &mut Window, cx: &mut App| {
+                        let _ = this.update(cx, |t, cx| {
+                            t.stopping = false;
+                            cx.notify();
+                        });
+                    }
+                },
+                {
+                    let this = cx.entity().downgrade();
+                    move |window: &mut Window, cx: &mut App| {
+                        let _ = this.update(cx, |t, cx| t.stop_for_everyone(window, cx));
+                    }
+                },
+            )
+        });
         if self.full {
             // Over the whole window, as a full-screen share is; the web view
             // follows the player's place.
             let size = window.viewport_size();
-            let tile = card
+            let tile = pane
+                .build(window)
                 .occlude()
                 .w(size.width)
                 .min_w(size.width)
                 .max_w(size.width)
-                .h(size.height)
-                .border_b_0()
-                .child(header)
-                .child(player)
-                .child(controls);
+                .h(size.height);
             return div()
                 .child(deferred(
                     anchored().position(point(px(0.), px(0.))).child(tile),
                 ))
+                .children(dialog)
                 .into_any_element();
         }
         let queue = self.queue(&view, &session, controller, cx);
-        card.child(header)
-            .child(player)
-            .child(controls)
+        pane.build(window)
             .children(queue)
+            .children(dialog)
             .into_any_element()
     }
 }
 
 impl Together {
-    /// Where the player shows: the web view's place on Windows, a note on
-    /// Linux, or why it can't play.
+    /// What the pane shows in the video's place: the web view's place on
+    /// Windows, a box with Show player on Linux, or why it can't play.
     fn player_area(
         &mut self,
         current: &Option<WatchItem>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let viewport =
-            f32::from(window.viewport_size().height) / theme::scaled(1., window).as_f32();
-        let height = if self.full {
-            None
-        } else {
-            Some((viewport * 0.42).clamp(160., 480.))
-        };
-        let note = |icon: &'static str, text: String| {
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(theme::sp(8.))
-                .p(theme::sp(12.))
-                .text_size(theme::TEXT_META)
-                .text_color(theme::TEXT_3)
-                .child(Icon::new(icon).size(theme::sp(28.)).color(theme::TEXT_3))
-                .child(div().text_center().child(text))
-        };
-        let frame = div()
-            .relative()
-            .flex()
-            .items_center()
-            .justify_center()
-            .w_full()
-            .rounded(theme::RADIUS_PANEL)
-            .overflow_hidden()
-            .bg(gpui::black())
-            .map(|d| match height {
-                Some(h) => d.h(theme::sp(h)),
-                None => d.flex_1().min_h(theme::sp(160.)),
-            });
+    ) -> Video {
         if current.is_none() {
             *self.area.borrow_mut() = None;
-            return frame
-                .child(note(
+            return Video::Frame(
+                pane::notice(
                     "playlist_play",
-                    "The queue is empty. Add a link with /watch.".into(),
-                ))
-                .into_any_element();
+                    "The queue is empty. Add a link with /watch.",
+                )
+                .into_any_element(),
+            );
         }
         if let Some(why) = self.unavailable.clone() {
             *self.area.borrow_mut() = None;
-            return frame
-                .child(note("warning", why).child(
-                    Button::new("watch-retry", "Try again").small().on_click(
+            return Video::Frame(
+                pane::notice("warning", why)
+                    .child(Button::new("watch-retry", "Try again").small().on_click(
                         cx.listener(|this, _, window, cx| {
                             this.show_player(raise_token(window), cx)
                         }),
-                    ),
-                ))
-                .into_any_element();
+                    ))
+                    .into_any_element(),
+            );
         }
         if let Some(why) = self.error.clone() {
             *self.area.borrow_mut() = None;
-            return frame.child(note("warning", why)).into_any_element();
+            return Video::Frame(pane::notice("warning", why).into_any_element());
         }
-        if cfg!(windows) {
+        if embedded() {
             let area = self.area.clone();
-            return frame
-                .child(
-                    canvas(
-                        move |bounds, _, _| {
-                            *area.borrow_mut() = Some(bounds);
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .size_full(),
+            return Video::Frame(
+                canvas(
+                    move |bounds, _, _| {
+                        *area.borrow_mut() = Some(bounds);
+                    },
+                    |_, _, _, _| {},
                 )
-                .into_any_element();
+                .size_full()
+                .into_any_element(),
+            );
         }
         *self.area.borrow_mut() = None;
         let text = if self.dismissed {
-            "The player window is closed.".to_string()
+            "The player window is closed."
         } else {
-            "Playing in the Watch together window.".to_string()
+            "Playing in its own window."
         };
-        frame
-            .h(theme::sp(96.))
-            .child(note("open_in_new", text).child(
-                Button::new("watch-show", "Show player").small().on_click(
-                    cx.listener(|this, _, window, cx| this.show_player(raise_token(window), cx)),
-                ),
-            ))
-            .into_any_element()
+        Video::Note(pane::own_window(
+            text,
+            Button::new("watch-show", "Show player").small().on_click(
+                cx.listener(|this, _, window, cx| this.show_player(raise_token(window), cx)),
+            ),
+        ))
     }
 
+    /// The controls row: pause or play and skip for the person in
+    /// control, the position (only they can move it), the time, the
+    /// volume, and full screen on Windows.
     fn controls(
         &mut self,
         view: &View,
         session: &invid_core::watch::Session,
         controller: bool,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Vec<AnyElement> {
         let watch = &view.voice.watch;
         let position = watch.position_now(now_ms()).unwrap_or(0);
         let duration = self.heard.map_or(0, |h| h.duration);
         let playing = session.playing;
         let has_item = session.current.is_some();
-        let not_yours = (!controller).then(|| {
-            format!(
-                "{} is in control",
-                stage::name_of(view, session.controller_id)
-            )
-        });
-        let gate = |label: &str| -> SharedString {
-            not_yours.clone().unwrap_or_else(|| label.to_owned()).into()
-        };
-        let play = IconButton::new(
-            "watch-play",
-            if playing { "pause" } else { "play_arrow" },
-            if playing { "Pause" } else { "Play" },
-        )
-        .disabled(!controller || !has_item)
-        .title(gate(if playing {
-            "Pause for everyone"
-        } else {
-            "Play for everyone"
-        }))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            let at = this
-                .view(cx)
-                .and_then(|v| v.voice.watch.position_now(now_ms()))
-                .unwrap_or(0);
-            this.ask(if playing { Op::Pause(at) } else { Op::Play(at) }, cx);
-        }));
-        let skip = IconButton::new("watch-skip", "skip_next", "Skip")
-            .disabled(!controller || !has_item)
-            .title(gate("Skip to the next in the queue"))
-            .on_click(cx.listener(|this, _, _, cx| this.ask(Op::Skip, cx)));
+        let mut controls = Vec::new();
+        if controller {
+            controls.push(
+                IconButton::new(
+                    "watch-play",
+                    if playing { "pause" } else { "play_arrow" },
+                    if playing { "Pause" } else { "Play" },
+                )
+                .disabled(!has_item)
+                .title(if playing {
+                    "Pause for everyone"
+                } else {
+                    "Play for everyone"
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let at = this
+                        .view(cx)
+                        .and_then(|v| v.voice.watch.position_now(now_ms()))
+                        .unwrap_or(0);
+                    this.ask(if playing { Op::Pause(at) } else { Op::Play(at) }, cx);
+                }))
+                .into_any_element(),
+            );
+            controls.push(
+                IconButton::new("watch-skip", "skip_next", "Skip")
+                    .disabled(!has_item)
+                    .title("Skip to the next in the queue")
+                    .on_click(cx.listener(|this, _, _, cx| this.ask(Op::Skip, cx)))
+                    .into_any_element(),
+            );
+        }
         // Live streams and items still loading have no length to seek in.
         let (at, end) = if duration == 0 {
             (0., 1.)
@@ -986,7 +1136,14 @@ impl Together {
             )
         };
         let seek = Slider::new("watch-seek", at, 0., end)
-            .label("Position")
+            .label(if controller {
+                "Position".to_string()
+            } else {
+                format!(
+                    "Position. {} is in control",
+                    stage::name_of(view, session.controller_id)
+                )
+            })
             .disabled(!controller || duration == 0)
             .on_change({
                 let this = cx.entity().downgrade();
@@ -994,6 +1151,13 @@ impl Together {
                     let _ = this.update(cx, |t, cx| t.ask(Op::Seek((seconds * 1000.) as u64), cx));
                 }
             });
+        controls.push(
+            div()
+                .flex_1()
+                .min_w(theme::sp(80.))
+                .child(seek)
+                .into_any_element(),
+        );
         let times = format!(
             "{} / {}",
             clock(position),
@@ -1003,103 +1167,56 @@ impl Together {
                 clock(duration)
             }
         );
-        let volume = Slider::new("watch-volume", self.volume as f32, 0., 100.)
-            .label("Volume, for you")
-            .on_change({
-                let this = cx.entity().downgrade();
-                move |value, _, cx| {
-                    let _ = this.update(cx, |t, cx| t.set_volume(value.round() as u8, cx));
-                }
-            });
-        let can_take = watch.can_take && !controller;
-        let more = IconButton::new("watch-hand", "swap_horiz", "Hand over control")
-            .disabled(!controller)
-            .title(gate("Hand control to someone watching"))
-            .on_click(cx.listener(|this, e: &gpui::ClickEvent, window, cx| {
-                if context_menu::toggle("watch-hand", e, window, cx) {
-                    this.hand_over_menu(e.position(), window, cx);
-                    context_menu::opened_by("watch-hand", cx);
-                }
-            }));
-        div()
-            .flex()
-            .items_center()
-            .gap(theme::sp(8.))
-            .child(play)
-            .child(skip)
-            .child(div().flex_1().min_w(theme::sp(80.)).child(seek))
-            .child(
-                div()
-                    .text_size(theme::TEXT_META)
-                    .text_color(theme::TEXT_3)
-                    .child(times),
-            )
-            .child(
-                Icon::new("volume_up")
-                    .size(theme::sp(18.))
-                    .color(theme::TEXT_3),
-            )
-            .child(div().w(theme::sp(88.)).child(volume))
-            .child(more)
-            .when(can_take, |d| {
-                d.child(
-                    Button::new("watch-take", "Take control")
-                        .small()
-                        .on_click(cx.listener(|this, _, _, cx| this.ask(Op::Take, cx))),
+        controls.push(
+            div()
+                .flex_none()
+                .text_size(theme::TEXT_META)
+                .text_color(theme::TEXT_3)
+                .child(times)
+                .into_any_element(),
+        );
+        let (toggled, changed) = (cx.entity().downgrade(), cx.entity().downgrade());
+        controls.push(
+            pane::Volume::new("watch-volume", self.muted, self.volume as f32, 100.)
+                .labels(
+                    "Mute Watch together, for you",
+                    "Unmute Watch together",
+                    "Volume, for you",
                 )
-            })
-            .when(cfg!(windows), |d| {
-                d.child(
-                    IconButton::new(
-                        "watch-full",
-                        if self.full {
-                            "fullscreen_exit"
-                        } else {
-                            "fullscreen"
-                        },
-                        if self.full {
-                            "Exit full screen"
-                        } else {
-                            "Full screen"
-                        },
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_full(window, cx))),
+                .on_toggle(move |_, cx| {
+                    let _ = toggled.update(cx, |t, cx| t.toggle_mute(cx));
+                })
+                .on_change(move |value, _, cx| {
+                    let _ = changed.update(cx, |t, cx| t.set_volume(value.round() as u8, cx));
+                })
+                .into_any_element(),
+        );
+        // Step 4 of the streams rework puts the queue button here.
+        if embedded() {
+            controls.push(
+                IconButton::new(
+                    "watch-full",
+                    if self.full {
+                        "fullscreen_exit"
+                    } else {
+                        "fullscreen"
+                    },
+                    if self.full {
+                        "Exit full screen"
+                    } else {
+                        "Full screen"
+                    },
                 )
-            })
-            .when(controller, |d| {
-                d.child(
-                    Button::new("watch-stop", "Stop")
-                        .small()
-                        .title("End Watch together for everyone (/watch stop)")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if this.full {
-                                this.toggle_full(window, cx);
-                            }
-                            let ops = this
-                                .view(cx)
-                                .and_then(|v| {
-                                    let ends = v.community.server.has(invid_core::watch::STOP);
-                                    Some(v.voice.watch.session.as_ref()?.stop(ends))
-                                })
-                                .unwrap_or_default();
-                            for op in ops {
-                                this.ask(op, cx);
-                            }
-                        })),
-                )
-            })
-            .child(
-                Button::new("watch-leave", "Leave")
-                    .small()
-                    .title("Stop watching; the others carry on")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.full {
-                            this.toggle_full(window, cx);
-                        }
-                        this.ask(Op::Leave, cx);
-                    })),
-            )
-            .into_any_element()
+                .title(if self.full {
+                    "Exit full screen (Esc)"
+                } else {
+                    "Full screen"
+                })
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_full(window, cx)))
+                .into_any_element(),
+            );
+        }
+        controls
     }
 
     fn queue(
@@ -1243,6 +1360,188 @@ mod tests {
             shape("w1", false, 60_000, 20_000)
         );
         assert_ne!(shape("w1", true, 0, 0), shape("w2", true, 0, 0));
+    }
+
+    /// Watch together with the window's menus, as the app's root shows
+    /// them.
+    struct Host(Entity<Together>);
+
+    impl Render for Host {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(self.0.clone())
+                .children(context_menu::render_host(window, cx))
+        }
+    }
+
+    fn open<'a>(
+        state: &str,
+        cx: &'a mut gpui::TestAppContext,
+    ) -> (
+        Entity<Together>,
+        Entity<VoiceSession>,
+        &'a mut gpui::VisualTestContext,
+    ) {
+        cx.update(crate::ui::init);
+        cx.update(|cx| cx.set_global(NoPlayer));
+        let session = cx.update(|cx| super::super::fixtures::session(state, cx));
+        let together = cx.new(|cx| Together::new(session.clone(), cx));
+        let shown = together.clone();
+        let (_, cx) = cx.add_window_view(|_, _| Host(shown));
+        frame(cx);
+        (together, session, cx)
+    }
+
+    fn frame(cx: &mut gpui::VisualTestContext) {
+        for _ in 0..3 {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+    }
+
+    fn click(at: &'static str, cx: &mut gpui::VisualTestContext) {
+        let bounds = cx
+            .debug_bounds(at)
+            .unwrap_or_else(|| panic!("{at} on screen"));
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        frame(cx);
+    }
+
+    fn menu_open(cx: &mut gpui::VisualTestContext) -> bool {
+        cx.update(|window, cx| context_menu::is_open(window, cx))
+    }
+
+    fn asked(session: &Entity<VoiceSession>, cx: &mut gpui::VisualTestContext) -> Vec<Op> {
+        session.read_with(cx, |s, _| s.together.borrow().clone())
+    }
+
+    #[gpui::test]
+    fn the_more_button_closes_its_menu_when_pressed_again(cx: &mut gpui::TestAppContext) {
+        let (_, _, cx) = open("voice-watch", cx);
+        click("watch-more", cx);
+        assert!(menu_open(cx));
+        click("watch-more", cx);
+        assert!(!menu_open(cx));
+        click("watch-more", cx);
+        assert!(menu_open(cx));
+    }
+
+    #[gpui::test]
+    fn the_person_in_control_hands_it_over_from_the_menu(cx: &mut gpui::TestAppContext) {
+        use super::super::fixtures::BEN;
+        let (_, session, cx) = open("voice-watch", cx);
+        click("watch-more", cx);
+        // Hand control to ben, a rule, Stop for everyone.
+        cx.simulate_keystrokes("down enter");
+        frame(cx);
+        assert_eq!(asked(&session, cx), [Op::HandOver(BEN)]);
+        assert!(!menu_open(cx));
+    }
+
+    #[gpui::test]
+    fn someone_who_may_take_control_takes_it_from_the_menu(cx: &mut gpui::TestAppContext) {
+        let (_, session, cx) = open("voice-watch-viewer", cx);
+        // Ben is in control and ana may not take it: no menu.
+        assert!(cx.debug_bounds("watch-more").is_none());
+        session.update(cx, |s, cx| {
+            let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+            view.voice.watch.can_take = true;
+            cx.notify();
+        });
+        frame(cx);
+        click("watch-more", cx);
+        cx.simulate_keystrokes("down enter");
+        frame(cx);
+        assert_eq!(asked(&session, cx), [Op::Take]);
+    }
+
+    #[gpui::test]
+    fn stop_for_everyone_asks_first_then_ends_it(cx: &mut gpui::TestAppContext) {
+        // A server with watch.stop: Op::Stop.
+        let (together, session, cx) = open("voice-watch-stop", cx);
+        click("watch-more", cx);
+        cx.simulate_keystrokes("end enter");
+        frame(cx);
+        // Asked, nothing sent yet.
+        assert!(together.read_with(cx, |t, _| t.stopping));
+        assert!(asked(&session, cx).is_empty());
+        // What the question's button runs.
+        together.update_in(cx, |t, window, cx| t.stop_for_everyone(window, cx));
+        frame(cx);
+        assert_eq!(asked(&session, cx), [Op::Stop]);
+        assert!(together.read_with(cx, |t, _| !t.stopping));
+    }
+
+    #[gpui::test]
+    fn stop_for_everyone_without_watch_stop_clears_and_leaves(cx: &mut gpui::TestAppContext) {
+        let (together, session, cx) = open("voice-watch-queue", cx);
+        let expected = session.read_with(cx, |s, _| {
+            s.connected_view()
+                .unwrap()
+                .voice
+                .watch
+                .session
+                .as_ref()
+                .unwrap()
+                .stop(false)
+        });
+        assert_eq!(expected.last(), Some(&Op::Leave));
+        click("watch-more", cx);
+        cx.simulate_keystrokes("end enter");
+        frame(cx);
+        assert!(together.read_with(cx, |t, _| t.stopping));
+        assert!(asked(&session, cx).is_empty());
+        // What the question's button runs.
+        together.update_in(cx, |t, window, cx| t.stop_for_everyone(window, cx));
+        assert_eq!(asked(&session, cx), expected);
+    }
+
+    #[gpui::test]
+    fn leave_stops_watching_here(cx: &mut gpui::TestAppContext) {
+        let (_, session, cx) = open("voice-watch-viewer", cx);
+        click("watch-leave", cx);
+        assert_eq!(asked(&session, cx), [Op::Leave]);
+    }
+
+    #[gpui::test]
+    fn unmuting_goes_back_to_the_level_before(cx: &mut gpui::TestAppContext) {
+        let (together, _, cx) = open("voice-watch", cx);
+        together.update(cx, |t, cx| {
+            t.set_volume(40, cx);
+            t.toggle_mute(cx);
+            assert_eq!(t.heard_volume(), 0);
+            assert!(matches!(
+                t.player.borrow().as_ref(),
+                Some(Player::Recorded(sent)) if sent.last() == Some(&Play::Volume(0))
+            ));
+            t.toggle_mute(cx);
+            assert_eq!(t.heard_volume(), 40);
+            assert!(matches!(
+                t.player.borrow().as_ref(),
+                Some(Player::Recorded(sent)) if sent.last() == Some(&Play::Volume(40))
+            ));
+            // Moving the slider while muted unmutes, at the new level.
+            t.toggle_mute(cx);
+            t.set_volume(70, cx);
+            assert!(!t.muted);
+            assert_eq!(t.heard_volume(), 70);
+        });
+    }
+
+    #[gpui::test]
+    fn escape_leaves_full_screen(cx: &mut gpui::TestAppContext) {
+        let (together, _, cx) = open("voice-watch", cx);
+        together.update_in(cx, |t, window, cx| t.enter_full(window, cx));
+        assert!(together.read_with(cx, |t, _| t.full()));
+        // Its own layer doesn't hide the player; a dialog over it would.
+        cx.update(|window, cx| {
+            let own = together.read(cx).full_layer.as_ref();
+            assert!(!crate::ui::layers::others_open(window, cx, own));
+        });
+        cx.update(|window, cx| assert!(crate::ui::layers::escape(window, cx)));
+        frame(cx);
+        assert!(together.read_with(cx, |t, _| !t.full() && t.full_layer.is_none()));
     }
 
     #[test]

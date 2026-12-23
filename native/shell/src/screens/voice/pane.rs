@@ -1,0 +1,492 @@
+//! The pane a watched screen share or Watch together shows in, above the
+//! chat: a title row (icon, title, a line under it, buttons), the video,
+//! and a row of controls. `Stage` and `Together` keep their own state and
+//! media and describe themselves to it, so both are laid out alike.
+//!
+//! The pane knows nothing of shares or players: it takes a description and
+//! returns the element, which its owner may decorate (full screen's keys)
+//! or wrap (drawn over the window).
+use super::model;
+use crate::{
+    theme,
+    ui::{Icon, IconButton, Slider, context_menu, tooltip},
+};
+use gpui::{
+    AnyElement, App, Bounds, ClickEvent, Div, ElementId, FontWeight, IntoElement, Pixels,
+    RenderOnce, SharedString, Stateful, Window, canvas, div, prelude::*, relative,
+};
+use std::{cell::Cell, rc::Rc};
+
+/// The height of the 96px box shown in the video's place.
+const NOTE_HEIGHT: f32 = 96.;
+
+/// What the pane shows in its video's place.
+pub enum Video {
+    /// The video, or why it can't show, in the video box: the pane's full
+    /// width, `model::video_height` high (the rest of the window in full
+    /// screen), with rounded corners. The element fills the box.
+    Frame(AnyElement),
+    /// A 96px box instead: it plays in its own window ([`own_window`]).
+    Note(AnyElement),
+}
+
+type Hover = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+
+/// A pane, described: build it with [`Pane::build`].
+pub struct Pane {
+    id: ElementId,
+    label: SharedString,
+    icon: SharedString,
+    title: SharedString,
+    subtitle: SharedString,
+    subtitle_tooltip: Option<SharedString>,
+    actions: Vec<AnyElement>,
+    video: Video,
+    controls: Vec<AnyElement>,
+    full: bool,
+    rows_hidden: bool,
+    on_rows_hover: Option<Hover>,
+}
+
+impl Pane {
+    /// `label` names the pane for screen readers; `icon` is the title's
+    /// Material Symbol, drawn 20px in the accent.
+    pub fn new(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        icon: impl Into<SharedString>,
+        title: impl Into<SharedString>,
+        subtitle: impl Into<SharedString>,
+        video: Video,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            icon: icon.into(),
+            title: title.into(),
+            subtitle: subtitle.into(),
+            subtitle_tooltip: None,
+            actions: Vec::new(),
+            video,
+            controls: Vec::new(),
+            full: false,
+            rows_hidden: false,
+            on_rows_hover: None,
+        }
+    }
+
+    /// A tooltip on the line under the title (who is watching).
+    pub fn subtitle_tooltip(mut self, tip: Option<impl Into<SharedString>>) -> Self {
+        self.subtitle_tooltip = tip.map(Into::into);
+        self
+    }
+
+    /// A button at the title row's right, after those added before.
+    pub fn action(mut self, action: impl IntoElement) -> Self {
+        self.actions.push(action.into_any_element());
+        self
+    }
+
+    /// A control in the controls row, after those added before. 28px
+    /// controls, 8px apart; a control that should take the room left is
+    /// given `flex_1` by its owner.
+    pub fn control(mut self, control: impl IntoElement) -> Self {
+        self.controls.push(control.into_any_element());
+        self
+    }
+
+    pub fn controls(mut self, controls: impl IntoIterator<Item = AnyElement>) -> Self {
+        self.controls.extend(controls);
+        self
+    }
+
+    /// Filling the window: the video takes the height the rows leave.
+    pub fn full(mut self, full: bool) -> Self {
+        self.full = full;
+        self
+    }
+
+    /// The title and controls rows keep their room but don't show (full
+    /// screen while the pointer rests).
+    pub fn rows_hidden(mut self, hidden: bool) -> Self {
+        self.rows_hidden = hidden;
+        self
+    }
+
+    /// Told when the pointer comes onto or leaves either row.
+    pub fn on_rows_hover(mut self, hover: impl Fn(bool, &mut Window, &mut App) + 'static) -> Self {
+        self.on_rows_hover = Some(Rc::new(hover));
+        self
+    }
+
+    /// The pane's element: 16px side and 12px top and bottom padding, 10px
+    /// between the rows, on `SUNKEN` with a bottom border.
+    pub fn build(self, window: &Window) -> Stateful<Div> {
+        let hidden = self.rows_hidden;
+        let hover = self.on_rows_hover;
+        let row = |d: Stateful<Div>| {
+            let hover = hover.clone();
+            d.when(hidden, |d| d.invisible())
+                .when_some(hover, |d, hover| {
+                    d.on_hover(move |on: &bool, window, cx| hover(*on, window, cx))
+                })
+        };
+        let subtitle = div()
+            .id("pane-subtitle")
+            .text_size(theme::TEXT_META)
+            .line_height(relative(1.5))
+            .text_color(theme::TEXT_3)
+            .truncate()
+            .child(self.subtitle)
+            .when_some(self.subtitle_tooltip, |d, tip| d.tooltip(tooltip(tip)));
+        let title_row = row(div().id("pane-title"))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(theme::sp(8.))
+            .child(
+                Icon::new(self.icon)
+                    .size(theme::sp(20.))
+                    .color(theme::ACCENT),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(theme::TEXT_CONTROL)
+                            .line_height(relative(1.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::TEXT)
+                            .truncate()
+                            .child(self.title),
+                    )
+                    .child(subtitle),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(theme::sp(8.))
+                    .children(self.actions),
+            );
+        let frame = div()
+            .relative()
+            .flex()
+            .flex_none()
+            .w_full()
+            .rounded(theme::RADIUS_PANEL)
+            .overflow_hidden()
+            .bg(theme::VIDEO_BACKDROP);
+        let video = match self.video {
+            Video::Frame(video) => frame
+                .map(|d| {
+                    if self.full {
+                        d.flex_1().min_h_0()
+                    } else {
+                        d.h(theme::sp(video_height(window)))
+                    }
+                })
+                .child(video),
+            Video::Note(note) => frame.h(theme::sp(NOTE_HEIGHT)).child(note),
+        };
+        let controls = row(div().id("pane-controls"))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(theme::sp(8.))
+            .min_h(theme::CONTROL_SM)
+            .role(gpui::Role::Toolbar)
+            .aria_label(SharedString::from(format!("{} controls", self.label)))
+            .children(self.controls);
+        div()
+            .id(self.id)
+            .role(gpui::Role::Region)
+            .aria_label(self.label)
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(theme::sp(10.))
+            .px(theme::sp(16.))
+            .py(theme::sp(12.))
+            .bg(theme::SUNKEN)
+            .when(!self.full, |d| d.border_b_1().border_color(theme::BORDER))
+            .child(title_row)
+            .child(video)
+            .child(controls)
+    }
+}
+
+/// The video's height for `window`, in 100% pixels: the window's height is
+/// taken at 100%, so the interface scale counts.
+pub fn video_height(window: &Window) -> f32 {
+    let height = f32::from(window.viewport_size().height) / theme::scaled(1., window).as_f32();
+    model::video_height(height)
+}
+
+/// What a [`Video::Note`] box says: "Playing in its own window." or why
+/// not, over a button to bring it back.
+pub fn own_window(text: impl Into<SharedString>, button: impl IntoElement) -> AnyElement {
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(theme::sp(4.))
+        .text_size(theme::TEXT_META)
+        .line_height(relative(1.5))
+        .text_color(theme::TEXT_3)
+        .child(
+            Icon::new("open_in_new")
+                .size(theme::sp(20.))
+                .color(theme::TEXT_3),
+        )
+        .child(text.into())
+        .child(div().pt(theme::sp(4.)).child(button))
+        .into_any_element()
+}
+
+/// Why the video can't show, in its box: an icon over the words. Add a
+/// button as a child where one helps.
+pub fn notice(icon: &'static str, text: impl Into<SharedString>) -> Div {
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(theme::sp(8.))
+        .p(theme::sp(12.))
+        .text_size(theme::TEXT_META)
+        .text_color(theme::TEXT_3)
+        .child(Icon::new(icon).size(theme::sp(28.)).color(theme::TEXT_3))
+        .child(div().text_center().child(text.into()))
+}
+
+/// How a share arrives, at the controls row's left: "30 fps · 0% loss ·
+/// 80 ms delay", or in amber with a warning before "Poor connection · ".
+pub fn figures(id: impl Into<ElementId>, figures: &str, poor: bool) -> AnyElement {
+    let colour = if poor { theme::WARN } else { theme::TEXT_3 };
+    let text = if poor {
+        format!("Poor connection · {figures}")
+    } else {
+        figures.to_owned()
+    };
+    div()
+        .id(id)
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap(theme::sp(6.))
+        .pl(theme::sp(4.))
+        .text_size(theme::TEXT_META)
+        .text_color(colour)
+        .role(gpui::Role::Status)
+        .aria_label(SharedString::from(format!("Arriving at {text}")))
+        .when(poor, |d| {
+            d.child(Icon::new("warning").size(theme::sp(16.)).color(theme::WARN))
+        })
+        .child(div().min_w_0().truncate().child(text))
+        .into_any_element()
+}
+
+/// The ⋯ button of a title row. Pressing it again closes its menu
+/// (`context_menu::toggle`, as CLAUDE.md asks). `open` opens the menu,
+/// told whether the keyboard pressed it; `at` keeps the button's bounds,
+/// for `context_menu::open_under`.
+pub fn more_button(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    at: Rc<Cell<Option<Bounds<Pixels>>>>,
+    open: impl Fn(bool, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let expanded = context_menu::opened(id, cx);
+    let laid = at.clone();
+    div()
+        .relative()
+        .flex_none()
+        .debug_selector(move || id.to_owned())
+        .child(
+            IconButton::new(id, "more_horiz", label)
+                .expanded(expanded)
+                .on_click(move |e, window, cx| {
+                    if !context_menu::toggle(id, e, window, cx) {
+                        return;
+                    }
+                    let keyboard = matches!(e, ClickEvent::Keyboard(_));
+                    if let ClickEvent::Keyboard(k) = e {
+                        at.set(Some(k.bounds));
+                    }
+                    open(keyboard, window, cx);
+                    context_menu::opened_by(id, cx);
+                }),
+        )
+        .child(
+            canvas(move |bounds, _, _| laid.set(Some(bounds)), |_, _, _, _| {})
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+        )
+        .into_any_element()
+}
+
+type Toggle = Rc<dyn Fn(&mut Window, &mut App)>;
+type Change = Rc<dyn Fn(f32, &mut Window, &mut App)>;
+
+/// The sound of what the pane shows, for you only: an icon that mutes and
+/// unmutes, and an 80px slider beside it, in the row, while the icon or
+/// the slider is pointed at or focused. Never a popover: on Windows the
+/// player's web view would hide while one is open.
+#[derive(IntoElement)]
+pub struct Volume {
+    id: SharedString,
+    muted: bool,
+    level: f32,
+    max: f32,
+    step: f32,
+    mute: SharedString,
+    unmute: SharedString,
+    label: SharedString,
+    shown: bool,
+    on_toggle: Option<Toggle>,
+    on_change: Option<Change>,
+}
+
+impl Volume {
+    /// `level` from 0 to `max` (shown as 0 while muted).
+    pub fn new(id: impl Into<SharedString>, muted: bool, level: f32, max: f32) -> Self {
+        Self {
+            id: id.into(),
+            muted,
+            level,
+            max,
+            step: 1.,
+            mute: "Mute".into(),
+            unmute: "Unmute".into(),
+            label: "Volume".into(),
+            shown: false,
+            on_toggle: None,
+            on_change: None,
+        }
+    }
+
+    pub fn step(mut self, step: f32) -> Self {
+        self.step = step;
+        self
+    }
+
+    /// The icon's names while sounding and while muted, and the slider's.
+    pub fn labels(
+        mut self,
+        mute: impl Into<SharedString>,
+        unmute: impl Into<SharedString>,
+        slider: impl Into<SharedString>,
+    ) -> Self {
+        self.mute = mute.into();
+        self.unmute = unmute.into();
+        self.label = slider.into();
+        self
+    }
+
+    /// The slider shows whatever the pointer does (previews).
+    pub fn shown(mut self, shown: bool) -> Self {
+        self.shown = shown;
+        self
+    }
+
+    pub fn on_toggle(mut self, toggle: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_toggle = Some(Rc::new(toggle));
+        self
+    }
+
+    pub fn on_change(mut self, change: impl Fn(f32, &mut Window, &mut App) + 'static) -> Self {
+        self.on_change = Some(Rc::new(change));
+        self
+    }
+}
+
+impl RenderOnce for Volume {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let hovered = window.use_keyed_state(
+            SharedString::from(format!("{}-hovered", self.id)),
+            cx,
+            |_, _| false,
+        );
+        // Holds the focus of the icon and the slider, so either keeps the
+        // slider out. Not a tab stop itself.
+        let within = window
+            .use_keyed_state(
+                SharedString::from(format!("{}-within", self.id)),
+                cx,
+                |_, cx| cx.focus_handle(),
+            )
+            .read(cx)
+            .clone();
+        let open = self.shown || *hovered.read(cx) || within.contains_focused(window, cx);
+        let toggle = self.on_toggle.clone();
+        let change = self.on_change.clone();
+        let level = if self.muted { 0. } else { self.level };
+        div()
+            .id(self.id.clone())
+            .track_focus(&within)
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(theme::sp(8.))
+            .on_hover(move |on: &bool, _, cx| {
+                hovered.update(cx, |h, cx| {
+                    if *h != *on {
+                        *h = *on;
+                        cx.notify();
+                    }
+                })
+            })
+            .child(
+                IconButton::new(
+                    SharedString::from(format!("{}-mute", self.id)),
+                    if self.muted {
+                        "volume_off"
+                    } else {
+                        "volume_up"
+                    },
+                    if self.muted {
+                        self.unmute.clone()
+                    } else {
+                        self.mute.clone()
+                    },
+                )
+                .pressed(self.muted)
+                .on_click(move |_, window, cx| {
+                    if let Some(toggle) = &toggle {
+                        toggle(window, cx);
+                    }
+                }),
+            )
+            .when(open, |d| {
+                d.child(
+                    div().flex_none().w(theme::sp(80.)).child(
+                        Slider::new(
+                            SharedString::from(format!("{}-level", self.id)),
+                            level,
+                            0.,
+                            self.max,
+                        )
+                        .step(self.step)
+                        .label(self.label.clone())
+                        .on_change(move |value, window, cx| {
+                            if let Some(change) = &change {
+                                change(value, window, cx);
+                            }
+                        }),
+                    ),
+                )
+            })
+    }
+}

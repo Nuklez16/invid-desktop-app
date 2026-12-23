@@ -127,6 +127,11 @@ pub const SCENES: &[&str] = &[
     "share-card",
     "share-card-two",
     "share-and-watch-cards",
+    // The pane's ⋯ menu, Stop for everyone's question and the line when
+    // control is handed to you (E3, E4, E5).
+    "voice-watch-menu",
+    "voice-watch-stop",
+    "voice-watch-handed",
 ];
 
 /// The messages with a wide and a small link preview picture in
@@ -438,6 +443,16 @@ fn share_view() -> View {
     view.voice.share.sharers = vec![BEN];
     view.voice.share.watching = Some(BEN);
     view.voice.share.viewers.insert(BEN, vec![ANA, CARA]);
+    // How ben's share arrives here (D1).
+    view.voice.share.arriving.insert(
+        BEN,
+        invid_core::share::Arriving {
+            fps: 30,
+            loss_tenths: 0,
+            delay_ms: 80,
+            keyframes_expired: 0,
+        },
+    );
     view.voice.speaking = Vec::new();
     view
 }
@@ -497,6 +512,33 @@ fn cards_view(state: &str) -> View {
             ..Default::default()
         });
     }
+    view
+}
+
+/// Ana and ben watching together in Lobby (E1 to E6), nothing shared.
+fn watch_scene_view(state: &str) -> View {
+    let mut view = share_view();
+    as_me(&mut view, ANA);
+    view.voice.share = Default::default();
+    view.community.server.features.push("watch".into());
+    if state == "voice-watch-stop" {
+        // A server that can end it for everyone (E4).
+        view.community
+            .server
+            .features
+            .push(invid_core::watch::STOP.into());
+    }
+    let mut watch = super::fixtures::watch_view(state);
+    if state == "voice-watch-handed" {
+        // Ben had been in control and handed it to ana.
+        watch.control.push(invid_core::watch::ControlMessage {
+            serial: 1,
+            channel: "lobby".into(),
+            control: invid_core::watch::Control::Handed { by: BEN },
+        });
+        watch.controls = 1;
+    }
+    view.voice.watch = Box::new(watch);
     view
 }
 
@@ -851,6 +893,10 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
     let (saved, live_now, ended) = match state {
         "voice-watch-join" | "share-card" | "share-card-two" | "share-and-watch-cards" => {
             (fns(), Some(live(cards_view(state), None)), None)
+        }
+        "voice-watch" | "voice-watch-queue" | "voice-watch-viewer" | "voice-watch-menu"
+        | "voice-watch-stop" | "voice-watch-handed" => {
+            (fns(), Some(live(watch_scene_view(state), None)), None)
         }
         "share-viewers"
         | "share-volume"
@@ -1719,6 +1765,22 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         "voice-afk" => screen.update(cx, |s, cx| {
             s.chat().update(cx, |c, cx| c.open_panel(Panel::Info, cx))
         }),
+        "voice-watch" | "voice-watch-queue" | "voice-watch-viewer" | "voice-watch-menu"
+        | "voice-watch-stop" | "voice-watch-handed" => {
+            let together = screen.read(cx).chat().read(cx).together.clone();
+            together.update(cx, |t, cx| {
+                // The preview has no player to say how long the item is.
+                t.heard_for_preview(600_000, cx);
+                match state {
+                    "voice-watch-menu" => {
+                        t.open_menu(false, window, cx);
+                        crate::ui::context_menu::opened_by("watch-more", cx);
+                    }
+                    "voice-watch-stop" => t.ask_to_stop(cx),
+                    _ => {}
+                }
+            });
+        }
         "voice-afk-menu" | "voice-afk-menu-on" => screen.update(cx, |s, cx| {
             let on = if state == "voice-afk-menu" {
                 "gaming"

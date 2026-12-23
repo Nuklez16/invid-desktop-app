@@ -3228,3 +3228,65 @@ mod live_tests {
         assert_eq!(seen.len(), 1);
     }
 }
+
+// ---- The pane a share or Watch together shows in --------------------------------
+
+/// The height of the pane's video, in 100% pixels, for a window
+/// `window_height` 100% pixels high: 42% of it, between 200 and 480. A
+/// share and Watch together use the same, so they are laid out alike.
+pub fn video_height(window_height: f32) -> f32 {
+    (0.42 * window_height).clamp(200., 480.)
+}
+
+/// What "Stop for everyone?" says: who it ends for and what it clears, or,
+/// on a server that can't end it (no `watch.stop`), what it does instead.
+pub fn stop_question(people: usize, queued: usize, ends: bool) -> String {
+    if !ends {
+        return "This stops the video and clears the queue. The others stay until they leave."
+            .into();
+    }
+    let people = match people {
+        1 => "1 person".to_string(),
+        n => format!("{n} people"),
+    };
+    match queued {
+        0 => format!("This ends Watch together for {people}."),
+        1 => format!("This ends Watch together for {people} and clears the 1 video in the queue."),
+        n => {
+            format!("This ends Watch together for {people} and clears the {n} videos in the queue.")
+        }
+    }
+}
+
+#[cfg(test)]
+mod pane_tests {
+    use super::*;
+
+    #[test]
+    fn the_video_is_336_high_in_a_default_window() {
+        assert_eq!(video_height(800.), 336.);
+        // Never under 200 or over 480.
+        assert_eq!(video_height(400.), 200.);
+        assert_eq!(video_height(1600.), 480.);
+    }
+
+    #[test]
+    fn stopping_for_everyone_says_who_and_what_it_clears() {
+        assert_eq!(
+            stop_question(2, 3, true),
+            "This ends Watch together for 2 people and clears the 3 videos in the queue."
+        );
+        assert_eq!(
+            stop_question(1, 1, true),
+            "This ends Watch together for 1 person and clears the 1 video in the queue."
+        );
+        assert_eq!(
+            stop_question(3, 0, true),
+            "This ends Watch together for 3 people."
+        );
+        assert_eq!(
+            stop_question(2, 3, false),
+            "This stops the video and clears the queue. The others stay until they leave."
+        );
+    }
+}
