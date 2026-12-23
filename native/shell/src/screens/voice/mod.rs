@@ -27,6 +27,7 @@ pub mod pictures;
 pub mod pip;
 #[cfg(target_os = "linux")]
 pub mod portal;
+pub mod recording;
 pub mod roles;
 #[cfg(any(test, feature = "preview"))]
 pub mod scenes;

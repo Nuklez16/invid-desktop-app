@@ -15,8 +15,8 @@ use crate::{
     },
 };
 use gpui::{
-    App, Context, Entity, FontWeight, IntoElement, Render, SharedString, Subscription, Window, div,
-    prelude::*,
+    App, Context, Entity, FontWeight, IntoElement, Render, SharedString, Subscription, Task,
+    Window, div, prelude::*,
 };
 use invid_core::{community::Service, share::Local};
 
@@ -35,6 +35,8 @@ pub struct VoiceBar {
     share: Option<Entity<SharePanel>>,
     /// "Unstable connection" under the channel's name.
     unstable: model::Unstable,
+    /// Moves the time on while this device records.
+    clock: Option<Task<()>>,
     _observe: Subscription,
 }
 
@@ -53,6 +55,20 @@ impl VoiceBar {
             // The engine's figures come every second while in voice.
             let own = live_view(s).and_then(model::own_quality);
             this.unstable.observe(own, std::time::Instant::now());
+            let recording = live_view(s).is_some_and(|v| v.voice.recording.on());
+            if !recording {
+                this.clock = None;
+            } else if this.clock.is_none() {
+                this.clock = Some(cx.spawn(async move |this, cx| {
+                    let timer = cx.background_executor().clone();
+                    loop {
+                        timer.timer(std::time::Duration::from_secs(1)).await;
+                        if this.update(cx, |_, cx| cx.notify()).is_err() {
+                            return;
+                        }
+                    }
+                }));
+            }
             cx.notify();
         });
         Self {
@@ -60,6 +76,7 @@ impl VoiceBar {
             menu: false,
             share: None,
             unstable: Default::default(),
+            clock: None,
             _observe: observe,
         }
     }
@@ -208,6 +225,18 @@ impl VoiceBar {
                 status.push_str(&format!(" · Rejoin for {} audio", label(next)));
             }
         }
+        // This device's recording, and what the others in the channel record.
+        let recording = voice.map(|v| (*v.recording).clone()).unwrap_or_default();
+        let now = session.frozen.unwrap_or_else(std::time::Instant::now);
+        let recorded = (recording.since)
+            .map(|since| super::recording::elapsed(now.saturating_duration_since(since)));
+        let others_record = view.and_then(|v| {
+            let channel = v.voice.channel.as_deref()?;
+            let others: Vec<_> = (super::recording::recorders(v, channel).into_iter())
+                .filter(Option::is_some)
+                .collect();
+            super::recording::notice(&others)
+        });
         let muted = voice.is_some_and(|v| v.muted);
         let server_muted = voice.is_some_and(|v| v.server_muted);
         let deafened = voice.is_some_and(|v| v.deafened);
@@ -315,6 +344,19 @@ impl VoiceBar {
                         )
                     }),
             )
+            .when_some(others_record, |d, words| {
+                d.child(
+                    div()
+                        .id("voicebar-recorded")
+                        .debug_selector(|| "voicebar-recorded".into())
+                        .flex()
+                        .flex_none()
+                        .role(gpui::Role::Image)
+                        .aria_label(SharedString::from(words.clone()))
+                        .tooltip(crate::ui::tooltip(words))
+                        .child(super::recording::mark(16.)),
+                )
+            })
             .when(sharing, |d| {
                 d.child(
                     div()
@@ -398,6 +440,7 @@ impl VoiceBar {
                 this.menu = !this.menu;
                 cx.notify();
             }));
+        let record = recording.can || recording.on() || recording.starting;
         let menu = open.then(|| {
             // `.voicebar__menu`: the menu's 6px padding and 2px gaps, with
             // 14px rows, 12px from their icon in the third text colour.
@@ -437,6 +480,33 @@ impl VoiceBar {
                                 }
                             },
                         )),
+                    )
+                    .child(menu_rule())
+                })
+                .when(record && !lost, |d| {
+                    d.child(
+                        MenuRow::new(
+                            "voicebar-record",
+                            if recording.on() || recording.starting {
+                                "Stop recording"
+                            } else {
+                                "Record"
+                            },
+                        )
+                        .icon(super::recording::ICON)
+                        .text_size(theme::TEXT_BODY)
+                        .gap(theme::sp(12.))
+                        .text_colour(theme::TEXT)
+                        .icon_colour(if recording.on() {
+                            theme::DANGER_TEXT
+                        } else {
+                            theme::TEXT_3
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.menu = false;
+                            this.session.update(cx, |s, cx| s.toggle_recording(cx));
+                            cx.notify();
+                        })),
                     )
                     .child(menu_rule())
                 })
@@ -508,7 +578,42 @@ impl VoiceBar {
             None => more.into_any_element(),
         };
         let _ = Phase::Connecting;
-        div()
+        // While this device records: for how long, and a way to stop.
+        let strip = recorded.map(|time| {
+            div()
+                .id("voicebar-recording")
+                .debug_selector(|| "voicebar-recording".into())
+                .role(gpui::Role::Group)
+                .aria_label("Recording this channel")
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(theme::sp(8.))
+                .h(theme::sp(40.))
+                .pl(theme::sp(14.))
+                .pr(theme::sp(8.))
+                .bg(super::style::with_alpha(theme::DANGER_TEXT, 0.12))
+                .text_size(theme::TEXT_CONTROL)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::DANGER_TEXT)
+                .child(super::recording::mark(18.))
+                .child(div().flex_1().min_w_0().truncate().child("Recording"))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_features(theme::tabular_nums())
+                        .child(time),
+                )
+                .child(
+                    Button::new("voicebar-recording-stop", "Stop")
+                        .small()
+                        .title("Stop recording")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.session.update(cx, |s, cx| s.toggle_recording(cx));
+                        })),
+                )
+        });
+        let bar = div()
             .id("voicebar")
             .flex()
             .flex_none()
@@ -536,7 +641,13 @@ impl VoiceBar {
             })
             .child(mic)
             .child(deafen)
-            .child(more)
+            .child(more);
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .children(strip)
+            .child(bar)
     }
 }
 

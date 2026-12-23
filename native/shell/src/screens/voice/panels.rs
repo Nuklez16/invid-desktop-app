@@ -950,6 +950,9 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
             let status = (e.status.as_ref())
                 .map(|s| super::status::line(&chat.session, view, s, cx))
                 .filter(|s| !s.words.is_empty());
+            let online = view.members.iter().find(|m| m.id == id);
+            let recording = online.is_some_and(|m| m.recording);
+            let priority = online.is_some_and(|m| m.priority);
             let you = if id == me { " (you)" } else { "" };
             let label = [
                 Some(format!("{}{you}", e.name)),
@@ -961,6 +964,8 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
                     model::Presence::Offline => "offline".into(),
                 }),
                 Some(detail.clone()),
+                recording.then(|| "recording".into()),
+                priority.then(|| "priority speaker".into()),
                 status.as_ref().map(|s| s.words.clone()),
                 (!held.is_empty()).then(|| {
                     held.iter()
@@ -987,6 +992,8 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
                 label: label.into(),
                 colour,
                 admin: e.admin,
+                recording,
+                priority,
                 icon,
                 tone,
                 detail: detail.into(),
@@ -1098,6 +1105,8 @@ struct MemberRow {
     label: SharedString,
     colour: Option<gpui::Rgba>,
     admin: bool,
+    recording: bool,
+    priority: bool,
     icon: Option<&'static str>,
     tone: gpui::Rgba,
     detail: SharedString,
@@ -1223,6 +1232,10 @@ fn member_item(
                                         .text_color(r.colour.unwrap_or(theme::TEXT_2))
                                         .child(r.name.clone()),
                                 )
+                                .when(r.recording, |d| d.child(super::recording::mark(14.)))
+                                .when(r.priority, |d| {
+                                    d.child(super::recording::priority_mark(14.))
+                                })
                                 .when(r.admin, |d| {
                                     d.child(
                                         Icon::new("shield")

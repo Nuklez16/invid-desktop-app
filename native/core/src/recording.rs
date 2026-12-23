@@ -26,6 +26,14 @@ pub struct Start {
     pub told: mpsc::UnboundedSender<Told>,
 }
 
+impl Start {
+    /// With where to hear what became of it, which ends with the recording.
+    pub fn new(folder: PathBuf) -> (Self, mpsc::UnboundedReceiver<Told>) {
+        let (told, news) = mpsc::unbounded_channel();
+        (Self { folder, told }, news)
+    }
+}
+
 /// What became of a recording.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Told {

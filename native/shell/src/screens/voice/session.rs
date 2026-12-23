@@ -224,6 +224,11 @@ pub struct VoiceSession {
     not_back: u64,
     /// The last password refusal that opened the prompt.
     password_asks: u64,
+    /// Recordings asked for (true) and stopped, and the priority speaker key.
+    #[cfg(test)]
+    pub records: std::cell::RefCell<Vec<bool>>,
+    #[cfg(test)]
+    pub priorities: std::cell::RefCell<Vec<bool>>,
     /// The messages a fixture's screens asked the core to send.
     #[cfg(test)]
     pub asked: std::cell::RefCell<Vec<(String, invid_core::text::Write)>>,
@@ -317,6 +322,10 @@ impl VoiceSession {
             remembered: None,
             not_back: 0,
             hotkeys: Default::default(),
+            #[cfg(test)]
+            records: Default::default(),
+            #[cfg(test)]
+            priorities: Default::default(),
             #[cfg(test)]
             asked: Default::default(),
             #[cfg(test)]
@@ -665,6 +674,8 @@ impl VoiceSession {
         }
         #[cfg(test)]
         match &command {
+            Command::Record(start) => self.records.borrow_mut().push(start.is_some()),
+            Command::Priority(held) => self.priorities.borrow_mut().push(*held),
             Command::Watch { user, .. } => {
                 self.shown_asked
                     .borrow_mut()
