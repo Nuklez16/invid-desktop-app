@@ -412,7 +412,7 @@ impl VoiceSession {
         self.bookmarks.layout = b.discovery.layout();
         self.bookmarks.info = b.discovery.bookmarks();
         self.bookmarks.pending = b.discovery.sync_pending();
-        let mut saved: Vec<_> = b
+        let saved: Vec<_> = b
             .discovery
             .saved_servers()
             .into_iter()
@@ -422,6 +422,12 @@ impl VoiceSession {
                 startup,
             })
             .collect();
+        self.adopt_saved(saved);
+    }
+
+    /// Takes a changed list of saved servers, and points what is on screen
+    /// at the same servers in it.
+    fn adopt_saved(&mut self, mut saved: Vec<Saved>) {
         let old = std::mem::take(&mut self.saved);
         if let Some(live) = &self.live
             && let Some(row) = old.get(live.index)
@@ -1723,6 +1729,8 @@ impl VoiceSession {
             .position(|s| s.address.eq_ignore_ascii_case(&address))
         {
             flow.index = Some(i);
+            // What keeps the dialog on this server when the list changes.
+            flow.address = self.saved[i].address.clone();
             self.connect(i, password, None, cx);
             return;
         }
@@ -1736,6 +1744,9 @@ impl VoiceSession {
                         session.refresh_saved();
                         if let Some(flow) = session.flow.as_mut() {
                             flow.index = Some(index);
+                            if let Some(server) = session.saved.get(index) {
+                                flow.address = server.address.clone();
+                            }
                         }
                         session.connect(index, password, None, cx);
                     }
@@ -2226,6 +2237,30 @@ mod tests {
                 assert_eq!(*s.joins.borrow(), [joined], "{chosen:?}");
             });
         }
+    }
+
+    #[gpui::test]
+    fn a_new_servers_dialog_stays_with_it_when_the_list_changes(cx: &mut gpui::TestAppContext) {
+        let session = cx.update(|cx| super::super::fixtures::session("voice-bookmarks", cx));
+        session.update(cx, |s, cx| {
+            // Typed as a new address, then trusted: the list is read again
+            // in between, with another server in front of it.
+            let address = s.saved[0].address.clone();
+            s.open_connect(None, cx);
+            s.submit_connect(address.to_uppercase(), None, cx);
+            let mut list = s.saved.clone();
+            list.insert(0, saved("Another", "another.example:9987"));
+            s.adopt_saved(list);
+            let live = s.live.as_mut().unwrap();
+            live.opened = false;
+            assert_eq!(live.index, 1);
+            assert_eq!(s.flow.as_ref().unwrap().index, Some(1));
+            // The dialog asks for the password, not the page behind it.
+            s.ended(Error::PasswordRequired, cx);
+            let flow = s.flow.as_ref().unwrap();
+            assert!(flow.needs_password && !flow.busy);
+            assert!(s.ended.is_none());
+        });
     }
 
     #[gpui::test]
