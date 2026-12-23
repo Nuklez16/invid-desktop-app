@@ -80,8 +80,9 @@ pub struct NativeProfile {
     /// Held while a device is looked up and, if there is none, made and saved.
     pub(crate) devices: std::sync::Mutex<()>,
     epochs: std::sync::Mutex<()>,
-    /// Held while the invites kept for servers are read or changed.
-    pub(crate) invites: std::sync::Mutex<()>,
+    /// The invites servers refused while this runs. Held while the ones kept
+    /// for servers are read or changed.
+    pub(crate) invites: std::sync::Mutex<std::collections::HashSet<String>>,
     mute: std::sync::Mutex<Option<(bool, bool)>>,
     pub(crate) settings: std::sync::Mutex<crate::settings::Cached>,
     _lock: File,

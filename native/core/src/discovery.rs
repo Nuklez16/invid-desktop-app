@@ -213,6 +213,14 @@ impl crate::migration::NativeProfile {
     }
 }
 
+/// The link a first connection is made for.
+enum Opening {
+    /// To a server that isn't saved yet, or not known by its identity.
+    Join(crate::invite::Preview),
+    /// To one that is.
+    Saved(crate::invite::Link),
+}
+
 /// A single background runtime for user-initiated checks. Dropping the caller's
 /// future cancels both the request and its connection driver.
 pub struct Discovery {
@@ -357,7 +365,19 @@ impl Discovery {
             None,
             None,
             crate::session::Retry::Lost,
-            Some(preview),
+            Some(Opening::Join(preview)),
+        )
+    }
+
+    /// Connects to the saved server at `address` for a link that leads to
+    /// it. See `NativeProfile::connect_opened`.
+    pub fn open_saved(&self, address: String, link: crate::invite::Link) -> crate::session::Feed {
+        self.open_feed_with(
+            Some(address),
+            None,
+            None,
+            crate::session::Retry::Lost,
+            Some(Opening::Saved(link)),
         )
     }
 
@@ -377,7 +397,7 @@ impl Discovery {
         password: Option<zeroize::Zeroizing<String>>,
         channel: Option<String>,
         retry: crate::session::Retry,
-        mut link: Option<crate::invite::Preview>,
+        mut link: Option<Opening>,
     ) -> crate::session::Feed {
         use crate::session::Error;
         let profile = self.profile.clone();
@@ -409,13 +429,16 @@ impl Discovery {
                         .ok_or(Error::Account(crate::account::Error::Expired))?;
                     // Keep the bookmark stable through the connection attempt.
                     let _edit = edits.lock_owned().await;
-                    if let Some(link) = link {
-                        return profile.connect_account_link(&link, user.id).await;
+                    if let Some(Opening::Join(preview)) = &link {
+                        return profile.connect_account_link(preview, user.id).await;
                     }
                     let index = address
                         .as_deref()
                         .and_then(|a| profile.servers().at(a))
                         .ok_or(Error::Invalid)?;
+                    if let Some(Opening::Saved(link)) = &link {
+                        return profile.connect_account_opened(index, user.id, link).await;
+                    }
                     profile
                         .connect_account(index, user.id, password.as_ref().map(|p| p.as_str()))
                         .await

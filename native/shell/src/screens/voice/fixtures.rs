@@ -509,7 +509,7 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
         "vstate-password" => (
             outage(),
             None,
-            Some(ended(Ended::Password { wrong: false })),
+            Some(ended(Ended::Password(super::model::Asked::Changed))),
         ),
         "vstate-certificate" => (outage(), None, Some(ended(Ended::Certificate([0xab; 32])))),
         _ => (servers(), Some(live(None, Some(Phase::Connecting))), None),

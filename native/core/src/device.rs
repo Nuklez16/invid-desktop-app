@@ -246,31 +246,87 @@ impl NativeProfile {
         F: Fn(String) -> Fut,
         Fut: Future<Output = Result<zeroize::Zeroizing<String>, Error>>,
     {
+        self.connect_known(index, user, password, None, issue).await
+    }
+
+    /// As `connect_saved`, for a link that leads to a server saved here
+    /// already. The bookmark stays as it is, and the link's invite is only
+    /// sent where the server would ask for its password (see
+    /// `with_invites`); it is kept once it let `user` in.
+    pub async fn connect_opened<F, Fut>(
+        &self,
+        index: usize,
+        user: u64,
+        link: &crate::invite::Link,
+        issue: F,
+    ) -> Result<Connected, Error>
+    where
+        F: Fn(String) -> Fut,
+        Fut: Future<Output = Result<zeroize::Zeroizing<String>, Error>>,
+    {
+        self.connect_known(index, user, None, Some(link), issue)
+            .await
+    }
+
+    async fn connect_known<F, Fut>(
+        &self,
+        index: usize,
+        user: u64,
+        password: Option<&str>,
+        link: Option<&crate::invite::Link>,
+        issue: F,
+    ) -> Result<Connected, Error>
+    where
+        F: Fn(String) -> Fut,
+        Fut: Future<Output = Result<zeroize::Zeroizing<String>, Error>>,
+    {
+        use crate::invite::Stand;
         let servers = self.servers();
+        if password.is_some() {
+            return self
+                .connect_with(&servers, index, user, password, None, issue)
+                .await;
+        }
         // Discovery refuses a server that is not this one, before the invite
         // is sent.
-        let id = servers
-            .bookmarks()
-            .get(index)
-            .and_then(|b| b.server_id.clone());
-        let kept = (id.as_deref())
-            .filter(|_| password.is_none())
-            .and_then(|id| self.invite(id, user));
-        let (servers, issue, token) = (&servers, &issue, kept.as_ref().map(|t| t.as_str()));
-        let result = crate::invite::with_kept(token.is_some(), |kept| {
-            if !kept
-                && token.is_some()
+        let bookmark = servers.bookmarks().get(index);
+        let id = bookmark.and_then(|b| b.server_id.clone());
+        let pin = bookmark.and_then(|b| b.pin);
+        let kept = id.as_deref().and_then(|id| self.invite(id, user));
+        let kept = kept.as_ref().map(|t| t.as_str());
+        // One for another certificate than the bookmark's is not this
+        // server's, and the kept one is not sent twice.
+        let opened = link
+            .filter(|l| pin.is_none_or(|pin| pin == l.fingerprint))
+            .map(|l| l.token())
+            .filter(|t| kept != Some(*t));
+        let (servers, issue) = (&servers, &issue);
+        let result = crate::invite::with_invites(kept.is_some(), opened.is_some(), |stand| {
+            if stand == Stand::Nothing
+                && kept.is_some()
                 && let Some(id) = &id
             {
-                // Failing only means it is asked about again next time.
+                // Tried without it only once it was refused.
                 let _ = self.forget_invite(id, user);
             }
-            let invite = token.filter(|_| kept);
-            self.connect_with(servers, index, user, password, invite, issue)
+            let invite = match stand {
+                Stand::Kept => kept,
+                Stand::Nothing => None,
+                Stand::Opened => opened,
+            };
+            self.connect_with(servers, index, user, None, invite, issue)
         });
-        let mut peer = result.await?;
-        // It led there once, when the link was opened.
-        peer.invite_channel = None;
+        let (used, mut peer) = result.await?;
+        match (used, link, &id) {
+            (Stand::Opened, Some(link), Some(id)) => {
+                // Without it the server asks for its password another time.
+                let _ = self.keep_invite(id, user, link.token());
+            }
+            // The link that was opened is the one kept: it leads there again.
+            (Stand::Kept, Some(link), _) if kept == Some(link.token()) => {}
+            // It led there once, when the link was opened.
+            _ => peer.invite_channel = None,
+        }
         Ok(peer)
     }
 

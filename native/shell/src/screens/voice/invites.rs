@@ -20,7 +20,7 @@ use gpui::{
 };
 use invid_core::{
     community::{Kind, Request},
-    invite::{HOURS, Invite, Pause, State},
+    invite::{HOURS, Invite, PANEL, Pause, State},
     session::View,
 };
 
@@ -63,7 +63,6 @@ pub fn ends(invite: &Invite, now: u64) -> String {
         (State::UsedUp, _) => "Used up".into(),
         (State::Paused(why), _) => match why {
             Pause::Banned => "Not working: its maker was banned",
-            Pause::Left => "Not working: its maker left the server",
             Pause::Permission => "Not working: its maker can no longer create invites",
             Pause::Other => "Not working for now",
         }
@@ -108,6 +107,7 @@ pub(super) fn join_dialog(
     let session = screen.session.read(cx);
     let opened = session.opened_link()?.clone();
     let leaves = session.link_leaves();
+    let known = session.link_known();
     let address = match (&opened.step, opened.preview()) {
         // The port is told from an IPv6 address.
         (Step::Offered, _) if opened.link.host.contains(':') => {
@@ -187,6 +187,18 @@ pub(super) fn join_dialog(
     };
     let ask = |name: &str| format!("Join {name}?");
     let dialog = match opened.step {
+        Step::Offered if let Some(saved) = known => {
+            let mut rows = vec![server(&saved, format!("Saved here as {saved}."))];
+            if let Some(other) = leaves {
+                rows.push(quiet(format!(
+                    "You can be on one server at a time. Opening this one leaves {other}."
+                )));
+            }
+            dialog("Open this invite?".into())
+                .child(body(rows))
+                .footer(button("Cancel"))
+                .footer(go("Open server", cx))
+        }
         Step::Offered => dialog("Open this invite?".into())
             .child(body(vec![
                 server(&address, "This server hasn't been contacted yet.".into()),
@@ -209,6 +221,16 @@ pub(super) fn join_dialog(
                 rows.push(quiet(format!(
                     "You can be on one server at a time. Joining this one leaves {other}."
                 )));
+            }
+            if let Some(saved) = known {
+                rows.push(quiet(format!("You have this server saved as {saved}.")));
+                return Some(
+                    dialog(format!("Open {}?", p.name))
+                        .child(body(rows))
+                        .footer(button("Cancel"))
+                        .footer(go("Open server", cx))
+                        .into_any_element(),
+                );
             }
             rows.push(quiet(
                 "You join as your Invid account. The server sees your name and picture, never your password or session.".into(),
@@ -646,6 +668,8 @@ fn row(
     let token = invite.token.clone();
     let whose = if invite.creator == view.board.standing.me {
         "your invite".to_owned()
+    } else if invite.creator == PANEL {
+        "the web panel's invite".to_owned()
     } else {
         format!("{who}'s invite")
     };
@@ -791,7 +815,6 @@ mod tests {
         assert_eq!(ends(&invite(None, Some(1), 1), 5), "Used up");
         for (why, words) in [
             (Pause::Banned, "Not working: its maker was banned"),
-            (Pause::Left, "Not working: its maker left the server"),
             (
                 Pause::Permission,
                 "Not working: its maker can no longer create invites",

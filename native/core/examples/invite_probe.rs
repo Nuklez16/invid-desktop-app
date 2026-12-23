@@ -3,7 +3,9 @@
 //! profile joins by it without the password, connects again with the invite
 //! kept, and is asked for the password once the invite is revoked. A third
 //! person finds the link used up, and a link naming another certificate is
-//! refused before anything is sent.
+//! refused before anything is sent. With their server saved, a dead link
+//! stops nobody it let in and a live one stands in for the password. Then the
+//! admin leaves, and their other link still lets someone new in.
 //! The fixture is the first line of stdin. Never print a ticket, pass or
 //! invite.
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -30,7 +32,8 @@ struct Fixture {
     pin: String,
     server: String,
     password: String,
-    /// The admin, the member, and the one who comes too late.
+    /// The admin, the member, the one who comes too late, and the one who
+    /// comes after the admin left.
     clients: Vec<Client>,
 }
 #[derive(Deserialize)]
@@ -49,6 +52,8 @@ enum By {
     Link(Arc<Preview>),
     /// As a bookmark is opened: with the invite kept, if there is one.
     Saved,
+    /// A link to the server saved first.
+    Opened(Link),
 }
 
 struct Peer {
@@ -175,6 +180,7 @@ impl App {
                     }
                     By::Link(preview) => profile.connect_link(&preview, account, issue).await,
                     By::Saved => profile.connect_saved(0, account, None, issue).await,
+                    By::Opened(link) => profile.connect_opened(0, account, &link, issue).await,
                 }
             }
         });
@@ -291,7 +297,7 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
         late.connect(By::Link(preview)).await,
         Err(Error::InviteInvalid(_))
     ));
-    let unsaved = late.profile.preview(link).await;
+    let unsaved = late.profile.preview(link.clone()).await;
     assert_eq!(unsaved.expect("the server answers").saved, None);
     println!("Used up");
 
@@ -313,17 +319,60 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     let here = |v: &View| v.members.iter().any(|m| m.id == member_id);
     admin.until("the member still here", 20, here).await?;
     joined.feed.disconnect().await?;
-    // The invite is forgotten and the password asked for, now and later.
-    for _ in 0..2 {
-        assert!(matches!(
-            member.connect(By::Saved).await,
-            Err(Error::PasswordRequired)
-        ));
+    // The invite is forgotten and the password asked for: the first time
+    // saying why, and later without sending it again.
+    let bookmark = member.profile.server_names();
+    assert_eq!(bookmark.len(), 1);
+    for expected in [Error::InviteOver, Error::PasswordRequired] {
+        assert_eq!(member.connect(By::Saved).await.err(), Some(expected));
+        assert_eq!(member.profile.server_names(), bookmark);
     }
-    joined = member.connect(By::Password(fixture.password)).await?;
-    println!("Revoked");
+    joined = member
+        .connect(By::Password(fixture.password.clone()))
+        .await?;
     joined.feed.disconnect().await?;
-    admin.feed.disconnect().await?;
+    println!("Revoked");
+
+    // Opening the dead link again asks for the password too, and a new one
+    // stands in for it from then on. The bookmark stays the one it was.
+    let over = member.connect(By::Opened(link.clone())).await.err();
+    assert_eq!(over, Some(Error::InviteOver));
+    let made = admin
+        .ask(Request::CreateInvite {
+            channel: None,
+            hours: None,
+            max_uses: None,
+        })
+        .await?;
+    assert!(made.ok, "{}", made.message);
+    let community = &admin.view.community;
+    let token = community.made_invite.as_ref().unwrap().token.clone();
+    let open = (community.reached.as_ref())
+        .and_then(|reached| reached.link(&token))
+        .expect("a link");
+    for by in [By::Opened(open.clone()), By::Saved] {
+        joined = member.connect(by).await?;
+        joined.feed.disconnect().await?;
+    }
+    // Someone the server lets in anyway: whether the link works is nothing
+    // to them.
+    joined = member.connect(By::Opened(link)).await?;
+    joined.feed.disconnect().await?;
+    assert_eq!(member.profile.server_names(), bookmark);
+    println!("Saved");
+
+    // Its maker leaves, and it lets in someone new.
+    admin.feed.voice(Command::Community(Request::Leave));
+    let left = admin.until("leaving", 20, |_| false).await;
+    assert_eq!(left, Err(Error::Left));
+    let after = App::empty(&fixture, 3)?;
+    let preview = after.profile.preview(open).await;
+    let preview = Arc::new(preview.expect("the server answers"));
+    joined = after.connect(By::Link(preview)).await?;
+    joined.feed.disconnect().await?;
+    joined = after.connect(By::Saved).await?;
+    joined.feed.disconnect().await?;
+    println!("Left");
     Ok(())
 }
 
