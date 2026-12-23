@@ -195,6 +195,11 @@ Recording and priority speakers: `record-menu`, `record-own`, `record-other`,
 `record-refused`, `record-saved`, `priority-speaker` and `settings-recordings`.
 `overlay` has one of each in its list.
 
+Whispers: `whisper-lists`, `whisper-lists-end`, `whisper-editor` and
+`whisper-editor-role` are the lists in Settings; `whisper-own`,
+`whisper-other`, `whisper-both` and `whisper-refused` the voice screen; and
+`whisper-overlay` the overlay with someone who whispers from another channel.
+
 ## Known differences from 1.0.0
 
 - The window's own buttons are hidden on X11 without a compositor, where the
