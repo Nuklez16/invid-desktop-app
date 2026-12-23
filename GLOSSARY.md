@@ -116,6 +116,10 @@ _Avoid_: Audience, spectators, watchers
 A screen share in its own small window, apart from the app's window, so it can be watched over other apps. The share stays watched, and so counted among the **Viewers**. On Windows it stays above other windows.
 _Avoid_: Mini player, overlay (popping a share out is how it gets there)
 
+**Overlay**:
+The list of who is in the person's voice **Channel**, and who of them is talking, **Muted** or **Deafened**, drawn over other windows such as a game. Clicks go through it. It shows only while it is turned on in Settings and the person is in a voice channel, and never over a game in exclusive full screen.
+_Avoid_: HUD, widget, picture-in-picture (that is a screen share in its own window)
+
 **Voice pass**:
 A short-lived statement from Invid.au of who a person is, made out to one **Voice server**. It is how the server knows the person's name without ever seeing their Invid session.
 _Avoid_: Token, ticket, login

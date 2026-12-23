@@ -100,6 +100,26 @@ const STATES: &[(&str, &str, Build)] = &[
         screens::settings_hotkeys,
     ),
     (
+        "settings-overlay",
+        "no 1.0.0 picture: the overlay's settings",
+        screens::settings_overlay,
+    ),
+    (
+        "settings-overlay-unavailable",
+        "The same where the desktop can't show an overlay",
+        screens::settings_overlay_unavailable,
+    ),
+    (
+        "overlay",
+        "The overlay's list over a game (INVID_PREVIEW_OVERLAY=\"bottom-right large talking\")",
+        screens::overlay,
+    ),
+    (
+        "overlay-window",
+        "The overlay's own window over a game that counts clicks, to try by hand",
+        screens::overlay_window,
+    ),
+    (
         "settings-away",
         "extra-settings-away.png (at 1440x900)",
         screens::settings_away,

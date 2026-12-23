@@ -4,6 +4,7 @@ use crate::{
     messages::{self, GROUP, PRAXIS},
 };
 use gpui::{AnyView, App, AppContext, Entity, Window, point, px};
+use invid_shell::screens::voice::overlay::{OverlayView, SupportForTest};
 use invid_shell::{
     screens::{
         messages::{logic::FriendTab, login::Login, model::View, screen::MessagesScreen},
@@ -163,12 +164,13 @@ pub fn account_menu(state: &Entity<AppState>, window: &mut Window, cx: &mut App)
     Built::view(view(&screen))
 }
 
-/// The six voice tabs as the voice screens will register them.
+/// The seven voice tabs as the voice screens will register them.
 fn voice_tabs(cx: &mut App) {
     for id in [
         "audio",
         "sounds",
         "hotkeys",
+        "overlay",
         "away",
         "notifications",
         "security",
@@ -411,6 +413,116 @@ pub fn settings_sounds(state: &Entity<AppState>, window: &mut Window, cx: &mut A
 
 pub fn settings_hotkeys(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
     settings_voice("hotkeys", state, window, cx)
+}
+
+pub fn settings_overlay(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    cx.set_global(SupportForTest(Ok(())));
+    settings_voice("overlay", state, window, cx)
+}
+
+/// On a desktop that can't show one, as GNOME under Wayland.
+pub fn settings_overlay_unavailable(
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    cx.set_global(SupportForTest(Err(
+        invid_shell::screens::voice::overlay::NO_LAYER_SHELL,
+    )));
+    settings_voice("overlay", state, window, cx)
+}
+
+/// Stands in for a game under the overlay. It counts the clicks that reach
+/// it, to try the real window by hand (`overlay-window`).
+struct Game {
+    clicks: usize,
+    /// The list drawn in this window, for captures; the real window can't
+    /// be captured with it.
+    overlay: Option<gpui::Entity<OverlayView>>,
+}
+
+impl gpui::Render for Game {
+    fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::{InteractiveElement as _, ParentElement as _, Styled as _};
+        use invid_shell::theme;
+        gpui::div()
+            .id("game")
+            .relative()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::linear_gradient(
+                180.,
+                gpui::linear_color_stop(gpui::rgb(0x7fb2d9), 0.),
+                gpui::linear_color_stop(gpui::rgb(0x4d7a3a), 1.),
+            ))
+            .font_family("Invid Inter")
+            .text_color(theme::WHITE)
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.clicks += 1;
+                    window.set_window_title(&format!("Clicks: {}", this.clicks));
+                    cx.notify();
+                }),
+            )
+            .child(format!("A game. Clicks: {}", self.clicks))
+            .children(self.overlay.clone().map(|overlay| {
+                gpui::div()
+                    .absolute()
+                    .inset_0()
+                    .p(theme::sp(16.))
+                    .child(overlay)
+            }))
+    }
+}
+
+/// The overlay's settings from INVID_PREVIEW_OVERLAY, any of: a corner
+/// (top-right, bottom-left, bottom-right), small, large, talking.
+fn overlay_prefs() -> invid_core::voice_settings::Overlay {
+    use invid_core::voice_settings::{Overlay, OverlayCorner, OverlaySize};
+    let mut prefs = Overlay {
+        on: true,
+        ..Default::default()
+    };
+    let asked = std::env::var("INVID_PREVIEW_OVERLAY").unwrap_or_default();
+    for word in asked.split_whitespace() {
+        match word {
+            "top-right" => prefs.corner = OverlayCorner::TopRight,
+            "bottom-left" => prefs.corner = OverlayCorner::BottomLeft,
+            "bottom-right" => prefs.corner = OverlayCorner::BottomRight,
+            "small" => prefs.size = OverlaySize::Small,
+            "large" => prefs.size = OverlaySize::Large,
+            "talking" => prefs.only_talking = true,
+            other => eprintln!("INVID_PREVIEW_OVERLAY: {other}?"),
+        }
+    }
+    prefs
+}
+
+fn game(overlay: Option<gpui::Entity<OverlayView>>, cx: &mut App) -> Built {
+    let mut built = Built::view(cx.new(|_| Game { clicks: 0, overlay }).into());
+    built.bare = true;
+    built
+}
+
+/// The overlay's list over a game, drawn in one window.
+pub fn overlay(_: &Entity<AppState>, _: &mut Window, cx: &mut App) -> Built {
+    let session = invid_shell::screens::voice::fixtures::overlay_session(overlay_prefs(), cx);
+    let list = cx.new(|cx| OverlayView::new(session, true, cx));
+    game(Some(list), cx)
+}
+
+/// The overlay's own window over a game, where the desktop can show it.
+pub fn overlay_window(_: &Entity<AppState>, _: &mut Window, cx: &mut App) -> Built {
+    use invid_shell::screens::voice::{fixtures, overlay};
+    let session = fixtures::overlay_session(overlay_prefs(), cx);
+    overlay::start(&session, cx);
+    if let Some(why) = overlay::problem(cx) {
+        eprintln!("{why}");
+    }
+    game(None, cx)
 }
 
 pub fn settings_away(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
