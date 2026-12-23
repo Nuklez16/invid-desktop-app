@@ -6,16 +6,16 @@
 //! own state and media, so nothing restarts when the two change places,
 //! and the server isn't told.
 use super::{
-    model::{self, ColumnPart, Live},
+    model::{self, ChatPart, ColumnPart, Holds, Live, Room},
     pane::{self, Others, Swap},
     session::VoiceSession,
     stage::{self, Stage},
     together::{self, Together},
 };
-use crate::theme;
+use crate::{theme, ui::IconButton};
 use gpui::{
-    AnyElement, ClickEvent, Context, Entity, FocusHandle, IntoElement, Render, ScrollHandle,
-    Subscription, Window, div, prelude::*,
+    AnyElement, App, ClickEvent, Context, Entity, FocusHandle, IntoElement, Pixels, Render,
+    ScrollHandle, Subscription, Window, div, prelude::*,
 };
 use invid_core::session::View;
 use std::{cell::Cell, collections::HashMap, rc::Rc};
@@ -32,6 +32,18 @@ pub struct Panes {
     column_scroll: ScrollHandle,
     /// The focus of each small tile's swap button.
     swap_focus: HashMap<Live, FocusHandle>,
+    /// Whether the chat shows, as the person chose in a small window.
+    /// Forgotten once the window is larger or nothing is open.
+    chat_choice: Option<bool>,
+    chat_focus: FocusHandle,
+    /// Something arrived in the chat while it is hidden: a dot on its
+    /// button.
+    chat_news: bool,
+    /// How the pane and the chat share the column in this frame.
+    room: Room,
+    /// What of the window's height isn't the column's, in 100% pixels: the
+    /// title bar and the channel's header, and any notice under them.
+    above: Rc<Cell<f32>>,
     /// The width inside the pane, in 100% pixels, when last laid out.
     content: Rc<Cell<Option<f32>>>,
     _observe: [Subscription; 2],
@@ -66,6 +78,13 @@ impl Panes {
             others_focus: cx.focus_handle().tab_stop(true),
             column_scroll: ScrollHandle::new(),
             swap_focus: HashMap::new(),
+            chat_choice: None,
+            chat_focus: cx.focus_handle().tab_stop(true),
+            chat_news: false,
+            room: Room::default(),
+            above: Rc::new(Cell::new(
+                theme::design(theme::NAV_HEIGHT) + theme::design(theme::PANE_HEAD),
+            )),
             content: Rc::new(Cell::new(None)),
             _observe: observe,
         }
@@ -77,6 +96,7 @@ impl Panes {
         // Another became large: its video shows, not the column over it.
         if self.layout.follow(&open_now(view)) {
             self.others_open = false;
+            self.uncover();
         }
         let others = self.layout.others();
         self.others_open &= !others.is_empty();
@@ -90,6 +110,7 @@ impl Panes {
         }
         self.layout.make_large(live);
         self.others_open = false;
+        self.uncover();
         cx.notify();
     }
 
@@ -114,8 +135,118 @@ impl Panes {
         if self.layout.large() != Some(Live::Together) {
             self.make_large(Live::Together, cx);
         }
+        self.uncover();
         let width = self.content_width(window);
         self.together.update(cx, |t, cx| t.show_queue(width, cx));
+        cx.notify();
+    }
+
+    /// Where the chat has the video's place, the video back in it: what
+    /// was just asked for shows there.
+    fn uncover(&mut self) {
+        if self.room.chat == ChatPart::Instead {
+            self.chat_choice = None;
+        }
+    }
+
+    /// Shows or hides the chat, where the window is small enough for its
+    /// button. The media carry on either way.
+    pub fn choose_chat(&mut self, shown: bool, cx: &mut Context<Self>) {
+        self.chat_choice = Some(shown);
+        cx.notify();
+    }
+
+    /// Whether something arrived in the hidden chat, for this frame.
+    pub fn set_chat_news(&mut self, news: bool) {
+        self.chat_news = news;
+    }
+
+    /// The column's height, measured by the chat as it is laid out: kept as
+    /// what of the window isn't the column's, which a resize doesn't change.
+    pub fn column_measure(&self) -> impl Fn(Pixels, &mut Window, &mut App) + 'static {
+        let above = self.above.clone();
+        move |column, window, cx| {
+            let now = (window.viewport_size().height - column) / theme::scaled(1., window);
+            if (above.replace(now) - now).abs() > 0.5 {
+                window.defer(cx, |window, _| window.refresh());
+            }
+        }
+    }
+
+    /// Takes in what is open and shares out the column, before a frame is
+    /// drawn: how the chat shows, or nothing while nothing is open.
+    pub fn arrange(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<Room> {
+        let view = self.session.read(cx).connected_view().cloned()?;
+        self.follow(&view);
+        let Some(large) = self.layout.large() else {
+            self.chat_choice = None;
+            self.room = Room::default();
+            return None;
+        };
+        let height = window.viewport_size().height / theme::scaled(1., window);
+        if height >= model::SMALL_UNDER {
+            self.chat_choice = None;
+        }
+        let width = self.content_width(window);
+        let others = self.layout.others().len();
+        let tiles = model::others_panel(width, self.others_open, others).open();
+        let (note, queue) = match large {
+            Live::Share(user) => (self.stage.read(cx).popped_out() == Some(user), false),
+            Live::Together => {
+                let together = self.together.read(cx);
+                (
+                    together.in_own_window(cx),
+                    together.queue_panel(width, cx).open(),
+                )
+            }
+        };
+        let holds = match (note && !tiles, queue) {
+            (false, _) => Holds::Video,
+            (true, false) => Holds::Note,
+            (true, true) => Holds::NoteAndQueue,
+        };
+        self.room = model::room(height, height - self.above.get(), holds, self.chat_choice);
+        Some(self.room)
+    }
+
+    /// The button that hides and shows the chat, in a small window.
+    fn chat_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let hidden = self.room.chat == ChatPart::Hidden;
+        let news = hidden && self.chat_news;
+        let label = if hidden {
+            "Show the chat"
+        } else {
+            "Hide the chat"
+        };
+        self.room.small.then(|| {
+            let button = IconButton::new(
+                "pane-chat",
+                "chat_bubble",
+                if news {
+                    format!("{label}, something new in it")
+                } else {
+                    label.to_owned()
+                },
+            )
+            .title(label)
+            .active(hidden)
+            .track_focus(&self.chat_focus)
+            .when(news, |b| {
+                b.child(
+                    super::style::dot(8., theme::ACCENT)
+                        .debug_selector(|| "pane-chat-dot".into())
+                        .absolute()
+                        .top(theme::sp(2.))
+                        .right(theme::sp(2.)),
+                )
+            })
+            .on_click(cx.listener(move |this, _, _, cx| this.choose_chat(hidden, cx)));
+            div()
+                .flex_none()
+                .debug_selector(|| "pane-chat".into())
+                .child(button)
+                .into_any_element()
+        })
     }
 
     /// The width inside the pane, in 100% pixels: as last measured, or
@@ -167,7 +298,12 @@ impl Panes {
         cx: &mut Context<Self>,
     ) -> Others {
         let small = self.layout.others();
-        let part = model::others_panel(width, self.others_open, small.len());
+        let covered = self.room.chat == ChatPart::Instead;
+        let part = if covered {
+            ColumnPart::Empty
+        } else {
+            model::others_panel(width, self.others_open, small.len())
+        };
         let mut tiles = Vec::new();
         if part.open() {
             for live in &small {
@@ -214,6 +350,8 @@ impl Panes {
         Others {
             tiles,
             button,
+            chat: self.chat_button(cx),
+            covered,
             instead: open,
             scroll: self.column_scroll.clone(),
         }
@@ -246,10 +384,8 @@ impl Render for Panes {
         let view = self.session.read(cx).connected_view().cloned();
         // While the server can't be reached the layout is kept: that says
         // nothing of what is open.
-        let large = view.as_ref().and_then(|view| {
-            self.follow(view);
-            self.layout.large()
-        });
+        self.arrange(window, cx);
+        let large = view.as_ref().and_then(|_| self.layout.large());
         self.settle_full(large, window, cx);
         let watched = (view.as_ref())
             .filter(|v| v.voice.channel.is_some())
@@ -274,7 +410,7 @@ impl Render for Panes {
         };
         let (pane, over): (_, Option<AnyElement>) = match large {
             Live::Share(user) => self.stage.update(cx, |s, cx| {
-                let pane = s.pane(&view, user, false, others, window, cx);
+                let pane = s.pane(&view, user, false, others, width, window, cx);
                 (Some(pane), s.full_view(&view, window, cx))
             }),
             Live::Together => self.together.update(cx, |t, cx| {
@@ -285,13 +421,16 @@ impl Render for Panes {
         let Some(pane) = pane else {
             return div().into_any_element();
         };
-        let pane = pane.on_width({
+        let tight = width < model::SLIDER_FROM;
+        let pane = pane.room(self.room).tight(tight).on_width({
             let content = self.content.clone();
             move |width, window, cx| {
-                let fits = |w: f32| w >= model::BESIDE_FROM;
+                let fits = |w: f32| {
+                    [model::BESIDE_FROM, model::TIME_FROM, model::SLIDER_FROM].map(|from| w >= from)
+                };
                 let before = content.replace(Some(width));
                 if before.map(fits) != Some(fits(width)) {
-                    // The column may go elsewhere: draw again.
+                    // The column or a control may go elsewhere: draw again.
                     window.defer(cx, |window, _| window.refresh());
                 }
             }
@@ -302,7 +441,7 @@ impl Render for Panes {
                 .children(over)
                 .into_any_element();
         }
-        pane.build(window).children(over).into_any_element()
+        pane.build().children(over).into_any_element()
     }
 }
 

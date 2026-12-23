@@ -769,12 +769,21 @@ impl Together {
 
     /// How the queue shows now in a pane `width` wide inside, in 100%
     /// pixels.
-    fn queue_panel(&self, width: f32, cx: &App) -> ColumnPart {
+    pub fn queue_panel(&self, width: f32, cx: &App) -> ColumnPart {
         let queued = self
             .view(cx)
             .and_then(|v| v.voice.watch.session.as_ref())
             .map_or(0, |s| s.queue.len());
         model::queue_panel(width, self.queue_choice, queued)
+    }
+
+    /// The player has a window of its own, so its pane holds only the box
+    /// that says so.
+    pub fn in_own_window(&self, cx: &App) -> bool {
+        let playing = (self.view(cx))
+            .and_then(|v| v.voice.watch.session.as_ref())
+            .is_some_and(|s| s.current.is_some());
+        !embedded() && playing && self.unavailable.is_none() && self.error.is_none()
     }
 
     /// Opens or closes the queue, for as long as this session is watched.
@@ -994,9 +1003,13 @@ impl Together {
         } else {
             format!("Watch together · {provider} · {in_control}")
         };
-        let queue = self.queue_panel(width, cx);
+        let queue = if others.covered {
+            ColumnPart::Empty
+        } else {
+            self.queue_panel(width, cx)
+        };
         let mut video = self.player_area(&current, false, cx);
-        let others_button = others.button.take();
+        let buttons = [others.button.take(), others.chat.take()];
         let queue_side = queue.open().then(|| {
             let place = match (&video, queue) {
                 // The player is in its own window: there is room under the
@@ -1013,7 +1026,9 @@ impl Together {
             // (`place`); it is kept, and its sound carries on.
             video = Video::Frame(div().into_any_element());
         }
-        let controls = self.controls(view, &session, controller, queue, others_button, window, cx);
+        let controls = self.controls(
+            view, &session, controller, queue, buttons, width, window, cx,
+        );
         let mut pane = Pane::new(
             "watch-together",
             "Watch together",
@@ -1087,7 +1102,7 @@ impl Together {
     pub fn full_view(pane: Pane, window: &Window) -> AnyElement {
         let size = window.viewport_size();
         let tile = pane
-            .build(window)
+            .build()
             .occlude()
             .w(size.width)
             .min_w(size.width)
@@ -1214,8 +1229,9 @@ impl Together {
 
     /// The controls row: pause or play and skip for the person in
     /// control, the position (only they can move it), the time, the
-    /// volume, the queue while something waits in it, `others`' button, and
-    /// full screen on Windows.
+    /// volume, the queue while something waits in it, `buttons` (the
+    /// others', the chat's), and full screen on Windows. In a row `width`
+    /// wide without room for them, the time and the volume's slider go.
     #[allow(clippy::too_many_arguments)]
     fn controls(
         &mut self,
@@ -1223,7 +1239,8 @@ impl Together {
         session: &invid_core::watch::Session,
         controller: bool,
         queue: ColumnPart,
-        others: Option<AnyElement>,
+        buttons: [Option<AnyElement>; 2],
+        width: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -1291,7 +1308,11 @@ impl Together {
         controls.push(
             div()
                 .flex_1()
-                .min_w(theme::sp(80.))
+                .min_w(theme::sp(if width < model::SLIDER_FROM {
+                    20.
+                } else {
+                    40.
+                }))
                 .child(seek)
                 .into_any_element(),
         );
@@ -1304,17 +1325,21 @@ impl Together {
                 clock(duration)
             }
         );
-        controls.push(
-            div()
-                .flex_none()
-                .text_size(theme::TEXT_META)
-                .text_color(theme::TEXT_3)
-                .child(times)
-                .into_any_element(),
-        );
+        if width >= model::TIME_FROM {
+            controls.push(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(theme::TEXT_META)
+                    .text_color(theme::TEXT_3)
+                    .child(times)
+                    .into_any_element(),
+            );
+        }
         let (toggled, changed) = (cx.entity().downgrade(), cx.entity().downgrade());
         controls.push(
             pane::Volume::new("watch-volume", self.muted, self.volume as f32, 100.)
+                .slider(width >= model::SLIDER_FROM)
                 .labels(
                     "Mute Watch together, for you",
                     "Unmute Watch together",
@@ -1347,29 +1372,34 @@ impl Together {
                 window,
             ));
         }
-        controls.extend(others);
+        controls.extend(buttons.into_iter().flatten());
         if embedded() {
             controls.push(
-                IconButton::new(
-                    "watch-full",
-                    if self.full {
-                        "fullscreen_exit"
-                    } else {
-                        "fullscreen"
-                    },
-                    if self.full {
-                        "Exit full screen"
-                    } else {
-                        "Full screen"
-                    },
-                )
-                .title(if self.full {
-                    "Exit full screen (Esc)"
-                } else {
-                    "Full screen"
-                })
-                .on_click(cx.listener(|this, _, window, cx| this.toggle_full(window, cx)))
-                .into_any_element(),
+                div()
+                    .flex_none()
+                    .debug_selector(|| "watch-full".into())
+                    .child(
+                        IconButton::new(
+                            "watch-full",
+                            if self.full {
+                                "fullscreen_exit"
+                            } else {
+                                "fullscreen"
+                            },
+                            if self.full {
+                                "Exit full screen"
+                            } else {
+                                "Full screen"
+                            },
+                        )
+                        .title(if self.full {
+                            "Exit full screen (Esc)"
+                        } else {
+                            "Full screen"
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_full(window, cx))),
+                    )
+                    .into_any_element(),
             );
         }
         controls

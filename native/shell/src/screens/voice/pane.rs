@@ -7,7 +7,7 @@
 //! returns the element, which its owner may decorate (full screen's keys)
 //! or wrap (drawn over the window). With more than one thing open, the
 //! others are small tiles ([`SmallTile`]) in the large one's pane.
-use super::model;
+use super::model::{self, ChatPart, Room};
 use crate::{
     theme,
     ui::{Icon, IconButton, Scrollbar, Slider, context_menu, focus, tooltip},
@@ -21,14 +21,13 @@ use std::{cell::Cell, rc::Rc};
 
 /// The space at the pane's sides, in 100% pixels.
 pub const PADDING: f32 = 16.;
-/// The height of the 96px box shown in the video's place.
-const NOTE_HEIGHT: f32 = 96.;
 
 /// What the pane shows in its video's place.
 pub enum Video {
     /// The video, or why it can't show, in the video box: the pane's full
-    /// width, `model::video_height` high (the rest of the window in full
-    /// screen), with rounded corners. The element fills the box.
+    /// width, `Room::video` high (all the pane is given in full screen, or
+    /// with the chat hidden), with rounded corners. The element fills the
+    /// box.
     Frame(AnyElement),
     /// A 96px box instead: it plays in its own window ([`own_window`]).
     /// As high as the video box while a column is beside it or in its
@@ -38,8 +37,6 @@ pub enum Video {
 
 /// The width of the column beside the video.
 const SIDE_WIDTH: f32 = 300.;
-/// The most height the column takes under a [`Video::Note`] box.
-const UNDER_HEIGHT: f32 = 160.;
 
 /// Where the pane's side column goes. The column is a flex column: what
 /// is in it grows (`flex_grow_1`) to fill it and may shrink (`min_h_0`).
@@ -49,7 +46,7 @@ pub enum Side {
     Beside,
     /// In the video box's place, at its size. The video isn't laid out.
     Instead,
-    /// Under the video's box, at its width and at most 160px high.
+    /// Under the video's box, at its width and at most `Room::under` high.
     Under,
 }
 
@@ -69,6 +66,8 @@ pub struct Pane {
     side: Option<(Side, AnyElement)>,
     on_width: Option<Measured>,
     controls: Vec<AnyElement>,
+    room: Room,
+    tight: bool,
     full: bool,
     rows_hidden: bool,
     on_rows_hover: Option<Hover>,
@@ -97,6 +96,8 @@ impl Pane {
             side: None,
             on_width: None,
             controls: Vec::new(),
+            room: Room::default(),
+            tight: false,
             full: false,
             rows_hidden: false,
             on_rows_hover: None,
@@ -141,6 +142,18 @@ impl Pane {
         self
     }
 
+    /// How it and the chat share the column. Not needed in full screen.
+    pub fn room(mut self, room: Room) -> Self {
+        self.room = room;
+        self
+    }
+
+    /// Without room for 8px between the controls: 4px.
+    pub fn tight(mut self, tight: bool) -> Self {
+        self.tight = tight;
+        self
+    }
+
     /// Filling the window: the video takes the height the rows leave.
     pub fn full(mut self, full: bool) -> Self {
         self.full = full;
@@ -162,7 +175,12 @@ impl Pane {
 
     /// The pane's element: 16px side and 12px top and bottom padding, 10px
     /// between the rows, on `SUNKEN` with a bottom border.
-    pub fn build(self, window: &Window) -> Stateful<Div> {
+    pub fn build(self) -> Stateful<Div> {
+        let chat = self.room.chat;
+        // The pane is given its height, and the video takes what is left.
+        let fills = self.full || chat == ChatPart::Hidden;
+        // The chat has the video's place.
+        let rows_alone = !self.full && chat == ChatPart::Instead;
         let hidden = self.rows_hidden;
         let hover = self.on_rows_hover;
         let row = |d: Stateful<Div>| {
@@ -248,12 +266,12 @@ impl Pane {
             .w_full()
             .gap(theme::sp(8.))
             .map(|d| {
-                if note && !column_shown {
-                    d.h(theme::sp(NOTE_HEIGHT))
-                } else if self.full {
+                if fills {
                     d.flex_1().min_h_0()
+                } else if note && !column_shown {
+                    d.h(theme::sp(model::NOTE_HEIGHT))
                 } else {
-                    d.h(theme::sp(video_height(window)))
+                    d.h(theme::sp(self.room.video))
                 }
             })
             .child(body)
@@ -277,14 +295,14 @@ impl Pane {
             column()
                 .flex_none()
                 .w_full()
-                .max_h(theme::sp(UNDER_HEIGHT))
+                .max_h(theme::sp(self.room.under))
                 .child(side)
         });
         let controls = row(div().id("pane-controls"))
             .flex()
             .flex_none()
             .items_center()
-            .gap(theme::sp(8.))
+            .gap(theme::sp(if self.tight { 4. } else { 8. }))
             .min_h(theme::CONTROL_SM)
             .role(gpui::Role::Toolbar)
             .aria_label(SharedString::from(format!("{} controls", self.label)))
@@ -295,24 +313,22 @@ impl Pane {
             .aria_label(self.label)
             .flex()
             .flex_col()
-            .flex_none()
-            .gap(theme::sp(10.))
+            .map(|d| {
+                if chat == ChatPart::Hidden {
+                    d.flex_1().min_h_0()
+                } else {
+                    d.flex_none()
+                }
+            })
+            .gap(theme::sp(model::PANE_GAP))
             .px(theme::sp(PADDING))
             .py(theme::sp(12.))
             .bg(theme::SUNKEN)
-            .when(!self.full, |d| d.border_b_1().border_color(theme::BORDER))
+            .when(!fills, |d| d.border_b_1().border_color(theme::BORDER))
             .child(title_row)
-            .child(video)
-            .children(under)
+            .when(!rows_alone, |d| d.child(video).children(under))
             .child(controls)
     }
-}
-
-/// The video's height for `window`, in 100% pixels: the window's height is
-/// taken at 100%, so the interface scale counts.
-pub fn video_height(window: &Window) -> f32 {
-    let height = f32::from(window.viewport_size().height) / theme::scaled(1., window).as_f32();
-    model::video_height(height)
 }
 
 /// What a [`Video::Note`] box says: "Playing in its own window." or why
@@ -454,6 +470,11 @@ pub struct Others {
     /// The button that opens the column, where it doesn't fit beside the
     /// video. For the controls row.
     pub button: Option<AnyElement>,
+    /// In a small window, the button that hides and shows the chat. For
+    /// the controls row, before full screen.
+    pub chat: Option<AnyElement>,
+    /// The chat has the video's place, so no column can show.
+    pub covered: bool,
     /// The column goes in the video's place, not beside it.
     pub instead: bool,
     pub scroll: ScrollHandle,
@@ -695,6 +716,7 @@ pub struct Volume {
     unmute: SharedString,
     label: SharedString,
     shown: bool,
+    slider: bool,
     on_toggle: Option<Toggle>,
     on_change: Option<Change>,
 }
@@ -712,6 +734,7 @@ impl Volume {
             unmute: "Unmute".into(),
             label: "Volume".into(),
             shown: false,
+            slider: true,
             on_toggle: None,
             on_change: None,
         }
@@ -738,6 +761,12 @@ impl Volume {
     /// The slider shows whatever the pointer does (previews).
     pub fn shown(mut self, shown: bool) -> Self {
         self.shown = shown;
+        self
+    }
+
+    /// Without room for the slider in the row, the icon is alone.
+    pub fn slider(mut self, fits: bool) -> Self {
+        self.slider = fits;
         self
     }
 
@@ -769,7 +798,8 @@ impl RenderOnce for Volume {
             )
             .read(cx)
             .clone();
-        let open = self.shown || *hovered.read(cx) || within.contains_focused(window, cx);
+        let open =
+            self.slider && (self.shown || *hovered.read(cx) || within.contains_focused(window, cx));
         let toggle = self.on_toggle.clone();
         let change = self.on_change.clone();
         let level = if self.muted { 0. } else { self.level };

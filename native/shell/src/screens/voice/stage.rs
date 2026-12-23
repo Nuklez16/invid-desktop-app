@@ -6,6 +6,7 @@
 //! number of views read without taking it: the pane or tile, the
 //! full-screen view, picture-in-picture and the share popover's preview.
 use super::{
+    model,
     pane::{self, Others, Pane, SmallTile, Swap, Video},
     pip::Pip,
     session::VoiceSession,
@@ -630,13 +631,16 @@ impl Stage {
     }
 
     /// `user`'s share as a pane: above the chat, with `others` beside its
-    /// video, or filling the window.
+    /// video, or filling the window. It is `width` wide inside, in 100%
+    /// pixels.
+    #[allow(clippy::too_many_arguments)]
     pub fn pane(
         &mut self,
         view: &View,
         user: u64,
         full: bool,
         mut others: Others,
+        width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Pane {
@@ -680,6 +684,7 @@ impl Stage {
                 format!("Volume of {name}'s stream"),
             )
             .shown(self.volume_shown == Some(user))
+            .slider(width >= model::SLIDER_FROM)
             .on_toggle(move |_, cx| {
                 if let Some(stage) = stage.upgrade() {
                     toggle_quiet(stage.read(cx).session.read(cx), user);
@@ -734,7 +739,7 @@ impl Stage {
             this.toggle_full(user, window, cx);
         }));
         let rows_hidden = full && !self.controls_drawn;
-        let others_button = others.button.take();
+        let (others_button, chat_button) = (others.button.take(), others.chat.take());
         let pane = Pane::new(
             (key, user as usize),
             format!("{name}'s screen"),
@@ -756,6 +761,7 @@ impl Stage {
         .control(volume)
         .controls(others_button)
         .control(own_window)
+        .controls(chat_button)
         .control(full_button)
         .side(others.side(None, &Default::default()))
         .full(full)
@@ -828,9 +834,10 @@ impl Stage {
         self.controls_drawn = self.full.as_ref().is_some_and(|f| f.controls(frozen));
         let name = name_of(view, user);
         let viewport = window.viewport_size();
+        let width = viewport.width / theme::scaled(1., window) - 2. * pane::PADDING;
         let body = self
-            .pane(view, user, true, Others::default(), window, cx)
-            .build(window)
+            .pane(view, user, true, Others::default(), width, window, cx)
+            .build()
             .occlude()
             .track_focus(&self.focus)
             .role(gpui::Role::Group)

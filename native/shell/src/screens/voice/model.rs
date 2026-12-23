@@ -7,7 +7,7 @@ use invid_core::{
     session::{Member, View},
     sidebar::{Details, Row},
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// 1.0.0's `RETRY_LIMIT`: attempts before reconnecting gives up.
 pub const RETRY_LIMIT: u8 = 15;
@@ -1505,7 +1505,7 @@ pub fn group_users(
     roles: &[Role],
 ) -> [Vec<Entry>; 3] {
     let mut entries: Vec<Entry> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let from_live = |m: &Member, last_seen| Entry {
         id: m.id,
         name: m.username.clone(),
@@ -3231,11 +3231,181 @@ mod live_tests {
 
 // ---- The pane a share or Watch together shows in --------------------------------
 
-/// The height of the pane's video, in 100% pixels, for a window
-/// `window_height` 100% pixels high: 42% of it, between 200 and 480. A
-/// share and Watch together use the same, so they are laid out alike.
-pub fn video_height(window_height: f32) -> f32 {
-    (0.42 * window_height).clamp(200., 480.)
+// Heights are in 100% pixels, so the interface scale counts: a 1280 x 800
+// window at 150% is 853 x 533. "The column" is what is under the channel's
+// header: the pane, then the messages and the message box.
+
+/// What the pane takes besides its video: the title row (37.5, two lines of
+/// text), the controls row (28), the gaps between the three rows (2 x 10),
+/// the padding (2 x 12) and the border.
+pub const PANE_ROWS: f32 = 110.5;
+/// The gap between the pane's rows.
+pub const PANE_GAP: f32 = 10.;
+/// What the video leaves for the messages and the message box together.
+const CHAT_ROOM: f32 = 150.;
+/// With less than this the chat isn't usable beside the video.
+const CHAT_LEAST: f32 = 110.;
+/// The box shown in the place of a video that plays in its own window.
+pub const NOTE_HEIGHT: f32 = 96.;
+/// The most, and the least, the queue takes under that box.
+const UNDER_MOST: f32 = 160.;
+const UNDER_LEAST: f32 = 80.;
+/// In windows under this height the chat can be hidden.
+pub const SMALL_UNDER: f32 = 700.;
+
+/// The height of the large pane's video in a window `window` high whose
+/// column is `column` high: 42% of the window, between 200 and 480, but
+/// never so much that the chat gets under 150, unless that takes it under
+/// 200. A share and Watch together use the same, so they are laid out alike.
+pub fn video_height(window: f32, column: f32) -> f32 {
+    let video = (0.42 * window).clamp(200., 480.);
+    video.min(column - PANE_ROWS - CHAT_ROOM).max(200.)
+}
+
+/// What the large pane holds between its title and its controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Holds {
+    /// The video, or a column at its height.
+    Video,
+    /// The box of a video in its own window.
+    Note,
+    /// That box, with the queue under it.
+    NoteAndQueue,
+}
+
+/// How the chat shows under the large pane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChatPart {
+    #[default]
+    Shown,
+    /// The pane fills the column.
+    Hidden,
+    /// In the video's place, between the pane's rows and the window's
+    /// bottom: shown in a window too small for both.
+    Instead,
+}
+
+/// How the large pane and the chat share the column.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Room {
+    pub chat: ChatPart,
+    /// The window is small enough for a button that hides the chat.
+    pub small: bool,
+    /// The video box. With the chat hidden it takes what is left instead.
+    pub video: f32,
+    /// The most the queue takes under a [`Holds::NoteAndQueue`] box.
+    pub under: f32,
+    /// What is left for the messages and the message box.
+    pub chat_height: f32,
+}
+
+/// Shares out a `column` in a window `window` high. The chat shows or not
+/// as the person chose; while they haven't, it is hidden where the pane
+/// would leave it under 110. Chosen there, it takes the video's place, so
+/// the message box is never pushed off the window. A larger window always
+/// shows both.
+pub fn room(window: f32, column: f32, holds: Holds, choice: Option<bool>) -> Room {
+    let small = window < SMALL_UNDER;
+    let video = video_height(window, column);
+    let beside_note = column - PANE_ROWS - NOTE_HEIGHT - PANE_GAP;
+    let under = (beside_note - CHAT_ROOM).clamp(UNDER_LEAST, UNDER_MOST);
+    let left = column
+        - PANE_ROWS
+        - match holds {
+            Holds::Video => video,
+            Holds::Note => NOTE_HEIGHT,
+            Holds::NoteAndQueue => NOTE_HEIGHT + PANE_GAP + under,
+        };
+    let fits = !small || left >= CHAT_LEAST;
+    let chat = match (choice.unwrap_or(fits) || !small, fits) {
+        (false, _) => ChatPart::Hidden,
+        (true, true) => ChatPart::Shown,
+        (true, false) => ChatPart::Instead,
+    };
+    Room {
+        chat,
+        small,
+        video,
+        under: match chat {
+            ChatPart::Hidden => beside_note.clamp(0., UNDER_MOST),
+            _ => under,
+        },
+        chat_height: match chat {
+            ChatPart::Hidden => 0.,
+            ChatPart::Shown => left,
+            // The rows without the video, and without its gap.
+            ChatPart::Instead => column - PANE_ROWS + PANE_GAP,
+        },
+    }
+}
+
+/// How high the message box's text may grow, and what waits above it in
+/// the box (files, a link's card), in a chat `chat` high, so the box stays
+/// inside it. `strip` is the "Replying to" row; `waiting`, whether anything
+/// waits.
+pub fn message_box_room(chat: f32, strip: bool, waiting: bool) -> (f32, f32) {
+    // Under the box, its padding and border, and the strip.
+    let free = chat - 16. - 10. - if strip { 30. } else { 0. };
+    let text = (free - if waiting { 120. } else { 24. }).clamp(36., 200.);
+    (text, (free - text).max(0.))
+}
+
+/// The content width from which the controls row has room for the time.
+pub const TIME_FROM: f32 = 500.;
+/// The content width from which it has room for the volume's slider, and
+/// for 8px between the controls.
+pub const SLIDER_FROM: f32 = 418.;
+
+/// Something the hidden chat has to show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum News {
+    /// A card for something live.
+    Card(Live),
+    Line(LineKey),
+}
+
+/// What of a channel's chat was there when it was last on screen, to say
+/// when something arrived since.
+#[derive(Debug, Default)]
+pub struct Arrivals {
+    channel: Option<String>,
+    /// The newest message then; `None` until the channel's are loaded.
+    message: Option<u64>,
+    known: HashSet<News>,
+}
+
+impl Arrivals {
+    /// Whether something arrived while the chat is `hidden`. `newest` is the
+    /// newest message's id and the newest from someone else (0 for none),
+    /// or `None` while they load; `there`, the cards and lines there are;
+    /// `open`, what is live and open here, which is no news once left.
+    pub fn look(
+        &mut self,
+        hidden: bool,
+        channel: Option<&str>,
+        newest: Option<(u64, u64)>,
+        there: &[News],
+        open: &[Live],
+    ) -> bool {
+        let open = open.iter().map(|live| News::Card(*live));
+        if !hidden || self.channel.as_deref() != channel {
+            self.channel = channel.map(str::to_owned);
+            self.message = newest.map(|(id, _)| id);
+            self.known = there.iter().copied().chain(open).collect();
+            return false;
+        }
+        let open: Vec<News> = open.collect();
+        // Ended: the same person going live again is news.
+        self.known.retain(|n| there.contains(n) || open.contains(n));
+        self.known.extend(open);
+        if self.message.is_none() {
+            self.message = newest.map(|(id, _)| id);
+        }
+        let message = newest
+            .zip(self.message)
+            .is_some_and(|((_, theirs), seen)| theirs > seen);
+        message || there.iter().any(|n| !self.known.contains(n))
+    }
 }
 
 /// The content width, in 100% pixels, from which a column fits beside the
@@ -3355,12 +3525,139 @@ pub fn stop_question(people: usize, queued: usize, ends: bool) -> String {
 mod pane_tests {
     use super::*;
 
+    /// The title bar (64) and the channel's header (72).
+    const ABOVE: f32 = 136.;
+
+    fn room_at(height: f32, scale: f32, holds: Holds, choice: Option<bool>) -> Room {
+        let window = height / scale;
+        room(window, window - ABOVE, holds, choice)
+    }
+
+    fn near(a: f32, b: f32) {
+        assert!((a - b).abs() < 0.1, "{a} is not {b}");
+    }
+
     #[test]
-    fn the_video_is_336_high_in_a_default_window() {
-        assert_eq!(video_height(800.), 336.);
-        // Never under 200 or over 480.
-        assert_eq!(video_height(400.), 200.);
-        assert_eq!(video_height(1600.), 480.);
+    fn the_video_leaves_the_chat_its_room() {
+        // 1280 x 800: 42% of the window.
+        near(video_height(800., 664.), 336.);
+        // 940 x 600: 464 - 110.5 - 150, not 42% (252).
+        near(video_height(600., 464.), 203.5);
+        // 1280 x 800 at 150%, 533 high: 200, not 136.8.
+        near(video_height(533.33, 397.33), 200.);
+        // Never over 480.
+        near(video_height(1600., 1464.), 480.);
+    }
+
+    #[test]
+    fn the_chat_starts_hidden_only_where_it_would_get_under_110() {
+        let at = |height, scale| room_at(height, scale, Holds::Video, None);
+        let room = at(800., 1.);
+        assert_eq!((room.chat, room.small), (ChatPart::Shown, false));
+        near(room.chat_height, 217.5);
+        let room = at(600., 1.);
+        assert_eq!((room.chat, room.small), (ChatPart::Shown, true));
+        near(room.chat_height, 150.);
+        // 86.8 would be left.
+        assert_eq!(at(800., 1.5).chat, ChatPart::Hidden);
+        assert_eq!(at(600., 1.25).chat, ChatPart::Hidden);
+        assert_eq!(at(600., 1.5).chat, ChatPart::Hidden);
+        // Either side of 110.
+        assert_eq!(at(557., 1.).chat, ChatPart::Shown);
+        assert_eq!(at(556., 1.).chat, ChatPart::Hidden);
+    }
+
+    #[test]
+    fn the_choice_about_the_chat_counts_in_small_windows_only() {
+        let at = |height, choice| room_at(height, 1., Holds::Video, choice);
+        assert_eq!(at(600., Some(false)).chat, ChatPart::Hidden);
+        assert_eq!(at(600., Some(true)).chat, ChatPart::Shown);
+        assert_eq!(at(699., Some(false)).chat, ChatPart::Hidden);
+        assert_eq!(at(700., Some(false)).chat, ChatPart::Shown);
+        assert!(!at(700., None).small);
+        // Shown where both don't fit: the chat has the video's place.
+        let room = at(480., Some(true));
+        assert_eq!(room.chat, ChatPart::Instead);
+        near(room.chat_height, 243.5);
+    }
+
+    #[test]
+    fn at_every_scale_the_message_box_fits_and_the_video_has_200_real_pixels() {
+        // The typing line, a one-line message box and the padding under it.
+        const BOX: f32 = 24. + 46. + 16.;
+        for percent in 80..=150 {
+            let scale = percent as f32 / 100.;
+            for height in [600., 800.] {
+                let column = height / scale - ABOVE;
+                for holds in [Holds::Video, Holds::Note, Holds::NoteAndQueue] {
+                    for choice in [None, Some(true), Some(false)] {
+                        let room = room_at(height, scale, holds, choice);
+                        let at = format!("{height} at {percent}%, {holds:?}, {choice:?}: {room:?}");
+                        let content = match (room.chat, holds) {
+                            (ChatPart::Hidden, _) => column - PANE_ROWS,
+                            (ChatPart::Instead, _) => -PANE_GAP,
+                            (_, Holds::Video) => room.video,
+                            (_, Holds::Note) => NOTE_HEIGHT,
+                            (_, Holds::NoteAndQueue) => NOTE_HEIGHT + PANE_GAP + room.under,
+                        };
+                        // The pane and the chat are the column, no more.
+                        near(PANE_ROWS + content + room.chat_height, column);
+                        match room.chat {
+                            ChatPart::Hidden => assert!(content * scale >= 200., "{at}"),
+                            _ => assert!(room.chat_height >= BOX, "{at}"),
+                        }
+                        if room.chat == ChatPart::Shown && holds == Holds::Video {
+                            assert!(room.video * scale >= 160., "{at}");
+                            assert!(room.video >= 200., "{at}");
+                        }
+                        if choice.is_none() {
+                            assert_ne!(room.chat, ChatPart::Instead, "{at}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_message_box_and_what_waits_in_it_stay_inside_the_chat() {
+        assert_eq!(message_box_room(400., false, false), (200., 174.));
+        for chat in 110..=600 {
+            for (strip, waiting) in [(false, false), (true, false), (false, true), (true, true)] {
+                let (text, above) = message_box_room(chat as f32, strip, waiting);
+                assert!((36. ..=200.).contains(&text));
+                let above = if waiting { above } else { 0. };
+                let strip = if strip { 30. } else { 0. };
+                assert!(strip + above + text + 26. <= chat as f32);
+            }
+        }
+    }
+
+    #[test]
+    fn a_hidden_chat_tells_of_what_arrived_since() {
+        const CARD: News = News::Card(Live::Share(3));
+        const LINE: News = News::Line(LineKey::Notice(1));
+        let mut chat = Arrivals::default();
+        let lobby = Some("lobby");
+        // Hidden from the first look: what is there is no news.
+        assert!(!chat.look(true, lobby, None, &[CARD], &[]));
+        assert!(!chat.look(true, lobby, Some((5, 5)), &[CARD], &[]));
+        // Your own message, then someone else's.
+        assert!(!chat.look(true, lobby, Some((6, 5)), &[CARD], &[]));
+        assert!(chat.look(true, lobby, Some((7, 7)), &[CARD], &[]));
+        // Shown, then hidden again: seen.
+        assert!(!chat.look(false, lobby, Some((7, 7)), &[CARD], &[]));
+        assert!(!chat.look(true, lobby, Some((7, 7)), &[CARD], &[]));
+        assert!(chat.look(true, lobby, Some((7, 7)), &[CARD, LINE], &[]));
+        assert!(!chat.look(false, lobby, Some((7, 7)), &[LINE], &[]));
+        // Opened from elsewhere, then left: its card is no news.
+        assert!(!chat.look(true, lobby, Some((7, 7)), &[LINE], &[Live::Share(3)]));
+        assert!(!chat.look(true, lobby, Some((7, 7)), &[LINE, CARD], &[]));
+        // Ended, then live again.
+        assert!(!chat.look(true, lobby, Some((7, 7)), &[LINE], &[]));
+        assert!(chat.look(true, lobby, Some((7, 7)), &[LINE, CARD], &[]));
+        // Another channel starts afresh.
+        assert!(!chat.look(true, Some("den"), Some((90, 90)), &[CARD], &[]));
     }
 
     #[test]

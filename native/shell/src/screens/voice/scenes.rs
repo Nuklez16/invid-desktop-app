@@ -136,6 +136,10 @@ pub const SCENES: &[&str] = &[
     // small tile beside it (F1, F2).
     "both-watch-large",
     "both-share-large",
+    // Watch together in the smallest window, 940x600, with the chat and
+    // with it hidden (F3, F4). Larger windows show no difference.
+    "voice-watch-small",
+    "voice-watch-small-no-chat",
 ];
 
 /// The messages with a wide and a small link preview picture in
@@ -912,10 +916,16 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         "voice-watch-join" | "share-card" | "share-card-two" | "share-and-watch-cards" => {
             (fns(), Some(live(cards_view(state), None)), None)
         }
-        "voice-watch" | "voice-watch-queue" | "voice-watch-viewer" | "voice-watch-menu"
-        | "voice-watch-stop" | "voice-watch-handed" | "both-watch-large" | "both-share-large" => {
-            (fns(), Some(live(watch_scene_view(state), None)), None)
-        }
+        "voice-watch"
+        | "voice-watch-queue"
+        | "voice-watch-viewer"
+        | "voice-watch-menu"
+        | "voice-watch-stop"
+        | "voice-watch-handed"
+        | "both-watch-large"
+        | "both-share-large"
+        | "voice-watch-small"
+        | "voice-watch-small-no-chat" => (fns(), Some(live(watch_scene_view(state), None)), None),
         "share-viewers"
         | "share-volume"
         | "share-full"
@@ -1784,9 +1794,20 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         "voice-afk" => screen.update(cx, |s, cx| {
             s.chat().update(cx, |c, cx| c.open_panel(Panel::Info, cx))
         }),
-        "voice-watch" | "voice-watch-queue" | "voice-watch-viewer" | "voice-watch-menu"
-        | "voice-watch-stop" | "voice-watch-handed" | "both-watch-large" | "both-share-large" => {
+        "voice-watch"
+        | "voice-watch-queue"
+        | "voice-watch-viewer"
+        | "voice-watch-menu"
+        | "voice-watch-stop"
+        | "voice-watch-handed"
+        | "both-watch-large"
+        | "both-share-large"
+        | "voice-watch-small"
+        | "voice-watch-small-no-chat" => {
             let panes = screen.read(cx).chat().read(cx).panes.clone();
+            if state == "voice-watch-small-no-chat" {
+                panes.update(cx, |p, cx| p.choose_chat(false, cx));
+            }
             if state == "both-share-large" {
                 panes.update(cx, |p, cx| p.make_large(super::model::Live::Share(BEN), cx));
             }

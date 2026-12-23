@@ -264,6 +264,14 @@ pub struct Chat {
     /// When each plain line above the message box was first shown: they go
     /// after [`model::LINE_FOR`].
     lines_seen: HashMap<model::LineKey, Instant>,
+    /// The cards and lines above the message box: where they don't all fit
+    /// they scroll, from the newest, at the bottom. How many there were.
+    live_scroll: gpui::ScrollHandle,
+    live_shown: usize,
+    live_count: usize,
+    /// The chat is hidden, in a small window, and what arrived since.
+    chat_hidden: bool,
+    arrivals: model::Arrivals,
     log_seen: usize,
     /// The connection the notices and the log's marks are from: a new one
     /// numbers them from 1 again.
@@ -413,6 +421,11 @@ impl Chat {
             panes,
             live: Default::default(),
             lines_seen: Default::default(),
+            live_scroll: Default::default(),
+            live_shown: 0,
+            live_count: 0,
+            chat_hidden: false,
+            arrivals: Default::default(),
             log_seen: 0,
             connection: Default::default(),
             log_prefs: Default::default(),
@@ -448,6 +461,7 @@ impl Chat {
         };
         if self.connection.follow(view.voice.connection) {
             self.lines_seen.clear();
+            self.arrivals = Default::default();
             // A new connection never brings back an unread line.
             self.unread_line = UnreadLine::Off;
         }
@@ -485,6 +499,10 @@ impl Chat {
             self.track_sends(session, &messages);
         }
         if switched {
+            // Another text channel was chosen to read: its chat shows.
+            if self.chat_hidden && self.server == server && self.shown.is_some() && open.is_some() {
+                self.panes.update(cx, |p, cx| p.choose_chat(true, cx));
+            }
             let key = |server: &Option<String>, channel: Option<String>| {
                 Some((server.clone()?, channel?))
             };
@@ -682,6 +700,7 @@ impl Chat {
         };
         if !session.focused
             || !following
+            || self.chat_hidden
             || view.text.channel.as_ref() != Some(channel)
             || !view.text.badges.contains_key(channel)
             || self
@@ -3952,7 +3971,17 @@ impl Chat {
         crate::ui::context_menu::open(at, items, window, cx);
     }
 
-    fn composer_box(&mut self, view: &View, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    /// The message box and what goes above it. `room` is the height it has
+    /// with the messages, in 100% pixels, under an open share or Watch
+    /// together: what doesn't fit scrolls, so the box is always in the
+    /// window.
+    fn composer_box(
+        &mut self,
+        view: &View,
+        room: Option<f32>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let focused = self.composer.read(cx).is_focused(window);
         let can_send = model::find_channel(&view.channels, self.shown.as_deref().unwrap_or(""))
             .is_some_and(|c| c.allowed);
@@ -4003,6 +4032,10 @@ impl Chat {
             .collect();
         let typing = lines::typing_text(&typing);
         let live = self.live_above_box(view, cx);
+        let count = self.live_shown;
+        if std::mem::replace(&mut self.live_count, count) != count {
+            self.live_scroll.scroll_to_bottom();
+        }
         // As Discord's: the width of the message box, a heading for emoji,
         // and each match after its picture.
         let session = self.session.clone();
@@ -4157,17 +4190,55 @@ impl Chat {
             }
             tray
         });
+        let (text, above) = match room {
+            Some(room) => {
+                let waiting = link_card.is_some() || tray.is_some();
+                let (text, above) = model::message_box_room(room, mode.is_some(), waiting);
+                (text, Some(above))
+            }
+            None => (200., None),
+        };
+        self.composer
+            .update(cx, |f, cx| f.set_max_height(theme::sp(text), cx));
+        // The message box itself keeps its height; the rest gives way.
+        let live = match above {
+            Some(_) => vec![
+                div()
+                    .id("vlive")
+                    .flex()
+                    .flex_col()
+                    .flex_initial()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.live_scroll)
+                    .children(live)
+                    .into_any_element(),
+            ],
+            None => live,
+        };
+        let waiting = div()
+            .id("vwaiting")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .when_some(above, |d, above| {
+                d.max_h(theme::sp(above)).overflow_y_scroll()
+            })
+            .children(link_card)
+            .children(tray);
         div()
             .relative()
             .flex()
             .flex_col()
-            .flex_none()
+            .flex_initial()
+            .min_h_0()
             .px(theme::sp(16.))
             .pb(theme::sp(16.))
             .when_some(mode, |d, (_, words)| {
                 d.child(
                     div()
                         .flex()
+                        .flex_none()
                         .items_center()
                         .justify_between()
                         .h(theme::sp(30.))
@@ -4187,6 +4258,8 @@ impl Chat {
             .child(
                 div()
                     .h(theme::sp(24.))
+                    .min_h_0()
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .gap(theme::sp(6.))
@@ -4203,9 +4276,11 @@ impl Chat {
             .children(live)
             .child(
                 div()
+                    .debug_selector(|| "vbox".into())
                     .relative()
                     .flex()
                     .flex_col()
+                    .flex_none()
                     .rounded(theme::RADIUS_PANEL)
                     .bg(theme::SUNKEN)
                     .border_1()
@@ -4226,8 +4301,7 @@ impl Chat {
                         .inset_0()
                     })
                     .children(picker)
-                    .children(link_card)
-                    .children(tray)
+                    .child(waiting)
                     .children(recording)
                     .child(
                         div()
@@ -4372,6 +4446,9 @@ impl Render for Chat {
             self.list.splice(1..n + 1, n);
             self.composing = Default::default();
         }
+        let room = self.panes.update(cx, |p, cx| p.arrange(window, cx));
+        let hidden = room.is_some_and(|r| r.chat == model::ChatPart::Hidden);
+        self.follow_hidden(hidden, cx);
         let session = self.session.read(cx);
         let Some(view) = session.connected_view().cloned() else {
             return div().into_any_element();
@@ -4407,7 +4484,11 @@ impl Render for Chat {
         }
         let channel_owned = (channel.id.to_owned(), channel.voice);
         let channel_name = channel.name.to_owned();
-        let watch_full = self.panes.read(cx).together.read(cx).full();
+        let news = self.chat_news(&view);
+        self.panes.update(cx, |p, _| p.set_chat_news(news));
+        let column = self.panes.read(cx).column_measure();
+        // Watch together fills the window, or the pane the column.
+        let covered = hidden || self.panes.read(cx).together.read(cx).full();
         let empty = self.messages.is_empty()
             && !view.text.loading
             && view.text.channel.as_deref() == Some(shown.as_str());
@@ -4428,7 +4509,8 @@ impl Render for Chat {
                     cx.notify();
                 }))
             });
-        let composer = self.composer_box(&view, window, cx);
+        let composer =
+            (!covered).then(|| self.composer_box(&view, room.map(|r| r.chat_height), window, cx));
         let panel = self
             .panel
             .map(|p| super::panels::render(self, p, &view, window, cx));
@@ -4583,8 +4665,17 @@ impl Render for Chat {
                     .flex_col()
                     .flex_1()
                     .min_w_0()
+                    .relative()
+                    .child(
+                        gpui::canvas(
+                            move |bounds, window, cx| column(bounds.size.height, window, cx),
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
                     .child(self.panes.clone())
-                    .when(!watch_full, |d| d.child(
+                    .when(!covered, |d| d.child(
                         div()
                             .relative()
                             .flex_1()
@@ -4640,7 +4731,7 @@ impl Render for Chat {
                             .child(Scrollbar::list("vmessages-scroll", &self.list))
                             .children(jump),
                     ))
-                    .when(!watch_full, |d| d.child(composer)),
+                    .children(composer),
                     )
                     .children(panel),
             )
@@ -4731,6 +4822,57 @@ impl Chat {
         self.panes.update(cx, |p, cx| p.open(live, cx));
     }
 
+    /// Whether something arrived in the chat while it is hidden: a message
+    /// from someone else, a card, or a line about what someone else did.
+    fn chat_news(&mut self, view: &View) -> bool {
+        use invid_core::watch::Control;
+        use model::{LineKey, LiveLine, News};
+        let cards = self.follow_live(view);
+        let watched = super::stage::watched(view);
+        let now = live_now(view, &watched);
+        let me = view.board.standing.me;
+        let mut there: Vec<News> = cards.cards.iter().map(|c| News::Card(c.live)).collect();
+        for (key, line) in self.live.lines(&now) {
+            if !matches!(line, LiveLine::Added { who, .. } if who == me) {
+                there.push(News::Line(key));
+            }
+        }
+        for m in &view.voice.watch.control {
+            let own = matches!(
+                m.control,
+                Control::Started | Control::Took { .. } | Control::HandedTo { .. }
+            );
+            if !own && view.voice.channel.as_deref() == Some(m.channel.as_str()) {
+                there.push(News::Line(LineKey::Control(m.serial)));
+            }
+        }
+        let mut open: Vec<model::Live> = watched.iter().map(|u| model::Live::Share(*u)).collect();
+        if super::together::watching(view) {
+            open.push(model::Live::Together);
+        }
+        let loaded = !view.text.loading && view.text.channel == self.shown;
+        let newest = loaded.then(|| {
+            let theirs = self.messages.iter().rev().find(|m| !m.mine);
+            (
+                self.messages.last().map_or(0, |m| m.id),
+                theirs.map_or(0, |m| m.id),
+            )
+        });
+        let channel = self.shown.as_deref();
+        (self.arrivals).look(self.chat_hidden, channel, newest, &there, &open)
+    }
+
+    /// Follows whether the chat is hidden. Back on screen, what arrived
+    /// meanwhile gets the unread line, and is read.
+    fn follow_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        let returned = self.chat_hidden && !hidden;
+        self.chat_hidden = hidden;
+        if returned {
+            self.refocused(cx);
+            self.mark_seen(cx);
+        }
+    }
+
     /// What goes above the message box: the newest plain lines, then the
     /// cards for what is live and not open here, the newest nearest the
     /// box. Nothing while nothing is live or told.
@@ -4762,6 +4904,7 @@ impl Chat {
         }
         let keys: Vec<model::LineKey> = lines.keys().copied().collect();
         let fresh = model::fresh_lines(&keys, &mut self.lines_seen, Instant::now());
+        self.live_shown = fresh.len() + cards.cards.len();
         let mut out: Vec<AnyElement> = Vec::new();
         if !fresh.is_empty() {
             out.push(
@@ -5412,6 +5555,215 @@ mod tests {
                 assert!(view.voice.channel.is_some());
             })
         });
+    }
+
+    /// The chat under a title bar, at an interface scale, as the window's
+    /// root shows it.
+    struct Scaled(Entity<Chat>, f32);
+
+    impl Render for Scaled {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            window.set_rem_size(gpui::px(theme::REM * self.1));
+            div()
+                .size_full()
+                .pl(theme::SIDEBAR_WIDTH)
+                .pt(theme::NAV_HEIGHT)
+                .child(div().size_full().min_w_0().child(self.0.clone()))
+        }
+    }
+
+    /// A scene as on Windows, in a window of a size and at a scale.
+    fn open_sized<'a>(
+        state: &str,
+        (width, height): (f32, f32),
+        scale: f32,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Chat>, &'a mut VisualTestContext) {
+        use super::super::together::{NoPlayer, tests::EMBEDDED};
+        EMBEDDED.set(true);
+        cx.update(crate::ui::init);
+        cx.update(|cx| cx.set_global(NoPlayer));
+        let mut chat = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let session = super::super::fixtures::session(state, cx);
+            let made = cx.new(|cx| Chat::new(session, window, cx));
+            chat = Some(made.clone());
+            Scaled(made, scale)
+        });
+        cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(height)));
+        frame(cx);
+        (chat.unwrap(), cx)
+    }
+
+    fn press(at: &'static str, cx: &mut VisualTestContext) {
+        let bounds = (cx.debug_bounds(at)).unwrap_or_else(|| panic!("{at} on screen"));
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        frame(cx);
+    }
+
+    /// The height laid out for the player's web view, if any.
+    fn player(chat: &Entity<Chat>, cx: &mut VisualTestContext) -> Option<f32> {
+        let together = chat.read_with(cx, |c, cx| c.panes.read(cx).together.clone());
+        super::super::together::tests::area(&together, cx).map(|a| a.size.height.as_f32())
+    }
+
+    fn hidden(chat: &Entity<Chat>, cx: &mut VisualTestContext) -> bool {
+        chat.read_with(cx, |c, _| c.chat_hidden)
+    }
+
+    #[gpui::test]
+    fn the_message_box_and_the_controls_stay_in_the_window_at_every_scale(cx: &mut TestAppContext) {
+        for (width, height) in [(940., 600.), (1280., 800.)] {
+            for percent in (80..=150).step_by(5) {
+                let scale = percent as f32 / 100.;
+                let (chat, cx) = open_sized("both-watch-large", (width, height), scale, cx);
+                let at = format!("{width} x {height} at {percent}%");
+                let inside = |what: &'static str, cx: &mut VisualTestContext| {
+                    let b = (cx.debug_bounds(what)).unwrap_or_else(|| panic!("{what}, {at}"));
+                    assert!(b.bottom().as_f32() <= height + 0.5, "{what} {b:?}, {at}");
+                    assert!(b.right().as_f32() <= width + 0.5, "{what} {b:?}, {at}");
+                };
+                inside("watch-full", cx);
+                inside("watch-leave", cx);
+                let small = height / scale < 700.;
+                assert_eq!(cx.debug_bounds("pane-chat").is_some(), small, "{at}");
+                if hidden(&chat, cx) {
+                    assert!(cx.debug_bounds("vbox").is_none());
+                    assert!(player(&chat, cx).unwrap() >= 200., "{at}");
+                    press("pane-chat", cx);
+                    inside("watch-full", cx);
+                }
+                assert!(!hidden(&chat, cx));
+                inside("vbox", cx);
+                if let Some(video) = player(&chat, cx) {
+                    assert!(video >= 200. * scale - 0.5, "{at}");
+                }
+                // A reply, a file, a tall draft and cards for two shares.
+                change(&chat, cx, |v| {
+                    v.voice.share.sharers.extend([30, 31]);
+                });
+                chat.update(cx, |c, cx| {
+                    c.write = Write::Reply(1);
+                    c.files = vec!["a file.txt".into()];
+                    c.composer
+                        .update(cx, |f, cx| f.set_value(&"line\n".repeat(30), cx));
+                    cx.notify();
+                });
+                frame(cx);
+                inside("vbox", cx);
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn the_chat_hides_and_comes_back_in_a_small_window(cx: &mut TestAppContext) {
+        let (chat, cx) = open_sized("voice-watch-small", (940., 600.), 1., cx);
+        // F3's numbers.
+        assert!(!hidden(&chat, cx));
+        assert!((player(&chat, cx).unwrap() - 203.5).abs() < 1.);
+        press("pane-chat", cx);
+        assert!(hidden(&chat, cx));
+        assert!(cx.debug_bounds("vbox").is_none());
+        // F4's: the video fills the column.
+        assert!((player(&chat, cx).unwrap() - 354.).abs() < 1.);
+        // Its button keeps the keyboard, which shows the chat again.
+        super::super::together::tests::press_enter(cx);
+        assert!(!hidden(&chat, cx));
+        super::super::together::tests::press_enter(cx);
+        assert!(hidden(&chat, cx));
+        // A larger window has room for both, and no button; the choice is
+        // forgotten.
+        cx.simulate_resize(gpui::size(gpui::px(940.), gpui::px(700.)));
+        frame(cx);
+        assert!(!hidden(&chat, cx));
+        assert!(cx.debug_bounds("vbox").is_some());
+        assert!(cx.debug_bounds("pane-chat").is_none());
+        cx.simulate_resize(gpui::size(gpui::px(940.), gpui::px(600.)));
+        frame(cx);
+        assert!(!hidden(&chat, cx));
+    }
+
+    #[gpui::test]
+    fn hiding_the_chat_never_touches_the_player(cx: &mut TestAppContext) {
+        use super::super::together::tests::{page_up, told};
+        let (chat, cx) = open_sized("voice-watch-small", (940., 600.), 1., cx);
+        let together = chat.read_with(cx, |c, cx| c.panes.read(cx).together.clone());
+        page_up(&together, cx);
+        frame(cx);
+        let before = told(&together, cx);
+        assert!(!before.is_empty());
+        for _ in 0..4 {
+            press("pane-chat", cx);
+        }
+        assert_eq!(told(&together, cx), before);
+    }
+
+    #[gpui::test]
+    fn what_arrives_in_the_hidden_chat_puts_a_dot_on_its_button(cx: &mut TestAppContext) {
+        let (chat, cx) = open_sized("voice-watch-small", (940., 600.), 1., cx);
+        let dot = |cx: &mut VisualTestContext| cx.debug_bounds("pane-chat-dot").is_some();
+        press("pane-chat", cx);
+        assert!(!dot(cx));
+        // Your own (the fixtures' messages are ben's) is no news.
+        arrives(&chat, 900, "in a minute", cx);
+        frame(cx);
+        assert!(!dot(cx));
+        change(&chat, cx, |v| {
+            let theirs = super::super::fixtures::message(901, (3, "cara"), "anyone?", 0, false);
+            Arc::make_mut(&mut v.text.messages).push(theirs);
+        });
+        frame(cx);
+        assert!(dot(cx));
+        // Seen, then hidden again.
+        press("pane-chat", cx);
+        assert!(!dot(cx));
+        press("pane-chat", cx);
+        assert!(!dot(cx));
+        // A card.
+        change(&chat, cx, |v| v.voice.share.sharers.push(30));
+        frame(cx);
+        assert!(dot(cx));
+    }
+
+    #[gpui::test]
+    fn a_window_too_small_for_both_gives_the_chat_the_videos_place(cx: &mut TestAppContext) {
+        let (chat, cx) = open_sized("voice-watch-small", (940., 600.), 1.5, cx);
+        // Hidden from the start, nothing new in it.
+        assert!(hidden(&chat, cx));
+        assert!(cx.debug_bounds("pane-chat-dot").is_none());
+        assert!((player(&chat, cx).unwrap() - 154.5 * 1.5).abs() < 2.);
+        press("pane-chat", cx);
+        assert!(!hidden(&chat, cx));
+        assert!(player(&chat, cx).is_none());
+        assert!(cx.debug_bounds("watch-queue-button").is_none());
+        press("pane-chat", cx);
+        assert!(hidden(&chat, cx));
+        assert!(player(&chat, cx).is_some());
+        // Choosing another text channel to read shows the chat.
+        switch_to(&chat, "general", cx);
+        frame(cx);
+        assert!(!hidden(&chat, cx));
+    }
+
+    #[gpui::test]
+    fn messages_in_a_hidden_chat_stay_unread(cx: &mut TestAppContext) {
+        let (chat, cx) = open_sized("voice-watch-small", (940., 600.), 1., cx);
+        press("pane-chat", cx);
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, _| s.focused = true);
+            c.marked = None;
+        });
+        change(&chat, cx, |v| {
+            Arc::make_mut(&mut v.text.badges).insert("lobby".into(), Default::default());
+        });
+        arrives(&chat, 900, "anyone there?", cx);
+        frame(cx);
+        let marked = |cx: &mut VisualTestContext| {
+            chat.read_with(cx, |c, _| c.marked.clone().map(|(_, id)| id))
+        };
+        assert_eq!(marked(cx), None);
+        press("pane-chat", cx);
+        assert_eq!(marked(cx), Some(900));
     }
 
     /// The channel on screen, with the keyboard in its message box.
