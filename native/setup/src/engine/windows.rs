@@ -1,7 +1,7 @@
 //! Windows: the registry, processes, shortcuts and folders.
 use super::{
     Host,
-    rules::{APP, APPROVED, Folders, KEY, OLD_KEY, RUN_KEY, Registration, UNINSTALLER},
+    rules::{APP, APPROVED, Folders, KEY, OLD_KEY, RUN_KEY, Registration, SCHEME_KEY, UNINSTALLER},
 };
 use crate::PRODUCT;
 use std::{
@@ -102,6 +102,34 @@ fn shell_link() -> io::Result<IShellLinkW> {
     Ok(unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }?)
 }
 
+/// Registers `invid:` links to the app in `dir`.
+fn register_links(dir: &str) -> io::Result<()> {
+    let command = super::rules::link_command(dir).ok_or(ErrorKind::InvalidInput)?;
+    let key = CURRENT_USER.create(SCHEME_KEY)?;
+    key.set_string("", "URL:Invid")?;
+    key.set_string("URL Protocol", "")?;
+    key.create(r"shell\open\command")?.set_string("", command)?;
+    Ok(())
+}
+
+/// Removes that, unless the links open something else now.
+fn unregister_links() -> io::Result<()> {
+    let location = match optional(CURRENT_USER.options().read().open(KEY))? {
+        Some(key) => string(&key, "InstallLocation")?,
+        None => return Ok(()),
+    };
+    let path = format!(r"{SCHEME_KEY}\shell\open\command");
+    let command = match optional(CURRENT_USER.options().read().open(path))? {
+        Some(key) => string(&key, "")?,
+        None => return Ok(()),
+    };
+    let ours = super::rules::link_command(super::rules::unquote(&location));
+    if ours.is_some_and(|ours| ours.eq_ignore_ascii_case(&command)) {
+        optional(CURRENT_USER.remove_tree(SCHEME_KEY))?;
+    }
+    Ok(())
+}
+
 pub struct System;
 
 impl Host for System {
@@ -152,6 +180,9 @@ impl Host for System {
         key.set_string("UninstallString", format!("\"{dir}\\{UNINSTALLER}\""))?;
         key.set_u32("NoModify", 1)?;
         key.set_u32("NoRepair", 1)?;
+        // The app does this too when it starts, so failing here is no reason
+        // to undo the install.
+        let _ = register_links(dir);
         Ok(())
     }
 
@@ -172,6 +203,8 @@ impl Host for System {
     }
 
     fn unregister(&self) -> io::Result<()> {
+        // Links to an app that is gone only fail; the rest must still go.
+        let _ = unregister_links();
         optional(CURRENT_USER.remove_tree(KEY))?;
         Ok(())
     }

@@ -38,7 +38,8 @@ const CLOSING: Duration = Duration::from_secs(10);
 pub trait Host: Send + Sync {
     fn folders(&self) -> io::Result<Folders>;
     fn registration(&self) -> io::Result<Registration>;
-    /// Writes a new install's registration, all but the marker and version.
+    /// Writes a new install's registration, all but the marker and version,
+    /// and makes `invid:` links open the app.
     fn register(&self, dir: &Path) -> io::Result<()>;
     fn set_marker(&self) -> io::Result<()>;
     fn set_version(&self, version: &str) -> io::Result<()>;
