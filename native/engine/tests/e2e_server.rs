@@ -768,7 +768,7 @@ async fn record(client: &Client, channel: &str) -> (PathBuf, tokio::sync::onesho
 
 /// The loudest `hz` gets in any 100 ms from `from` to `to` ms.
 fn peak(sound: &[f32], hz: f64, from: usize, to: usize) -> f64 {
-    sound[from * 48..to * 48].chunks_exact(4_800).map(|part| level(part, hz)).fold(0., f64::max)
+    sound[from * 48..to * 48].as_chunks::<4_800>().0.iter().map(|part| level(part, hz)).fold(0., f64::max)
 }
 
 /// Ana whispers to ben, beside her, and dan, in another channel. Carl, beside
