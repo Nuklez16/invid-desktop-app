@@ -90,4 +90,11 @@ if grep -q '"nickname.manage"' "$server/native/control/src/permissions.rs"; then
 else
   echo 'Skipping nicknames: the server checkout predates them.'
 fi
+# As do invite links.
+if grep -q '"invite.create"' "$server/native/control/src/permissions.rs"; then
+  node native/core/tests/invite.mjs "$control" "$probes/invite_probe"
+  check_keyring
+else
+  echo 'Skipping invite links: the server checkout predates them.'
+fi
 TEST

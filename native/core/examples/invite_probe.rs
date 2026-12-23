@@ -1,0 +1,316 @@
+//! Integration fixture for invite links against the sibling server, which
+//! has a password: an admin makes a link for one use. A member with an empty
+//! profile joins by it without the password, connects again with the invite
+//! kept, and is asked for the password once the invite is revoked. A third
+//! person finds the link used up, and a link naming another certificate is
+//! refused before anything is sent.
+//! The fixture is the first line of stdin. Never print a ticket, pass or
+//! invite.
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use invid_core::{
+    community::{Outcome, Request},
+    invite::{JoinError, Link, Preview, State},
+    migration::NativeProfile,
+    session::{Error, Feed, Update, View},
+    voice::Command,
+};
+use invid_engine::{handoff, identity};
+use serde::Deserialize;
+use serde_json::json;
+use std::{
+    io::{self, BufRead},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use zeroize::Zeroizing;
+
+#[derive(Deserialize)]
+struct Fixture {
+    port: u16,
+    pin: String,
+    server: String,
+    password: String,
+    /// The admin, the member, and the one who comes too late.
+    clients: Vec<Client>,
+}
+#[derive(Deserialize)]
+struct Client {
+    account: u64,
+    /// One pass for each sign-in, in order.
+    passes: Vec<String>,
+}
+
+type Passes = Arc<Mutex<std::vec::IntoIter<String>>>;
+
+/// How a connection is let in.
+#[derive(Clone)]
+enum By {
+    Password(String),
+    Link(Arc<Preview>),
+    /// As a bookmark is opened: with the invite kept, if there is one.
+    Saved,
+}
+
+struct Peer {
+    feed: Feed,
+    view: View,
+}
+
+impl Peer {
+    async fn until(
+        &mut self,
+        what: &str,
+        seconds: u64,
+        done: impl Fn(&View) -> bool,
+    ) -> Result<(), Error> {
+        let wait = async {
+            while !done(&self.view) {
+                match self.feed.next().await {
+                    Some(Update::Ready(view)) => self.view = view,
+                    Some(Update::Synchronising | Update::Reconnecting(_)) => {}
+                    Some(Update::Ended(error)) => return Err(error),
+                    None => return Err(Error::Transport),
+                }
+            }
+            Ok(())
+        };
+        match tokio::time::timeout(Duration::from_secs(seconds), wait).await {
+            Ok(result) => result,
+            Err(_) => {
+                eprintln!("timed out waiting for {what}");
+                Err(Error::Timeout)
+            }
+        }
+    }
+
+    /// Send a community request and wait for its answer.
+    async fn ask(&mut self, request: Request) -> Result<Outcome, Error> {
+        let before = self.view.community.result.as_ref().map_or(0, |r| r.0);
+        self.feed.voice(Command::Community(request));
+        self.until("an answer", 20, |v| {
+            v.community.result.as_ref().is_some_and(|r| r.0 > before)
+        })
+        .await?;
+        Ok(self.view.community.result.clone().unwrap().1)
+    }
+}
+
+/// Someone's application: its profile and the passes it can still use.
+struct App {
+    account: u64,
+    server: String,
+    profile: Arc<NativeProfile>,
+    passes: Passes,
+    _root: tempfile::TempDir,
+}
+
+impl App {
+    /// As first installed: no servers and no devices.
+    fn empty(fixture: &Fixture, index: usize) -> Result<Self, Error> {
+        Self::open(fixture, index, tempfile::tempdir().unwrap())
+    }
+
+    fn open(fixture: &Fixture, index: usize, root: tempfile::TempDir) -> Result<Self, Error> {
+        let client = &fixture.clients[index];
+        Ok(Self {
+            account: client.account,
+            server: fixture.server.clone(),
+            profile: Arc::new(NativeProfile::open(root.path()).map_err(|_| Error::Credential)?),
+            passes: Arc::new(Mutex::new(client.passes.clone().into_iter())),
+            _root: root,
+        })
+    }
+
+    async fn connect(&self, by: By) -> Result<Peer, Error> {
+        let (account, server) = (self.account, self.server.clone());
+        let (source, tickets) = (self.profile.clone(), self.passes.clone());
+        // As the application does: every connection signs in with a fresh pass.
+        let mut feed = Feed::open(move || {
+            let (profile, passes) = (source.clone(), tickets.clone());
+            let (server, by) = (server.clone(), by.clone());
+            async move {
+                let issue = |audience: String| {
+                    let pass = (audience == server)
+                        .then(|| passes.lock().unwrap().next())
+                        .flatten();
+                    std::future::ready(pass.map(Zeroizing::new).ok_or(Error::Identity))
+                };
+                match by {
+                    By::Password(password) => {
+                        profile
+                            .connect_saved(0, account, Some(&password), issue)
+                            .await
+                    }
+                    By::Link(preview) => profile.connect_link(&preview, account, issue).await,
+                    By::Saved => profile.connect_saved(0, account, None, issue).await,
+                }
+            }
+        });
+        match feed.next().await {
+            Some(Update::Ready(view)) => Ok(Peer { feed, view }),
+            Some(Update::Ended(error)) => Err(error),
+            _ => Err(Error::Invalid),
+        }
+    }
+}
+
+/// The admin's application: the server saved and trusted already.
+fn seeded(fixture: &Fixture, index: usize) -> Result<App, Error> {
+    let client = &fixture.clients[index];
+    let saved = json!([{"host":"127.0.0.1","name":"Test","port":fixture.port,
+        "serverId":fixture.server,"pin":fixture.pin}])
+    .to_string();
+    let root = tempfile::tempdir().unwrap();
+    // One device for each account: a device ID belongs to whoever registered it.
+    let id = B64.encode([client.account as u8; 16]);
+    let keys =
+        identity::handle(json!({"op":"create","device":id})).map_err(|_| Error::Credential)?;
+    let mut input = b"invid-e2ee-device-v1\n".to_vec();
+    let fields = (
+        1,
+        client.account,
+        &id,
+        &keys["x25519"],
+        &keys["mlkem"],
+        &keys["ed25519"],
+        1000,
+    );
+    serde_json::to_writer(&mut input, &fields).unwrap();
+    let sig = identity::handle(
+        json!({"op":"sign","device":id,"credential":keys["credential"],
+        "data":B64.encode(input)}),
+    )
+    .map_err(|_| Error::Credential)?;
+    let device = json!({"credential":keys["credential"],"bundle":{"v":1,"userId":client.account,
+        "deviceId":id,"x25519":keys["x25519"],"mlkem":keys["mlkem"],"ed25519":keys["ed25519"],
+        "createdAt":1000,"sig":sig}});
+    let mut bytes = Zeroizing::new(
+        serde_json::to_vec(&json!({"schema":1,"source":"1.0.0",
+            "preferences":{"invid.voice.servers":saved},
+            "records":[{"store":"devices","slot":format!("127.0.0.1:{}\0{}",fixture.port,client.account),
+                "data":B64.encode(device.to_string())}],"packs":[]}))
+        .unwrap(),
+    );
+    let sealed = handoff::seal(&mut bytes).map_err(|_| Error::Credential)?;
+    std::fs::write(root.path().join(handoff::FILE), sealed.as_slice()).unwrap();
+    App::open(fixture, index, root)
+}
+
+async fn run(fixture: Fixture) -> Result<(), Error> {
+    let member_id = fixture.clients[1].account;
+    let mut admin = seeded(&fixture, 0)?
+        .connect(By::Password(fixture.password.clone()))
+        .await?;
+    assert!(admin.view.community.server.has("invite"));
+    let channel = admin
+        .view
+        .channels
+        .iter()
+        .find_map(|row| match row {
+            invid_core::sidebar::Row::Voice { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .expect("a voice channel");
+    let made = admin
+        .ask(Request::CreateInvite {
+            channel: Some(channel.clone()),
+            hours: Some(1),
+            max_uses: Some(1),
+        })
+        .await?;
+    assert!(made.ok, "{}", made.message);
+    admin
+        .until("the invite listed", 20, |v| {
+            (v.community.invites.as_ref()).is_some_and(|list| list.len() == 1)
+        })
+        .await?;
+    let community = &admin.view.community;
+    let token = community.made_invite.as_ref().unwrap().token.clone();
+    let link = (community.reached.as_ref())
+        .and_then(|reached| reached.link(&token))
+        .expect("a link");
+    // What is sent to someone, read again as the application does.
+    let link = Link::parse(&link.url()).expect("the link is read back");
+    println!("Made");
+
+    // Another certificate: refused, and never offered to be trusted.
+    let member = App::empty(&fixture, 1)?;
+    let mut other = link.fingerprint;
+    other[0] ^= 1;
+    let wrong = Link::new(&link.host, link.port, other, &token).unwrap();
+    assert!(matches!(
+        member.profile.preview(wrong).await,
+        Err(JoinError::Changed)
+    ));
+    println!("Refused");
+
+    let preview = member.profile.preview(link.clone()).await;
+    let preview = Arc::new(preview.expect("the server answers"));
+    // Neither the refusal nor asking has saved anything.
+    assert_eq!(preview.saved, None);
+    let mut joined = member.connect(By::Link(preview)).await?;
+    assert_eq!(
+        joined.view.community.invite_channel.as_deref(),
+        Some(channel.as_str())
+    );
+    let saved = member.profile.preview(link.clone()).await;
+    assert_eq!(
+        saved.expect("the server answers").saved,
+        Some(format!("127.0.0.1:{}", fixture.port))
+    );
+    println!("Joined");
+
+    // Its one use is spent: for others it is over, for this person it isn't.
+    let late = App::empty(&fixture, 2)?;
+    let preview = late.profile.preview(link.clone()).await;
+    let preview = Arc::new(preview.expect("the server answers"));
+    assert!(matches!(
+        late.connect(By::Link(preview)).await,
+        Err(Error::InviteInvalid(_))
+    ));
+    let unsaved = late.profile.preview(link).await;
+    assert_eq!(unsaved.expect("the server answers").saved, None);
+    println!("Used up");
+
+    joined.feed.disconnect().await?;
+    joined = member.connect(By::Saved).await?;
+    assert_eq!(joined.view.community.invite_channel, None);
+    println!("Again");
+
+    let revoked = admin
+        .ask(Request::RevokeInvite(Zeroizing::new(token)))
+        .await?;
+    assert!(revoked.ok, "{}", revoked.message);
+    admin
+        .until("the invite revoked", 20, |v| {
+            (v.community.invites.iter().flatten()).any(|i| i.state(0) == State::Revoked)
+        })
+        .await?;
+    // It lets nobody in again, but puts nobody out.
+    let here = |v: &View| v.members.iter().any(|m| m.id == member_id);
+    admin.until("the member still here", 20, here).await?;
+    joined.feed.disconnect().await?;
+    // The invite is forgotten and the password asked for, now and later.
+    for _ in 0..2 {
+        assert!(matches!(
+            member.connect(By::Saved).await,
+            Err(Error::PasswordRequired)
+        ));
+    }
+    joined = member.connect(By::Password(fixture.password)).await?;
+    println!("Revoked");
+    joined.feed.disconnect().await?;
+    admin.feed.disconnect().await?;
+    Ok(())
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+async fn main() {
+    let mut lines = io::stdin().lock().lines();
+    let fixture = Zeroizing::new(lines.next().expect("a fixture").expect("stdin"));
+    let fixture: Fixture = serde_json::from_str(&fixture).expect("invalid fixture");
+    match run(fixture).await {
+        Ok(()) => println!("Done"),
+        Err(error) => println!("{error:?}"),
+    }
+}
