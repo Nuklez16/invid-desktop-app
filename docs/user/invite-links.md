@@ -28,7 +28,9 @@ If you're signed out, the link waits until you sign in. Only the last link you o
 
 The server is added to your bookmarks. If it has a password, the app keeps the invite and uses it whenever you connect again. Once the invite has expired or been revoked, the app asks for the password.
 
-If the server doesn't have the certificate named in the link, the app refuses to join and doesn't offer to trust it. Ask for a new link, from someone you know.
+The app checks that it has reached the right server by the certificate named in the link. A certificate from a public authority, such as Let's Encrypt, is replaced every few weeks, so the app also accepts a newer one if a public authority confirms it for the address in the link. Links to such a server keep working.
+
+With any other certificate the app refuses to join and doesn't offer to trust it. A server that makes its own certificate shows a different one after it is reinstalled: ask for a new link, from someone you know. The app also refuses if you saved this server with a certificate of its own and it now shows another.
 
 ## Managing invites
 

@@ -4,7 +4,8 @@
 //!
 //! A link comes from anyone: a web page, another program, a message. It is
 //! read strictly or not at all, and nothing is joined before the person
-//! agrees. The certificate it names is the only one accepted for it.
+//! agrees. The certificate it names is accepted for it, and so is one a
+//! public authority vouches for: those are replaced every few weeks.
 use crate::{
     DEFAULT_PORT, Servers,
     community::{display, plain_id, user_id},
@@ -25,7 +26,7 @@ pub const USES_MAX: u32 = 1000;
 /// The most invites a server lists.
 const LISTED: usize = 1000;
 
-/// Where an invite leads: a server's address, the certificate it must show,
+/// Where an invite leads: a server's address, the certificate it had then,
 /// and the token that lets the person in. Debug leaves the token out.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Link {
@@ -249,8 +250,8 @@ impl Reached {
 /// Why a link can't be used to join.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JoinError {
-    /// The server shows another certificate or identity than the link's.
-    /// Never settled by asking the person.
+    /// The server shows another certificate than the link's, and no public
+    /// authority vouches for it. Never settled by asking the person.
     Changed,
     /// The link's certificate or identity is not the one a bookmark trusts
     /// for this server. The bookmark is right until the person says so.
@@ -270,7 +271,20 @@ impl From<crate::discovery::Failure> for JoinError {
     }
 }
 
-/// What a link's server said about itself, under the link's certificate.
+/// The certificate a link's server showed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Certificate {
+    /// The link's, which nobody else vouches for: it is pinned.
+    Private,
+    /// The link's, and a public authority vouches for it. It is not pinned:
+    /// the next one the server gets would look like an attack.
+    Public,
+    /// Not the link's, but a public authority vouches for it: held to what a
+    /// server added by its address is, and not to the link's.
+    Renewed,
+}
+
+/// What a link's server said about itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preview {
     pub link: Link,
@@ -280,9 +294,7 @@ pub struct Preview {
     /// The bookmark this server already has, by address.
     pub saved: Option<String>,
     pub(crate) id: String,
-    /// A public authority vouches for the certificate, so it is not pinned:
-    /// such certificates are replaced every few months.
-    pub(crate) public: bool,
+    pub(crate) certificate: Certificate,
 }
 
 impl Preview {
@@ -303,14 +315,15 @@ impl Preview {
             online,
             saved: None,
             id: "preview".into(),
-            public: false,
+            certificate: Certificate::Private,
         }
     }
 }
 
 /// How a link is used with the saved servers.
 pub(crate) struct Invited {
-    /// The list to connect with: this server held to the link's certificate.
+    /// The list to connect with: this server held to the link's certificate,
+    /// unless it was renewed.
     pub(crate) servers: Servers,
     pub(crate) index: usize,
     /// The list to save once the server has let the person in.
@@ -319,27 +332,31 @@ pub(crate) struct Invited {
 
 impl Servers {
     /// The list for joining the server that calls itself `id` with a link,
-    /// adding a bookmark if it has none. The link's certificate is the only
-    /// one accepted: a bookmark that trusts another one, or another identity
-    /// at that address, is `Distrusted`.
+    /// adding a bookmark if it has none. A bookmark that trusts another
+    /// certificate than the link's or the one shown, or another identity at
+    /// that address, is `Distrusted`.
     pub(crate) fn invited(
         &self,
         link: &Link,
         id: &str,
         name: &str,
-        public: bool,
+        certificate: Certificate,
     ) -> Result<Invited, JoinError> {
         let at = self.at(&link.address());
         if at.is_some_and(|i| self.saved[i].server_id.as_deref().is_some_and(|s| s != id)) {
             return Err(JoinError::Distrusted);
         }
         // The same server may be saved under another address: use that one,
-        // where it still has to show the link's certificate.
+        // where its certificate is checked as it would be at the link's.
         let known = (self.saved.iter()).position(|b| b.server_id.as_deref() == Some(id));
         let mut saved = self.saved.clone();
         let index = match known.or(at) {
             Some(i) => {
-                if saved[i].pin.is_some_and(|pin| pin != link.fingerprint) {
+                let renewed = certificate == Certificate::Renewed;
+                if saved[i]
+                    .pin
+                    .is_some_and(|pin| renewed || pin != link.fingerprint)
+                {
                     return Err(JoinError::Distrusted);
                 }
                 i
@@ -361,13 +378,13 @@ impl Servers {
         };
         let pinned = saved[index].pin.is_some();
         saved[index].server_id = Some(id.to_owned());
-        saved[index].pin = Some(link.fingerprint);
+        saved[index].pin = (certificate != Certificate::Renewed).then_some(link.fingerprint);
         let checked = |saved| {
             Self::checked(saved, self.resume.clone())
                 .map_err(|_| JoinError::Failed(crate::discovery::Failure::InvalidBookmark))
         };
         let servers = checked(saved.clone())?;
-        if public && !pinned {
+        if certificate == Certificate::Public && !pinned {
             saved[index].pin = None;
         }
         Ok(Invited {
@@ -478,13 +495,13 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{Bookmark, session::Error};
     use serde_json::json;
 
-    const TOKEN: &str = "AbCdEfGhIjKlMnOpQrSt_-";
-    const FP: [u8; 32] = [0xab; 32];
+    pub(crate) const TOKEN: &str = "AbCdEfGhIjKlMnOpQrSt_-";
+    pub(crate) const FP: [u8; 32] = [0xab; 32];
 
     fn hex() -> String {
         "ab".repeat(32)
@@ -645,7 +662,9 @@ mod tests {
     fn a_link_pins_its_certificate_for_a_new_server() {
         let link = link("home").unwrap();
         let list = servers(vec![saved("other", Some([1; 32]), Some("o"))]);
-        let joined = list.invited(&link, "srv", "Home", false).unwrap();
+        let joined = list
+            .invited(&link, "srv", "Home", Certificate::Private)
+            .unwrap();
         assert_eq!(joined.index, 1);
         for list in [&joined.servers, &joined.keep] {
             let new = &list.bookmarks()[1];
@@ -655,9 +674,20 @@ mod tests {
         }
         // A publicly trusted certificate must match this time, but isn't
         // pinned: the next one the server gets would look like an attack.
-        let public = list.invited(&link, "srv", "Home", true).unwrap();
+        let public = list
+            .invited(&link, "srv", "Home", Certificate::Public)
+            .unwrap();
         assert_eq!(public.servers.bookmarks()[1].pin, Some(FP));
         assert_eq!(public.keep.bookmarks()[1].pin, None);
+        // One renewed since the link was made is checked as a bookmark's
+        // without a pin, now and later.
+        let renewed = list
+            .invited(&link, "srv", "Home", Certificate::Renewed)
+            .unwrap();
+        for list in [&renewed.servers, &renewed.keep] {
+            let new = &list.bookmarks()[1];
+            assert_eq!((new.pin, new.server_id.as_deref()), (None, Some("srv")));
+        }
         // Nothing changed in the list itself.
         assert_eq!(list.bookmarks().len(), 1);
         let full = servers(
@@ -666,7 +696,8 @@ mod tests {
                 .collect(),
         );
         assert_eq!(
-            full.invited(&link, "srv", "Home", false).err(),
+            full.invited(&link, "srv", "Home", Certificate::Private)
+                .err(),
             Some(JoinError::Full)
         );
     }
@@ -674,11 +705,12 @@ mod tests {
     #[test]
     fn a_link_never_overrides_what_a_bookmark_trusts() {
         let link = link("home").unwrap();
-        let try_with = |b: Bookmark| {
+        let try_as = |certificate, b: Bookmark| {
             let list = servers(vec![saved("other", None, None), b]);
-            list.invited(&link, "srv", "Renamed", false)
+            list.invited(&link, "srv", "Renamed", certificate)
                 .map(|j| (j.index, j.keep.bookmarks()[1].clone()))
         };
+        let try_with = |b| try_as(Certificate::Private, b);
         let changed = Err(JoinError::Distrusted);
         // The same address: with the same certificate, one never trusted yet,
         // another certificate, and another identity.
@@ -694,6 +726,14 @@ mod tests {
         let (index, kept) = try_with(saved("lan", Some(FP), Some("srv"))).unwrap();
         assert_eq!((index, kept.host.as_str()), (1, "lan"));
         assert_eq!(try_with(saved("lan", Some([2; 32]), Some("srv"))), changed);
+        // A public certificate that isn't the link's doesn't get past a pin,
+        // the link's own included; a bookmark without one stays so.
+        let renewed = |b| try_as(Certificate::Renewed, b);
+        assert_eq!(renewed(saved("home", Some(FP), Some("srv"))), changed);
+        assert_eq!(renewed(saved("lan", Some(FP), Some("srv"))), changed);
+        assert_eq!(renewed(saved("home", None, Some("else"))), changed);
+        let (_, kept) = renewed(saved("home", None, Some("srv"))).unwrap();
+        assert_eq!(kept.pin, None);
     }
 
     impl std::fmt::Debug for Bookmark {
@@ -757,14 +797,25 @@ mod tests {
         }
     }
 
+    /// A certificate and its key: one a public authority vouches for as
+    /// `localhost` (`voice_tls` trusts invite/testdata/ca.pem in tests), and
+    /// one nobody known does.
+    pub(crate) type Pair = (&'static [u8], &'static [u8]);
+    pub(crate) const LOCALHOST: Pair = (
+        include_bytes!("invite/testdata/leaf.pem"),
+        include_bytes!("invite/testdata/leaf.key"),
+    );
+    pub(crate) const PRIVATE: Pair = (
+        include_bytes!("link_preview/testdata/leaf.pem"),
+        include_bytes!("link_preview/testdata/leaf.key"),
+    );
+
     /// A server's `/api/info` on a local port, and its certificate.
-    async fn server() -> (u16, [u8; 32]) {
+    pub(crate) async fn server((leaf, key): Pair) -> (u16, [u8; 32]) {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let leaf = include_bytes!("link_preview/testdata/leaf.pem");
         let leaf = CertificateDer::from_pem_slice(leaf).unwrap();
         let fingerprint = crate::voice_tls::fingerprint_of(&leaf);
-        let key = include_bytes!("link_preview/testdata/leaf.key");
         let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))
@@ -815,7 +866,7 @@ mod tests {
     async fn a_link_is_looked_up_under_its_own_certificate() {
         let dir = tempfile::tempdir().unwrap();
         let profile = profile(dir.path());
-        let (port, fingerprint) = server().await;
+        let (port, fingerprint) = server(PRIVATE).await;
         let link = |fp| Link::new("127.0.0.1", port, fp, TOKEN).unwrap();
         let found = profile.preview(link(fingerprint)).await.unwrap();
         assert_eq!((found.name.as_str(), found.online), ("Night Owls", 3));
@@ -836,6 +887,17 @@ mod tests {
         profile.replace_servers(servers(vec![mine])).unwrap();
         let known = profile.preview(link(fingerprint)).await.unwrap();
         assert_eq!(known.saved, Some(format!("127.0.0.1:{port}")));
+        // A public certificate renewed since the link was made is accepted,
+        // but not in place of one a bookmark pins.
+        profile.replace_servers(servers(Vec::new())).unwrap();
+        let (port, _) = server(LOCALHOST).await;
+        let link = Link::new("localhost", port, FP, TOKEN).unwrap();
+        let renewed = profile.preview(link.clone()).await.unwrap();
+        assert_eq!(renewed.certificate, Certificate::Renewed);
+        let mut mine = saved("localhost", Some(FP), None);
+        mine.port = NonZeroU16::new(port).unwrap();
+        profile.replace_servers(servers(vec![mine])).unwrap();
+        assert_eq!(profile.preview(link).await, Err(JoinError::Distrusted));
     }
 
     #[test]
