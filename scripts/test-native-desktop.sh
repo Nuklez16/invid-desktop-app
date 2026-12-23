@@ -83,4 +83,11 @@ if grep -q '"watch.start"' "$server/native/control/src/permissions.rs"; then
 else
   echo 'Skipping Watch together: the server checkout predates it.'
 fi
+# Nicknames and custom statuses need Voice Server 1.7.0 or later.
+if grep -q '"nickname.manage"' "$server/native/control/src/permissions.rs"; then
+  node native/core/tests/nickname.mjs "$control" "$probes/nickname_probe"
+  check_keyring
+else
+  echo 'Skipping nicknames: the server checkout predates them.'
+fi
 TEST
