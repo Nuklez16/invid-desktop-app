@@ -276,6 +276,10 @@ impl ServerInfo {
     pub fn has(&self, feature: &str) -> bool {
         self.features.iter().any(|f| f == feature)
     }
+    /// Whether a permission does anything here, and so is worth showing.
+    pub fn offers(&self, permission: &str) -> bool {
+        crate::sidebar::permission_feature(permission).is_none_or(|f| self.has(f))
+    }
     fn read(&mut self, v: &Value) {
         self.name = display(&v["name"], 100);
         self.version = display(&v["version"], 64);
@@ -1149,6 +1153,24 @@ mod picture_tests {
         };
         assert_eq!(view.notification(&empty).1, "Ana: Sent an attachment");
         assert!(!format!("{alert:?}").contains("there"));
+    }
+
+    #[test]
+    fn permissions_are_offered_with_their_feature() {
+        let mut server = ServerInfo::default();
+        assert!(server.offers("voice.speak") && server.offers("member.kick"));
+        for (key, feature) in [
+            ("poll.create", "poll.create"),
+            ("nickname.manage", "member.nickname"),
+            ("invite.create", "invite"),
+            ("voice.record", "voice.record"),
+            ("voice.priority", "voice.priority"),
+            ("voice.whisper", "voice.whisper"),
+        ] {
+            assert!(!server.offers(key), "{key}");
+            server.features = vec![feature.into()];
+            assert!(server.offers(key), "{key}");
+        }
     }
 
     #[test]

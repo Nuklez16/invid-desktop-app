@@ -762,9 +762,7 @@ fn permissions(
             });
         let mut grid = div().flex().flex_col().gap(theme::sp(2.));
         for (key, label, voice_only) in invid_core::sidebar::CHANNEL_PERMISSIONS {
-            if voice_only && !c.voice
-                || key == "poll.create" && !view.community.server.has("poll.create")
-            {
+            if voice_only && !c.voice || !view.community.server.offers(key) {
                 continue;
             }
             let state = if entry.allow.iter().any(|a| a == key) {

@@ -150,11 +150,28 @@ impl NumberField {
     }
 }
 
-pub const CHANNEL_PERMISSIONS: [(&str, &str, bool); 12] = [
+/// The feature a server lists when a permission does something there; None
+/// for the permissions every server has.
+pub fn permission_feature(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "poll.create" => "poll.create",
+        "nickname.manage" => "member.nickname",
+        "invite.create" => "invite",
+        "voice.record" => "voice.record",
+        "voice.priority" => "voice.priority",
+        "voice.whisper" => "voice.whisper",
+        _ => return None,
+    })
+}
+
+pub const CHANNEL_PERMISSIONS: [(&str, &str, bool); 15] = [
     ("channel.view", "View channel", false),
     ("voice.connect", "Connect to voice", true),
     ("voice.speak", "Speak", true),
     ("voice.screenshare", "Share screen", true),
+    ("voice.record", "Record", true),
+    ("voice.priority", "Priority speaker", true),
+    ("voice.whisper", "Whisper", true),
     ("text.send", "Send messages", false),
     ("text.attach", "Attach and upload files", false),
     ("text.react", "Add reactions", false),

@@ -67,6 +67,11 @@ pub const GROUPS: [(&str, &[Permission]); 5] = [
                 "Change the server's anti-spam settings.",
             ),
             (
+                "invite.create",
+                "Create invites",
+                "Make links that let people join the server, and take back their own.",
+            ),
+            (
                 "member.poke",
                 "Poke people",
                 "Send someone a pop-up with a sound and an optional short note. Everyone can by default.",
@@ -96,6 +101,11 @@ pub const GROUPS: [(&str, &[Permission]); 5] = [
                 "Ban people",
                 "Ban and unban people, and see the ban list.",
             ),
+            (
+                "nickname.manage",
+                "Manage nicknames",
+                "Change or remove the nicknames of people below their own highest role.",
+            ),
         ],
     ),
     (
@@ -115,6 +125,21 @@ pub const GROUPS: [(&str, &[Permission]); 5] = [
                 "voice.screenshare",
                 "Share screen",
                 "Share a screen, where the channel allows screen sharing.",
+            ),
+            (
+                "voice.record",
+                "Record",
+                "Record the voice channel. Everyone in it is told while a recording runs.",
+            ),
+            (
+                "voice.priority",
+                "Priority speaker",
+                "Be heard over everyone else, who are turned down while they talk.",
+            ),
+            (
+                "voice.whisper",
+                "Whisper",
+                "Talk to chosen people or channels only, across the server.",
             ),
         ],
     ),
@@ -956,8 +981,8 @@ fn edit_pane(
                 .gap(theme::sp(4.))
                 .child(heading(group));
             for (key, label, hint) in keys.iter() {
-                // A server without polls knows no such permission.
-                if *key == "poll.create" && !community.server.has("poll.create") {
+                // An older server knows no such permission.
+                if !community.server.offers(key) {
                     continue;
                 }
                 n += 1;
