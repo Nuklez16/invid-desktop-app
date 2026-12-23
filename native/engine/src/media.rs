@@ -20,6 +20,8 @@ const SUITE: CipherSuite = CipherSuite::AesGcm256Sha512;
 const HEADER: usize = 32;
 const BODY: usize = 1120;
 const MAX_PARTS: usize = 2048;
+/// The datagram kind of whispered microphone audio.
+pub(crate) const WHISPER: u8 = 4;
 
 #[derive(Clone, Copy)]
 struct Stream {
@@ -28,6 +30,13 @@ struct Stream {
     kind: u8,
 }
 impl Stream {
+    fn whisper(sender: u64, epoch: u32) -> Self {
+        Self {
+            sender,
+            epoch,
+            kind: WHISPER,
+        }
+    }
     fn header(&self, seq: u64, time: u32, keyframe: bool, count: u16) -> [u8; HEADER] {
         let mut h = [0; HEADER];
         h[0] = self.kind;
@@ -50,14 +59,29 @@ pub struct Sender {
 impl Sender {
     pub fn new(group: &mut Group, device: &Device, sender: u64, kind: u8) -> Result<Self> {
         let material = Zeroizing::new(group.media_key(device, kind, sender)?);
+        let stream = Stream {
+            sender,
+            epoch: group.epoch()?,
+            kind,
+        };
+        Self::with_key(stream, &material, group.lease()?)
+    }
+    /// A whisper's: its key comes from outside a group (docs/e2ee.md of the
+    /// voice server, "Whispers"). Make one for each key and keep it: a second
+    /// would use the same counters again.
+    pub(crate) fn whisper(
+        sender: u64,
+        epoch: u32,
+        key: &[u8; 32],
+        active: std::sync::Weak<()>,
+    ) -> Result<Self> {
+        Self::with_key(Stream::whisper(sender, epoch), key, active)
+    }
+    fn with_key(stream: Stream, material: &[u8], active: std::sync::Weak<()>) -> Result<Self> {
         Ok(Self {
-            active: group.lease()?,
-            stream: Stream {
-                sender,
-                epoch: group.epoch()?,
-                kind,
-            },
-            key: EncryptionKey::derive_from(SUITE, sender, &material[..])?,
+            active,
+            key: EncryptionKey::derive_from(SUITE, stream.sender, material)?,
+            stream,
             counter: MonotonicCounter::default(),
         })
     }
@@ -170,15 +194,28 @@ pub struct Receiver {
 impl Receiver {
     pub fn new(group: &mut Group, device: &Device, sender: u64, kind: u8) -> Result<Self> {
         let material = Zeroizing::new(group.media_key(device, kind, sender)?);
+        let stream = Stream {
+            sender,
+            epoch: group.epoch()?,
+            kind,
+        };
+        Self::with_key(stream, &material, group.lease()?)
+    }
+    /// A whisper's (`Sender::whisper`).
+    pub(crate) fn whisper(
+        sender: u64,
+        epoch: u32,
+        key: &[u8; 32],
+        active: std::sync::Weak<()>,
+    ) -> Result<Self> {
+        Self::with_key(Stream::whisper(sender, epoch), key, active)
+    }
+    fn with_key(stream: Stream, material: &[u8], active: std::sync::Weak<()>) -> Result<Self> {
         Ok(Self {
-            active: group.lease()?,
-            stream: Stream {
-                sender,
-                epoch: group.epoch()?,
-                kind,
-            },
-            key: DecryptionKey::derive_from(SUITE, sender, &material[..])?,
-            replay: ReplayAttackProtection::new(sender, Tolerance::new(128)),
+            active,
+            key: DecryptionKey::derive_from(SUITE, stream.sender, material)?,
+            replay: ReplayAttackProtection::new(stream.sender, Tolerance::new(128)),
+            stream,
             partial: BTreeMap::new(),
             expired: Expired::default(),
         })
