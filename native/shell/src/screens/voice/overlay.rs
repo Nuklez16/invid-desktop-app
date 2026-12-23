@@ -533,6 +533,12 @@ impl Overlay {
                 super::overlay_linux::raise(id);
             }
         }
+        #[cfg(windows)]
+        let _ = window.update(cx, |_, window, _| {
+            if let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window) {
+                invid_taskbar::raise(handle);
+            }
+        });
         let _ = window;
         true
     }
