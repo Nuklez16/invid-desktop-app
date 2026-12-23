@@ -2,12 +2,14 @@
 //! sibling server: an admin and a member without permissions. The member
 //! names itself and sets a status, which the admin sees; may not name the
 //! admin; is renamed by the admin, as is someone who never connected; and
-//! its status comes back after connecting again and ends on time.
+//! its status comes back after connecting again and ends on time. Timed out,
+//! a status it sets waits for the time-out's end, over a new connection too.
 //! The fixture is the first line of stdin. Never print a ticket or pass.
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use invid_core::{
     community::{Outcome, Request},
     migration::NativeProfile,
+    moderation::Action,
     session::{Error, Feed, Update, View},
     status::CustomStatus,
     voice::Command,
@@ -269,6 +271,42 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     })
     .await?;
     println!("Again");
+
+    // Timed out: told once that a new status waits, and nothing is said when
+    // connecting again sends it. It goes out when the time-out is lifted.
+    let timeout = |minutes| Command::Moderate {
+        user: member,
+        action: Action::Timeout(minutes),
+    };
+    a.feed.voice(timeout(5));
+    b.until("the time-out", 20, |v| {
+        v.board.standing.timeout_until.is_some()
+    })
+    .await?;
+    let waiting = CustomStatus::new("Back soon", None, None).unwrap();
+    let refused = b.ask(Request::Status(waiting.clone())).await?;
+    assert!(!refused.ok && refused.message.contains("while you're timed out"));
+    assert_eq!(b.view.community.status, waiting);
+    b.feed.disconnect().await?;
+    a.until("b gone", 20, |v| !v.members.iter().any(|m| m.id == member))
+        .await?;
+    let mut b = start(&fixture, member, b.root, b.profile, b.passes).await?;
+    a.until("b back", 30, |v| v.members.iter().any(|m| m.id == member))
+        .await?;
+    // An answer to a later request: the status was answered before it.
+    let listed = b.ask(Request::Info(member)).await?;
+    assert!(listed.ok, "{}", listed.message);
+    let said = b.view.community.result.as_ref().unwrap();
+    assert_eq!(said.0, 1, "the refusal was said");
+    assert_eq!(b.view.community.status, waiting);
+    a.feed.voice(timeout(0));
+    a.until("the status that waited", 20, |v| {
+        v.members
+            .iter()
+            .any(|m| m.id == member && m.status == waiting)
+    })
+    .await?;
+    println!("Waited");
 
     let short = CustomStatus::new("Nearly done", None, Some(now_ms() + 4_000)).unwrap();
     b.feed

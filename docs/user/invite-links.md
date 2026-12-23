@@ -40,6 +40,8 @@ With any other certificate the app refuses to join and doesn't offer to trust it
 
 The same dialog lists the invites with who made them, how often they were used and when they expire. You see your own; people with the **Manage the server** permission see everyone's.
 
+A link works only while the person who made it is on the server, isn't banned and may still create invites. Otherwise the list says **Not working** with the reason, and there is no link to copy. It works again once that changes, so revoke it if it shouldn't.
+
 **Revoke** stops a link at once. People who joined with it stay on the server, but if it has a password they need it to connect again.
 
 ## What a link contains
@@ -48,7 +50,7 @@ The same dialog lists the invites with who made them, how often they were used a
 - the fingerprint of its certificate, so the app knows it has reached the right server
 - a random token, which is the invite itself
 
-Anyone who has the link can join until it expires, runs out of uses or is revoked, so share it only with the people you want there. A ban still applies: a link doesn't let a banned person back in.
+Anyone who has the link can join until it expires, runs out of uses, is revoked or stops working because of its maker, so share it only with the people you want there. A ban still applies: a link doesn't let a banned person back in.
 
 ## Good to know
 

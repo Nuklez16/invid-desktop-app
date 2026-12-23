@@ -676,6 +676,9 @@ pub(crate) enum Pending {
     /// Nothing is awaited (typing).
     None,
     Plain(Kind),
+    /// The saved status, sent without being asked to: a time-out that
+    /// refuses it is no news.
+    SavedStatus,
     /// `RefreshInfo`: no outcome either way.
     Refresh,
     Page {
@@ -691,7 +694,12 @@ pub(crate) struct Tracker {
     seq: u64,
     paging: Option<Vec<KnownMember>>,
     typed: Option<(String, Instant)>,
+    /// When to send the status again that a time-out refused.
+    status_again: Option<Instant>,
 }
+
+/// The longest wait before a status refused for a time-out is tried again.
+const STATUS_AGAIN_MAX: Duration = Duration::from_secs(24 * 3600);
 
 fn known_upsert(list: &mut Vec<KnownMember>, member: KnownMember) {
     if let Some(old) = list.iter_mut().find(|m| m.user_id == member.user_id) {
@@ -975,6 +983,51 @@ impl Tracker {
         }
     }
 
+    /// When the status that a time-out refused is to be sent again.
+    pub(crate) fn status_again(&self) -> Option<Instant> {
+        self.status_again
+    }
+
+    /// The time-out was lifted: a status it refused is sent now.
+    pub(crate) fn timeout_over(&mut self) {
+        if self.status_again.is_some() {
+            self.status_again = Some(Instant::now());
+        }
+    }
+
+    /// The status is being sent, or there is none any more.
+    pub(crate) fn status_settled(&mut self) {
+        self.status_again = None;
+    }
+
+    /// The server refused the status. One refused for a time-out is kept
+    /// and sent again when that ends; one refused for good is dropped.
+    fn status_refused(&mut self, view: &mut Community, reply: &Value, asked: bool) {
+        let mut message = refusal(reply);
+        match reply["error"].as_str() {
+            Some("timed_out") => {
+                if view.status.is_some() {
+                    let left = reply["retryAfter"].as_u64().or_else(|| {
+                        let until = reply["timeoutUntil"].as_u64()?;
+                        Some(until.saturating_sub(now_ms()))
+                    });
+                    let wait = Duration::from_millis(left.unwrap_or(60_000))
+                        .clamp(Duration::from_secs(1), STATUS_AGAIN_MAX);
+                    self.status_again = Some(Instant::now() + wait);
+                }
+                if !asked {
+                    return;
+                }
+                message = "You can't change your status while you're timed out. The new one is shown when the time-out ends.".into();
+            }
+            // It passes.
+            Some("busy") => {}
+            // Anything else would be refused again.
+            _ => view.status = None,
+        }
+        self.finish(view, Kind::Status, false, message, None);
+    }
+
     /// An answer to one of these requests; None when it was not one.
     pub(crate) fn reply(&mut self, view: &mut Community, reply: &Value) -> Option<Follow> {
         let pending = reply["re"]
@@ -1037,12 +1090,18 @@ impl Tracker {
                 view.listing = false;
                 Some(Follow::Nothing)
             }
+            Pending::SavedStatus => {
+                if !ok {
+                    self.status_refused(view, reply, false);
+                }
+                Some(Follow::Nothing)
+            }
+            Pending::Plain(Kind::Status) if !ok => {
+                self.status_refused(view, reply, true);
+                Some(Follow::Nothing)
+            }
             Pending::Plain(kind) => {
                 if !ok {
-                    // `busy` passes; anything else would be refused again.
-                    if kind == Kind::Status && reply["error"] != "busy" {
-                        view.status = None;
-                    }
                     self.finish(view, kind, false, refusal(reply), None);
                     return Some(Follow::Nothing);
                 }
@@ -1496,6 +1555,62 @@ mod picture_tests {
             tracker.reply(&mut view, &reply).unwrap();
             assert_eq!(view.status.is_some(), kept, "{error}");
         }
+    }
+
+    #[test]
+    fn a_status_refused_for_a_time_out_is_sent_again_when_it_ends() {
+        let (mut tracker, mut view) = (Tracker::default(), Community::default());
+        let refused = |more: Value| {
+            let mut reply = json!({"re":1,"ok":false,"error":"timed_out",
+                "message":"You are timed out and can't set a status for now."});
+            for (k, v) in more.as_object().unwrap() {
+                reply[k] = v.clone();
+            }
+            reply
+        };
+        let left = |t: &Tracker| {
+            let at = t.status_again().expect("sent again");
+            at.saturating_duration_since(Instant::now()).as_millis()
+        };
+        view.status = crate::status::CustomStatus::new("Raiding", None, None).unwrap();
+        // Sent again by itself, as on connecting: kept, and nothing is said.
+        tracker.sent(1, Pending::SavedStatus);
+        let reply = refused(json!({"retryAfter":90_000}));
+        tracker.reply(&mut view, &reply).unwrap();
+        assert!(view.status.is_some() && view.result.is_none());
+        assert!((80_000..=90_000).contains(&left(&tracker)));
+        // Set by hand: kept too, and the person is told.
+        tracker.sent(1, Pending::Plain(Kind::Status));
+        let reply = refused(json!({"timeoutUntil":now_ms() + 50_000}));
+        tracker.reply(&mut view, &reply).unwrap();
+        assert!(view.status.is_some());
+        assert!((40_000..=50_000).contains(&left(&tracker)));
+        let (_, said) = view.result.take().unwrap();
+        assert!(!said.ok && said.message.contains("while you're timed out"));
+        // Odd times are neither at once, for ever nor a panic.
+        for (ms, range) in [(0, 500..=1000), (u64::MAX, 60_000..=u128::MAX)] {
+            tracker.sent(1, Pending::SavedStatus);
+            let reply = refused(json!({"retryAfter":ms}));
+            tracker.reply(&mut view, &reply).unwrap();
+            assert!(range.contains(&left(&tracker)), "{ms}");
+        }
+        // Lifted early.
+        tracker.timeout_over();
+        assert_eq!(left(&tracker), 0);
+        tracker.status_settled();
+        tracker.timeout_over();
+        assert_eq!(tracker.status_again(), None);
+        // Cleared meanwhile: there is nothing to send again.
+        view.status = None;
+        tracker.sent(1, Pending::SavedStatus);
+        tracker.reply(&mut view, &refused(json!({}))).unwrap();
+        assert_eq!(tracker.status_again(), None);
+        // Refused for good: dropped, and said even when nobody asked.
+        view.status = crate::status::CustomStatus::new("Raiding", None, None).unwrap();
+        tracker.sent(1, Pending::SavedStatus);
+        let reply = json!({"re":1,"ok":false,"error":"invalid"});
+        tracker.reply(&mut view, &reply).unwrap();
+        assert!(view.status.is_none() && view.result.is_some());
     }
 
     #[test]
