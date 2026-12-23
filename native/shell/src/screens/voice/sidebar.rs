@@ -1794,7 +1794,7 @@ impl VoiceScreen {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                // Already open: step 5 makes it the large one.
+                // Already open: it becomes the large one.
                 this.chat.update(cx, |chat, cx| chat.open_live(live, cx));
             }))
     }

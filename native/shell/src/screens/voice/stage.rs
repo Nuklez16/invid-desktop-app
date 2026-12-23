@@ -764,9 +764,9 @@ impl Stage {
         let volume = pane::Volume::new(id("volume"), quiet, level, 200.)
             .step(5.)
             .labels(
-                format!("Mute {name}'s stream"),
-                format!("Unmute {name}'s stream"),
-                format!("Volume of {name}'s stream"),
+                format!("Mute {name}'s screen share"),
+                format!("Unmute {name}'s screen share"),
+                format!("Volume of {name}'s screen share"),
             )
             .shown(self.volume_shown == Some(user))
             .slider(width >= model::SLIDER_FROM)
