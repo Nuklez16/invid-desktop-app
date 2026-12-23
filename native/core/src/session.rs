@@ -125,6 +125,18 @@ pub struct Connected {
     pub(crate) invite_channel: Option<String>,
 }
 
+impl Connected {
+    /// Read and keep this session's settings (mute, the custom status, what
+    /// was learned of other devices) in `profile`.
+    pub fn with_profile(
+        mut self,
+        profile: std::sync::Arc<crate::migration::NativeProfile>,
+    ) -> Self {
+        self.profile = Some(profile);
+        self
+    }
+}
+
 impl Verified<'_> {
     /// Request a website pass for server_id() only after discovery. Consume this
     /// destination once and pin both subsequent handshakes to the same leaf.
