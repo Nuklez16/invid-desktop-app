@@ -157,11 +157,15 @@ pub enum HotkeyAction {
     Disconnect,
     /// Turns the overlay's setting on or off (`Overlay::on`).
     ToggleOverlay,
+    /// Starts recording the voice channel, or stops.
+    ToggleRecording,
+    /// Held: speak over the others in the channel.
+    PrioritySpeaker,
 }
 
 impl HotkeyAction {
     /// Every action, in 1.0.0's order, then those added since.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 16] = [
         Self::PushToTalk,
         Self::PushToMute,
         Self::ToggleMute,
@@ -176,6 +180,8 @@ impl HotkeyAction {
         Self::ToggleAway,
         Self::Disconnect,
         Self::ToggleOverlay,
+        Self::ToggleRecording,
+        Self::PrioritySpeaker,
     ];
 
     /// The id 1.0.0 stored it under.
@@ -195,6 +201,8 @@ impl HotkeyAction {
             Self::ToggleAway => "toggle_away",
             Self::Disconnect => "disconnect",
             Self::ToggleOverlay => "toggle_overlay",
+            Self::ToggleRecording => "toggle_recording",
+            Self::PrioritySpeaker => "priority_speaker",
         }
     }
 
@@ -215,12 +223,17 @@ impl HotkeyAction {
             Self::ToggleAway => "Go away or come back",
             Self::Disconnect => "Disconnect from the server",
             Self::ToggleOverlay => "Show or hide overlay",
+            Self::ToggleRecording => "Start or stop recording",
+            Self::PrioritySpeaker => "Priority speaker",
         }
     }
 
     /// Acts while the key is held rather than once per press.
     pub fn held(self) -> bool {
-        matches!(self, Self::PushToTalk | Self::PushToMute)
+        matches!(
+            self,
+            Self::PushToTalk | Self::PushToMute | Self::PrioritySpeaker
+        )
     }
 
     pub fn from_id(id: &str) -> Option<Self> {
@@ -414,6 +427,9 @@ pub struct VoiceSettings {
     /// added to Copy diagnostics (1.0.0's `developerStats`).
     pub developer_stats: bool,
     pub overlay: Overlay,
+    /// Where recordings are saved; None is the usual folder
+    /// (`recording::default_folder`).
+    pub recordings: Option<std::path::PathBuf>,
 }
 
 impl Default for VoiceSettings {
@@ -435,6 +451,7 @@ impl Default for VoiceSettings {
             status: None,
             developer_stats: false,
             overlay: Overlay::default(),
+            recordings: None,
         }
     }
 }
@@ -493,6 +510,10 @@ impl VoiceSettings {
             status: crate::status::CustomStatus::read(&value["status"]),
             developer_stats: flag("developerStats", false),
             overlay: Overlay::from_json(&value["overlay"]),
+            recordings: value["recordings"]
+                .as_str()
+                .map(std::path::PathBuf::from)
+                .filter(|p| p.is_absolute()),
         }
     }
 
@@ -512,6 +533,7 @@ impl VoiceSettings {
             "awayMessage": self.away_message, "status": self.status.as_ref().map(|s| s.to_json()),
             "developerStats": self.developer_stats,
             "overlay": self.overlay.to_json(),
+            "recordings": self.recordings.as_ref().and_then(|p| p.to_str()),
         }));
         let hotkeys: Vec<Value> = clean
             .hotkeys
@@ -527,6 +549,7 @@ impl VoiceSettings {
             "awayMessage": clean.away_message, "status": clean.status.as_ref().map(|s| s.to_json()),
             "developerStats": clean.developer_stats,
             "overlay": clean.overlay.to_json(),
+            "recordings": clean.recordings.as_ref().and_then(|p| p.to_str()),
         })
     }
 
@@ -799,7 +822,7 @@ mod tests {
         assert_eq!(edit.keys_for(HotkeyAction::Disconnect), None);
         assert_eq!(edit.keys_for(HotkeyAction::VolumeUp), Some("Alt+ArrowUp"));
         assert_eq!(edit.keys_for(HotkeyAction::VolumeDown), None);
-        assert_eq!(HotkeyAction::ALL.len(), 14);
+        assert_eq!(HotkeyAction::ALL.len(), 16);
         for action in HotkeyAction::ALL {
             assert_eq!(HotkeyAction::from_id(action.id()), Some(action));
         }
@@ -890,6 +913,25 @@ mod tests {
                 .len(),
             64
         );
+    }
+
+    #[test]
+    fn the_recordings_folder_is_kept_and_older_settings_have_none() {
+        let old = VoiceSettings::from_json(&json!({"muted":true}));
+        assert_eq!(old.recordings, None);
+        assert_eq!(VoiceSettings::from_json(&old.to_json()), old);
+        let folder = std::env::temp_dir().join("Talks");
+        let mine = VoiceSettings {
+            recordings: Some(folder.clone()),
+            ..old
+        };
+        let read = VoiceSettings::from_json(&mine.to_json());
+        assert_eq!(read.recordings, Some(folder));
+        // Not a whole path, or not one at all.
+        for odd in [json!("Talks"), json!(""), json!(7)] {
+            let read = VoiceSettings::from_json(&json!({"recordings":odd}));
+            assert_eq!(read.recordings, None);
+        }
     }
 
     #[test]

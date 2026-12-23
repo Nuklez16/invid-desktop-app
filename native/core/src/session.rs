@@ -310,6 +310,11 @@ fn lenient_caps<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D
         .collect())
 }
 
+/// A yes or no; anything else is no.
+fn lenient_flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(serde_json::Value::deserialize(d)? == true)
+}
+
 fn lenient_time<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
     let v = serde_json::Value::deserialize(d)?;
     Ok(v.as_u64())
@@ -354,6 +359,13 @@ pub struct Member {
     /// `voice.red`. Servers without the feature send none.
     #[serde(default, deserialize_with = "lenient_caps")]
     pub caps: Vec<String>,
+    /// They record the voice channel they are in (`voice.record`).
+    #[serde(default, deserialize_with = "lenient_flag")]
+    pub recording: bool,
+    /// They are a priority speaker now (`voice.priority`): others give way
+    /// while they are heard.
+    #[serde(default, deserialize_with = "lenient_flag")]
+    pub priority: bool,
 }
 
 /// The name shown for a person on a server: their nickname there, else

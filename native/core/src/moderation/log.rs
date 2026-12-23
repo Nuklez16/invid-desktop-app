@@ -397,6 +397,27 @@ impl Moderation {
                 id: member.id,
                 name: clean(member.shown()),
             };
+            // Told apart from the rest: whoever leaves stops as well.
+            if let Some(old) = before.get(&member.id)
+                && old.recording != member.recording
+            {
+                let place = if member.recording { member } else { old };
+                let verb = if member.recording {
+                    "started"
+                } else {
+                    "stopped"
+                };
+                let channel = place.channel_id.as_deref().map(&name);
+                view.board.log.push_about(
+                    LogKind::Status,
+                    "radio_button_checked",
+                    Some(who.clone()),
+                    channel.map_or_else(
+                        || format!("{verb} recording"),
+                        |channel| format!("{verb} recording in {channel}"),
+                    ),
+                );
+            }
             let (kind, icon, change) = match before.get(&member.id) {
                 None => (LogKind::People, "person_add", "connected".into()),
                 // Logged with who moved them (`member.moved`).
@@ -1034,6 +1055,28 @@ mod tests {
         let moved = json!([person(1, "Me", None), person(2, "Ana", Some("lobby"))]);
         presence(&mut log, &mut view, &moved);
         assert_eq!(lines(&view, 1)[1..], ["Ana joined Lobby"]);
+    }
+
+    #[test]
+    fn recordings_are_logged_with_their_channel() {
+        let state = |recording: bool, channel: Option<&str>| {
+            let mut ana = person(2, "Ana", channel);
+            ana["recording"] = json!(recording);
+            json!([person(1, "Me", Some("lobby")), ana])
+        };
+        let (mut log, mut view) = started(&state(false, Some("lobby")));
+        for (recording, channel) in [(true, Some("lobby")), (true, Some("lobby")), (false, None)] {
+            presence(&mut log, &mut view, &state(recording, channel));
+        }
+        assert_eq!(
+            lines(&view, 2)[1..],
+            [
+                "You started recording in Lobby",
+                "You stopped recording in Lobby",
+                "You left Lobby"
+            ]
+        );
+        assert_eq!(lines(&view, 1)[1], "Ana started recording in Lobby");
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! The engine owns MLS, media keys and audio. This module decides when it
 //! may form a group: only in a channel the server admitted this device to,
 //! and only with devices whose signing keys are pinned here.
+use crate::recording::{Answer, Event as RecordEvent, NOTICE, RECORD, Recorder, Stop, Why};
 use crate::{
     audio_profile::{AudioDevice, AudioPrefs},
     pins::Verdict,
@@ -63,6 +64,12 @@ pub enum Command {
     /// The audio choices (devices, volumes, filters, activation), saved and
     /// applied at once.
     Audio(AudioPrefs),
+    /// Record the voice channel this device is in, or stop.
+    Record(Option<crate::recording::Start>),
+    /// The priority speaker key is held. It opens the microphone as push to
+    /// talk does, and turns the others in the channel down for everyone
+    /// where this person may do that.
+    Priority(bool),
     /// The endpoints now present, as the shell listed them. A chosen device
     /// that is not among them is replaced by the default meanwhile.
     Devices(Vec<AudioDevice>),
@@ -298,6 +305,10 @@ pub struct Voice {
     pub share: Box<ShareView>,
     /// Watch together in this voice channel.
     pub watch: Box<crate::watch::View>,
+    /// This device's recording of the channel.
+    pub recording: Box<crate::recording::RecordingView>,
+    /// The server has priority speakers and lets this person be one here.
+    pub can_priority: bool,
     /// The media connection's smoothed round trip in ms, from the engine's
     /// figures once a second while in voice.
     pub rtt_ms: Option<u32>,
@@ -386,7 +397,7 @@ fn local_ms() -> i64 {
 }
 
 fn caps_record(server: &crate::community::ServerInfo) -> Option<Value> {
-    let caps: Vec<&str> = [(RED, RED), (FEEDBACK, KEYFRAMES)]
+    let caps: Vec<&str> = [(RED, RED), (FEEDBACK, KEYFRAMES), (RECORD, NOTICE)]
         .into_iter()
         .filter(|(feature, _)| server.has(feature))
         .map(|(_, cap)| cap)
@@ -440,6 +451,20 @@ fn a_push_to_talk_switch_flips_on_each_press_and_ignores_the_release() {
     assert_eq!(latch(true, on, None), None);
 }
 
+/// The server feature, and the permission, for priority speakers.
+const PRIORITY: &str = "voice.priority";
+
+/// Whose voices the others in `channel` give way to here. This person's own
+/// turns nobody down for them: they hear the rest as before.
+fn priority_speakers(members: &[Member], me: u64, channel: &str) -> Vec<u64> {
+    let mut ids: Vec<u64> = (members.iter())
+        .filter(|m| m.priority && m.id != me && m.channel_id.as_deref() == Some(channel))
+        .map(|m| m.id)
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
 fn red_peers(members: &[Member], me: u64, channel: &str) -> bool {
     peers_declared(members, me, channel, RED)
 }
@@ -478,6 +503,15 @@ struct Session<'a> {
     hold: Option<bool>,
     /// The push-to-mute key is held.
     push_mute: bool,
+    /// The priority speaker key is held.
+    priority: bool,
+    /// The server was told this device is a priority speaker, and has not
+    /// been told, or ended it itself, since.
+    priority_told: bool,
+    /// This device's recording.
+    recorder: Recorder,
+    /// Where news of a recording's file comes from.
+    record_events: mpsc::Sender<RecordEvent>,
     hello: &'a mut Value,
     pins: Option<&'a mut crate::pins::Pins>,
     device: Option<&'a crate::device::Device>,
@@ -559,16 +593,140 @@ impl Session<'_> {
         let (can_start, can_take) = watch.unwrap_or_default();
         self.view.voice.watch.can_start = can_start;
         self.view.voice.watch.can_take = can_take;
+        // Leaving or changing channel ends a recording of the old one.
+        if (self.recorder.channel()).is_some_and(|c| Some(c) != self.view.voice.channel.as_deref())
+        {
+            self.end_recording(Why::Left)?;
+        }
+        *self.view.voice.recording = self.recorder.view(self.may(RECORD));
+        self.view.voice.can_priority = self.may(PRIORITY);
+        self.tell_priority()?;
         self.refresh_share();
         self.tell_watching()?;
         self.view.voice.back.pending = self.rejoin.is_some() || self.rejoining.is_some();
-        self.view.voice.ptt_open = self.hold == Some(true);
+        let ptt = self.view.voice.audio.activation == crate::audio_profile::Activation::Ptt;
+        self.view.voice.ptt_open = self.hold == Some(true) || (ptt && self.priority);
         let update = if self.settling.is_some() {
             Update::Synchronising
         } else {
             Update::Ready(self.view.clone())
         };
         self.tx.send(Some(update)).map_err(|_| Error::Transport)
+    }
+
+    /// Whether this person holds a channel permission of a feature named the
+    /// same, in the voice channel this device is in.
+    fn may(&self, permission: &str) -> bool {
+        self.view.voice.channel.as_ref().is_some_and(|channel| {
+            let grants = self.hello["channelPermissions"][channel].as_array();
+            grants.is_some_and(|p| p.iter().any(|v| v == permission))
+        }) && self.view.community.server.has(permission)
+    }
+
+    /// Whether a held key may open the microphone now.
+    fn may_hold(&self) -> bool {
+        let v = &self.view.voice;
+        v.secured
+            && !v.joining
+            && !v.muted
+            && !v.deafened
+            && !v.server_muted
+            && self.settling.is_none()
+            && (v.channel.as_deref().and_then(|id| self.row(id))).is_some_and(|(_, talk)| talk)
+    }
+
+    /// Lets go of the held keys: whatever ends them (a mute, another
+    /// channel), they have to be pressed again.
+    fn let_go(&mut self) {
+        self.hold = None;
+        self.priority = false;
+    }
+
+    /// Tells the server when this device starts or stops being a priority
+    /// speaker. A refusal is quiet: the key still talks as usual.
+    fn tell_priority(&mut self) -> Result<(), Error> {
+        let on = self.priority && self.view.voice.can_priority;
+        if on != self.priority_told {
+            self.priority_told = on;
+            let id = self.request(json!({"op":"voice.priority","on":on}))?;
+            self.watch_requests.insert(id);
+        }
+        Ok(())
+    }
+
+    /// Asks for `recording` to change, on its own: a refusal applies
+    /// nothing else in the request.
+    fn tell_recording(&mut self, on: bool) -> Result<u64, Error> {
+        let v = &self.view.voice;
+        self.request(
+            json!({"op":"voice.state","muted":v.muted,"deafened":v.deafened,"recording":on}),
+        )
+    }
+
+    /// Ends this device's recording, or a start in progress, and tells the
+    /// server unless it knows.
+    fn end_recording(&mut self, why: Why) -> Result<(), Error> {
+        let tell = matches!(why, Why::Stopped | Why::File(_));
+        let stopped = self.recorder.stop(why);
+        if stopped == Stop::Engine {
+            (self.local.try_send(Input::Record(None))).map_err(|_| Error::Transport)?;
+        }
+        if let Stop::Asked(id) = stopped {
+            self.watch_requests.insert(id);
+        }
+        if stopped != Stop::Nothing && (tell || matches!(stopped, Stop::Asked(_))) {
+            let id = self.tell_recording(false)?;
+            self.watch_requests.insert(id);
+        }
+        Ok(())
+    }
+
+    fn start_recording(&mut self, start: crate::recording::Start) {
+        let named = self.view.voice.channel.clone().and_then(|channel| {
+            let name = self.view.channels.iter().find_map(|row| match row {
+                Row::Voice { id, name, .. } if *id == channel => Some(name.clone()),
+                _ => None,
+            })?;
+            Some((channel, name))
+        });
+        let refuse = |why: &str| {
+            let _ = (start.told).send(crate::recording::Told::Failed(why.into()));
+        };
+        let Some((channel, name)) = named else {
+            return refuse("Join a voice channel to record it.");
+        };
+        if !self.may(RECORD) {
+            return refuse("You can't record in this channel.");
+        }
+        if !self.recorder.idle() {
+            return;
+        }
+        let serial = (self.recorder).begin(channel.clone(), start.told.clone());
+        let server = self.view.community.server.name.clone();
+        let events = self.record_events.clone();
+        // The disk may be slow, or a share that is not there.
+        tokio::task::spawn_blocking(move || {
+            let file =
+                crate::recording::open(start, &server, &name, channel, serial, events.clone());
+            let _ = events.blocking_send(RecordEvent::Opened(serial, file));
+        });
+    }
+
+    fn record_event(&mut self, event: RecordEvent) -> Result<(), Error> {
+        match event {
+            RecordEvent::Opened(serial, file) => {
+                if let Some(file) = self.recorder.opened(serial, file) {
+                    let id = self.tell_recording(true)?;
+                    self.recorder.asked(id, file);
+                }
+            }
+            RecordEvent::Broken(serial) => {
+                if self.recorder.broken(serial) {
+                    self.end_recording(Why::File(String::new()))?;
+                }
+            }
+        }
+        self.publish()
     }
 
     /// Keep the custom status for the next connection.
@@ -665,17 +823,24 @@ impl Session<'_> {
         let red_peers = red_caps && red_peers(&self.view.members, self.me, channel);
         let feedback = self.view.community.server.has(FEEDBACK);
         let mut config = json!({"op":"local.config","channelId":channel,
-            "muted":voice.muted,"deafened":voice.deafened,"mayTalk":may_talk,
-            // Voice redundancy: read it (this device declared it), and send
-            // it (everyone else in the channel declared it too).
-            "redCaps":red_caps,"redPeers":red_peers,
-            "held":self.hold == Some(true),"pushMuted":self.push_mute || (voice.audio.activation == crate::audio_profile::Activation::Ptt && self.hold.is_none()),
-            // The figures stay on this computer, for Copy diagnostics.
-            "debug":true,
-            // Viewers ask for keyframes and report how shares arrive.
-            "shareFeedback":feedback,
-            // And every one who may watch here does: no 2 s rebuild.
-            "shareKeyframePeers":feedback && keyframe_peers(&self.view.members, self.me, channel)});
+        "muted":voice.muted,"deafened":voice.deafened,"mayTalk":may_talk,
+        // Voice redundancy: read it (this device declared it), and send
+        // it (everyone else in the channel declared it too).
+        "redCaps":red_caps,"redPeers":red_peers,
+        // The priority speaker key talks too.
+        "held":self.hold == Some(true) || self.priority,"pushMuted":self.push_mute || (voice.audio.activation == crate::audio_profile::Activation::Ptt && self.hold.is_none()),
+        // The figures stay on this computer, for Copy diagnostics.
+        "debug":true,
+        // Viewers ask for keyframes and report how shares arrive.
+        "shareFeedback":feedback,
+        // And every one who may watch here does: no 2 s rebuild.
+        "shareKeyframePeers":feedback && keyframe_peers(&self.view.members, self.me, channel),
+        // Who the others here give way to, if this person wants that.
+        "priority":if voice.audio.duck_priority {
+            priority_speakers(&self.view.members, self.me, channel)
+        } else {
+            Vec::new()
+        }});
         if let (Some(base), Some(audio)) = (
             config.as_object_mut(),
             voice
@@ -695,7 +860,7 @@ impl Session<'_> {
         self.asked_password = None;
         self.password = None;
         self.rejoining = None;
-        self.hold = None;
+        self.let_go();
         let voice = &mut self.view.voice;
         voice.channel = None;
         voice.watch.left();
@@ -900,7 +1065,7 @@ impl Session<'_> {
                     self.view.voice.notice = Some("You cannot join this channel.".into());
                     return self.publish();
                 }
-                self.hold = None;
+                self.let_go();
                 // The engine has its settings before any roster can arrive.
                 self.configure(&channel)?;
                 let id = self.request(join_record(
@@ -1022,7 +1187,7 @@ impl Session<'_> {
                 return Ok(());
             }
             Command::Away(status, mute) => {
-                self.hold = None;
+                self.let_go();
                 if self.view.voice.notice.as_deref() == Some(AWAY_LOCKED) {
                     self.view.voice.notice = None;
                 }
@@ -1042,11 +1207,12 @@ impl Session<'_> {
                     self.view.voice.notice = Some(AWAY_LOCKED.into());
                     return self.publish();
                 }
-                let voice = &mut self.view.voice;
+                let voice = &self.view.voice;
                 if (voice.muted, voice.deafened) == (muted, deafened) {
                     return Ok(());
                 }
-                self.hold = None;
+                self.let_go();
+                let voice = &mut self.view.voice;
                 (voice.muted, voice.deafened) = (muted, deafened);
                 self.request(json!({"op":"voice.state","muted":muted,"deafened":deafened}))?;
                 if let Some(profile) = self.profile {
@@ -1060,6 +1226,21 @@ impl Session<'_> {
                     self.reconfigure()?;
                 }
             }
+            Command::Priority(held) => {
+                // As push to talk: a press that can't talk does nothing.
+                let held = held && self.may_hold();
+                if self.priority == held {
+                    return Ok(());
+                }
+                self.priority = held;
+                // Let go, the microphone closes as it does after push to talk.
+                self.hold = self.hold.or(Some(false));
+                self.reconfigure()?;
+            }
+            Command::Record(start) => match start {
+                Some(start) => self.start_recording(start),
+                None => self.end_recording(Why::Stopped)?,
+            },
             Command::Threads(channel, action) => {
                 if let Some(text) = self.text.as_mut() {
                     text.request(crate::text::Request::Threads(channel, action));
@@ -1421,7 +1602,7 @@ impl Session<'_> {
                     || self.view.voice.audio.ptt_key != audio.ptt_key
                     || self.view.voice.audio.ptt_toggle != audio.ptt_toggle
                 {
-                    self.hold = None;
+                    self.let_go();
                 }
                 *self.view.voice.audio = audio;
                 if let Some(saved) = self.profile
@@ -1935,6 +2116,16 @@ impl Session<'_> {
             {
                 return Ok(());
             }
+            let names = |id| self.view.name_of(id).map(str::to_owned);
+            match self.recorder.answered(&event, names) {
+                Answer::Other => {}
+                Answer::Refused => return self.publish(),
+                Answer::Record(tap) => {
+                    (self.local.try_send(Input::Record(Some(tap))))
+                        .map_err(|_| Error::Transport)?;
+                    return self.publish();
+                }
+            }
             if let Some(op) = event["re"]
                 .as_u64()
                 .and_then(|id| self.together.remove(&id))
@@ -2024,6 +2215,7 @@ impl Session<'_> {
                     (
                         red_peers(&self.view.members, self.me, channel),
                         keyframe_peers(&self.view.members, self.me, channel),
+                        priority_speakers(&self.view.members, self.me, channel),
                     )
                 });
                 if let Some(channel) = &self.view.voice.channel {
@@ -2079,14 +2271,16 @@ impl Session<'_> {
                 self.rejoin(true)?;
                 let me = self.view.members.iter().find(|m| m.id == self.me);
                 let muted = me.is_some_and(|m| m.server_muted);
+                let recording = me.is_some_and(|m| m.recording);
                 let peers_after = self.view.voice.channel.as_deref().map(|channel| {
                     (
                         red_peers(&self.view.members, self.me, channel),
                         keyframe_peers(&self.view.members, self.me, channel),
+                        priority_speakers(&self.view.members, self.me, channel),
                     )
                 });
                 if muted != self.view.voice.server_muted {
-                    self.hold = None;
+                    self.let_go();
                     self.view.voice.server_muted = muted;
                     if let Some(channel) = self.view.voice.channel.clone() {
                         self.configure(&channel)?;
@@ -2095,8 +2289,12 @@ impl Session<'_> {
                     && let Some(channel) = self.view.voice.channel.clone()
                 {
                     // Someone who can't read RED (or doesn't ask for share
-                    // keyframes) came in, or the last left.
+                    // keyframes) came in, or the last left; or someone is a
+                    // priority speaker now, or no longer.
                     self.configure(&channel)?;
+                }
+                if !self.recorder.shown(recording) {
+                    self.end_recording(Why::Server)?;
                 }
             }
             // Every 5 s: the worst loss among the others in this channel,
@@ -2153,6 +2351,9 @@ impl Session<'_> {
                     .voice
                     .watch
                     .sync(&event, channel.as_deref(), local_ms(), rtt, changing);
+            }
+            "recording.stopped" => {
+                self.end_recording(Why::from_reason(event["reason"].as_str()))?;
             }
             "watch.notice" => self.view.voice.watch.notice(&event),
             "devices" => return self.devices(&event["devices"]),
@@ -2218,7 +2419,7 @@ impl Session<'_> {
                     self.asked = None;
                     self.rejoining = None;
                     self.view.voice.joining = false;
-                    self.hold = None;
+                    self.let_go();
                     self.view.voice.audio_mode = None;
                     if self.view.voice.watch.channel.as_deref() != Some(channel) {
                         self.view.voice.watch.left();
@@ -2266,7 +2467,8 @@ impl Session<'_> {
                     return Ok(());
                 }
                 self.view.voice.secured = event["active"] == true;
-                if !self.view.voice.secured && self.hold.take().is_some() {
+                if !self.view.voice.secured && (self.hold.is_some() || self.priority) {
+                    self.let_go();
                     self.reconfigure()?;
                 }
                 if self.view.voice.secured {
@@ -2364,7 +2566,7 @@ impl Session<'_> {
                     }
                 }
                 if was != allowed(self) {
-                    self.hold = None;
+                    self.let_go();
                     self.reconfigure()?;
                 }
             }
@@ -2498,6 +2700,7 @@ impl Connected {
         let (control, control_rx) = mpsc::channel(256);
         let (text_tx, text_rx) = mpsc::channel(256);
         let (named, mut named_rx) = mpsc::channel::<Named>(8);
+        let (record_events, mut recordings) = mpsc::channel::<RecordEvent>(8);
         let (local, local_rx) = mpsc::channel(1024);
         let (capture, capture_rx) = mpsc::channel(8);
         let (share_events, mut shares) = mpsc::channel(16);
@@ -2528,6 +2731,10 @@ impl Connected {
             away,
             hold: None,
             push_mute: false,
+            priority: false,
+            priority_told: false,
+            recorder: Recorder::default(),
+            record_events,
             hello: &mut self.hello,
             pins: self.pins.as_mut(),
             device: self.device.as_ref(),
@@ -2681,7 +2888,7 @@ impl Connected {
                         if change.is_err() { break Ok(()) }
                         let next = *held.borrow_and_update();
                         let v = &session.view.voice;
-                        if v.audio.activation == crate::audio_profile::Activation::Ptt && v.secured && !v.joining && !v.muted && !v.deafened && !v.server_muted && session.settling.is_none() && v.channel.as_deref().and_then(|id| session.row(id)).is_some_and(|(_,talk)|talk) {
+                        if v.audio.activation == crate::audio_profile::Activation::Ptt && session.may_hold() {
                             let hold = latch(v.audio.ptt_toggle, session.hold, next);
                             if session.hold != hold {
                                 session.hold = hold;
@@ -2714,6 +2921,7 @@ impl Connected {
                         session.publish()?;
                     }
                     Some(event) = shares.recv() => session.share_event(event)?,
+                    Some(event) = recordings.recv() => session.record_event(event)?,
                     Some(named) = named_rx.recv() => session.files_named(named)?,
                     command = commands.recv() => match command {
                         Some(command) => session.command(command)?,
@@ -2867,6 +3075,11 @@ mod tests {
             caps_record(&server),
             Some(json!({"op":"client.caps","caps":["voice.red","share.keyframe"]}))
         );
+        server.features = vec!["voice.record".into()];
+        assert_eq!(
+            caps_record(&server),
+            Some(json!({"op":"client.caps","caps":["record.notice"]}))
+        );
         server.features = vec!["share.feedback".into()];
         assert_eq!(
             caps_record(&server),
@@ -2917,6 +3130,33 @@ mod tests {
         members.pop();
         members.push(in_channel(6, Some("a"), &["voice.RED", "voice.red2"]));
         assert!(!red_peers(&members, 1, "a"));
+    }
+
+    #[test]
+    fn others_give_way_to_the_priority_speakers_of_their_own_channel() {
+        let list = [
+            json!({"id":9,"channelId":"a","priority":true}),
+            json!({"id":2,"channelId":"a","priority":true,"recording":true}),
+            json!({"id":3,"channelId":"b","priority":true}),
+            json!({"id":4,"channelId":"a","recording":false}),
+            // Odd values are no.
+            json!({"id":5,"channelId":"a","priority":"yes","recording":1}),
+            json!({"id":1,"channelId":"a","priority":true}),
+        ]
+        .map(|m| {
+            let mut whole = json!({"username":"u","devices":1,"muted":false,"deafened":false,
+                "serverMuted":false,"away":false,"admin":false});
+            let whole_map = whole.as_object_mut().unwrap();
+            whole_map.extend(m.as_object().unwrap().clone());
+            whole
+        });
+        let list = members(&json!(list)).unwrap();
+        // Not mine (1), and in order, so a new list differs only when it does.
+        assert_eq!(priority_speakers(&list, 1, "a"), [2, 9]);
+        assert_eq!(priority_speakers(&list, 1, "b"), [3]);
+        assert!(priority_speakers(&list, 1, "c").is_empty());
+        let recording: Vec<u64> = (list.iter().filter(|m| m.recording).map(|m| m.id)).collect();
+        assert_eq!(recording, [2]);
     }
 
     #[test]
