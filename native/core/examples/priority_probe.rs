@@ -40,11 +40,25 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     }
     assert!(b.view.voice.can_priority);
 
-    b.feed.voice(Command::Priority(true));
+    b.feed.remote().priority(true);
     shows([&mut a, &mut b], speaker, true).await?;
-    b.feed.voice(Command::Priority(false));
+    b.feed.remote().priority(false);
     shows([&mut a, &mut b], speaker, false).await?;
     println!("Held");
+
+    // A release is applied however many requests wait.
+    let remote = b.feed.remote();
+    remote.priority(true);
+    shows([&mut a, &mut b], speaker, true).await?;
+    // Each changes nothing: this person is not muted.
+    let nothing = || Command::State {
+        muted: false,
+        deafened: false,
+    };
+    while remote.try_voice(nothing()) {}
+    remote.priority(false);
+    shows([&mut a, &mut b], speaker, false).await?;
+    println!("Let go");
 
     // With push to talk it opens the microphone as well.
     b.feed.voice(Command::Audio(AudioPrefs {
@@ -57,15 +71,15 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     })
     .await?;
     assert!(!b.view.voice.ptt_open);
-    b.feed.voice(Command::Priority(true));
+    b.feed.remote().priority(true);
     b.until("an open microphone", 20, |v| v.voice.ptt_open)
         .await?;
-    b.feed.voice(Command::Priority(false));
+    b.feed.remote().priority(false);
     b.until("a closed one", 20, |v| !v.voice.ptt_open).await?;
     println!("Talked");
 
     // A mute lets the key go, and unmuting doesn't press it.
-    b.feed.voice(Command::Priority(true));
+    b.feed.remote().priority(true);
     shows([&mut a, &mut b], speaker, true).await?;
     for muted in [true, false] {
         b.feed.voice(Command::State {
@@ -78,12 +92,12 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     println!("Muted");
 
     // So does another channel.
-    b.feed.voice(Command::Priority(true));
+    b.feed.remote().priority(true);
     shows([&mut a, &mut b], speaker, true).await?;
     b.join(&studio).await?;
     shows([&mut a, &mut b], speaker, false).await?;
     quiet(&mut a, speaker).await?;
-    b.feed.voice(Command::Priority(true));
+    b.feed.remote().priority(true);
     shows([&mut a, &mut b], speaker, true).await?;
     println!("Moved");
 
@@ -92,10 +106,10 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     assert!(taken.ok, "{}", taken.message);
     shows([&mut a, &mut b], speaker, false).await?;
     b.until("no right", 20, |v| !v.voice.can_priority).await?;
-    b.feed.voice(Command::Priority(false));
+    b.feed.remote().priority(false);
     b.until("a closed microphone", 20, |v| !v.voice.ptt_open)
         .await?;
-    b.feed.voice(Command::Priority(true));
+    b.feed.remote().priority(true);
     b.until("an open microphone", 20, |v| v.voice.ptt_open)
         .await?;
     quiet(&mut a, speaker).await?;

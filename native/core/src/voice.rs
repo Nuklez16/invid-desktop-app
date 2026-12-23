@@ -6,7 +6,7 @@ use crate::recording::{Answer, Event as RecordEvent, NOTICE, RECORD, Recorder, S
 use crate::{
     audio_profile::{AudioDevice, AudioPrefs},
     pins::Verdict,
-    session::{Connected, Error, Member, Update, View, WhisperKeys, apply_event, members},
+    session::{Connected, Error, Held, Member, Update, View, apply_event, members},
     share::{Area, Choice, Event as ShareEvent, Permit, ShareView, Sharing},
     sidebar::{Row, snapshot},
     whisper::{Act, CAPABILITY, Done, Plan, Scene, WHISPER, Whispers},
@@ -59,18 +59,11 @@ pub enum Command {
         muted: bool,
         deafened: bool,
     },
-    /// The push-to-mute key is held: the microphone stays closed meanwhile,
-    /// without changing the mute others see (1.0.0's `setMuteKey`).
-    PushMute(bool),
     /// The audio choices (devices, volumes, filters, activation), saved and
     /// applied at once.
     Audio(AudioPrefs),
     /// Record the voice channel this device is in, or stop.
     Record(Option<crate::recording::Start>),
-    /// The priority speaker key is held. It opens the microphone as push to
-    /// talk does, and turns the others in the channel down for everyone
-    /// where this person may do that.
-    Priority(bool),
     /// The whisper lists or their keys changed, or whether others may
     /// whisper to this person (`VoiceSettings::whisper_plan`).
     Whispers(Plan),
@@ -692,6 +685,30 @@ impl Session<'_> {
             return None;
         };
         Some(refusal.into())
+    }
+
+    /// The push-to-mute key was pressed or let go.
+    fn push_mute_key(&mut self, held: bool) -> Result<(), Error> {
+        if self.push_mute == held {
+            return Ok(());
+        }
+        self.push_mute = held;
+        self.reconfigure()?;
+        self.publish()
+    }
+
+    /// The priority speaker key was pressed or let go.
+    fn priority_key(&mut self, held: bool) -> Result<(), Error> {
+        // As push to talk: a press that can't talk does nothing.
+        let held = held && self.may_hold();
+        if self.priority == held {
+            return Ok(());
+        }
+        self.priority = held;
+        // Let go, the microphone closes as it does after push to talk.
+        self.hold = self.hold.or(Some(false));
+        self.reconfigure()?;
+        self.publish()
     }
 
     /// The whisper keys held changed.
@@ -1369,23 +1386,6 @@ impl Session<'_> {
                 if let Some(profile) = self.profile {
                     profile.remember_mute(muted, deafened);
                 }
-                self.reconfigure()?;
-            }
-            Command::PushMute(held) => {
-                if self.push_mute != held {
-                    self.push_mute = held;
-                    self.reconfigure()?;
-                }
-            }
-            Command::Priority(held) => {
-                // As push to talk: a press that can't talk does nothing.
-                let held = held && self.may_hold();
-                if self.priority == held {
-                    return Ok(());
-                }
-                self.priority = held;
-                // Let go, the microphone closes as it does after push to talk.
-                self.hold = self.hold.or(Some(false));
                 self.reconfigure()?;
             }
             Command::Whispers(plan) => {
@@ -2908,8 +2908,7 @@ impl Connected {
         &mut self,
         tx: &watch::Sender<Option<Update>>,
         commands: &mut mpsc::Receiver<Command>,
-        held: &mut watch::Receiver<Option<bool>>,
-        whispering: &mut watch::Receiver<WhisperKeys>,
+        held: &mut Held,
         away: &mut crate::away::Away,
     ) -> Result<(), Error> {
         let initial = std::mem::take(&mut self.initial_events);
@@ -2957,7 +2956,8 @@ impl Connected {
             change: None,
             away,
             hold: None,
-            push_mute: false,
+            // Held through a reconnection, it still closes the microphone.
+            push_mute: *held.push_mute.borrow_and_update(),
             priority: false,
             priority_told: false,
             recorder: Recorder::default(),
@@ -2966,7 +2966,7 @@ impl Connected {
                 (self.profile.as_deref())
                     .map(|p| p.voice_settings().whisper_plan(&server))
                     .unwrap_or_default(),
-                whispering.borrow_and_update().clone(),
+                held.whisper.borrow_and_update().clone(),
             ),
             whisper_done,
             whispered: Vec::new(),
@@ -3115,15 +3115,17 @@ impl Connected {
                 .map_err(|_| "session stalled".into())
         });
         tokio::pin!(engine);
-        held.borrow_and_update();
+        // These have to be pressed again on a new connection.
+        held.talk.borrow_and_update();
+        held.priority.borrow_and_update();
         let result = async {
             loop {
                 let wake = session.deadline();
                 tokio::select! {
                     biased;
-                    change = held.changed() => {
+                    change = held.talk.changed() => {
                         if change.is_err() { break Ok(()) }
-                        let next = *held.borrow_and_update();
+                        let next = *held.talk.borrow_and_update();
                         let v = &session.view.voice;
                         if v.audio.activation == crate::audio_profile::Activation::Ptt && session.may_hold() {
                             let hold = latch(v.audio.ptt_toggle, session.hold, next);
@@ -3134,9 +3136,19 @@ impl Connected {
                             }
                         }
                     }
-                    change = whispering.changed() => {
+                    change = held.push_mute.changed() => {
                         if change.is_err() { break Ok(()) }
-                        let down = whispering.borrow_and_update().clone();
+                        let down = *held.push_mute.borrow_and_update();
+                        session.push_mute_key(down)?;
+                    }
+                    change = held.priority.changed() => {
+                        if change.is_err() { break Ok(()) }
+                        let down = *held.priority.borrow_and_update();
+                        session.priority_key(down)?;
+                    }
+                    change = held.whisper.changed() => {
+                        if change.is_err() { break Ok(()) }
+                        let down = held.whisper.borrow_and_update().clone();
                         session.whisper_keys(down)?;
                     }
                     record = records.recv() => match record {

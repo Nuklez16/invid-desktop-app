@@ -226,11 +226,14 @@ pub struct VoiceSession {
     pub(super) not_whispered: u64,
     /// The last password refusal that opened the prompt.
     password_asks: u64,
-    /// Recordings asked for (true) and stopped, and the priority speaker key.
+    /// Recordings asked for (true) and stopped, and the priority speaker and
+    /// push-to-mute keys.
     #[cfg(test)]
     pub records: std::cell::RefCell<Vec<bool>>,
     #[cfg(test)]
     pub priorities: std::cell::RefCell<Vec<bool>>,
+    #[cfg(test)]
+    pub push_mutes: std::cell::RefCell<Vec<bool>>,
     /// The whisper lists whose keys are held, each time that changed.
     #[cfg(test)]
     pub whispers: std::cell::RefCell<Vec<Vec<String>>>,
@@ -332,6 +335,8 @@ impl VoiceSession {
             records: Default::default(),
             #[cfg(test)]
             priorities: Default::default(),
+            #[cfg(test)]
+            push_mutes: Default::default(),
             #[cfg(test)]
             whispers: Default::default(),
             #[cfg(test)]
@@ -683,7 +688,6 @@ impl VoiceSession {
         #[cfg(test)]
         match &command {
             Command::Record(start) => self.records.borrow_mut().push(start.is_some()),
-            Command::Priority(held) => self.priorities.borrow_mut().push(*held),
             Command::Watch { user, .. } => {
                 self.shown_asked
                     .borrow_mut()
@@ -875,7 +879,7 @@ impl VoiceSession {
                     self.bind_hotkeys(cx);
                     // A new connection's microphone starts open.
                     if self.hotkeys.push_muted() {
-                        self.send(Command::PushMute(true));
+                        self.push_mute(true);
                     }
                 }
                 self.after_view(old.as_ref(), cx);
@@ -1279,6 +1283,24 @@ impl VoiceSession {
     pub fn try_again(&mut self, cx: &mut Context<Self>) {
         if let Some(e) = self.ended.take() {
             self.connect(e.index, None, None, cx);
+        }
+    }
+
+    /// Whether the priority speaker key is held.
+    pub(super) fn priority(&self, held: bool) {
+        #[cfg(test)]
+        self.priorities.borrow_mut().push(held);
+        if let Some(remote) = self.live.as_ref().and_then(|l| l.remote.as_ref()) {
+            remote.priority(held);
+        }
+    }
+
+    /// Whether the push-to-mute key is held.
+    pub(super) fn push_mute(&self, held: bool) {
+        #[cfg(test)]
+        self.push_mutes.borrow_mut().push(held);
+        if let Some(remote) = self.live.as_ref().and_then(|l| l.remote.as_ref()) {
+            remote.push_mute(held);
         }
     }
 
@@ -2425,6 +2447,22 @@ mod tests {
             }
             view.channels = Arc::new(vec![lobby]);
             assert_eq!(tray_voice(s), TrayVoice::Muted);
+        });
+    }
+
+    #[gpui::test]
+    fn held_keys_are_let_go_while_reconnecting(cx: &mut gpui::TestAppContext) {
+        use invid_core::voice_settings::HotkeyAction::{PrioritySpeaker, PushToMute};
+        let session = cx.update(|cx| super::super::fixtures::session("voice-server", cx));
+        session.update(cx, |s, cx| {
+            s.hotkey(PrioritySpeaker, true, cx);
+            s.hotkey(PushToMute, true, cx);
+            s.apply(Some(Update::Reconnecting(1)), cx);
+            assert!(super::super::mute::live_view(s).is_none());
+            s.hotkey(PrioritySpeaker, false, cx);
+            s.hotkey(PushToMute, false, cx);
+            assert_eq!(*s.priorities.borrow(), [true, false]);
+            assert_eq!(*s.push_mutes.borrow(), [true, false]);
         });
     }
 }
