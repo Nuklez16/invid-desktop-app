@@ -204,6 +204,7 @@ async fn run(mut fixture: Fixture) -> Result<(), Error> {
             [7; 16],
             &pass,
             password.as_ref().map(|p| p.as_str()),
+            None,
         )
         .await?;
     let connected = pending.open().await?;

@@ -438,6 +438,18 @@ pub enum Request {
     /// This person compared someone's code and it matched: trust their
     /// devices as they are now. Refused if they changed meanwhile.
     ConfirmCode(u64, String),
+    /// Make an invite, answered in `made_invite`: the channel it leads to,
+    /// how many hours it lasts (one of `invite::HOURS`) and how many people
+    /// may use it, with None for no channel, no end and no limit.
+    CreateInvite {
+        channel: Option<String>,
+        hours: Option<u32>,
+        max_uses: Option<u32>,
+    },
+    /// Load the invites this person may manage into `invites`.
+    ListInvites,
+    /// Stop an invite working, by its token.
+    RevokeInvite(zeroize::Zeroizing<String>),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -479,6 +491,9 @@ pub enum Kind {
     ConfirmCode,
     Nickname,
     Status,
+    CreateInvite,
+    ListInvites,
+    RevokeInvite,
 }
 
 /// The answer to one request, in words for the person.
@@ -530,6 +545,15 @@ pub struct Community {
     pub info: Option<MemberInfo>,
     /// When it came, so times in it can keep counting.
     pub info_at: Option<Instant>,
+    /// The invites this person may manage, once listed: live ones first.
+    pub invites: Option<Vec<crate::invite::Invite>>,
+    /// The invite last made here.
+    pub made_invite: Option<crate::invite::Invite>,
+    /// Where this session reached the server, for making links.
+    pub reached: Option<crate::invite::Reached>,
+    /// The channel the link just used leads to, in the first session after
+    /// joining with one. It may be gone, or not for this person to see.
+    pub invite_channel: Option<String>,
     /// The latest outcome and its sequence number, which grows with each.
     pub result: Option<(u64, Outcome)>,
 }
@@ -719,7 +743,9 @@ fn done(kind: Kind) -> &'static str {
         Kind::ReorderRoles => "Role order saved.",
         Kind::MemberRoles => "Roles updated.",
         Kind::MemberAdmin => "Admin updated.",
-        Kind::ListMembers | Kind::ListBans | Kind::Info => "",
+        Kind::ListMembers | Kind::ListBans | Kind::Info | Kind::ListInvites => "",
+        Kind::CreateInvite => "Invite link made.",
+        Kind::RevokeInvite => "Invite revoked.",
         Kind::Unban => "Unbanned.",
         Kind::RedeemKey => "Key redeemed: you are an Admin.",
         Kind::Leave => "You left the server.",
@@ -907,6 +933,30 @@ impl Tracker {
                 view.developer_on = on;
                 return None;
             }
+            Request::CreateInvite { channel, hours, max_uses } => {
+                if hours.is_some_and(|h| !crate::invite::HOURS.contains(&h))
+                    || max_uses.is_some_and(|n| !(1..=crate::invite::USES_MAX).contains(&n))
+                {
+                    Err((Kind::CreateInvite, "Those limits are not valid."))
+                } else {
+                    let mut record = json!({"op":"invite.create"});
+                    // What is not limited is left out.
+                    if let Some(channel) = channel {
+                        record["channelId"] = channel.into();
+                    }
+                    if let Some(hours) = hours {
+                        record["hours"] = hours.into();
+                    }
+                    if let Some(uses) = max_uses {
+                        record["maxUses"] = uses.into();
+                    }
+                    Ok((record, plain(Kind::CreateInvite)))
+                }
+            }
+            Request::ListInvites => Ok((json!({"op":"invite.list"}), plain(Kind::ListInvites))),
+            Request::RevokeInvite(token) => {
+                Ok((json!({"op":"invite.revoke","token":*token}), plain(Kind::RevokeInvite)))
+            }
             // Answered by the session from its pins.
             Request::SecurityCode(_) | Request::ConfirmCode(..) => return None,
         };
@@ -998,6 +1048,12 @@ impl Tracker {
                 }
                 match kind {
                     Kind::ListBans => view.bans = Some(bans(&reply["bans"])),
+                    Kind::ListInvites => {
+                        view.invites = Some(crate::invite::invites(&reply["invites"]));
+                    }
+                    Kind::CreateInvite => {
+                        view.made_invite = crate::invite::Invite::read(&reply["invite"]);
+                    }
                     Kind::Info => {
                         view.info = member_info(&reply["info"]);
                         view.info_at = Some(Instant::now());
@@ -1015,10 +1071,14 @@ impl Tracker {
                     view.roles.sort_by_key(|r| r.position);
                 }
                 self.finish(view, kind, true, done(kind).into(), role);
-                Some(if kind == Kind::Leave {
-                    Follow::Left
-                } else {
-                    Follow::Nothing
+                Some(match kind {
+                    Kind::Leave => Follow::Left,
+                    // The server doesn't announce changes to invites.
+                    Kind::CreateInvite | Kind::RevokeInvite => Follow::Send(
+                        json!({"op":"invite.list"}),
+                        Pending::Plain(Kind::ListInvites),
+                    ),
+                    _ => Follow::Nothing,
                 })
             }
         }
@@ -1253,6 +1313,65 @@ mod picture_tests {
                 ..Default::default()
             }),
         }
+    }
+
+    #[test]
+    fn invites_are_made_listed_and_revoked() {
+        use crate::invite::State;
+        let token = "AbCdEfGhIjKlMnOpQrSt_-";
+        let invite = |uses: u32| {
+            json!({"token":token,"creator":{"id":5,"username":"Sam"},"channelId":null,
+                "createdAt":1,"expiresAt":null,"maxUses":5,"uses":uses,"revoked":false})
+        };
+        let (mut view, mut asks) = (Community::default(), Tracker::default());
+        let make = |channel: Option<&str>, hours, max_uses| Request::CreateInvite {
+            channel: channel.map(Into::into),
+            hours,
+            max_uses,
+        };
+        // Limits the server doesn't offer never leave.
+        for (hours, uses) in [(Some(2), None), (None, Some(0)), (None, Some(1001))] {
+            assert!(asks.prepare(&mut view, make(None, hours, uses)).is_none());
+            assert!(!view.result.take().unwrap().1.ok);
+        }
+        let (record, _) = asks.prepare(&mut view, make(None, None, None)).unwrap();
+        assert_eq!(record, json!({"op":"invite.create"}));
+        let (record, pending) =
+            (asks.prepare(&mut view, make(Some("c1"), Some(24), Some(5)))).unwrap();
+        assert_eq!(
+            record,
+            json!({"op":"invite.create","channelId":"c1","hours":24,"maxUses":5})
+        );
+        asks.sent(1, pending);
+        // Made: the list is asked for again.
+        let follow = asks.reply(&mut view, &json!({"re":1,"ok":true,"invite":invite(0)}));
+        let Some(Follow::Send(record, pending)) = follow else {
+            panic!("not listed again");
+        };
+        assert_eq!(record, json!({"op":"invite.list"}));
+        assert_eq!(view.made_invite.as_ref().unwrap().token, token);
+        assert_eq!(view.result.as_ref().unwrap().1.kind, Kind::CreateInvite);
+        asks.sent(2, pending);
+        let follow = asks.reply(
+            &mut view,
+            &json!({"re":2,"ok":true,"invites":[invite(5), 3]}),
+        );
+        assert_eq!(follow, Some(Follow::Nothing));
+        let list = view.invites.clone().unwrap();
+        assert_eq!((list.len(), list[0].state(2)), (1, State::UsedUp));
+        let (record, pending) = asks
+            .prepare(&mut view, Request::RevokeInvite(token.to_owned().into()))
+            .unwrap();
+        assert_eq!(record, json!({"op":"invite.revoke","token":token}));
+        asks.sent(3, pending);
+        // Refused: in the server's words, and the list stays.
+        asks.reply(
+            &mut view,
+            &json!({"re":3,"ok":false,"error":"forbidden","message":"No."}),
+        );
+        let (_, outcome) = view.result.clone().unwrap();
+        assert_eq!((outcome.ok, outcome.message.as_str()), (false, "No."));
+        assert_eq!(view.invites, Some(list));
     }
 
     #[test]

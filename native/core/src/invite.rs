@@ -1,0 +1,920 @@
+//! Invite links (the server feature `invite`): the `invid://join?…` link
+//! itself, what a server says about an invite, and the token kept for a
+//! server joined with one.
+//!
+//! A link comes from anyone: a web page, another program, a message. It is
+//! read strictly or not at all, and nothing is joined before the person
+//! agrees. The certificate it names is the only one accepted for it.
+use crate::{
+    DEFAULT_PORT, Servers,
+    community::{display, plain_id, user_id},
+    migration::{NativeProfile, exists, read},
+};
+use invid_devices::protection::protect;
+use serde_json::Value;
+use std::{collections::HashMap, io, num::NonZeroU16};
+use zeroize::Zeroizing;
+
+/// The longest link read: a 253-character name, a port, a certificate and
+/// a token fit well inside it.
+pub const LINK_MAX: usize = 1024;
+/// How long an invite may last, in hours, as the server takes it.
+pub const HOURS: [u32; 6] = [1, 6, 12, 24, 168, 720];
+/// The most uses an invite can be limited to.
+pub const USES_MAX: u32 = 1000;
+/// The most invites a server lists.
+const LISTED: usize = 1000;
+
+/// Where an invite leads: a server's address, the certificate it must show,
+/// and the token that lets the person in. Debug leaves the token out.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Link {
+    pub host: String,
+    pub port: u16,
+    /// The SHA-256 of the server's certificate.
+    pub fingerprint: [u8; 32],
+    token: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for Link {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Link({})", self.address())
+    }
+}
+
+/// A token as the server makes them: 16 bytes in URL-safe base64.
+fn is_token(text: &str) -> bool {
+    text.len() == 22
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn fingerprint(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// `%5B` as `[`. None for a broken escape or anything that isn't plain ASCII.
+fn unescape(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut bytes = text.bytes();
+    while let Some(b) = bytes.next() {
+        let b = if b == b'%' {
+            let mut digit = || char::from(bytes.next()?).to_digit(16);
+            (digit()? * 16 + digit()?) as u8
+        } else {
+            b
+        };
+        out.push(b.is_ascii_graphic().then_some(char::from(b))?);
+    }
+    Some(out)
+}
+
+/// Whether a text is meant as an Invid link, well formed or not.
+pub fn is_link(text: &str) -> bool {
+    let text = text.trim_start().as_bytes();
+    text.len() >= 6 && text[..6].eq_ignore_ascii_case(b"invid:")
+}
+
+impl Link {
+    pub fn new(host: &str, port: u16, fingerprint: [u8; 32], token: &str) -> Option<Self> {
+        let host = host.to_ascii_lowercase();
+        crate::valid_endpoint(&host)?;
+        (port != 0 && is_token(token)).then(|| Self {
+            host,
+            port,
+            fingerprint,
+            token: Zeroizing::new(token.to_owned()),
+        })
+    }
+
+    /// Reads `invid://join?a=<host[:port]>&fp=<64 hex>&t=<token>`, with each
+    /// part exactly once and nothing else. Some systems add a slash after
+    /// `join`, which is allowed.
+    pub fn parse(text: &str) -> Option<Self> {
+        if text.len() > LINK_MAX || !text.bytes().all(|b| b.is_ascii_graphic()) {
+            return None;
+        }
+        let (scheme, rest) = text.split_once("://")?;
+        if !scheme.eq_ignore_ascii_case("invid") {
+            return None;
+        }
+        let (action, query) = rest.split_once('?')?;
+        if !matches!(action, "join" | "join/") {
+            return None;
+        }
+        let (mut address, mut certificate, mut token) = (None, None, None);
+        for pair in query.split('&') {
+            let (key, value) = pair.split_once('=')?;
+            let slot = match key {
+                "a" => &mut address,
+                "fp" => &mut certificate,
+                "t" => &mut token,
+                _ => return None,
+            };
+            if slot.replace(value).is_some() {
+                return None;
+            }
+        }
+        let (host, port) = crate::parse_endpoint(&unescape(address?)?)?;
+        Self::new(&host, port, fingerprint(certificate?)?, token?)
+    }
+
+    /// The link as it is shared.
+    pub fn url(&self) -> String {
+        // An IPv6 address's brackets don't belong in a query as they are.
+        let mut address = if self.host.contains(':') {
+            format!("%5B{}%5D", self.host)
+        } else {
+            self.host.clone()
+        };
+        if self.port != DEFAULT_PORT {
+            address.push_str(&format!(":{}", self.port));
+        }
+        let hex: String = (self.fingerprint.iter())
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!("invid://join?a={address}&fp={hex}&t={}", self.token())
+    }
+
+    /// `host:port`, as bookmarks are named.
+    pub fn address(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+
+    pub(crate) fn token(&self) -> &str {
+        &self.token
+    }
+}
+
+/// An invite as the server lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Invite {
+    pub token: String,
+    pub creator: u64,
+    /// The creator's account name, for someone the member list lacks.
+    pub creator_name: String,
+    /// The channel it leads to, or None.
+    pub channel: Option<String>,
+    pub created_at: u64,
+    /// When it ends, in ms since the epoch, or None for never.
+    pub expires_at: Option<u64>,
+    /// None for no limit.
+    pub max_uses: Option<u32>,
+    pub uses: u32,
+    pub revoked: bool,
+}
+
+/// Whether an invite still lets new people in, and why not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Live,
+    /// Those who came with it can still come back.
+    UsedUp,
+    Expired,
+    Revoked,
+}
+
+impl Invite {
+    pub(crate) fn read(v: &Value) -> Option<Self> {
+        let count = |v: &Value| v.as_u64().map(|n| n.min(u64::from(u32::MAX)) as u32);
+        Some(Self {
+            token: v["token"].as_str().filter(|t| is_token(t))?.to_owned(),
+            creator: user_id(&v["creator"]["id"])?,
+            creator_name: display(&v["creator"]["username"], 64),
+            channel: plain_id(&v["channelId"], 128),
+            created_at: v["createdAt"].as_u64()?,
+            expires_at: v["expiresAt"].as_u64(),
+            max_uses: count(&v["maxUses"]),
+            uses: count(&v["uses"]).unwrap_or(0),
+            revoked: v["revoked"] == true,
+        })
+    }
+
+    pub fn state(&self, now_ms: u64) -> State {
+        if self.revoked {
+            State::Revoked
+        } else if self.expires_at.is_some_and(|at| at <= now_ms) {
+            State::Expired
+        } else if self.max_uses.is_some_and(|max| self.uses >= max) {
+            State::UsedUp
+        } else {
+            State::Live
+        }
+    }
+}
+
+pub(crate) fn invites(value: &Value) -> Vec<Invite> {
+    (value.as_array().into_iter().flatten())
+        .filter_map(Invite::read)
+        .take(LISTED)
+        .collect()
+}
+
+/// Where this session reached its server: what a link names besides the token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reached {
+    pub host: String,
+    pub port: u16,
+    pub fingerprint: [u8; 32],
+}
+
+impl Reached {
+    /// The link for one of this server's invites.
+    pub fn link(&self, token: &str) -> Option<Link> {
+        Link::new(&self.host, self.port, self.fingerprint, token)
+    }
+
+    /// Whether the address only works on this computer or its network, so a
+    /// link with it is no use to anyone elsewhere.
+    pub fn is_local(&self) -> bool {
+        use std::net::IpAddr;
+        match self.host.parse::<IpAddr>() {
+            Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+            Ok(IpAddr::V6(ip)) => {
+                ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
+            }
+            Err(_) => !self.host.contains('.') || self.host.ends_with(".local"),
+        }
+    }
+}
+
+/// Why a link can't be used to join.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinError {
+    /// The server shows, or was trusted with, another certificate or
+    /// identity than the link's. Never settled by asking the person.
+    Changed,
+    /// The list holds as many servers as it can.
+    Full,
+    Failed(crate::discovery::Failure),
+}
+
+impl From<crate::discovery::Failure> for JoinError {
+    fn from(failure: crate::discovery::Failure) -> Self {
+        use crate::discovery::Failure;
+        match failure {
+            Failure::Changed(_) | Failure::Untrusted(_) | Failure::Identity(_) => Self::Changed,
+            other => Self::Failed(other),
+        }
+    }
+}
+
+/// What a link's server said about itself, under the link's certificate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preview {
+    pub link: Link,
+    /// The server's own name.
+    pub name: String,
+    pub online: u32,
+    /// The bookmark this server already has, by address.
+    pub saved: Option<String>,
+    pub(crate) id: String,
+    /// A public authority vouches for the certificate, so it is not pinned:
+    /// such certificates are replaced every few months.
+    pub(crate) public: bool,
+}
+
+impl Preview {
+    /// The address connected to: the bookmark's, else the link's.
+    pub fn address(&self) -> String {
+        self.saved.clone().unwrap_or_else(|| self.link.address())
+    }
+
+    pub fn server_id(&self) -> &str {
+        &self.id
+    }
+
+    /// One made up, for previews and tests of the dialog.
+    pub fn made_up(link: Link, name: &str, online: u32) -> Self {
+        Self {
+            link,
+            name: name.into(),
+            online,
+            saved: None,
+            id: "preview".into(),
+            public: false,
+        }
+    }
+}
+
+/// How a link is used with the saved servers.
+pub(crate) struct Invited {
+    /// The list to connect with: this server held to the link's certificate.
+    pub(crate) servers: Servers,
+    pub(crate) index: usize,
+    /// The list to save once the server has let the person in.
+    pub(crate) keep: Servers,
+}
+
+impl Servers {
+    /// The list for joining the server that calls itself `id` with a link,
+    /// adding a bookmark if it has none. The link's certificate is the only
+    /// one accepted: a bookmark that trusts another one, or another identity
+    /// at that address, is `Changed`.
+    pub(crate) fn invited(
+        &self,
+        link: &Link,
+        id: &str,
+        name: &str,
+        public: bool,
+    ) -> Result<Invited, JoinError> {
+        let at = self.at(&link.address());
+        if at.is_some_and(|i| self.saved[i].server_id.as_deref().is_some_and(|s| s != id)) {
+            return Err(JoinError::Changed);
+        }
+        // The same server may be saved under another address: use that one,
+        // where it still has to show the link's certificate.
+        let known = (self.saved.iter()).position(|b| b.server_id.as_deref() == Some(id));
+        let mut saved = self.saved.clone();
+        let index = match known.or(at) {
+            Some(i) => {
+                if saved[i].pin.is_some_and(|pin| pin != link.fingerprint) {
+                    return Err(JoinError::Changed);
+                }
+                i
+            }
+            None => {
+                if saved.len() >= crate::MAX_SERVERS {
+                    return Err(JoinError::Full);
+                }
+                saved.push(crate::Bookmark {
+                    host: link.host.clone(),
+                    port: NonZeroU16::new(link.port).ok_or(JoinError::Changed)?,
+                    name: name.to_owned(),
+                    pin: None,
+                    server_id: None,
+                    startup: false,
+                });
+                saved.len() - 1
+            }
+        };
+        let pinned = saved[index].pin.is_some();
+        saved[index].server_id = Some(id.to_owned());
+        saved[index].pin = Some(link.fingerprint);
+        let checked = |saved| {
+            Self::checked(saved, self.resume.clone())
+                .map_err(|_| JoinError::Failed(crate::discovery::Failure::InvalidBookmark))
+        };
+        let servers = checked(saved.clone())?;
+        if public && !pinned {
+            saved[index].pin = None;
+        }
+        Ok(Invited {
+            servers,
+            index,
+            keep: checked(saved)?,
+        })
+    }
+}
+
+// ---- The token kept for a server joined with a link ------------------------------
+
+/// A file of its own: 1.9.0 and earlier refuse a servers file with a field
+/// they don't know, and then don't open the profile at all. They leave this
+/// file alone, and ask for the server's password instead.
+const FILE: &str = "native-invites-v1.sealed";
+const DOMAIN: &[u8] = b"au.invid.desktop:native-invites:v1";
+
+/// Invites belong to a server's identity, not its address, so one is never
+/// sent to another server that took the address; and to the account that
+/// used it.
+fn slot(server: &str, user: u64) -> String {
+    format!("{server}\0{user}")
+}
+
+type Kept = HashMap<String, String>;
+
+impl NativeProfile {
+    fn kept_invites(&self) -> io::Result<Kept> {
+        let path = self.root.join(FILE);
+        if !exists(&path)? {
+            return Ok(Kept::new());
+        }
+        let mut sealed = read(&path)?;
+        let plain = protect(&mut sealed, &mut DOMAIN.to_vec(), false)?;
+        serde_json::from_slice(&plain).map_err(|_| io::ErrorKind::InvalidData.into())
+    }
+
+    /// Changes the kept invites; writes only a real change. A file that can't
+    /// be read is started again: losing it costs a password prompt.
+    fn change_invites(&self, change: impl FnOnce(&mut Kept)) -> io::Result<()> {
+        let _guard = self.invites.lock().unwrap_or_else(|p| p.into_inner());
+        let before = self.kept_invites();
+        let mut kept = before.as_ref().cloned().unwrap_or_default();
+        change(&mut kept);
+        if before.is_ok_and(|b| b == kept) {
+            return Ok(());
+        }
+        let mut plain =
+            Zeroizing::new(serde_json::to_vec(&kept).map_err(|_| io::ErrorKind::InvalidData)?);
+        let sealed = protect(&mut plain, &mut DOMAIN.to_vec(), true)?;
+        crate::migration::write_sealed(&self.root, FILE, &sealed)
+    }
+
+    /// The invite `user` joined a server with, if it is still worth sending.
+    pub(crate) fn invite(&self, server: &str, user: u64) -> Option<Zeroizing<String>> {
+        let _guard = self.invites.lock().unwrap_or_else(|p| p.into_inner());
+        self.kept_invites()
+            .ok()?
+            .remove(&slot(server, user))
+            .filter(|t| is_token(t))
+            .map(Zeroizing::new)
+    }
+
+    /// Keeps the invite `user` joined with, for later connections. Those of
+    /// servers no longer saved go.
+    pub(crate) fn keep_invite(&self, server: &str, user: u64, token: &str) -> io::Result<()> {
+        let servers = self.servers();
+        let saved = |key: &str| {
+            let id = key.rsplit_once('\0').map(|(id, _)| id);
+            (servers.bookmarks().iter()).any(|b| b.server_id.as_deref() == id && id.is_some())
+        };
+        self.change_invites(|kept| {
+            kept.retain(|key, _| saved(key));
+            kept.insert(slot(server, user), token.to_owned());
+        })
+    }
+
+    /// Forgets the invite `user` joined a server with, once it is refused.
+    pub(crate) fn forget_invite(&self, server: &str, user: u64) -> io::Result<()> {
+        self.change_invites(|kept| {
+            kept.remove(&slot(server, user));
+        })
+    }
+
+    /// Forgets every account's invite for a server that is removed.
+    pub(crate) fn forget_invites(&self, server: &str) -> io::Result<()> {
+        let prefix = format!("{server}\0");
+        self.change_invites(|kept| kept.retain(|key, _| !key.starts_with(&prefix)))
+    }
+}
+
+/// Connects with the invite kept for a server, and once more without it when
+/// the server no longer takes it: then a server with a password asks for it.
+/// `attempt` is told whether it may use the kept invite. A refused invite is
+/// never sent again, because each one counts as a wrong password.
+pub(crate) async fn with_kept<T, F>(
+    kept: bool,
+    mut attempt: impl FnMut(bool) -> F,
+) -> Result<T, crate::session::Error>
+where
+    F: Future<Output = Result<T, crate::session::Error>>,
+{
+    match attempt(kept).await {
+        Err(crate::session::Error::InviteInvalid(_)) if kept => attempt(false).await,
+        result => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Bookmark, session::Error};
+    use serde_json::json;
+
+    const TOKEN: &str = "AbCdEfGhIjKlMnOpQrSt_-";
+    const FP: [u8; 32] = [0xab; 32];
+
+    fn hex() -> String {
+        "ab".repeat(32)
+    }
+
+    fn link(address: &str) -> Option<Link> {
+        Link::parse(&format!("invid://join?a={address}&fp={}&t={TOKEN}", hex()))
+    }
+
+    #[test]
+    fn a_link_round_trips() {
+        for (host, port, shown) in [
+            ("voice.example.com", 9987, "a=voice.example.com&"),
+            ("voice.example.com", 443, "a=voice.example.com:443&"),
+            ("203.0.113.10", 9000, "a=203.0.113.10:9000&"),
+            ("2001:db8::1", 9987, "a=%5B2001:db8::1%5D&"),
+            ("::1", 1, "a=%5B::1%5D:1&"),
+        ] {
+            let made = Link::new(host, port, FP, TOKEN).unwrap();
+            assert!(made.url().contains(shown), "{}", made.url());
+            let read = Link::parse(&made.url()).unwrap();
+            assert_eq!(read, made);
+            assert_eq!((read.host.as_str(), read.port), (host, port));
+            assert_eq!(read.fingerprint, FP);
+            assert_eq!(read.token(), TOKEN);
+        }
+        // As written out by hand, or changed on the way here.
+        assert_eq!(link("[::1]:9987").unwrap().address(), "::1:9987");
+        assert_eq!(link("Voice.Example").unwrap().host, "voice.example");
+        let upper = format!(
+            "INVID://join/?t={TOKEN}&fp={}&a=home%3A9000",
+            hex().to_uppercase()
+        );
+        assert_eq!(Link::parse(&upper).unwrap().address(), "home:9000");
+        // The token stays out of logs.
+        assert!(!format!("{:?}", link("home").unwrap()).contains(TOKEN));
+    }
+
+    #[test]
+    fn anything_else_is_not_a_link() {
+        let hex = hex();
+        let ok = format!("a=home&fp={hex}&t={TOKEN}");
+        assert!(Link::parse(&format!("invid://join?{ok}")).is_some());
+        for bad in [
+            String::new(),
+            "invid:".into(),
+            "invid://".into(),
+            "invid://join".into(),
+            "invid://join?".into(),
+            ok.clone(),
+            // Another scheme, action or shape.
+            format!("https://join?{ok}"),
+            format!("xinvid://join?{ok}"),
+            format!("invid:join?{ok}"),
+            format!("invid://leave?{ok}"),
+            format!("invid://JOIN?{ok}"),
+            format!("invid://join//?{ok}"),
+            format!("invid://join/x?{ok}"),
+            format!("invid://u@join?{ok}"),
+            format!("invid://join:1?{ok}"),
+            format!("invid://?{ok}"),
+            // Parts missing, twice, unknown or empty.
+            format!("invid://join?fp={hex}&t={TOKEN}"),
+            format!("invid://join?a=home&t={TOKEN}"),
+            format!("invid://join?a=home&fp={hex}"),
+            format!("invid://join?{ok}&a=home"),
+            format!("invid://join?{ok}&t={TOKEN}"),
+            format!("invid://join?{ok}&x=1"),
+            format!("invid://join?{ok}&"),
+            format!("invid://join?&{ok}"),
+            format!("invid://join?A=home&fp={hex}&t={TOKEN}"),
+            format!("invid://join?a&fp={hex}&t={TOKEN}"),
+            format!("invid://join?a=&fp={hex}&t={TOKEN}"),
+            format!("invid://join?{ok}#top"),
+            // White space, control characters, quotes and other writing.
+            format!(" invid://join?{ok}"),
+            format!("invid://join?{ok}\n"),
+            format!("invid://join?{ok}\0"),
+            format!("invid://join?{ok}\" --first-install"),
+            format!("invid://join?{ok}é"),
+            // Certificates.
+            format!("invid://join?a=home&fp={}&t={TOKEN}", &hex[1..]),
+            format!("invid://join?a=home&fp={hex}0&t={TOKEN}"),
+            format!("invid://join?a=home&fp={}zz&t={TOKEN}", &hex[2..]),
+            format!("invid://join?a=home&fp=+1{}&t={TOKEN}", &hex[2..]),
+            format!("invid://join?a=home&fp={}&t={TOKEN}", "ab:".repeat(21)),
+            // Tokens.
+            format!("invid://join?a=home&fp={hex}&t={}", &TOKEN[1..]),
+            format!("invid://join?a=home&fp={hex}&t={TOKEN}A"),
+            format!("invid://join?a=home&fp={hex}&t=AbCdEfGhIjKlMnOpQrSt+/"),
+            format!("invid://join?a=home&fp={hex}&t=%41bCdEfGhIjKlMnOpQrS"),
+            // Far too long.
+            format!("invid://join?a={}&fp={hex}&t={TOKEN}", "a".repeat(LINK_MAX)),
+        ] {
+            assert!(Link::parse(&bad).is_none(), "{bad:?}");
+        }
+        for address in [
+            "home:",
+            "home:0",
+            "home:65536",
+            "home:99999999",
+            "home:+80",
+            "home:80:80",
+            "::1",
+            "[::1",
+            "[::1]x",
+            "[home]",
+            "[::1%25eth0]",
+            "user@home",
+            "home/path",
+            "home%2Fpath",
+            "home%00",
+            "home%20",
+            "home%",
+            "home%5",
+            "home%zz",
+            "h%C3%B6me",
+            "https://home",
+            "home?x",
+            &"a".repeat(254),
+        ] {
+            assert!(link(address).is_none(), "{address:?}");
+        }
+    }
+
+    #[test]
+    fn a_pasted_link_is_told_from_an_address() {
+        for yes in ["invid://join?a=x", " invid://", "INVID:anything"] {
+            assert!(is_link(yes), "{yes}");
+        }
+        for no in [
+            "",
+            "invid",
+            "invid.example.com",
+            "invi\u{e9}d:",
+            "https://invid.au",
+        ] {
+            assert!(!is_link(no), "{no}");
+        }
+    }
+
+    fn saved(host: &str, pin: Option<[u8; 32]>, id: Option<&str>) -> Bookmark {
+        Bookmark {
+            host: host.into(),
+            port: NonZeroU16::new(9987).unwrap(),
+            name: host.into(),
+            pin,
+            server_id: id.map(Into::into),
+            startup: false,
+        }
+    }
+
+    fn servers(list: Vec<Bookmark>) -> Servers {
+        Servers::checked(list, None).unwrap()
+    }
+
+    #[test]
+    fn a_link_pins_its_certificate_for_a_new_server() {
+        let link = link("home").unwrap();
+        let list = servers(vec![saved("other", Some([1; 32]), Some("o"))]);
+        let joined = list.invited(&link, "srv", "Home", false).unwrap();
+        assert_eq!(joined.index, 1);
+        for list in [&joined.servers, &joined.keep] {
+            let new = &list.bookmarks()[1];
+            assert_eq!((new.host.as_str(), new.name.as_str()), ("home", "Home"));
+            assert_eq!((new.pin, new.server_id.as_deref()), (Some(FP), Some("srv")));
+            assert!(list.bookmarks()[0].pin == Some([1; 32]));
+        }
+        // A publicly trusted certificate must match this time, but isn't
+        // pinned: the next one the server gets would look like an attack.
+        let public = list.invited(&link, "srv", "Home", true).unwrap();
+        assert_eq!(public.servers.bookmarks()[1].pin, Some(FP));
+        assert_eq!(public.keep.bookmarks()[1].pin, None);
+        // Nothing changed in the list itself.
+        assert_eq!(list.bookmarks().len(), 1);
+        let full = servers(
+            (0..20)
+                .map(|n| saved(&format!("h{n}"), None, None))
+                .collect(),
+        );
+        assert_eq!(
+            full.invited(&link, "srv", "Home", false).err(),
+            Some(JoinError::Full)
+        );
+    }
+
+    #[test]
+    fn a_link_never_overrides_what_a_bookmark_trusts() {
+        let link = link("home").unwrap();
+        let try_with = |b: Bookmark| {
+            let list = servers(vec![saved("other", None, None), b]);
+            list.invited(&link, "srv", "Renamed", false)
+                .map(|j| (j.index, j.keep.bookmarks()[1].clone()))
+        };
+        let changed = Err(JoinError::Changed);
+        // The same address: with the same certificate, one never trusted yet,
+        // another certificate, and another identity.
+        let mut same = saved("home", Some(FP), Some("srv"));
+        same.startup = true;
+        assert_eq!(try_with(same.clone()).unwrap(), (1, same));
+        let (_, fresh) = try_with(saved("home", None, None)).unwrap();
+        assert_eq!((fresh.pin, fresh.name.as_str()), (Some(FP), "home"));
+        assert_eq!(try_with(saved("home", Some([2; 32]), Some("srv"))), changed);
+        assert_eq!(try_with(saved("home", Some([2; 32]), None)), changed);
+        assert_eq!(try_with(saved("home", Some(FP), Some("else"))), changed);
+        // The same server at another address: that bookmark is used.
+        let (index, kept) = try_with(saved("lan", Some(FP), Some("srv"))).unwrap();
+        assert_eq!((index, kept.host.as_str()), (1, "lan"));
+        assert_eq!(try_with(saved("lan", Some([2; 32]), Some("srv"))), changed);
+    }
+
+    impl std::fmt::Debug for Bookmark {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}:{} {:?}", self.host, self.port, self.server_id)
+        }
+    }
+
+    #[test]
+    fn invites_are_read_and_say_whether_they_work() {
+        let one = |change: Value| {
+            let mut v = json!({"token":TOKEN,"creator":{"id":7,"username":"wren"},
+                "channelId":"c1","createdAt":10,"expiresAt":null,"maxUses":null,"uses":0,
+                "revoked":false});
+            for (k, x) in change.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            Invite::read(&v)
+        };
+        let plain = one(json!({})).unwrap();
+        assert_eq!((plain.creator, plain.creator_name.as_str()), (7, "wren"));
+        assert_eq!(plain.channel.as_deref(), Some("c1"));
+        assert_eq!(plain.state(u64::MAX), State::Live);
+        for (change, state) in [
+            (json!({"expiresAt":101}), State::Live),
+            (json!({"expiresAt":100}), State::Expired),
+            (json!({"maxUses":5,"uses":4}), State::Live),
+            (json!({"maxUses":5,"uses":5}), State::UsedUp),
+            (json!({"maxUses":5,"uses":5,"expiresAt":1}), State::Expired),
+            (json!({"revoked":true,"expiresAt":1}), State::Revoked),
+        ] {
+            assert_eq!(one(change.clone()).unwrap().state(100), state, "{change}");
+        }
+        assert!(one(json!({"token":"short"})).is_none());
+        assert!(one(json!({"creator":null})).is_none());
+        assert_eq!(invites(&json!([1, {}, "x"])), []);
+        assert_eq!(invites(&json!(null)), []);
+    }
+
+    #[test]
+    fn a_link_says_when_only_this_network_can_use_it() {
+        for (host, local) in [
+            ("voice.example.com", false),
+            ("203.0.113.10", false),
+            ("2001:db8::1", false),
+            ("192.168.1.4", true),
+            ("127.0.0.1", true),
+            ("::1", true),
+            ("fd00::1", true),
+            ("localhost", true),
+            ("nas.local", true),
+        ] {
+            let reached = Reached {
+                host: host.into(),
+                port: 9987,
+                fingerprint: FP,
+            };
+            assert_eq!(reached.is_local(), local, "{host}");
+            assert!(reached.link(TOKEN).is_some());
+            assert!(reached.link("no").is_none());
+        }
+    }
+
+    /// A server's `/api/info` on a local port, and its certificate.
+    async fn server() -> (u16, [u8; 32]) {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let leaf = include_bytes!("link_preview/testdata/leaf.pem");
+        let leaf = CertificateDer::from_pem_slice(leaf).unwrap();
+        let fingerprint = crate::voice_tls::fingerprint_of(&leaf);
+        let key = include_bytes!("link_preview/testdata/leaf.key");
+        let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![leaf], PrivateKeyDer::from_pem_slice(key).unwrap())
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    continue;
+                };
+                let mut head = [0; 4096];
+                let n = tls.read(&mut head).await.unwrap();
+                let head = String::from_utf8_lossy(&head[..n]).into_owned();
+                // The invite is not shown to a server before the person agrees.
+                assert!(head.starts_with("GET /api/info ") && !head.contains(TOKEN));
+                let body = json!({"protocol":2,"serverId":"srv","passwordRequired":true,
+                    "online":3,"maxUsers":64,"version":"1.7.0","name":"Night\u{202e} Owls",
+                    "features":["invite"]})
+                .to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = tls.write_all(reply.as_bytes()).await;
+                let _ = tls.shutdown().await;
+            }
+        });
+        (port, fingerprint)
+    }
+
+    fn profile(root: &std::path::Path) -> NativeProfile {
+        use invid_engine::handoff;
+        let mut raw = serde_json::to_vec(&json!({"schema":1,"source":"1.0.0","preferences":{},
+            "records":[],"packs":[]}))
+        .unwrap();
+        std::fs::write(root.join(handoff::FILE), handoff::seal(&mut raw).unwrap()).unwrap();
+        NativeProfile::open(root).unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable OS keyring"]
+    async fn a_link_is_looked_up_under_its_own_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile(dir.path());
+        let (port, fingerprint) = server().await;
+        let link = |fp| Link::new("127.0.0.1", port, fp, TOKEN).unwrap();
+        let found = profile.preview(link(fingerprint)).await.unwrap();
+        assert_eq!((found.name.as_str(), found.online), ("Night Owls", 3));
+        assert_eq!((found.saved.as_deref(), found.server_id()), (None, "srv"));
+        // Another certificate is refused, never offered to trust.
+        assert_eq!(profile.preview(link(FP)).await, Err(JoinError::Changed));
+        // Looking saved nothing.
+        assert!(profile.servers().bookmarks().is_empty());
+        // A bookmark that trusts another certificate wins over the link.
+        let mut mine = saved("127.0.0.1", Some([2; 32]), Some("srv"));
+        mine.port = NonZeroU16::new(port).unwrap();
+        profile
+            .replace_servers(servers(vec![mine.clone()]))
+            .unwrap();
+        let refused = profile.preview(link(fingerprint)).await;
+        assert_eq!(refused, Err(JoinError::Changed));
+        mine.pin = Some(fingerprint);
+        profile.replace_servers(servers(vec![mine])).unwrap();
+        let known = profile.preview(link(fingerprint)).await.unwrap();
+        assert_eq!(known.saved, Some(format!("127.0.0.1:{port}")));
+    }
+
+    #[test]
+    #[ignore = "requires disposable OS keyring"]
+    fn kept_invites_are_sealed_and_leave_the_servers_file_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile(dir.path());
+        assert!(profile.invite("srv", 7).is_none());
+        let list = vec![
+            saved("home", Some(FP), Some("srv")),
+            saved("other", None, Some("two")),
+        ];
+        profile.replace_servers(servers(list)).unwrap();
+        let before = profile.servers().to_json();
+        profile.keep_invite("srv", 7, TOKEN).unwrap();
+        profile
+            .keep_invite("two", 7, &TOKEN.replace('A', "B"))
+            .unwrap();
+        // 1.9.0 reads the same servers file as before.
+        assert_eq!(*profile.servers().to_json(), *before);
+        drop(profile);
+        let sealed = std::fs::read(dir.path().join(FILE)).unwrap();
+        assert!(!sealed.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()));
+        let profile = NativeProfile::open(dir.path()).unwrap();
+        assert_eq!(profile.invite("srv", 7).unwrap().as_str(), TOKEN);
+        // Another account on this computer, or another server, has none.
+        assert!(profile.invite("srv", 8).is_none());
+        assert!(profile.invite("else", 7).is_none());
+        profile.forget_invite("srv", 7).unwrap();
+        assert!(profile.invite("srv", 7).is_none());
+        // Those of servers no longer saved go with the next one kept.
+        profile
+            .replace_servers(servers(vec![saved("home", Some(FP), Some("srv"))]))
+            .unwrap();
+        profile.keep_invite("srv", 7, TOKEN).unwrap();
+        assert!(profile.invite("two", 7).is_none());
+        profile.forget_invites("srv").unwrap();
+        assert!(profile.invite("srv", 7).is_none());
+        // A damaged file means no invites, and is replaced by the next one.
+        std::fs::write(dir.path().join(FILE), b"junk").unwrap();
+        assert!(profile.invite("srv", 7).is_none());
+        profile.keep_invite("srv", 7, TOKEN).unwrap();
+        assert!(profile.invite("srv", 7).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_refused_kept_invite_is_dropped_once() {
+        let dead = || Error::InviteInvalid("gone".into());
+        // What each attempt answers, and what comes of it.
+        for (kept, answers, result, asked) in [
+            (true, vec![Ok(1)], Ok(1), vec![true]),
+            (
+                true,
+                vec![Err(dead()), Err(Error::PasswordRequired)],
+                Err(Error::PasswordRequired),
+                vec![true, false],
+            ),
+            (true, vec![Err(dead()), Ok(2)], Ok(2), vec![true, false]),
+            (
+                true,
+                vec![Err(dead()), Err(dead())],
+                Err(dead()),
+                vec![true, false],
+            ),
+            // A link's own invite, or any other refusal, is told as it is.
+            (false, vec![Err(dead())], Err(dead()), vec![false]),
+            (
+                true,
+                vec![Err(Error::SlowDown)],
+                Err(Error::SlowDown),
+                vec![true],
+            ),
+        ] {
+            let mut answers = answers.into_iter();
+            let mut seen = Vec::new();
+            let got = with_kept(kept, |kept| {
+                seen.push(kept);
+                std::future::ready(answers.next().unwrap())
+            })
+            .await;
+            assert_eq!(got, result);
+            assert_eq!(seen, asked);
+        }
+    }
+}

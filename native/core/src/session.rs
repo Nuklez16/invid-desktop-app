@@ -39,6 +39,9 @@ pub enum Error {
     Left,
     /// A sixth device: the server's message.
     TooManyDevices(String),
+    /// The invite was revoked, expired, used up or never made: the server's
+    /// message.
+    InviteInvalid(String),
 }
 
 #[derive(Serialize)]
@@ -47,6 +50,10 @@ struct Login<'a> {
     protocol: u8,
     pass: &'a str,
     password: Option<&'a str>,
+    /// An invite's token, in place of the password. Left out for servers
+    /// that don't know it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invite: Option<&'a str>,
     device_id: String,
 }
 
@@ -60,6 +67,9 @@ struct Grant {
     port: u16,
     sender: u64,
     expires_at: u64,
+    /// The channel the invite leads to; anything odd is none.
+    #[serde(default)]
+    invite_channel: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -79,6 +89,7 @@ pub struct Pending {
     token: Zeroizing<String>,
     id: String,
     account: u64,
+    invite_channel: Option<String>,
 }
 
 /// Both streams are open. Device proof is still required before joining a channel.
@@ -110,6 +121,8 @@ pub struct Connected {
     /// In: the Server log of the last session of this feed, to carry on.
     /// Out: this session's, when it ended.
     pub(crate) log: Option<crate::moderation::Carried>,
+    /// The channel the invite just used leads to, for the first view.
+    pub(crate) invite_channel: Option<String>,
 }
 
 impl Verified<'_> {
@@ -121,6 +134,7 @@ impl Verified<'_> {
         device: [u8; 16],
         pass: &str,
         password: Option<&str>,
+        invite: Option<&str>,
     ) -> Result<Pending, Error> {
         if !(1..=9_007_199_254_740_991).contains(&account)
             || pass.is_empty()
@@ -134,6 +148,7 @@ impl Verified<'_> {
                 protocol: 2,
                 pass,
                 password,
+                invite,
                 device_id: B64.encode(device),
             })
             .map_err(|_| Error::Invalid)?,
@@ -162,6 +177,9 @@ impl Verified<'_> {
                 "full" => Error::Full,
                 "slow_down" => Error::SlowDown,
                 "unavailable" => Error::Unavailable,
+                "invite_invalid" => {
+                    Error::InviteInvalid(crate::community::display(&refusal.message, 200))
+                }
                 _ => Error::Invalid,
             });
         }
@@ -187,6 +205,7 @@ impl Verified<'_> {
             token,
             id: self.id,
             account,
+            invite_channel: crate::community::plain_id(&grant.invite_channel, 128),
         })
     }
 }
@@ -236,6 +255,7 @@ impl Pending {
                 kept: None,
                 epochs: Default::default(),
                 log: None,
+                invite_channel: self.invite_channel,
             })
         })
         .await
