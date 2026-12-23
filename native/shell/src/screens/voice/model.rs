@@ -941,6 +941,8 @@ pub fn member_status(m: &Member, elsewhere: bool, timed_out: bool, speaking: boo
         (m.server_muted, "muted by an admin"),
         (m.deafened, "deafened"),
         (m.muted && !m.deafened, "muted"),
+        (m.recording, "recording"),
+        (m.priority, "priority speaker"),
         (speaking, "talking"),
     ]
     .into_iter()
@@ -1849,6 +1851,8 @@ mod members_panel_tests {
             nickname: None,
             timeout_until: None,
             caps: Vec::new(),
+            recording: false,
+            priority: false,
         }
     }
 
@@ -2238,6 +2242,8 @@ mod tests {
             nickname: None,
             timeout_until: None,
             caps: Vec::new(),
+            recording: false,
+            priority: false,
         }
     }
 

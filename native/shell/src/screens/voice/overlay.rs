@@ -65,6 +65,8 @@ pub struct Person {
     pub talking: bool,
     pub mic: Mic,
     pub deafened: bool,
+    pub recording: bool,
+    pub priority: bool,
 }
 
 /// Everyone in this device's voice channel, in the channel list's order;
@@ -91,13 +93,16 @@ pub fn people(view: &View) -> Vec<Person> {
                 Mic::On
             },
             deafened: m.deafened,
+            recording: m.recording,
+            priority: m.priority,
         })
         .collect()
 }
 
 /// The rows to draw, and how many people they leave out. With
-/// `only_talking`, just those talking or who `lingers`. When there are more
-/// than `most`, whoever talks has a row; the order never changes.
+/// `only_talking`, just those talking or who `lingers`, and whoever records,
+/// which everyone is to see. When there are more than `most`, they have a row
+/// before the others; the order never changes.
 pub fn rows(
     mut people: Vec<Person>,
     only_talking: bool,
@@ -105,14 +110,15 @@ pub fn rows(
     most: usize,
 ) -> (Vec<Person>, usize) {
     if only_talking {
-        people.retain(|p| p.talking || lingers(p.id));
+        people.retain(|p| p.talking || p.recording || lingers(p.id));
     }
     let left_out = people.len().saturating_sub(most);
     if left_out > 0 {
-        let talking = people.iter().filter(|p| p.talking).count().min(most);
+        let first = |p: &Person| p.talking || p.recording;
+        let talking = people.iter().filter(|p| first(p)).count().min(most);
         let (mut talkers, mut others) = (talking, most - talking);
         people.retain(|p| {
-            let room = if p.talking { &mut talkers } else { &mut others };
+            let room = if first(p) { &mut talkers } else { &mut others };
             let fits = *room > 0;
             *room = room.saturating_sub(1);
             fits
@@ -683,6 +689,10 @@ fn row(
                 }),
         )
         .child(div().min_w_0().truncate().child(person.name.clone()))
+        .when(person.recording, |d| d.child(super::recording::mark(14.)))
+        .when(person.priority, |d| {
+            d.child(super::recording::priority_mark(14.))
+        })
         .when(person.mic != Mic::On, |d| {
             let colour = if person.mic == Mic::ServerMuted {
                 theme::DANGER_TEXT
@@ -719,6 +729,8 @@ mod tests {
             talking,
             mic: Mic::On,
             deafened: false,
+            recording: false,
+            priority: false,
         }
     }
 
@@ -751,6 +763,15 @@ mod tests {
         assert_eq!(ids(&rows(all(), false, |_| false, 10).0), [1, 2, 3]);
         assert_eq!(ids(&rows(all(), true, |_| false, 10).0), [2]);
         assert_eq!(ids(&rows(all(), true, |id| id == 3, 10).0), [2, 3]);
+        // Whoever records is always there to be seen.
+        let recorder = Person {
+            recording: true,
+            ..person(1, false)
+        };
+        let some = vec![recorder.clone(), person(2, true), person(3, false)];
+        assert_eq!(ids(&rows(some.clone(), true, |_| false, 10).0), [1, 2]);
+        let some = [vec![person(5, false)], some].concat();
+        assert_eq!(ids(&rows(some, false, |_| false, 2).0), [1, 2]);
         let (nobody, left_out) = rows(vec![person(1, false)], true, |_| false, 10);
         assert!(nobody.is_empty() && left_out == 0);
     }

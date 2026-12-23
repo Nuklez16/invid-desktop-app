@@ -128,6 +128,14 @@ _Avoid_: Away message, activity, presence
 The list of who is in the person's voice **Channel**, and who of them is talking, **Muted** or **Deafened**, drawn over other windows such as a game. Clicks go through it. It shows only while it is turned on in Settings and the person is in a voice channel, and never over a game in exclusive full screen.
 _Avoid_: HUD, widget, picture-in-picture (that is a screen share in its own window)
 
+**Recording**:
+A sound file a person makes of the voice **Channel** they are in, with their own microphone in it, kept on their computer only. Everyone in the channel is shown that it runs, and the **Voice server** ends it when that can't be so. Needs a permission and the `voice.record` **Feature**.
+_Avoid_: Capture, clip, voice message (that is recorded to be sent in chat)
+
+**Priority speaker**:
+A person whose voice turns everyone else in the voice **Channel** down while they hold a key and talk. Each listener's app does the turning down, and a listener may turn that off. Needs a permission and the `voice.priority` **Feature**.
+_Avoid_: Broadcaster, announcer, priority mode
+
 **Voice pass**:
 A short-lived statement from Invid.au of who a person is, made out to one **Voice server**. It is how the server knows the person's name without ever seeing their Invid session.
 _Avoid_: Token, ticket, login

@@ -4,6 +4,7 @@
 //! The website stops by itself at two minutes, refuses takes under a second,
 //! shows a level of min(1, RMS × 3) read every 100 ms, and sends a waveform
 //! of 64 bars from 0 to 100 made from those readings. This does the same.
+use invid_engine::ogg::{EOS, Ogg};
 use std::{
     sync::{
         Arc,
@@ -32,9 +33,6 @@ const BARS: usize = 64;
 /// One level reading: 100 ms at 48 kHz.
 const WINDOW: usize = RATE / 10;
 const LIMIT: usize = MAX_SECONDS as usize * RATE;
-const SERIAL: u32 = 0x696e_7664;
-/// Packets on one Ogg page at most (a second of sound).
-const PAGE_PACKETS: usize = 50;
 
 /// Why recording could not start.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -229,24 +227,7 @@ pub fn encode(samples: &[f32]) -> Option<Vec<u8>> {
         .and_then(|n| usize::try_from(n).ok())
         .filter(|&n| n <= u16::MAX as usize)
         .unwrap_or(PRE_SKIP);
-    let mut ogg = Ogg::default();
-    let mut head = Vec::with_capacity(19);
-    head.extend_from_slice(b"OpusHead");
-    head.push(1);
-    head.push(1);
-    head.extend_from_slice(&(pre_skip as u16).to_le_bytes());
-    head.extend_from_slice(&(RATE as u32).to_le_bytes());
-    head.extend_from_slice(&0i16.to_le_bytes());
-    head.push(0);
-    ogg.packet(&head);
-    ogg.flush(0, BOS);
-    let mut tags = Vec::new();
-    tags.extend_from_slice(b"OpusTags");
-    tags.extend_from_slice(&5u32.to_le_bytes());
-    tags.extend_from_slice(b"invid");
-    tags.extend_from_slice(&0u32.to_le_bytes());
-    ogg.packet(&tags);
-    ogg.flush(0, 0);
+    let mut ogg = Ogg::opus(1, pre_skip as u16);
     // Enough frames that the decoder, after skipping pre_skip, has them all.
     let end = (samples.len() + pre_skip) as u64;
     let frames = (samples.len() + pre_skip).div_ceil(FRAME);
@@ -262,81 +243,11 @@ pub fn encode(samples: &[f32]) -> Option<Vec<u8>> {
         let granule = (((k + 1) * FRAME) as u64).min(end);
         if k + 1 == frames {
             ogg.flush(granule, EOS);
-        } else if ogg.packets == PAGE_PACKETS || ogg.lacing.len() > 255 - 17 {
+        } else if ogg.full() {
             ogg.flush(granule, 0);
         }
     }
     Some(ogg.out)
-}
-
-const BOS: u8 = 2;
-const EOS: u8 = 4;
-
-/// An Ogg stream of one logical bitstream whose packets never span pages.
-#[derive(Default)]
-struct Ogg {
-    out: Vec<u8>,
-    sequence: u32,
-    lacing: Vec<u8>,
-    body: Vec<u8>,
-    packets: usize,
-}
-
-impl Ogg {
-    fn packet(&mut self, data: &[u8]) {
-        // A packet that is a whole number of 255s ends with a 0 lace.
-        self.lacing
-            .extend(std::iter::repeat_n(255, data.len() / 255));
-        self.lacing.push((data.len() % 255) as u8);
-        self.body.extend_from_slice(data);
-        self.packets += 1;
-    }
-
-    fn flush(&mut self, granule: u64, flags: u8) {
-        let start = self.out.len();
-        self.out.extend_from_slice(b"OggS");
-        self.out.push(0);
-        self.out.push(flags);
-        self.out.extend_from_slice(&granule.to_le_bytes());
-        self.out.extend_from_slice(&SERIAL.to_le_bytes());
-        self.out.extend_from_slice(&self.sequence.to_le_bytes());
-        self.out.extend_from_slice(&[0; 4]);
-        self.out.push(self.lacing.len() as u8);
-        self.out.extend_from_slice(&self.lacing);
-        self.out.extend_from_slice(&self.body);
-        let crc = crc(&self.out[start..]);
-        self.out[start + 22..start + 26].copy_from_slice(&crc.to_le_bytes());
-        self.sequence += 1;
-        self.lacing.clear();
-        self.body.clear();
-        self.packets = 0;
-    }
-}
-
-const CRC: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut r = (i as u32) << 24;
-        let mut bit = 0;
-        while bit < 8 {
-            r = if r & 0x8000_0000 != 0 {
-                (r << 1) ^ 0x04c1_1db7
-            } else {
-                r << 1
-            };
-            bit += 1;
-        }
-        table[i] = r;
-        i += 1;
-    }
-    table
-};
-
-/// Ogg's CRC-32: polynomial 0x04c11db7, unreflected, starting from 0.
-fn crc(data: &[u8]) -> u32 {
-    data.iter()
-        .fold(0, |c, &b| (c << 8) ^ CRC[((c >> 24) as u8 ^ b) as usize])
 }
 
 /// The 64-bar waveform from 100 ms levels.
@@ -369,6 +280,7 @@ pub fn waveform(levels: &[f32]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use invid_engine::ogg::{BOS, SERIAL, crc};
     use symphonia::core::{
         codecs::audio::well_known::CODEC_ID_OPUS,
         formats::{TrackType, probe::Hint},
@@ -462,23 +374,6 @@ mod tests {
         assert!(granules.windows(2).all(|w| w[0] < w[1]));
         // Roughly 32 kbit/s plus framing.
         assert!(ogg.len() < 15_000, "{} bytes", ogg.len());
-    }
-
-    #[test]
-    fn a_packet_of_255_bytes_ends_with_a_zero_lace() {
-        let mut ogg = Ogg::default();
-        ogg.packet(&[7; 255]);
-        ogg.packet(&[8; 3]);
-        assert_eq!(ogg.lacing, [255, 0, 3]);
-        ogg.flush(0, EOS);
-        assert_eq!(pages(&ogg.out)[0].2.len(), 258);
-    }
-
-    #[test]
-    fn the_crc_matches_ogg() {
-        // CRC-32/POSIX's check value without its final inversion.
-        assert_eq!(crc(b""), 0);
-        assert_eq!(crc(b"123456789"), 0x89a1_897f);
     }
 
     #[test]

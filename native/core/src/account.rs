@@ -1160,13 +1160,12 @@ impl NativeProfile {
         user: u64,
         password: Option<&str>,
     ) -> Result<Connected, crate::session::Error> {
-        let mut peer = self
+        let peer = self
             .connect_saved(index, user, password, |server| {
                 self.website_pass(user, server)
             })
             .await?;
-        peer.profile = Some(self.clone());
-        Ok(peer)
+        Ok(peer.with_profile(self.clone()))
     }
 
     /// As `connect_account`, joining the server an invite link leads to.
@@ -1175,11 +1174,10 @@ impl NativeProfile {
         preview: &crate::invite::Preview,
         user: u64,
     ) -> Result<Connected, crate::session::Error> {
-        let mut peer = self
+        let peer = self
             .connect_link(preview, user, |server| self.website_pass(user, server))
             .await?;
-        peer.profile = Some(self.clone());
-        Ok(peer)
+        Ok(peer.with_profile(self.clone()))
     }
 
     fn website_pass(

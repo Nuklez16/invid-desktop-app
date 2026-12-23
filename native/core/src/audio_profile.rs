@@ -123,6 +123,9 @@ pub struct AudioPrefs {
     /// voice. Older saves have none.
     #[serde(default)]
     pub share_volume: BTreeMap<u64, f32>,
+    /// Others are turned down while a priority speaker is heard. Older
+    /// saves have none: on.
+    pub duck_priority: bool,
 }
 
 /// Stream sound turned off for this device: every share's, or some
@@ -154,6 +157,7 @@ impl Default for AudioPrefs {
             auto_sensitivity: false,
             quiet: Default::default(),
             share_volume: BTreeMap::new(),
+            duck_priority: true,
         }
     }
 }
@@ -445,6 +449,23 @@ mod tests {
             (again.profile, again.audio.output_volume),
             (Profile::Studio, 0.4)
         );
+    }
+
+    #[test]
+    fn others_give_way_to_priority_speakers_unless_turned_off() {
+        let old: AudioPrefs = serde_json::from_str(r#"{"output_volume":0.5}"#).unwrap();
+        assert!(old.duck_priority);
+        let dir = tempfile::tempdir().unwrap();
+        let audio = AudioPrefs {
+            duck_priority: false,
+            ..old
+        };
+        let saved = Saved {
+            audio: audio.clone(),
+            ..load(dir.path())
+        };
+        store(dir.path(), &saved).unwrap();
+        assert_eq!(load(dir.path()).audio, audio);
     }
 
     #[test]

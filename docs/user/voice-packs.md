@@ -91,6 +91,8 @@ In **Voice sounds**, an event that plays like another one is switched on and off
 | `member_lost_connection` | Someone in your channel drops off the server | Like `user_left` | `CLIENT_CONNECTION_LOST_CONNECTION_CURRENT_CHANNEL` |
 | `member_kicked` | Someone in your channel is kicked from the server | Like `user_left` | `CLIENT_WAS_KICKED_FROM_SERVER_CURRENT_CHANNEL` |
 | `member_banned` | Someone in your channel is banned from the server | Like `user_left` | `CLIENT_WAS_BANNED_CURRENT_CHANNEL` |
+| `recording_started` | You or someone else in your channel starts recording it | Tone | none |
+| `recording_stopped` | A recording of your channel stops | Tone | none |
 | `share_started` | Someone starts a screen share | Tone | none |
 
 How someone left comes from what the server tells Invid. A server that doesn't say plays `member_disconnected` for anyone who leaves the server.
@@ -152,7 +154,7 @@ A TeamSpeak 3 sound pack is a folder with a `settings.ini` and its sound files. 
 
 After adding, Invid says how many sounds it imported and how many TeamSpeak sounds have no matching event in Invid. **Show what was left out** lists them.
 
-TeamSpeak features Invid doesn't have are left out: whispering, talk power, recording, the 3D sound test, channel groups, renaming, other channels' events and the per-voice variants.
+TeamSpeak features Invid doesn't have are left out: whispering, talk power, TeamSpeak's own recording sounds, the 3D sound test, channel groups, renaming, other channels' events and the per-voice variants.
 
 ## Audio requirements
 

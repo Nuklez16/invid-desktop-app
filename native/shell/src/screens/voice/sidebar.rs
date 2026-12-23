@@ -1711,6 +1711,24 @@ impl VoiceScreen {
                     )
                 }
             })
+            .when(m.recording, |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("vmember-recording-{id}")))
+                        .debug_selector(move || format!("vmember-recording-{id}"))
+                        .tooltip(crate::ui::tooltip("Recording this channel"))
+                        .child(super::recording::mark(14.)),
+                )
+            })
+            .when(m.priority, |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("vmember-priority-{id}")))
+                        .debug_selector(move || format!("vmember-priority-{id}"))
+                        .tooltip(crate::ui::tooltip("Priority speaker"))
+                        .child(super::recording::priority_mark(14.)),
+                )
+            })
             .when(timed_out, |d| {
                 d.child(Icon::new("timer").size(theme::sp(14.)).color(theme::WARN))
             })

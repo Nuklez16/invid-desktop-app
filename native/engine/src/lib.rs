@@ -3,8 +3,10 @@
 pub mod audio;
 pub mod groups;
 pub mod media;
+pub mod ogg;
 pub mod profile;
 pub mod protection;
+pub mod recording;
 pub mod room;
 pub mod session;
 pub mod transport;

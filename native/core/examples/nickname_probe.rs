@@ -150,6 +150,8 @@ async fn start(
                     std::future::ready(pass.map(Zeroizing::new).ok_or(Error::Identity))
                 })
                 .await
+                // The status is saved with it, for the next connection.
+                .map(|peer| peer.with_profile(profile.clone()))
         }
     });
     let view = match feed.next().await {
@@ -217,8 +219,9 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     })
     .await?;
     let playing = CustomStatus::new("Playing ranked", Some("🎮"), None).unwrap();
-    b.feed
-        .voice(Command::Community(Request::Status(playing.clone())));
+    // Its answer is waited for, so it isn't taken for the next request's.
+    let set = b.ask(Request::Status(playing.clone())).await?;
+    assert!(set.ok, "{}", set.message);
     let shows = |v: &View, status: &Option<CustomStatus>| {
         v.members
             .iter()

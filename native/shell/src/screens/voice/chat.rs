@@ -4519,6 +4519,7 @@ impl Render for Chat {
             .size_full()
             .bg(theme::CANVAS)
             .child(header)
+            .children(super::recording::banner(&view, &channel))
             // `.vvoice-off`: the server's voice service is stopped.
             .when(voice_off, |d| {
                 d.child(

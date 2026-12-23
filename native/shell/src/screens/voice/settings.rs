@@ -1054,6 +1054,15 @@ impl VoicePrefs {
                     }))),
             ));
         }
+        playback.push(
+            Switch::new(
+                "vs-duck",
+                audio.duck_priority,
+                "Turn others down for priority speakers",
+            )
+            .on_change(toggle(|a, on| a.duck_priority = on))
+            .into_any_element(),
+        );
         {
             playback.push(
                 div()
@@ -1086,8 +1095,71 @@ impl VoicePrefs {
             .child(group("Test", test_rows))
             .child(group("Processing", processing))
             .child(group("Playback", playback))
+            .children(self.recordings(cx).map(|rows| group("Recordings", rows)))
             .child(self.troubleshooting(cx))
             .into_any_element()
+    }
+
+    /// Where recordings are saved. None while signed out.
+    fn recordings(&self, cx: &mut Context<Self>) -> Option<Vec<AnyElement>> {
+        let settings = self.store(cx)?.voice();
+        let usual = invid_core::recording::default_folder();
+        let folder = (settings.recordings.as_ref().or(usual.as_ref()))
+            .map_or_else(|| "No folder yet.".into(), |f| f.display().to_string());
+        let changed = settings.recordings.is_some();
+        Some(vec![
+            field(
+                "Save recordings in",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme::sp(10.))
+                    .child(row_text(div().truncate().child(folder)))
+                    .when(changed, |d| {
+                        d.child(
+                            Button::new("vs-recordings-usual", "Use the usual folder")
+                                .small()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.change_voice(|s| s.recordings = None, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("vs-recordings-choose", "Change…")
+                            .small()
+                            .icon("folder_open")
+                            .on_click(cx.listener(|this, _, _, cx| this.choose_recordings(cx))),
+                    ),
+            ),
+            small(match settings.keys_for(HotkeyAction::ToggleRecording) {
+                Some(keys) => format!(
+                    "Record a voice channel from ⋯ in the voice bar, or with {}, where the server lets you. Everyone in the channel is told.",
+                    model::hotkey_label(keys)
+                ),
+                None => "Record a voice channel from ⋯ in the voice bar, where the server lets you. Everyone in the channel is told."
+                    .to_owned(),
+            }),
+        ])
+    }
+
+    fn choose_recordings(&mut self, cx: &mut Context<Self>) {
+        let dialog = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Save recordings here".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = dialog.await else {
+                return;
+            };
+            if let Some(folder) = paths.into_iter().next() {
+                let _ = this.update(cx, |this, cx| {
+                    this.change_voice(|s| s.recordings = Some(folder), cx);
+                });
+            }
+        })
+        .detach();
     }
 
     /// `Troubleshooting`: Copy diagnostics, and the developer figures.

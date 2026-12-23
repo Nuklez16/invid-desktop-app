@@ -1,4 +1,4 @@
-//! Voice hotkeys (`hotkeys.ts`): the 13 actions, held or pressed, while
+//! Voice hotkeys (`hotkeys.ts`): the actions, held or pressed, while
 //! Invid has the focus and, when allowed, system-wide. Push to talk keeps
 //! `AudioPrefs::ptt_key` and the hotkey list in step. System-wide keys use
 //! keyboard and mouse hooks on Windows (`invid_taskbar::hotkeys`), the
@@ -677,6 +677,18 @@ impl VoiceSession {
                 self.send(Command::PushMute(pressed));
                 cx.notify();
             }
+            // Talks like push to talk, and over the others where this person
+            // may. Always held, whatever push to talk does.
+            HotkeyAction::PrioritySpeaker => {
+                self.send(Command::Priority(pressed));
+                if let Some(s) = &self.sounds
+                    && voice.audio.activation == Activation::Ptt
+                    && !self.quiet
+                    && !voice.muted
+                {
+                    s.play(if pressed { "ptt_on" } else { "ptt_off" });
+                }
+            }
             _ if !pressed => {}
             HotkeyAction::ToggleMute => self.toggle(super::mute::Toggle::Mute),
             HotkeyAction::ToggleDeafen => self.toggle(super::mute::Toggle::Deafen),
@@ -752,6 +764,7 @@ impl VoiceSession {
             }
             HotkeyAction::Disconnect => self.disconnect(cx),
             HotkeyAction::ToggleOverlay => self.toggle_overlay(cx),
+            HotkeyAction::ToggleRecording => self.toggle_recording(cx),
         }
     }
 

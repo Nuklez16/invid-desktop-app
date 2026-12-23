@@ -254,6 +254,19 @@ fn settings_over_voice_with(
     built
 }
 
+/// The end of the Audio tab: priority speakers and where recordings go.
+pub fn settings_recordings(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    settings_over_voice_with(
+        "voice-settings-capture",
+        "audio",
+        |_| {},
+        Some(1000.),
+        state,
+        window,
+        cx,
+    )
+}
+
 /// 30: an added sound pack chosen.
 pub fn voice_settings_sounds(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
     settings_over_voice_with(
@@ -510,6 +523,15 @@ fn game(overlay: Option<gpui::Entity<OverlayView>>, cx: &mut App) -> Built {
 /// The overlay's list over a game, drawn in one window.
 pub fn overlay(_: &Entity<AppState>, _: &mut Window, cx: &mut App) -> Built {
     let session = invid_shell::screens::voice::fixtures::overlay_session(overlay_prefs(), cx);
+    // Cara records, and ana is a priority speaker.
+    session.update(cx, |s, _| {
+        if let Some(view) = s.live.as_mut().and_then(|l| l.view.as_mut()) {
+            for m in std::sync::Arc::make_mut(&mut view.members) {
+                m.recording = m.id == 3;
+                m.priority = m.id == 1;
+            }
+        }
+    });
     let list = cx.new(|cx| OverlayView::new(session, true, cx));
     game(Some(list), cx)
 }

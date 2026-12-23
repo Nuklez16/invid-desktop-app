@@ -22,6 +22,7 @@ pub mod network;
 mod pins;
 pub mod profile_preview;
 pub mod reconnect;
+pub mod recording;
 pub mod session;
 pub mod settings;
 pub mod share;
