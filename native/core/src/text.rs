@@ -2189,7 +2189,7 @@ impl Shared {
     async fn accept(self: &Arc<Self>, commit: Value) -> Result<()> {
         let commit = Commit::deserialize(&commit).map_err(|_| Fail("invalid commit".into()))?;
         let signer = self.lock().signer(&commit.sender);
-        if !signer.is_some_and(|s| commit.verify(&s)) {
+        if !signer.is_some_and(|s| commit.verify(e2ee::TEXT, &s)) {
             return fail("A key from an unknown device was ignored.");
         }
         let channel = commit.channel_id.clone();
@@ -2269,7 +2269,7 @@ impl Shared {
             let copy = secret.clone();
             let commit = blocking(move || {
                 let refs: Vec<&Bundle> = recipients.iter().collect();
-                Commit::create(&*keys, &owned, epoch, &copy, &refs, at)
+                Commit::create(&*keys, e2ee::TEXT, &owned, epoch, &copy, &refs, at)
             })
             .await??;
             let reply = self
@@ -2366,7 +2366,15 @@ impl Shared {
             };
             let (keys, owned, bundle) = (self.keys.clone(), channel.to_owned(), recipient.clone());
             let Ok(Ok(commit)) = blocking(move || {
-                Commit::create(&*keys, &owned, epoch, &secret, &[&bundle], now_ms())
+                Commit::create(
+                    &*keys,
+                    e2ee::TEXT,
+                    &owned,
+                    epoch,
+                    &secret,
+                    &[&bundle],
+                    now_ms(),
+                )
             })
             .await
             else {
