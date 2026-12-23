@@ -2646,7 +2646,7 @@ pub const LIVE_CARDS: usize = 2;
 pub enum LiveLine {
     /// "ben started Watch together: title", to someone already watching.
     WatchStarted { who: u64, title: String },
-    /// "ana added title". Show queue goes after it (step 4).
+    /// "ana added title". Show queue goes after it while watching.
     Added { who: u64, title: String },
     /// "ben stopped sharing".
     ShareEnded { who: u64 },
@@ -3238,6 +3238,44 @@ pub fn video_height(window_height: f32) -> f32 {
     (0.42 * window_height).clamp(200., 480.)
 }
 
+/// The content width, in 100% pixels, from which a column fits beside the
+/// pane's video. Under it, the column takes the video's place.
+pub const BESIDE_FROM: f32 = 900.;
+
+/// How Watch together's queue shows in the pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueuePanel {
+    /// Nothing waits: no panel, and no button for it.
+    Empty,
+    Closed,
+    /// Open, beside the video.
+    Beside,
+    /// Open, in the video's place.
+    Instead,
+}
+
+impl QueuePanel {
+    pub fn open(self) -> bool {
+        matches!(self, Self::Beside | Self::Instead)
+    }
+}
+
+/// How the queue shows with `queued` items in a pane whose content is
+/// `width` 100% pixels wide: as the person chose for this session, or open
+/// where it fits beside the video while they haven't chosen.
+pub fn queue_panel(width: f32, choice: Option<bool>, queued: usize) -> QueuePanel {
+    let fits = width >= BESIDE_FROM;
+    if queued == 0 {
+        QueuePanel::Empty
+    } else if !choice.unwrap_or(fits) {
+        QueuePanel::Closed
+    } else if fits {
+        QueuePanel::Beside
+    } else {
+        QueuePanel::Instead
+    }
+}
+
 /// What "Stop for everyone?" says: who it ends for and what it clears, or,
 /// on a server that can't end it (no `watch.stop`), what it does instead.
 pub fn stop_question(people: usize, queued: usize, ends: bool) -> String {
@@ -3268,6 +3306,32 @@ mod pane_tests {
         // Never under 200 or over 480.
         assert_eq!(video_height(400.), 200.);
         assert_eq!(video_height(1600.), 480.);
+    }
+
+    #[test]
+    fn the_queue_starts_open_where_it_fits_beside_the_video() {
+        assert_eq!(queue_panel(948., None, 3), QueuePanel::Beside);
+        assert_eq!(queue_panel(900., None, 3), QueuePanel::Beside);
+        assert_eq!(queue_panel(899., None, 3), QueuePanel::Closed);
+    }
+
+    #[test]
+    fn the_choice_about_the_queue_wins_over_the_width() {
+        assert_eq!(queue_panel(948., Some(false), 3), QueuePanel::Closed);
+        assert_eq!(queue_panel(948., Some(true), 3), QueuePanel::Beside);
+        assert_eq!(queue_panel(608., Some(true), 3), QueuePanel::Instead);
+        assert_eq!(queue_panel(608., Some(false), 3), QueuePanel::Closed);
+    }
+
+    #[test]
+    fn an_empty_queue_has_no_panel_and_no_button() {
+        for choice in [None, Some(true), Some(false)] {
+            for width in [608., 948.] {
+                assert_eq!(queue_panel(width, choice, 0), QueuePanel::Empty);
+            }
+        }
+        assert!(!QueuePanel::Empty.open() && !QueuePanel::Closed.open());
+        assert!(QueuePanel::Beside.open() && QueuePanel::Instead.open());
     }
 
     #[test]

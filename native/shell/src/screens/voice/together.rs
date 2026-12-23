@@ -13,8 +13,8 @@
 //! open or the voice screen isn't showing. On Linux it is its own window.
 
 use super::{
-    model,
-    pane::{self, Pane, Video},
+    model::{self, QueuePanel},
+    pane::{self, Pane, Side, Video},
     session::VoiceSession,
     stage,
 };
@@ -22,7 +22,7 @@ use crate::{
     state::AppState,
     theme::{self, Z},
     ui::{
-        Button, Confirm, ConfirmDialog, IconButton,
+        Button, Confirm, ConfirmDialog, IconButton, Scrollbar,
         context_menu::{self, Item},
         layers::Layer,
         slider::Slider,
@@ -30,9 +30,9 @@ use crate::{
     },
 };
 use gpui::{
-    AnyElement, AnyWindowHandle, App, Bounds, Context, Entity, FontWeight, Global, IntoElement,
-    Pixels, Render, SharedString, Subscription, Task, Window, anchored, canvas, deferred, div,
-    point, prelude::*, px,
+    AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, Context, Entity, FocusHandle, FontWeight,
+    Global, IntoElement, Pixels, Render, ScrollHandle, SharedString, Subscription, Task, Window,
+    anchored, canvas, deferred, div, point, prelude::*, px, relative,
 };
 use invid_core::{
     session::View,
@@ -73,6 +73,10 @@ const fn embedded() -> bool {
 /// `INVID_PREVIEW_EMBEDDED=1` (nothing plays: no player is made).
 #[cfg(any(test, feature = "preview"))]
 fn embedded() -> bool {
+    #[cfg(test)]
+    if tests::EMBEDDED.get() {
+        return true;
+    }
     static ONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     cfg!(windows)
         || *ONE.get_or_init(|| std::env::var("INVID_PREVIEW_EMBEDDED").is_ok_and(|v| v == "1"))
@@ -168,6 +172,15 @@ pub struct Together {
     more_at: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Where the tile's player area was last laid out, for the web view.
     area: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    /// Whether the person opened or closed the queue while watching this
+    /// session; `None` until they do.
+    queue_choice: Option<bool>,
+    /// The voice channel whose session that choice is for, while watching.
+    queue_for: Option<String>,
+    /// The width inside the pane, in 100% pixels, when last laid out.
+    content: Rc<Cell<Option<f32>>>,
+    queue_focus: FocusHandle,
+    queue_scroll: ScrollHandle,
     /// The web view is shown (Windows).
     shown: bool,
     window: Option<AnyWindowHandle>,
@@ -207,6 +220,11 @@ impl Together {
             stopping: false,
             more_at: Rc::new(Cell::new(None)),
             area: Rc::new(RefCell::new(None)),
+            queue_choice: None,
+            queue_for: None,
+            content: Rc::new(Cell::new(None)),
+            queue_focus: cx.focus_handle().tab_stop(true),
+            queue_scroll: ScrollHandle::new(),
             shown: false,
             window: None,
             refusal_seen: Default::default(),
@@ -271,6 +289,7 @@ impl Together {
     /// at the shared position. Starts or ends the player as needed.
     fn follow(&mut self, cx: &mut Context<Self>) {
         self.refusals(cx);
+        self.keep_choice(cx);
         let Some((item, playing, position, at)) = self.watched(cx) else {
             self.end_player();
             return;
@@ -735,6 +754,63 @@ impl Together {
         }
     }
 
+    /// Forgets the choice about the queue once this device has left the
+    /// session it was for: Leave, its end, or another voice channel. Not
+    /// while the server can't be reached, which says nothing of either.
+    fn keep_choice(&mut self, cx: &App) {
+        let Some(view) = self.view(cx) else {
+            return;
+        };
+        let me = view.board.standing.me;
+        let watching = (view.voice.watch.session.as_ref()).is_some_and(|s| s.watching(me));
+        let channel = view.voice.channel.clone().filter(|_| watching);
+        if self.queue_for != channel {
+            self.queue_for = channel;
+            self.queue_choice = None;
+        }
+    }
+
+    /// The width inside the pane, in 100% pixels: as last measured, or
+    /// before the pane was ever drawn, what the channel list and the
+    /// pane's padding leave of the window.
+    fn content_width(&self, window: &Window) -> f32 {
+        self.content.get().unwrap_or_else(|| {
+            window.viewport_size().width / theme::scaled(1., window)
+                - theme::design(theme::SIDEBAR_WIDTH)
+                - 2. * pane::PADDING
+        })
+    }
+
+    /// How the queue shows now.
+    fn queue_panel(&self, window: &Window, cx: &App) -> QueuePanel {
+        let queued = self
+            .view(cx)
+            .and_then(|v| v.voice.watch.session.as_ref())
+            .map_or(0, |s| s.queue.len());
+        model::queue_panel(self.content_width(window), self.queue_choice, queued)
+    }
+
+    /// Opens or closes the queue, for as long as this session is watched.
+    fn choose_queue(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.keep_choice(cx);
+        self.queue_choice = Some(open);
+        cx.notify();
+    }
+
+    /// Show queue, after "ana added …" in the chat. Nothing happens when
+    /// it already shows.
+    pub fn show_queue(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.queue_panel(window, cx) == QueuePanel::Closed {
+            self.choose_queue(true, cx);
+        }
+    }
+
+    /// The person's choice about the queue, for previews.
+    #[cfg(any(test, feature = "preview"))]
+    pub fn choose_queue_for_preview(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.choose_queue(open, cx);
+    }
+
     /// The ⋯ menu: for the person in control, hand control to each other
     /// viewer, then Stop for everyone; for someone who may take control,
     /// Take control.
@@ -933,8 +1009,25 @@ impl Render for Together {
         } else {
             format!("Watch together · {provider} · {in_control}")
         };
-        let video = self.player_area(&current, window, cx);
-        let controls = self.controls(&view, &session, controller, cx);
+        let queue = self.queue_panel(window, cx);
+        let mut video = self.player_area(&current, window, cx);
+        let side = queue.open().then(|| {
+            let place = match (&video, queue) {
+                // The player is in its own window: there is room under the
+                // box that says so.
+                (Video::Note(_), _) => Side::Under,
+                (_, QueuePanel::Instead) => Side::Instead,
+                _ => Side::Beside,
+            };
+            (place, self.queue(&view, &session, controller, cx))
+        });
+        if matches!(side, Some((Side::Instead, _))) {
+            // Nothing is laid out for the web view to follow, so it hides
+            // (`place`); it is kept, and its sound carries on.
+            *self.area.borrow_mut() = None;
+            video = Video::Frame(div().into_any_element());
+        }
+        let controls = self.controls(&view, &session, controller, queue, window, cx);
         let mut pane = Pane::new(
             "watch-together",
             "Watch together",
@@ -943,6 +1036,18 @@ impl Render for Together {
             subtitle,
             video,
         )
+        .side(side)
+        .on_width({
+            let content = self.content.clone();
+            move |width, window, cx| {
+                let fits = |w: f32| w >= model::BESIDE_FROM;
+                let before = content.replace(Some(width));
+                if before.map(fits) != Some(fits(width)) {
+                    // The queue may go elsewhere: draw again.
+                    window.defer(cx, |window, _| window.refresh());
+                }
+            }
+        })
         .controls(controls)
         .full(self.full);
         if controller || watch.can_take {
@@ -1010,11 +1115,7 @@ impl Render for Together {
                 .children(dialog)
                 .into_any_element();
         }
-        let queue = self.queue(&view, &session, controller, cx);
-        pane.build(window)
-            .children(queue)
-            .children(dialog)
-            .into_any_element()
+        pane.build(window).children(dialog).into_any_element()
     }
 }
 
@@ -1082,12 +1183,15 @@ impl Together {
 
     /// The controls row: pause or play and skip for the person in
     /// control, the position (only they can move it), the time, the
-    /// volume, and full screen on Windows.
+    /// volume, the queue while something waits in it, and full screen on
+    /// Windows.
     fn controls(
         &mut self,
         view: &View,
         session: &invid_core::watch::Session,
         controller: bool,
+        queue: QueuePanel,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let watch = &view.voice.watch;
@@ -1191,7 +1295,24 @@ impl Together {
                 })
                 .into_any_element(),
         );
-        // Step 4 of the streams rework puts the queue button here.
+        if queue != QueuePanel::Empty {
+            let open = queue.open();
+            controls.push(pane::count_button(
+                "watch-queue-button",
+                "playlist_play",
+                session.queue.len(),
+                if open {
+                    "Hide the queue"
+                } else {
+                    "Show the queue"
+                },
+                format_args!("{} up next", session.queue.len()),
+                open,
+                &self.queue_focus,
+                cx.listener(move |this, _, _, cx| this.choose_queue(!open, cx)),
+                window,
+            ));
+        }
         if embedded() {
             controls.push(
                 IconButton::new(
@@ -1219,84 +1340,191 @@ impl Together {
         controls
     }
 
+    /// The queue's panel, for the pane's side column: how many wait, a
+    /// close button, and the items in a list that scrolls. Only the person
+    /// in control can move or remove them.
     fn queue(
-        &mut self,
+        &self,
         view: &View,
         session: &invid_core::watch::Session,
         controller: bool,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if session.queue.is_empty() || self.full {
-            return None;
-        }
-        let rows = session.queue.iter().enumerate().map(|(index, item)| {
-            let (remove_id, up_id) = (item.id.clone(), item.id.clone());
-            let by = stage::name_of(view, item.added_by);
-            div()
-                .flex()
-                .items_center()
-                .gap(theme::sp(8.))
-                .py(theme::sp(2.))
-                .child(
-                    div()
-                        .w(theme::sp(20.))
-                        .text_size(theme::TEXT_META)
-                        .text_color(theme::TEXT_3)
-                        .child(format!("{}", index + 1)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(theme::TEXT_CONTROL)
-                        .child(item.title.clone()),
-                )
-                .child(
-                    div()
-                        .text_size(theme::TEXT_META)
-                        .text_color(theme::TEXT_3)
-                        .child(by),
-                )
-                .when(controller, |d| {
-                    d.when(index > 0, |d| {
+    ) -> AnyElement {
+        let queued = session.queue.len();
+        // Two figures need more room; every title starts at the same place.
+        let number = theme::sp(if queued > 9 { 16. } else { 12. });
+        let rows =
+            session.queue.iter().enumerate().map(|(index, item)| {
+                let (remove_id, up_id) = (item.id.clone(), item.id.clone());
+                let title = SharedString::from(item.title.clone());
+                let by = format!("Added by {}", stage::name_of(view, item.added_by));
+                div()
+                    .id(("watch-queue-row", index))
+                    .debug_selector(move || format!("watch-queue-row-{index}"))
+                    .role(gpui::Role::ListItem)
+                    .aria_label(SharedString::from(format!("{}. {title}. {by}", index + 1)))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(theme::sp(8.))
+                    .py(theme::sp(6.))
+                    .pl(theme::sp(12.))
+                    .pr(theme::sp(6.))
+                    .line_height(relative(1.5))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(number)
+                            .text_size(theme::TEXT_META)
+                            .text_color(theme::TEXT_3)
+                            .child((index + 1).to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(theme::TEXT_CONTROL)
+                                    .text_color(theme::TEXT)
+                                    .child(title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(theme::TEXT_META)
+                                    .text_color(theme::TEXT_3)
+                                    .child(by),
+                            ),
+                    )
+                    .when(controller, |d| {
                         d.child(
-                            IconButton::new(("watch-up", index), "arrow_upward", "Move up")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.ask(Op::Move(up_id.clone(), index - 1), cx)
-                                })),
+                            div()
+                                .flex()
+                                .flex_none()
+                                .when(index > 0, |d| {
+                                    d.child(
+                                        div()
+                                            .debug_selector(move || format!("watch-up-{index}"))
+                                            .child(
+                                                IconButton::new(
+                                                    ("watch-up", index),
+                                                    "arrow_upward",
+                                                    format!("Move {title} up"),
+                                                )
+                                                .icon_size(theme::sp(18.))
+                                                .title("Move up")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.ask(Op::Move(up_id.clone(), index - 1), cx)
+                                                })),
+                                            ),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .debug_selector(move || format!("watch-remove-{index}"))
+                                        .child(
+                                            IconButton::new(
+                                                ("watch-remove", index),
+                                                "close",
+                                                format!("Remove {title} from the queue"),
+                                            )
+                                            .icon_size(theme::sp(18.))
+                                            .title("Remove from the queue")
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.ask(Op::Remove(remove_id.clone()), cx)
+                                                }),
+                                            ),
+                                        ),
+                                ),
                         )
                     })
+            });
+        let rows: Vec<_> = rows.collect();
+        div()
+            .id("watch-queue")
+            .debug_selector(|| "watch-queue".into())
+            .role(gpui::Role::Group)
+            .aria_label("Up next")
+            .flex()
+            .flex_col()
+            .flex_grow_1()
+            .min_h_0()
+            .rounded(theme::RADIUS_PANEL)
+            .border_1()
+            .border_color(theme::CONTROL_BORDER)
+            .bg(theme::SURFACE)
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h(theme::sp(40.))
+                    .pl(theme::sp(12.))
+                    .pr(theme::sp(6.))
+                    .border_b_1()
+                    .border_color(theme::BORDER)
                     .child(
-                        IconButton::new(("watch-remove", index), "close", "Remove from the queue")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.ask(Op::Remove(remove_id.clone()), cx)
-                            })),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(theme::TEXT_CONTROL)
+                            .line_height(relative(1.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::TEXT)
+                            .child(format!("Up next · {queued}")),
                     )
-                })
-        });
-        Some(
-            div()
-                .id("watch-queue")
-                .flex()
-                .flex_col()
-                .gap(theme::sp(2.))
-                .child(
-                    div()
-                        .text_size(theme::TEXT_META)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::TEXT_3)
-                        .child(format!("Up next · {}", session.queue.len())),
-                )
-                .children(rows)
-                .into_any_element(),
-        )
+                    .child(
+                        div().debug_selector(|| "watch-queue-close".into()).child(
+                            IconButton::new("watch-queue-close", "close", "Close the queue")
+                                .icon_size(theme::sp(18.))
+                                .on_click(cx.listener(|this, e, window, cx| {
+                                    if matches!(e, ClickEvent::Keyboard(_)) {
+                                        // This button goes: the keyboard
+                                        // stays at the one that reopens it.
+                                        window.focus(&this.queue_focus, cx);
+                                    }
+                                    this.choose_queue(false, cx);
+                                })),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id("watch-queue-list")
+                            .role(gpui::Role::List)
+                            .aria_label("Up next")
+                            .flex()
+                            .flex_col()
+                            .min_h_0()
+                            .py(theme::sp(4.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.queue_scroll)
+                            .children(rows),
+                    )
+                    .child(Scrollbar::new("watch-queue-scrollbar", &self.queue_scroll)),
+            )
+            .into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Lays the pane out as on Windows, for this test's thread.
+        pub static EMBEDDED: Cell<bool> = const { Cell::new(false) };
+    }
 
     #[test]
     fn clocks_read_like_players() {
@@ -1542,6 +1770,202 @@ mod tests {
         cx.update(|window, cx| assert!(crate::ui::layers::escape(window, cx)));
         frame(cx);
         assert!(together.read_with(cx, |t, _| !t.full() && t.full_layer.is_none()));
+    }
+
+    /// Changes the fixture's session, as the server would, and redraws.
+    fn change(
+        session: &Entity<VoiceSession>,
+        cx: &mut gpui::VisualTestContext,
+        f: impl FnOnce(&mut invid_core::watch::Session),
+    ) {
+        session.update(cx, |s, cx| {
+            let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+            f(view.voice.watch.session.as_mut().unwrap());
+            cx.notify();
+        });
+        frame(cx);
+    }
+
+    /// What the player was told, first to last.
+    fn told(together: &Entity<Together>, cx: &mut gpui::VisualTestContext) -> Vec<Play> {
+        together.read_with(cx, |t, _| match t.player.borrow().as_ref() {
+            Some(Player::Recorded(sent)) => sent.clone(),
+            _ => panic!("no player"),
+        })
+    }
+
+    /// The window at a width whose pane is `content` wide inside.
+    fn widen(content: f32, cx: &mut gpui::VisualTestContext) {
+        cx.simulate_resize(gpui::size(px(content + 2. * pane::PADDING), px(800.)));
+        frame(cx);
+    }
+
+    #[gpui::test]
+    fn the_queue_button_opens_and_closes_the_panel(cx: &mut gpui::TestAppContext) {
+        EMBEDDED.set(true);
+        let (together, _, cx) = open("voice-watch-queue", cx);
+        widen(948., cx);
+        let panel = cx.debug_bounds("watch-queue").expect("open: it fits");
+        let video = together.read_with(cx, |t, _| t.area.borrow().unwrap());
+        // Beside the video: 300px, 8px from it, as high.
+        assert_eq!(panel.size.width, px(300.));
+        assert_eq!(panel.left() - video.right(), px(8.));
+        assert_eq!((panel.top(), panel.bottom()), (video.top(), video.bottom()));
+        let row = cx.debug_bounds("watch-queue-button").unwrap();
+        click("watch-queue-button", cx);
+        assert!(cx.debug_bounds("watch-queue").is_none());
+        // The video takes the room; nothing under it moves.
+        let wide = together.read_with(cx, |t, _| t.area.borrow().unwrap());
+        assert_eq!(wide.size.width, px(948.));
+        assert_eq!(wide.size.height, video.size.height);
+        assert_eq!(
+            cx.debug_bounds("watch-queue-button").unwrap().top(),
+            row.top()
+        );
+        click("watch-queue-button", cx);
+        assert!(cx.debug_bounds("watch-queue").is_some());
+        click("watch-queue-close", cx);
+        assert!(cx.debug_bounds("watch-queue").is_none());
+    }
+
+    /// Enter, pressed and let go, on what has the keyboard.
+    fn press_enter(cx: &mut gpui::VisualTestContext) {
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        frame(cx);
+    }
+
+    #[gpui::test]
+    fn the_queue_opens_from_the_keyboard(cx: &mut gpui::TestAppContext) {
+        let (together, _, cx) = open("voice-watch-queue", cx);
+        widen(608., cx);
+        assert!(cx.debug_bounds("watch-queue").is_none());
+        together.update_in(cx, |t, window, cx| window.focus(&t.queue_focus, cx));
+        frame(cx);
+        press_enter(cx);
+        assert!(cx.debug_bounds("watch-queue").is_some());
+        // Closed again from there, and the keyboard stays on the button.
+        press_enter(cx);
+        assert!(cx.debug_bounds("watch-queue").is_none());
+        together.update_in(cx, |t, window, _| {
+            assert!(t.queue_focus.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn the_choice_about_the_queue_lasts_until_leave(cx: &mut gpui::TestAppContext) {
+        use super::super::fixtures::ANA;
+        let (_, session, cx) = open("voice-watch-queue", cx);
+        widen(948., cx);
+        click("watch-queue-button", cx);
+        assert!(cx.debug_bounds("watch-queue").is_none());
+        // Paused, seeked, one played: still closed.
+        change(&session, cx, |s| {
+            s.playing = !s.playing;
+            s.position_ms += 5_000;
+            s.queue.remove(0);
+        });
+        assert!(cx.debug_bounds("watch-queue").is_none());
+        // Left, then opened again: open where it fits, as at first.
+        click("watch-leave", cx);
+        assert_eq!(asked(&session, cx), [Op::Leave]);
+        change(&session, cx, |s| s.viewers.retain(|u| *u != ANA));
+        assert!(cx.debug_bounds("watch-queue-button").is_none());
+        change(&session, cx, |s| s.viewers.push(ANA));
+        assert!(cx.debug_bounds("watch-queue").is_some());
+    }
+
+    #[gpui::test]
+    fn an_empty_queue_has_no_button_and_closes(cx: &mut gpui::TestAppContext) {
+        let (_, session, cx) = open("voice-watch-queue", cx);
+        widen(948., cx);
+        assert!(cx.debug_bounds("watch-queue").is_some());
+        change(&session, cx, |s| s.queue.clear());
+        assert!(cx.debug_bounds("watch-queue").is_none());
+        assert!(cx.debug_bounds("watch-queue-button").is_none());
+    }
+
+    #[gpui::test]
+    fn the_person_in_control_moves_and_removes_from_the_queue(cx: &mut gpui::TestAppContext) {
+        let (_, session, cx) = open("voice-watch-queue", cx);
+        widen(948., cx);
+        // The first has nowhere to go up to.
+        assert!(cx.debug_bounds("watch-up-0").is_none());
+        click("watch-up-1", cx);
+        click("watch-remove-0", cx);
+        assert_eq!(
+            asked(&session, cx),
+            [Op::Move("w3".into(), 0), Op::Remove("w2".into())]
+        );
+    }
+
+    #[gpui::test]
+    fn a_viewer_sees_the_queue_but_cant_change_it(cx: &mut gpui::TestAppContext) {
+        let (_, _, cx) = open("voice-watch-viewer", cx);
+        widen(948., cx);
+        assert!(cx.debug_bounds("watch-queue-row-1").is_some());
+        assert!(cx.debug_bounds("watch-up-1").is_none());
+        assert!(cx.debug_bounds("watch-remove-1").is_none());
+    }
+
+    #[gpui::test]
+    fn in_a_narrow_pane_the_queue_takes_the_videos_place(cx: &mut gpui::TestAppContext) {
+        EMBEDDED.set(true);
+        let (together, _, cx) = open("voice-watch-queue", cx);
+        together.update(cx, |t, cx| t.heard(Event::Loaded, cx));
+        widen(608., cx);
+        let video = together.read_with(cx, |t, _| t.area.borrow().expect("the video"));
+        let before = told(&together, cx);
+        assert!(!before.is_empty());
+        click("watch-queue-button", cx);
+        assert_eq!(cx.debug_bounds("watch-queue"), Some(video));
+        // No place for the web view, so it hides; the player is kept and
+        // told nothing, so its sound carries on.
+        assert!(together.read_with(cx, |t, _| t.area.borrow().is_none()));
+        assert_eq!(told(&together, cx), before);
+        click("watch-queue-button", cx);
+        assert_eq!(together.read_with(cx, |t, _| *t.area.borrow()), Some(video));
+        assert_eq!(told(&together, cx), before);
+    }
+
+    #[gpui::test]
+    fn the_queue_goes_under_the_box_when_the_player_has_its_own_window(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        if embedded() {
+            return;
+        }
+        let (_, session, cx) = open("voice-watch-queue", cx);
+        change(&session, cx, |s| {
+            let more = s.queue.clone();
+            s.queue.extend(more);
+        });
+        for width in [948., 608.] {
+            widen(width, cx);
+            if cx.debug_bounds("watch-queue").is_none() {
+                click("watch-queue-button", cx);
+            }
+            let panel = cx.debug_bounds("watch-queue").unwrap();
+            assert_eq!(panel.size, gpui::size(px(width), px(160.)));
+        }
+    }
+
+    #[gpui::test]
+    fn the_queue_is_reachable_in_full_screen(cx: &mut gpui::TestAppContext) {
+        EMBEDDED.set(true);
+        let (together, _, cx) = open("voice-watch-queue", cx);
+        widen(948., cx);
+        together.update_in(cx, |t, window, cx| t.enter_full(window, cx));
+        frame(cx);
+        let panel = cx.debug_bounds("watch-queue").expect("still open");
+        let video = together.read_with(cx, |t, _| t.area.borrow().unwrap());
+        assert_eq!(panel.size.height, video.size.height);
+        assert_eq!(panel.left() - video.right(), px(8.));
+        click("watch-queue-button", cx);
+        assert!(cx.debug_bounds("watch-queue").is_none());
+        assert!(together.read_with(cx, |t, _| t.full()));
     }
 
     #[test]

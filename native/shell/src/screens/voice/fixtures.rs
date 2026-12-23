@@ -642,8 +642,8 @@ pub fn states() -> Vec<&'static str> {
 }
 
 /// Watch together in Lobby, ana (this device) and ben watching: ana in
-/// control, or ben in `voice-watch-viewer`. Three items wait in the queue
-/// in `voice-watch-queue` and `voice-watch-stop`. The scenes (in `scenes`,
+/// control, or ben in `voice-watch-viewer`. Three items wait in the queue,
+/// added by ana. The scenes (in `scenes`,
 /// as is `voice-watch-join`) put it in their view.
 pub(super) fn watch_view(state: &str) -> invid_core::watch::View {
     use invid_core::watch::{Item, Session, View};
@@ -655,27 +655,23 @@ pub(super) fn watch_view(state: &str) -> invid_core::watch::View {
         title: title.into(),
         added_by: by,
     };
-    let queue = if matches!(state, "voice-watch-queue" | "voice-watch-stop") {
-        vec![
-            item("w2", "aqz-KE-bpKQ", "Big Buck Bunny 60fps 4K", BEN),
-            Item {
-                id: "w3".into(),
-                provider: "soundcloud".into(),
-                media_id: "forss/flickermood".into(),
-                url: "https://soundcloud.com/forss/flickermood".into(),
-                title: "Flickermood by Forss".into(),
-                added_by: BEN,
-            },
-            item(
-                "w4",
-                "M7lc1UVf-VE",
-                "YouTube Developers Live: Embedded Web Player",
-                BEN,
-            ),
-        ]
-    } else {
-        Vec::new()
-    };
+    let queue = vec![
+        item("w2", "aqz-KE-bpKQ", "Big Buck Bunny 60fps 4K", ANA),
+        Item {
+            id: "w3".into(),
+            provider: "soundcloud".into(),
+            media_id: "forss/flickermood".into(),
+            url: "https://soundcloud.com/forss/flickermood".into(),
+            title: "Flickermood by Forss".into(),
+            added_by: ANA,
+        },
+        item(
+            "w4",
+            "M7lc1UVf-VE",
+            "YouTube Developers Live: Embedded Web Player",
+            ANA,
+        ),
+    ];
     let (controller, viewers) = match state {
         "voice-watch-viewer" => (BEN, vec![BEN, ANA]),
         _ => (ANA, vec![ANA, BEN]),

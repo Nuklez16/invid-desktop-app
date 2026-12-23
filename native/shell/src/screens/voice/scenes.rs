@@ -538,6 +538,17 @@ fn watch_scene_view(state: &str) -> View {
         });
         watch.controls = 1;
     }
+    if state == "voice-watch-queue" {
+        // Ana added one, told in the chat with Show queue (E2).
+        watch.notices.push(invid_core::watch::Notice {
+            serial: 1,
+            channel: "lobby".into(),
+            started: false,
+            user: ANA,
+            title: "Flickermood by Forss".into(),
+            item: "w3".into(),
+        });
+    }
     view.voice.watch = Box::new(watch);
     view
 }
@@ -1771,6 +1782,11 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             together.update(cx, |t, cx| {
                 // The preview has no player to say how long the item is.
                 t.heard_for_preview(600_000, cx);
+                // The queue is closed in E1 and E3 to E7, though it fits;
+                // E2 has it as it starts.
+                if state != "voice-watch-queue" {
+                    t.choose_queue_for_preview(false, cx);
+                }
                 match state {
                     "voice-watch-menu" => {
                         t.open_menu(false, window, cx);

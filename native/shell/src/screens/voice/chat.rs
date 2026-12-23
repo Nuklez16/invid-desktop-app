@@ -4819,7 +4819,7 @@ impl Chat {
         key: model::LineKey,
         line: &model::LiveLine,
         view: &View,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         use model::LiveLine;
         let name = |id: u64| super::stage::name_of(view, id);
@@ -4858,9 +4858,32 @@ impl Chat {
                 },
             ),
         };
-        // Step 4 puts Show queue after an "added" line, for someone
-        // watching.
-        let action: Option<AnyElement> = None;
+        // For someone watching, while something waits in the queue.
+        let me = view.board.standing.me;
+        let queued = matches!(line, LiveLine::Added { .. })
+            && (view.voice.watch.session.as_ref())
+                .is_some_and(|s| s.watching(me) && !s.queue.is_empty());
+        let action = queued.then(|| {
+            let id = format!("{key:?}-queue");
+            div()
+                .id(SharedString::from(id))
+                .debug_selector(|| "vline-show-queue".into())
+                .role(gpui::Role::Button)
+                .aria_label("Show queue")
+                .keyboard()
+                .flex_none()
+                .ml(theme::sp(4.))
+                .rounded(theme::RADIUS_CONTROL)
+                .cursor_pointer()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::ACCENT_TEXT)
+                .hover(|s| s.text_color(theme::DANGER_TEXT))
+                .child("Show queue")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.together.update(cx, |t, cx| t.show_queue(window, cx));
+                }))
+                .into_any_element()
+        });
         line_row(key, icon, runs, false, action)
     }
 
@@ -5086,7 +5109,6 @@ fn line_row(
         }))
         .child(
             div()
-                .flex_1()
                 .min_w_0()
                 .truncate()
                 .child(StyledText::new(text).with_highlights(highlights)),
@@ -5320,6 +5342,43 @@ mod tests {
         cx.simulate_click(card.center(), gpui::Modifiers::none());
         let asked = chat.read_with(cx, |c, cx| c.session.read(cx).together.borrow().clone());
         assert_eq!(asked, [Op::Join]);
+    }
+
+    #[gpui::test]
+    fn show_queue_after_an_added_line_opens_the_queue(cx: &mut TestAppContext) {
+        use super::super::fixtures::ANA;
+        cx.update(|cx| cx.set_global(super::super::together::NoPlayer));
+        let (chat, cx) = open_in("voice-watch-queue", cx);
+        change(&chat, cx, |v| {
+            v.voice.watch.notices = vec![invid_core::watch::Notice {
+                serial: 1,
+                channel: "lobby".into(),
+                started: false,
+                user: ANA,
+                title: "Flickermood by Forss".into(),
+                item: "w3".into(),
+            }]
+        });
+        let together = chat.read_with(cx, |c, _| c.together.clone());
+        together.update(cx, |t, cx| t.choose_queue_for_preview(false, cx));
+        frame(cx);
+        assert!(cx.debug_bounds("watch-queue").is_none());
+        let show = cx.debug_bounds("vline-show-queue").expect("Show queue");
+        cx.simulate_click(show.center(), gpui::Modifiers::none());
+        frame(cx);
+        assert!(cx.debug_bounds("watch-queue").is_some());
+        // Already open: it stays open.
+        let show = cx.debug_bounds("vline-show-queue").expect("Show queue");
+        cx.simulate_click(show.center(), gpui::Modifiers::none());
+        frame(cx);
+        assert!(cx.debug_bounds("watch-queue").is_some());
+        // Not watching: the line stays, without it.
+        change(&chat, cx, |v| {
+            let session = v.voice.watch.session.as_mut().unwrap();
+            session.viewers.retain(|u| *u != ANA);
+        });
+        assert!(cx.debug_bounds("vline-notice-1").is_some());
+        assert!(cx.debug_bounds("vline-show-queue").is_none());
     }
 
     #[gpui::test]

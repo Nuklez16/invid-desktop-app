@@ -9,14 +9,16 @@
 use super::model;
 use crate::{
     theme,
-    ui::{Icon, IconButton, Slider, context_menu, tooltip},
+    ui::{Icon, IconButton, Slider, context_menu, focus, tooltip},
 };
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Div, ElementId, FontWeight, IntoElement, Pixels,
-    RenderOnce, SharedString, Stateful, Window, canvas, div, prelude::*, relative,
+    AnyElement, App, Bounds, ClickEvent, Div, ElementId, FocusHandle, FontWeight, IntoElement,
+    Pixels, RenderOnce, SharedString, Stateful, Window, canvas, div, prelude::*, relative,
 };
 use std::{cell::Cell, rc::Rc};
 
+/// The space at the pane's sides, in 100% pixels.
+pub const PADDING: f32 = 16.;
 /// The height of the 96px box shown in the video's place.
 const NOTE_HEIGHT: f32 = 96.;
 
@@ -30,6 +32,24 @@ pub enum Video {
     Note(AnyElement),
 }
 
+/// The width of the column beside the video.
+const SIDE_WIDTH: f32 = 300.;
+/// The most height the column takes under a [`Video::Note`] box.
+const UNDER_HEIGHT: f32 = 160.;
+
+/// Where the pane's side column goes. The column is a flex column: what
+/// is in it grows (`flex_grow_1`) to fill it and may shrink (`min_h_0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    /// 300px wide beside the video box, 8px from it and as high.
+    Beside,
+    /// In the video box's place, at its size. The video isn't laid out.
+    Instead,
+    /// Under the video's box, at its width and at most 160px high.
+    Under,
+}
+
+type Measured = Rc<dyn Fn(f32, &mut Window, &mut App)>;
 type Hover = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 
 /// A pane, described: build it with [`Pane::build`].
@@ -42,6 +62,8 @@ pub struct Pane {
     subtitle_tooltip: Option<SharedString>,
     actions: Vec<AnyElement>,
     video: Video,
+    side: Option<(Side, AnyElement)>,
+    on_width: Option<Measured>,
     controls: Vec<AnyElement>,
     full: bool,
     rows_hidden: bool,
@@ -68,6 +90,8 @@ impl Pane {
             subtitle_tooltip: None,
             actions: Vec::new(),
             video,
+            side: None,
+            on_width: None,
             controls: Vec::new(),
             full: false,
             rows_hidden: false,
@@ -84,6 +108,19 @@ impl Pane {
     /// A button at the title row's right, after those added before.
     pub fn action(mut self, action: impl IntoElement) -> Self {
         self.actions.push(action.into_any_element());
+        self
+    }
+
+    /// A column of more: beside the video, in its place, or under it.
+    pub fn side(mut self, side: Option<(Side, AnyElement)>) -> Self {
+        self.side = side;
+        self
+    }
+
+    /// Told the width inside the pane's padding, in 100% pixels, each time
+    /// it is laid out (while drawing: defer what draws again).
+    pub fn on_width(mut self, told: impl Fn(f32, &mut Window, &mut App) + 'static) -> Self {
+        self.on_width = Some(Rc::new(told));
         self
     }
 
@@ -174,26 +211,70 @@ impl Pane {
                     .gap(theme::sp(8.))
                     .children(self.actions),
             );
-        let frame = div()
+        let (mut beside, mut instead, mut under) = (None, None, None);
+        if let Some((place, side)) = self.side {
+            *match place {
+                Side::Beside => &mut beside,
+                Side::Instead => &mut instead,
+                Side::Under => &mut under,
+            } = Some(side);
+        }
+        let column = || div().flex().flex_col().min_h_0().overflow_hidden();
+        let (note, video) = match self.video {
+            Video::Frame(video) => (false, video),
+            Video::Note(note) => (true, note),
+        };
+        let body = match instead {
+            Some(side) => column().flex_1().min_w_0().child(side),
+            None => div()
+                .relative()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .rounded(theme::RADIUS_PANEL)
+                .overflow_hidden()
+                .bg(theme::VIDEO_BACKDROP)
+                .child(video),
+        };
+        let video = div()
             .relative()
             .flex()
             .flex_none()
             .w_full()
-            .rounded(theme::RADIUS_PANEL)
-            .overflow_hidden()
-            .bg(theme::VIDEO_BACKDROP);
-        let video = match self.video {
-            Video::Frame(video) => frame
-                .map(|d| {
-                    if self.full {
-                        d.flex_1().min_h_0()
-                    } else {
-                        d.h(theme::sp(video_height(window)))
-                    }
-                })
-                .child(video),
-            Video::Note(note) => frame.h(theme::sp(NOTE_HEIGHT)).child(note),
-        };
+            .gap(theme::sp(8.))
+            .map(|d| {
+                if note {
+                    d.h(theme::sp(NOTE_HEIGHT))
+                } else if self.full {
+                    d.flex_1().min_h_0()
+                } else {
+                    d.h(theme::sp(video_height(window)))
+                }
+            })
+            .child(body)
+            .children(beside.map(|side| column().flex_none().w(theme::sp(SIDE_WIDTH)).child(side)))
+            .when_some(self.on_width, |d, told| {
+                d.child(
+                    canvas(
+                        move |bounds, window, cx| {
+                            let width = bounds.size.width / theme::scaled(1., window);
+                            told(width, window, cx);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+                )
+            });
+        let under = under.map(|side| {
+            column()
+                .flex_none()
+                .w_full()
+                .max_h(theme::sp(UNDER_HEIGHT))
+                .child(side)
+        });
         let controls = row(div().id("pane-controls"))
             .flex()
             .flex_none()
@@ -211,12 +292,13 @@ impl Pane {
             .flex_col()
             .flex_none()
             .gap(theme::sp(10.))
-            .px(theme::sp(16.))
+            .px(theme::sp(PADDING))
             .py(theme::sp(12.))
             .bg(theme::SUNKEN)
             .when(!self.full, |d| d.border_b_1().border_color(theme::BORDER))
             .child(title_row)
             .child(video)
+            .children(under)
             .child(controls)
     }
 }
@@ -292,6 +374,66 @@ pub fn figures(id: impl Into<ElementId>, figures: &str, poor: bool) -> AnyElemen
             d.child(Icon::new("warning").size(theme::sp(16.)).color(theme::WARN))
         })
         .child(div().min_w_0().truncate().child(text))
+        .into_any_element()
+}
+
+/// A 28px control that opens and closes the pane's side column: an icon
+/// and how many are in it, lit while open. `label` says what pressing it
+/// does ("Show the queue") and is its tooltip; `count_label` puts the
+/// count in words for screen readers.
+#[allow(clippy::too_many_arguments)]
+pub fn count_button(
+    id: &'static str,
+    icon: &'static str,
+    count: usize,
+    label: &'static str,
+    count_label: impl std::fmt::Display,
+    open: bool,
+    handle: &FocusHandle,
+    press: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    window: &Window,
+) -> AnyElement {
+    let colour = if open { theme::TEXT } else { theme::TEXT_2 };
+    div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .group(id)
+        .track_focus(handle)
+        .role(gpui::Role::Button)
+        .aria_label(SharedString::from(format!("{label}, {count_label}")))
+        .aria_expanded(open)
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(theme::sp(4.))
+        .h(theme::CONTROL_SM)
+        .px(theme::sp(8.))
+        .rounded(theme::RADIUS_CONTROL)
+        .cursor_pointer()
+        .text_size(theme::TEXT_CONTROL)
+        .line_height(relative(1.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(colour)
+        .map(|d| {
+            if open {
+                d.bg(theme::OVERLAY)
+            } else {
+                d.hover(|s| s.bg(theme::RAISED).text_color(theme::TEXT))
+            }
+        })
+        .child(
+            Icon::new(icon)
+                .size(theme::sp(18.))
+                .color(colour)
+                .hover_color(id, theme::TEXT),
+        )
+        .child(count.to_string())
+        .tooltip(tooltip(label))
+        .when(focus::visible(handle, window), |d| {
+            d.child(focus::ring(theme::RADIUS_CONTROL))
+        })
+        .on_click(press)
         .into_any_element()
 }
 
