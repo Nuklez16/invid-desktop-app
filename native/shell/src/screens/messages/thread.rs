@@ -2151,10 +2151,13 @@ impl ThreadView {
                                 .on_click(move |event, window, cx| {
                                     crate::ui::profile_card::show(
                                         format!("dm-author-{message_id}"),
-                                        id,
-                                        profile_name.clone(),
-                                        status.clone(),
-                                        avatar_picture.clone(),
+                                        crate::ui::profile_card::Person {
+                                            id,
+                                            name: profile_name.clone(),
+                                            status: status.clone(),
+                                            avatar: avatar_picture.clone(),
+                                            ..Default::default()
+                                        },
                                         event,
                                         window,
                                         cx,

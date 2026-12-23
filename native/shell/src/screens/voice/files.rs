@@ -715,7 +715,7 @@ pub fn render(
                 .child(format!(
                     "{} · {}{when}",
                     model::format_bytes(shown_size(f)),
-                    f.uploader.username
+                    view.author_name(f.uploader.id, &f.uploader.username)
                 ))
                 .into_any_element();
             let file = f.clone();

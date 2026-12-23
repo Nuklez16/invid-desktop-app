@@ -17,6 +17,7 @@ use std::{collections::VecDeque, sync::Arc};
 
 pub const ANA: u64 = 1;
 pub const BEN: u64 = 2;
+pub const EVE: u64 = 5;
 
 pub fn member(id: u64, name: &str, channel: Option<&str>) -> Member {
     Member {
@@ -32,6 +33,8 @@ pub fn member(id: u64, name: &str, channel: Option<&str>) -> Member {
         roles: Vec::new(),
         avatar: None,
         away_message: String::new(),
+        nickname: None,
+        status: None,
         timeout_until: None,
         caps: Vec::new(),
     }
@@ -223,7 +226,6 @@ pub fn overlay_session(
 /// polish-members.png: ana (admin) with eve in Lobby, dana not in a
 /// channel, ben and fay offline; a sound file and two replies to ana.
 pub fn members_view() -> View {
-    const EVE: u64 = 5;
     const DANA: u64 = 4;
     const FAY: u64 = 6;
     let mut view = server_view();
@@ -262,6 +264,7 @@ pub fn members_view() -> View {
     let known = |user_id, name: &str, roles: &[&str], seen: Option<u64>| KnownMember {
         user_id,
         name: name.into(),
+        nickname: None,
         role_ids: roles.iter().map(|r| r.to_string()).collect(),
         last_seen: seen,
         timeout_until: None,
@@ -295,6 +298,14 @@ pub fn members_view() -> View {
     view
 }
 
+/// What a reply says of the original.
+fn quoted(words: &str) -> invid_core::text::Quote {
+    invid_core::text::Quote {
+        words: words.into(),
+        ..Default::default()
+    }
+}
+
 /// Polish Server's chat at 7:48 AM: ana's caption with a picture, then the
 /// sound on its own; ben replies to the picture and, with `second`, to the
 /// sound.
@@ -324,12 +335,12 @@ pub fn reply_messages(second: bool) -> Vec<Message> {
     }
     let mut first = message(22, (BEN, "ben"), "nice one", 7, false);
     first.reply_to = Some(20);
-    first.quote = Some(caption.into());
+    first.quote = Some(quoted(caption));
     let mut out = vec![picture, sound, first];
     if second {
         let mut next = message(23, (BEN, "ben"), "and the sound", 7, false);
         next.reply_to = Some(21);
-        next.quote = Some(String::new());
+        next.quote = Some(quoted(""));
         out.push(next);
     }
     out

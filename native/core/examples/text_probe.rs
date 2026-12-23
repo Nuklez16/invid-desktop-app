@@ -291,8 +291,8 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
     assert!(
         a.view.text.messages[1]
             .quote
-            .as_deref()
-            .is_some_and(|s| s.ends_with("edited by a"))
+            .as_ref()
+            .is_some_and(|q| q.words.ends_with("edited by a"))
     );
     a.feed.voice(Command::ActText(
         channel.clone(),

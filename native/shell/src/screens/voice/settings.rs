@@ -402,6 +402,7 @@ pub struct VoicePrefs {
     /// Plain values in place of the signed-in profile (previews).
     store: Option<Rc<dyn Store>>,
     away_message: Option<Entity<TextField>>,
+    status: Option<Entity<super::status::StatusEditor>>,
     ask: Option<Ask>,
     /// The last pack added, for what it brought and left out.
     imported: Option<sounds::Imported>,
@@ -444,6 +445,7 @@ impl VoicePrefs {
             focus: cx.focus_handle(),
             store: None,
             away_message: None,
+            status: None,
             ask: None,
             imported: None,
             left_out: false,
@@ -2071,6 +2073,17 @@ impl VoicePrefs {
             }
         };
         let _ = window;
+        // Not on a server without them; with none, it is kept for the next.
+        let statuses = (self.session.read(cx).connected_view())
+            .is_none_or(|v| v.community.server.has("member.status"));
+        let status = statuses.then(|| {
+            let session = self.session.clone();
+            (self.status)
+                .get_or_insert_with(|| {
+                    cx.new(|cx| super::status::StatusEditor::new(session, false, cx))
+                })
+                .clone()
+        });
         let choices: [u16; 6] = [0, 5, 10, 15, 30, 60];
         let names: Vec<String> = choices
             .iter()
@@ -2135,6 +2148,15 @@ impl VoicePrefs {
                         .into_any_element(),
                 ],
             ))
+            .children(status.map(|editor| {
+                group(
+                    "Custom status",
+                    [
+                        small("Shown by your name on voice servers, away or not. Unlike the settings above, it changes when you press Save."),
+                        editor.into_any_element(),
+                    ],
+                )
+            }))
             .into_any_element()
     }
 

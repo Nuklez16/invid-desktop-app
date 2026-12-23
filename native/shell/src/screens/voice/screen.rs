@@ -83,6 +83,10 @@ pub enum Ask {
     NewChannel(NewKind, Option<String>),
     Category(String),
     Info(u64),
+    /// Someone's nickname on this server.
+    Nickname(u64),
+    /// One's own custom status.
+    Status,
     Volume(u64),
     Files(String),
     Roles,
@@ -139,6 +143,8 @@ pub struct VoiceScreen {
     /// The Roles dialog's state while it is open.
     pub(super) roles: Option<super::roles::RolesEditor>,
     pub(super) channel_form: Option<super::channel_form::ChannelForm>,
+    /// The custom status dialog's editor while it is open.
+    pub(super) status: Option<Entity<super::status::StatusEditor>>,
     /// The Files dialog's uploads, going or failed.
     pub(super) uploads: Vec<super::files::Upload>,
     /// The uploads going: dropping one's task cancels it in the core.
@@ -253,6 +259,15 @@ impl VoiceScreen {
             subscriptions.push(cx.subscribe_in(f, window, Self::field_event));
         }
         subscriptions.push(cx.subscribe_in(
+            &bar,
+            window,
+            |this: &mut Self, _, event: &super::voice_bar::BarEvent, window, cx| {
+                if matches!(event, super::voice_bar::BarEvent::Status) {
+                    this.open_ask(Ask::Status, window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
             &chat,
             window,
             |this: &mut Self, _, event: &super::chat::ChatEvent, window, cx| match event {
@@ -333,6 +348,7 @@ impl VoiceScreen {
             ask: None,
             roles: None,
             channel_form: None,
+            status: None,
             uploads: Vec::new(),
             upload_tasks: Default::default(),
             next_upload: 0,
@@ -513,6 +529,30 @@ impl VoiceScreen {
                 f.set_placeholder(String::new(), cx);
             });
         }
+        if let Ask::Nickname(user) = &ask {
+            let session = self.session.read(cx);
+            let Some(view) = session.connected_view() else {
+                return;
+            };
+            let shown = view.name_of(*user).unwrap_or_default().to_owned();
+            let account = view.account_behind(*user).map(str::to_owned);
+            self.fields.ask.update(cx, |f, cx| {
+                let value = if account.is_some() { &shown } else { "" };
+                f.set_value(value, cx);
+                f.set_placeholder(account.unwrap_or_else(|| shown.clone()), cx);
+            });
+        }
+        if ask == Ask::Status {
+            let session = self.session.clone();
+            let editor = cx.new(|cx| super::status::StatusEditor::new(session, true, cx));
+            cx.subscribe(&editor, |this, _, _: &super::status::Done, cx| {
+                if this.ask == Some(Ask::Status) {
+                    this.close_ask(cx);
+                }
+            })
+            .detach();
+            self.status = Some(editor);
+        }
         let form = match &ask {
             Ask::NewChannel(kind, category) => {
                 Some((super::channel_form::Target::New, *kind, category.clone()))
@@ -568,6 +608,7 @@ impl VoiceScreen {
         self.ask = None;
         self.roles = None;
         self.channel_form = None;
+        self.status = None;
         cx.notify();
     }
 
@@ -699,7 +740,24 @@ impl VoiceScreen {
         cx.notify();
     }
 
+    /// Sends a nickname (None removes it) and closes its dialog; a refusal
+    /// comes as a toast, as for other requests.
+    pub(super) fn set_nickname(&mut self, user: u64, name: Option<String>, cx: &mut Context<Self>) {
+        self.session.update(cx, |s, _| {
+            s.request(invid_core::community::Request::Nickname(user, name))
+        });
+        self.close_ask(cx);
+    }
+
     pub(super) fn submit_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Ask::Nickname(user)) = self.ask {
+            let typed = invid_core::community::nickname(self.fields.ask.read(cx).value());
+            // Emptying the field is not a way to remove one: a button is.
+            if let Ok(Some(name)) = typed {
+                self.set_nickname(user, Some(name), cx);
+            }
+            return;
+        }
         let Some(Ask::Text(t)) = self.ask.clone() else {
             return;
         };

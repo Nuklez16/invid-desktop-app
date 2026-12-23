@@ -5,7 +5,7 @@ pub use manage::{
     AFK_MINUTES_DEFAULT, AFK_MINUTES_MAX, CATEGORY_ICONS, CHANNEL_PERMISSIONS, Change, ChangeKind,
     ChangeResult, ChannelEdit, ChannelFile, ChannelFiles, FileLimit, FileTransfer, FileUploader,
     Kind, NumberField, Override, PASSWORD_MAX, Setup, TextField, UploadProgress, channel_password,
-    upload_progress,
+    permission_feature, upload_progress,
 };
 
 use crate::session::{Connected, Error};

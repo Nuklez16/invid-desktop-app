@@ -940,11 +940,12 @@ impl Chat {
         self.picker_heading = None;
         if let Some((_, word)) = lines::token_before(&text, caret, '@') {
             let word = word.to_lowercase();
+            // By either name; what is typed is the same `<@id>`.
             let mut found: Vec<Pick> = view
                 .members
                 .iter()
-                .filter(|m| m.username.to_lowercase().starts_with(&word))
-                .map(|m| Pick::plain(m.username.clone(), format!("<@{}> ", m.id)))
+                .filter(|m| model::mention_matches(m, &word))
+                .map(|m| Pick::plain(model::mention_label(m), format!("<@{}> ", m.id)))
                 .take(8)
                 .collect();
             for r in &view.community.roles {
@@ -2387,7 +2388,8 @@ impl Chat {
         } else {
             self.avatar(m.author_avatar.as_deref(), cx)
         };
-        let mut avatar = Avatar::new(m.author.clone())
+        let shown_author = view.author_name(m.author_id, &m.author).to_owned();
+        let mut avatar = Avatar::new(shown_author.clone())
             .size(theme::sp(32.))
             .round(true);
         if let Some(p) = picture.clone() {
@@ -2395,11 +2397,10 @@ impl Chat {
         }
         let author_id = m.author_id;
         let author_name = m.author.clone();
-        let author_status = view
-            .members
-            .iter()
-            .find(|m| m.id == author_id)
-            .map(super::sidebar::member_profile_status);
+        let person = crate::ui::profile_card::Person {
+            avatar: picture.clone(),
+            ..super::status::person(&self.session, &view, author_id, &m.author, cx)
+        };
         let time = invid_core::local_time::clock_time((m.created_at / 1000) as i64);
         let day = invid_core::local_time::day_label((m.created_at / 1000) as i64);
         let new_day = prev.is_none_or(|p| {
@@ -2435,7 +2436,7 @@ impl Chat {
                 Some(Content::Waiting) => lines::WAITING_TEXT.into(),
                 Some(Content::Unreadable) => lines::FAILED_TEXT.into(),
                 Some(Content::Unencrypted(b)) => markup::plain(b).chars().take(160).collect(),
-                None => m.quote.clone().unwrap_or_default(),
+                None => (m.quote.as_ref()).map_or_else(String::new, |q| q.line(&view)),
             };
             let words = if !deleted && body.trim().is_empty() && count > 0 {
                 if count == 1 {
@@ -2494,13 +2495,12 @@ impl Chat {
                     .as_deref()
                     .and_then(style::hex_colour);
                 let picture = self.avatar(o.author_avatar.as_deref(), cx);
-                let mut small = Avatar::new(o.author.clone())
-                    .size(theme::sp(16.))
-                    .round(true);
+                let name = view.author_name(o.author_id, &o.author).to_owned();
+                let mut small = Avatar::new(name.clone()).size(theme::sp(16.)).round(true);
                 if let Some(p) = picture {
                     small = small.picture(p);
                 }
-                (o.author.clone(), colour, small)
+                (name, colour, small)
             });
             let label = match &who {
                 Some((name, ..)) => format!("Replying to {name}: {words}"),
@@ -2666,7 +2666,7 @@ impl Chat {
                                                     d.keyboard()
                                                         .role(gpui::Role::Button)
                                                         .aria_label(format!(
-                                                            "Show profile for {author_name}"
+                                                            "Show profile for {shown_author}"
                                                         ))
                                                         .cursor_pointer()
                                                         .hover(|s| s.underline())
@@ -2681,17 +2681,14 @@ impl Chat {
                                                         .on_click(move |event, window, cx| {
                                                             crate::ui::profile_card::show(
                                                                 format!("channel-author-{id}"),
-                                                                author_id,
-                                                                author_name.clone(),
-                                                                author_status.clone(),
-                                                                picture.clone(),
+                                                                person.clone(),
                                                                 event,
                                                                 window,
                                                                 cx,
                                                             );
                                                         })
                                                 })
-                                                .child(m.author.clone()),
+                                                .child(shown_author.clone()),
                                         )
                                         .child(
                                             div()
@@ -3105,22 +3102,8 @@ impl Chat {
                         continue;
                     }
                     Piece::User(id) => {
-                        let name = view
-                            .members
-                            .iter()
-                            .find(|x| x.id == *id)
-                            .map(|x| x.username.clone())
-                            .or_else(|| {
-                                view.community
-                                    .known
-                                    .iter()
-                                    .flatten()
-                                    .find(|k| k.user_id == *id)
-                                    .map(|k| k.name.clone())
-                            })
-                            .unwrap_or_else(|| "unknown".into());
                         text.push('@');
-                        text.push_str(&name);
+                        text.push_str(view.name_of(*id).unwrap_or("unknown"));
                     }
                     Piece::Role(id) => {
                         let name = view
@@ -3690,10 +3673,7 @@ impl Chat {
                             if *id == me {
                                 "You".to_string()
                             } else {
-                                view.members
-                                    .iter()
-                                    .find(|x| x.id == *id)
-                                    .map_or("Someone".into(), |x| x.username.clone())
+                                view.name_of(*id).unwrap_or("Someone").to_owned()
                             }
                         })
                         .collect()
@@ -3887,7 +3867,7 @@ impl Chat {
         cx.notify();
     }
 
-    /// The emoji picker: the server's own first, then the standard ones.
+    /// The emoji picker for the message box.
     pub(super) fn emoji_menu(
         &mut self,
         at: gpui::Point<gpui::Pixels>,
@@ -3895,92 +3875,15 @@ impl Chat {
         cx: &mut Context<Self>,
     ) {
         let this = cx.entity();
-        let emojis: Vec<invid_core::community::Emoji> = self
-            .session
-            .read(cx)
-            .connected_view()
-            .map(|v| v.community.emojis.clone())
-            .unwrap_or_default();
-        let insert = move |text: String, this: &Entity<Self>, cx: &mut App| {
+        let pick = move |emoji: String, cx: &mut App| {
             this.update(cx, |c, cx| {
-                let value = format!("{}{}", c.composer.read(cx).value(), text);
+                // A name needs a space after it to be read as an emoji.
+                let space = if emoji.starts_with(':') { " " } else { "" };
+                let value = format!("{}{emoji}{space}", c.composer.read(cx).value());
                 c.composer.update(cx, |f, cx| f.set_value(&value, cx));
             });
         };
-        let mut items: Vec<Item> = Vec::new();
-        // `.vemoji`: "This server" with its pictures, then "Emoji".
-        if !emojis.is_empty() {
-            items.push(Item::custom(|_, _| {
-                div()
-                    .px(theme::sp(6.))
-                    .py(theme::sp(4.))
-                    .child(crate::ui::overline("This server"))
-                    .into_any_element()
-            }));
-            let session = self.session.clone();
-            for (row, chunk) in emojis.chunks(8).enumerate() {
-                let (this, session, chunk) = (this.clone(), session.clone(), chunk.to_vec());
-                items.push(Item::custom(move |_, cx| {
-                    let mut grid = div().flex().gap(theme::sp(2.));
-                    for (i, emoji) in chunk.iter().enumerate() {
-                        let picture = super::pictures::server_picture(
-                            &session,
-                            invid_core::text::ServerPicture::Emoji(emoji.id.clone()),
-                            &format!("emoji:{}", emoji.id),
-                            cx,
-                        );
-                        let (this, text) = (this.clone(), format!(":{}: ", emoji.name));
-                        let name = format!(":{}:", emoji.name);
-                        grid = grid.child(
-                            div()
-                                .id(("vemoji-server", row * 8 + i))
-                                .role(gpui::Role::Button)
-                                .aria_label(SharedString::from(name.clone()))
-                                .tooltip(crate::ui::tooltip(name))
-                                .flex()
-                                .flex_1()
-                                .items_center()
-                                .justify_center()
-                                .h(theme::sp(36.))
-                                .rounded(theme::RADIUS_CONTROL)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme::RAISED))
-                                .on_click(move |_, window, cx| {
-                                    crate::ui::context_menu::close(window, cx);
-                                    insert(text.clone(), &this, cx);
-                                })
-                                .children(picture.map(|p| {
-                                    img(p)
-                                        .size(theme::sp(26.))
-                                        .object_fit(gpui::ObjectFit::Contain)
-                                })),
-                        );
-                    }
-                    // A short last row keeps the grid's columns.
-                    for _ in chunk.len()..8 {
-                        grid = grid.child(div().flex_1());
-                    }
-                    grid.into_any_element()
-                }));
-            }
-            items.push(Item::custom(|_, _| {
-                div()
-                    .px(theme::sp(6.))
-                    .py(theme::sp(4.))
-                    .child(crate::ui::overline("Emoji"))
-                    .into_any_element()
-            }));
-        }
-        let glyphs: Vec<SharedString> = lines::STANDARD_EMOJI
-            .iter()
-            .map(|(_, g)| SharedString::from(*g))
-            .collect();
-        for chunk in glyphs.chunks(8) {
-            let this = this.clone();
-            items.push(Item::reactions(chunk.to_vec(), move |g, _, cx| {
-                insert(g.to_string(), &this, cx)
-            }));
-        }
+        let items = emoji_items(&self.session, std::rc::Rc::new(pick), cx);
         crate::ui::context_menu::open(at, items, window, cx);
     }
 
@@ -4026,7 +3929,7 @@ impl Chat {
                     self.messages
                         .iter()
                         .find(|m| m.id == id)
-                        .map_or("a message".into(), |m| m.author.clone())
+                        .map_or("a message", |m| view.author_name(m.author_id, &m.author))
                 ),
             )),
             Write::Edit(_) => Some(("edit", "Editing message".to_string())),
@@ -4036,12 +3939,7 @@ impl Chat {
             .typing_in(self.shown.as_deref().unwrap_or(""))
             .into_iter()
             .filter(|id| *id != view.board.standing.me)
-            .map(|id| {
-                view.members
-                    .iter()
-                    .find(|m| m.id == id)
-                    .map_or("Someone".into(), |m| m.username.clone())
-            })
+            .map(|id| view.name_of(id).unwrap_or("Someone").to_owned())
             .collect();
         let typing = lines::typing_text(&typing);
         let live = self.live_above_box(view, cx);
@@ -5303,6 +5201,94 @@ fn text_key(message: u64, part: usize) -> u64 {
 fn watch_command(body: &str) -> Option<&str> {
     let rest = body.strip_prefix("/watch")?;
     (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
+/// What an emoji picker does with the emoji chosen.
+pub(super) type PickEmoji = std::rc::Rc<dyn Fn(String, &mut App)>;
+
+/// The emoji picker's contents: the server's own first, then the standard
+/// ones. `pick` gets the emoji, or `:name:` for one of the server's.
+pub(super) fn emoji_items(session: &Entity<VoiceSession>, pick: PickEmoji, cx: &App) -> Vec<Item> {
+    let emojis: Vec<invid_core::community::Emoji> = session
+        .read(cx)
+        .connected_view()
+        .map(|v| v.community.emojis.clone())
+        .unwrap_or_default();
+    let mut items: Vec<Item> = Vec::new();
+    // `.vemoji`: "This server" with its pictures, then "Emoji".
+    if !emojis.is_empty() {
+        items.push(Item::custom(|_, _| {
+            div()
+                .px(theme::sp(6.))
+                .py(theme::sp(4.))
+                .child(crate::ui::overline("This server"))
+                .into_any_element()
+        }));
+        let session = session.clone();
+        for (row, chunk) in emojis.chunks(8).enumerate() {
+            let (pick, session, chunk) = (pick.clone(), session.clone(), chunk.to_vec());
+            items.push(Item::custom(move |_, cx| {
+                let mut grid = div().flex().gap(theme::sp(2.));
+                for (i, emoji) in chunk.iter().enumerate() {
+                    let picture = super::pictures::server_picture(
+                        &session,
+                        invid_core::text::ServerPicture::Emoji(emoji.id.clone()),
+                        &format!("emoji:{}", emoji.id),
+                        cx,
+                    );
+                    let name = format!(":{}:", emoji.name);
+                    let (pick, text) = (pick.clone(), name.clone());
+                    grid = grid.child(
+                        div()
+                            .id(("vemoji-server", row * 8 + i))
+                            .role(gpui::Role::Button)
+                            .aria_label(SharedString::from(name.clone()))
+                            .tooltip(crate::ui::tooltip(name))
+                            .flex()
+                            .flex_1()
+                            .items_center()
+                            .justify_center()
+                            .h(theme::sp(36.))
+                            .rounded(theme::RADIUS_CONTROL)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::RAISED))
+                            .on_click(move |_, window, cx| {
+                                crate::ui::context_menu::close(window, cx);
+                                pick(text.clone(), cx);
+                            })
+                            .children(picture.map(|p| {
+                                img(p)
+                                    .size(theme::sp(26.))
+                                    .object_fit(gpui::ObjectFit::Contain)
+                            })),
+                    );
+                }
+                // A short last row keeps the grid's columns.
+                for _ in chunk.len()..8 {
+                    grid = grid.child(div().flex_1());
+                }
+                grid.into_any_element()
+            }));
+        }
+        items.push(Item::custom(|_, _| {
+            div()
+                .px(theme::sp(6.))
+                .py(theme::sp(4.))
+                .child(crate::ui::overline("Emoji"))
+                .into_any_element()
+        }));
+    }
+    let glyphs: Vec<SharedString> = lines::STANDARD_EMOJI
+        .iter()
+        .map(|(_, g)| SharedString::from(*g))
+        .collect();
+    for chunk in glyphs.chunks(8) {
+        let pick = pick.clone();
+        items.push(Item::reactions(chunk.to_vec(), move |g, _, cx| {
+            pick(g.to_string(), cx)
+        }));
+    }
+    items
 }
 
 /// A reaction's emoji (1.0.0's `EmojiGlyph`): a custom one's picture
