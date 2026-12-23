@@ -97,4 +97,13 @@ if grep -q '"invite.create"' "$server/native/control/src/permissions.rs"; then
 else
   echo 'Skipping invite links: the server checkout predates them.'
 fi
+# Recording and priority speakers, too.
+if grep -q '"voice.record"' "$server/native/control/src/permissions.rs"; then
+  node native/core/tests/record.mjs "$control" "$peer" "$probes/record_probe"
+  check_keyring
+  node native/core/tests/priority.mjs "$control" "$probes/priority_probe"
+  check_keyring
+else
+  echo 'Skipping recording and priority speakers: the server checkout predates them.'
+fi
 TEST
