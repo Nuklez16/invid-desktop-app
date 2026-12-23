@@ -101,9 +101,14 @@ pub(super) fn join_dialog(
     let session = screen.session.read(cx);
     let opened = session.opened_link()?.clone();
     let leaves = session.link_leaves();
-    let address = opened
-        .preview()
-        .map_or_else(|| opened.link.address(), |p| p.address());
+    let address = match (&opened.step, opened.preview()) {
+        // The port is told from an IPv6 address.
+        (Step::Offered, _) if opened.link.host.contains(':') => {
+            format!("[{}]:{}", opened.link.host, opened.link.port)
+        }
+        (_, Some(preview)) => preview.address(),
+        _ => opened.link.address(),
+    };
     let close = cx.listener(|this, _: &(), _: &mut Window, cx| {
         this.session.update(cx, |s, cx| s.close_link(cx));
     });
@@ -175,6 +180,15 @@ pub(super) fn join_dialog(
     };
     let ask = |name: &str| format!("Join {name}?");
     let dialog = match opened.step {
+        Step::Offered => dialog("Open this invite?".into())
+            .child(body(vec![
+                server(&address, "This server hasn't been contacted yet.".into()),
+                quiet(
+                    "Continue connects to this address to ask the server for its name. You join only if you agree after that.".into(),
+                ),
+            ]))
+            .footer(button("Cancel"))
+            .footer(go("Continue", cx)),
         Step::Checking => dialog("Join a voice server?".into())
             .child(body(vec![server(
                 &address,

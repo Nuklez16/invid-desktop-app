@@ -10,6 +10,7 @@ const [, , program, probe] = process.argv;
 assert(program && probe, "usage: node priority.mjs <invid-control> <priority_probe>");
 await run({ program, probe, permission: "voice.priority", steps: [
   ["Held", "Both clients showed a priority speaker while the key was held"],
+  ["Let go", "Letting go ended it while the request queue was full"],
   ["Talked", "With push to talk the key opened the microphone too"],
   ["Muted", "A mute ended it, and unmuting did not bring it back"],
   ["Moved", "So did another channel, where the key worked again"],

@@ -274,8 +274,9 @@ impl NativeProfile {
         Ok(peer)
     }
 
-    /// Joins the server a link leads to. The server is saved, trusted by the
-    /// link's certificate, and the invite kept, only once it let `user` in.
+    /// Joins the server a link leads to. The server is saved, trusted as
+    /// `Servers::invited` says, and the invite kept, only once it let `user`
+    /// in.
     pub async fn connect_link<F, Fut>(
         &self,
         preview: &crate::invite::Preview,
@@ -290,7 +291,7 @@ impl NativeProfile {
         let link = &preview.link;
         let invited = self
             .servers()
-            .invited(link, &preview.id, &preview.name, preview.public)
+            .invited(link, &preview.id, &preview.name, preview.certificate)
             .map_err(|e| {
                 Error::Discovery(match e {
                     crate::invite::JoinError::Changed | crate::invite::JoinError::Distrusted => {

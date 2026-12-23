@@ -160,6 +160,15 @@ impl Target {
         let provider = Arc::new(provider());
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        // Stands in for a public authority: it vouches for `localhost` only.
+        #[cfg(test)]
+        {
+            use rustls::pki_types::pem::PemObject;
+            let ca = include_bytes!("invite/testdata/ca.pem");
+            roots
+                .add(CertificateDer::from_pem_slice(ca).unwrap())
+                .unwrap();
+        }
         let public = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
             .build()
             .map_err(|error| error.to_string())?;

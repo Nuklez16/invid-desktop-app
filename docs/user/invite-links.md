@@ -22,13 +22,19 @@ The link uses the address you're connected with. If that is an address on your o
 
 ## Joining with a link
 
-Click the link, or paste it where you would type a server's address. The app shows the server's name, its address and how many people are online, and joins only when you press **Join**. If you're connected to another server, joining leaves it.
+Click the link, or paste it where you would type a server's address.
 
-If you're signed out, the link waits until you sign in. Only the last link you opened is kept.
+When you click a link, or another program opens one, the app first asks **Open this invite?** and shows the address and port the link leads to. It connects to nothing until you press **Continue**; **Cancel** drops the link. A link you paste yourself skips this step.
+
+The app then asks the server who it is, shows its name, its address and how many people are online, and joins only when you press **Join**. If you're connected to another server, joining leaves it.
+
+If you're signed out, a link you click waits until you sign in. Only the last link you opened is kept.
 
 The server is added to your bookmarks. If it has a password, the app keeps the invite and uses it whenever you connect again. Once the invite has expired or been revoked, the app asks for the password.
 
-If the server doesn't have the certificate named in the link, the app refuses to join and doesn't offer to trust it. Ask for a new link, from someone you know.
+The app checks that it has reached the right server by the certificate named in the link. A certificate from a public authority, such as Let's Encrypt, is replaced every few weeks, so the app also accepts a newer one if a public authority confirms it for the address in the link. Links to such a server keep working.
+
+With any other certificate the app refuses to join and doesn't offer to trust it. A server that makes its own certificate shows a different one after it is reinstalled: ask for a new link, from someone you know. The app also refuses if you saved this server with a certificate of its own and it now shows another.
 
 ## Managing invites
 

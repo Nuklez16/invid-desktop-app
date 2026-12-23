@@ -150,40 +150,64 @@ fn read_info(status: StatusCode, body: &[u8]) -> Result<Info, Failure> {
     Ok(info)
 }
 
+/// Asks the server a link leads to who it is. It has to show the link's
+/// certificate or, since a public one is replaced every few weeks while links
+/// live on, one accepted for the link's host as for a server added by its
+/// address. The invite is not sent.
+async fn ask(
+    link: &crate::invite::Link,
+) -> Result<(Info, crate::invite::Certificate), crate::invite::JoinError> {
+    use crate::invite::Certificate;
+    let ask = |pin| {
+        http(
+            &link.host,
+            link.port,
+            pin,
+            Request::get("/api/info").header("Accept", "application/json"),
+            Bytes::new(),
+            MAX_RESPONSE,
+        )
+    };
+    let answer = async {
+        match ask(Some(link.fingerprint)).await {
+            Err(Failure::Changed(_)) => Ok((ask(None).await?, true)),
+            answer => Ok::<_, Failure>((answer?, false)),
+        }
+    };
+    let ((status, body, seen, _), renewed) = timeout(Duration::from_secs(10), answer)
+        .await
+        .map_err(|_| Failure::Timeout)??;
+    let certificate = match (renewed, seen.trusted) {
+        (true, _) => Certificate::Renewed,
+        (false, true) => Certificate::Public,
+        (false, false) => Certificate::Private,
+    };
+    Ok((read_info(status, &body)?, certificate))
+}
+
 impl crate::migration::NativeProfile {
-    /// Asks the server a link leads to for its name, accepting only the
-    /// link's certificate, and checks that it fits the saved servers.
-    /// Nothing is saved and the invite is not sent.
+    /// Asks the server a link leads to for its name (see `ask`), and checks
+    /// that it fits the saved servers. Nothing is saved and the invite is
+    /// not sent.
     pub async fn preview(
         &self,
         link: crate::invite::Link,
     ) -> Result<crate::invite::Preview, crate::invite::JoinError> {
-        let ask = http(
-            &link.host,
-            link.port,
-            Some(link.fingerprint),
-            Request::get("/api/info").header("Accept", "application/json"),
-            Bytes::new(),
-            MAX_RESPONSE,
-        );
-        let (status, body, seen, _) = timeout(Duration::from_secs(10), ask)
-            .await
-            .map_err(|_| Failure::Timeout)??;
-        let info = read_info(status, &body)?;
+        let (info, certificate) = ask(&link).await?;
         let name = crate::inbox::display_text(info.name.trim(), 100);
         let name = match name.trim() {
             "" => link.host.clone(),
             name => name.to_owned(),
         };
         let servers = self.servers();
-        let invited = servers.invited(&link, &info.server_id, &name, seen.trusted)?;
+        let invited = servers.invited(&link, &info.server_id, &name, certificate)?;
         Ok(crate::invite::Preview {
             name,
             online: info.online,
             saved: (servers.bookmarks().get(invited.index))
                 .map(|b| format!("{}:{}", b.host, b.port)),
             id: info.server_id,
-            public: seen.trusted,
+            certificate,
             link,
         })
     }
@@ -993,6 +1017,31 @@ impl Discovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::invite::{Certificate, JoinError, Link, tests::*};
+
+    #[tokio::test]
+    async fn a_link_outlives_a_public_certificate_and_no_other() {
+        let (public, shown) = server(LOCALHOST).await;
+        let (private, own) = server(PRIVATE).await;
+        for (host, port, fingerprint, result) in [
+            // The link's certificate, vouched for or not.
+            ("localhost", public, shown, Ok(Certificate::Public)),
+            ("127.0.0.1", public, shown, Ok(Certificate::Private)),
+            ("localhost", private, own, Ok(Certificate::Private)),
+            // Another one: public for the link's host, public for another
+            // host only, and not public.
+            ("localhost", public, FP, Ok(Certificate::Renewed)),
+            ("127.0.0.1", public, FP, Err(JoinError::Changed)),
+            ("localhost", private, FP, Err(JoinError::Changed)),
+        ] {
+            let link = Link::new(host, port, fingerprint, TOKEN).unwrap();
+            let found = ask(&link).await.map(|(info, certificate)| {
+                assert_eq!(info.server_id, "srv");
+                certificate
+            });
+            assert_eq!(found, result, "{host}:{port}");
+        }
+    }
 
     #[tokio::test]
     async fn a_counted_body_sends_everything_and_says_how_much() {

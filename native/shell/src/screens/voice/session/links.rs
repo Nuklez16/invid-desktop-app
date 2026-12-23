@@ -1,6 +1,7 @@
 //! Invite links opened from outside the app or pasted into it: the newest one
-//! waits for the person to be signed in, is looked up under the certificate
-//! it names, and joins its server only once they agree.
+//! waits for the person to be signed in, is looked up, and joins its server
+//! only once they agree. Any page or program can open one, so from outside
+//! the app nothing is connected to before the person says so.
 use super::{Saved, SessionEvent, VoiceSession, discovery_error, error_words, voice_error};
 use crate::screens::voice::model;
 use crate::ui::{Toast, toast};
@@ -30,6 +31,9 @@ pub enum Refused {
 /// How far an opened link has come.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
+    /// From outside the app: waiting for the person to have the server asked
+    /// at all. Nothing has been sent anywhere.
+    Offered,
     /// Asking the server for its name.
     Checking,
     /// Waiting for the person to join or not.
@@ -50,7 +54,7 @@ impl Opened {
         match &self.step {
             Step::Ready(p) | Step::Joining(p) => Some(p),
             Step::Refused(p, _) => p.as_ref(),
-            Step::Checking => None,
+            Step::Offered | Step::Checking => None,
         }
     }
 
@@ -59,10 +63,16 @@ impl Opened {
     }
 }
 
+struct Waiting {
+    link: Link,
+    /// The person pasted it: that they want its server asked is clear.
+    pasted: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Links {
     /// Opened while signed out or while joining another one.
-    waiting: Option<Link>,
+    waiting: Option<Waiting>,
     opened: Option<Opened>,
     /// Looks the open one up; dropping it stops that.
     check: Option<Task<()>>,
@@ -74,10 +84,14 @@ impl VoiceSession {
         self.links.opened.as_ref()
     }
 
-    /// Offers the server a link leads to, once the person is signed in.
-    /// Only the newest link is kept.
+    /// Offers a link from outside the app, once the person is signed in: its
+    /// server is asked only when they say so. Only the newest link is kept.
     pub fn offer_link(&mut self, link: Link, cx: &mut Context<Self>) {
-        self.links.waiting = Some(link);
+        self.take_link(link, false, cx);
+    }
+
+    fn take_link(&mut self, link: Link, pasted: bool, cx: &mut Context<Self>) {
+        self.links.waiting = Some(Waiting { link, pasted });
         self.next_link(cx);
     }
 
@@ -93,7 +107,7 @@ impl VoiceSession {
                 Err("Sign in to Invid to connect to voice servers.".into())
             }
             Some(link) => {
-                self.offer_link(link, cx);
+                self.take_link(link, true, cx);
                 Ok(())
             }
         })
@@ -104,21 +118,40 @@ impl VoiceSession {
         if !self.bookmarks.signed_in || self.links.opened.as_ref().is_some_and(Opened::joining) {
             return;
         }
-        if let Some(link) = self.links.waiting.take() {
-            self.check_link(link, cx);
+        match self.links.waiting.take() {
+            Some(Waiting { link, pasted: true }) => self.check_link(link, cx),
+            Some(Waiting { link, .. }) => {
+                // Also ends the look-up of the one it takes the place of.
+                self.links.check = None;
+                self.links.opened = Some(Opened {
+                    link,
+                    step: Step::Offered,
+                });
+                cx.emit(SessionEvent::LinkOpened);
+                cx.notify();
+            }
+            None => {}
         }
     }
 
-    /// Signed out: an open link that isn't being joined waits again.
+    /// Signed out: an open link that isn't being joined waits again. Whoever
+    /// signs in next is asked about it from the start.
     pub(super) fn links_signed_out(&mut self) {
         if self.links.opened.as_ref().is_some_and(|o| !o.joining()) {
             let opened = self.links.opened.take();
             self.links.check = None;
-            self.links.waiting = self.links.waiting.take().or(opened.map(|o| o.link));
+            self.links.waiting = self.links.waiting.take().or(opened.map(|o| Waiting {
+                link: o.link,
+                pasted: false,
+            }));
         }
     }
 
+    /// Asks the server a link leads to who it is: the first connection made
+    /// for a link.
     fn check_link(&mut self, link: Link, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        self.lookups.borrow_mut().push(link.address());
         let job = self
             .backend
             .as_ref()
@@ -210,7 +243,7 @@ impl VoiceSession {
         self.connecting_or_connected().then(|| self.live_name())
     }
 
-    /// The join dialog's Join, or its Try again.
+    /// The join dialog's Continue, Join or Try again.
     pub fn join_link(&mut self, cx: &mut Context<Self>) {
         let Some(opened) = self.links.opened.clone() else {
             return;
@@ -218,7 +251,7 @@ impl VoiceSession {
         let preview = match opened.step {
             Step::Ready(preview) => preview,
             Step::Refused(Some(preview), Refused::Other(_)) => preview,
-            Step::Refused(None, Refused::Other(_)) => {
+            Step::Offered | Step::Refused(None, Refused::Other(_)) => {
                 self.check_link(opened.link, cx);
                 return;
             }
@@ -375,6 +408,12 @@ mod tests {
         session
     }
 
+    impl VoiceSession {
+        fn pasted(&mut self, link: Link, cx: &mut Context<Self>) {
+            assert_eq!(self.paste_link(&link.url(), cx), Some(Ok(())));
+        }
+    }
+
     fn opened(s: &VoiceSession) -> Option<String> {
         s.opened_link().map(|o| o.link.host.clone())
     }
@@ -393,11 +432,43 @@ mod tests {
             s.next_link(cx);
             assert_eq!(opened(s), None);
             // Signing out puts an open one back, unless a newer one waits.
-            s.offer_link(invite_link("third"), cx);
+            s.pasted(invite_link("third"), cx);
+            assert_eq!(s.opened_link().unwrap().step, Step::Checking);
             s.set_account(None, cx);
             assert_eq!(opened(s), None);
             s.set_account(Some("ana".into()), cx);
             assert_eq!(opened(s).as_deref(), Some("third"));
+            // It may be someone else now.
+            assert_eq!(s.opened_link().unwrap().step, Step::Offered);
+        });
+    }
+
+    #[gpui::test]
+    fn a_link_from_outside_connects_nowhere_before_the_person_says_so(cx: &mut TestAppContext) {
+        let session = session(false, cx);
+        session.update(cx, |s, cx| {
+            s.offer_link(invite_link("raid"), cx);
+            s.set_account(Some("ana".into()), cx);
+            assert_eq!(s.opened_link().unwrap().step, Step::Offered);
+            // Nor when it is turned down, or another takes its place.
+            s.close_link(cx);
+            s.offer_link(invite_link("raid"), cx);
+            s.offer_link(invite_link("192.168.1.20"), cx);
+            assert!(s.lookups.borrow().is_empty());
+            assert!(s.links.check.is_none());
+            // Continue asks its server, and only then can it be joined.
+            s.join_link(cx);
+            assert_eq!(s.opened_link().unwrap().step, Step::Checking);
+            assert_eq!(*s.lookups.borrow(), ["192.168.1.20:9987"]);
+            s.link_checked(Ok(preview("192.168.1.20")), cx);
+            assert!(matches!(s.opened_link().unwrap().step, Step::Ready(_)));
+            // One opened now asks again.
+            s.offer_link(invite_link("raid"), cx);
+            assert_eq!(s.opened_link().unwrap().step, Step::Offered);
+            // One the person pasted says so by itself.
+            s.pasted(invite_link("study"), cx);
+            assert_eq!(s.opened_link().unwrap().step, Step::Checking);
+            assert_eq!(*s.lookups.borrow(), ["192.168.1.20:9987", "study:9987"]);
         });
     }
 
@@ -405,7 +476,7 @@ mod tests {
     fn joining_asks_first_and_says_what_it_leaves(cx: &mut TestAppContext) {
         let session = session(true, cx);
         session.update(cx, |s, cx| {
-            s.offer_link(invite_link("raid"), cx);
+            s.pasted(invite_link("raid"), cx);
             // Nothing to join before the server answered.
             s.join_link(cx);
             assert_eq!(s.opened_link().unwrap().step, Step::Checking);
@@ -433,7 +504,7 @@ mod tests {
                 (Error::InviteInvalid("Over.".into()), true),
                 (Error::Discovery(Failure::Changed([1; 32])), false),
             ] {
-                s.offer_link(invite_link("raid"), cx);
+                s.pasted(invite_link("raid"), cx);
                 s.link_checked(Ok(preview("raid")), cx);
                 s.join_link(cx);
                 assert!(s.link_failed(&error, cx));
@@ -448,14 +519,14 @@ mod tests {
                 assert_eq!(s.opened_link().unwrap().step, refused);
             }
             // The same before joining, for a server trusted with another one.
-            s.offer_link(invite_link("raid"), cx);
+            s.pasted(invite_link("raid"), cx);
             s.link_checked(Err(JoinError::Distrusted), cx);
             assert_eq!(
                 s.opened_link().unwrap().step,
                 Step::Refused(None, Refused::Certificate { trusted: true })
             );
             // Not reached: this one may be tried again.
-            s.offer_link(invite_link("raid"), cx);
+            s.pasted(invite_link("raid"), cx);
             s.link_checked(Err(JoinError::Failed(Failure::Timeout)), cx);
             s.join_link(cx);
             assert_eq!(s.opened_link().unwrap().step, Step::Checking);
@@ -494,7 +565,7 @@ mod tests {
         ] {
             let session = session(true, cx);
             session.update(cx, |s, cx| {
-                s.offer_link(invite_link("raid"), cx);
+                s.pasted(invite_link("raid"), cx);
                 s.link_checked(Ok(preview("raid")), cx);
                 s.join_link(cx);
                 let mut view = fixtures::server_view();
@@ -536,7 +607,7 @@ mod tests {
             s.view_server(s.saved.len() - 1, cx);
             let live = s.live.as_mut().and_then(|l| l.view.as_mut()).unwrap();
             live.community.server.id = preview("raid").server_id().to_owned();
-            s.offer_link(invite_link("raid"), cx);
+            s.pasted(invite_link("raid"), cx);
             s.link_checked(Ok(preview("raid")), cx);
             assert_eq!(s.opened_link(), None);
             assert!(s.here());

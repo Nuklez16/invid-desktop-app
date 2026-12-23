@@ -740,8 +740,18 @@ impl VoiceSession {
         }
         // Told at once, reconnecting or not: a release is never lost, and
         // while a key is held the microphone is kept from the channel.
-        if action == HotkeyAction::Whisper {
-            self.whisper(self.hotkeys.whispering());
+        match action {
+            HotkeyAction::Whisper => self.whisper(self.hotkeys.whispering()),
+            // Talks like push to talk, and over the others where this person
+            // may. Always held, whatever push to talk does.
+            HotkeyAction::PrioritySpeaker => self.priority(pressed),
+            // Closes the microphone while held without changing the mute
+            // others see, and without a sound (1.0.0's `setMuteKey`).
+            HotkeyAction::PushToMute => {
+                self.push_mute(pressed);
+                cx.notify();
+            }
+            _ => {}
         }
         let Some(view) = super::mute::live_view(self).cloned() else {
             return;
@@ -768,16 +778,7 @@ impl VoiceSession {
                     }
                 }
             }
-            // Closes the microphone while held without changing the mute
-            // others see, and without a sound (1.0.0's `setMuteKey`).
-            HotkeyAction::PushToMute => {
-                self.send(Command::PushMute(pressed));
-                cx.notify();
-            }
-            // Talks like push to talk, and over the others where this person
-            // may. Always held, whatever push to talk does.
             HotkeyAction::PrioritySpeaker => {
-                self.send(Command::Priority(pressed));
                 if let Some(s) = &self.sounds
                     && voice.audio.activation == Activation::Ptt
                     && !self.quiet
@@ -787,7 +788,7 @@ impl VoiceSession {
                 }
             }
             _ if !pressed => {}
-            HotkeyAction::Whisper => {}
+            HotkeyAction::Whisper | HotkeyAction::PushToMute => {}
             HotkeyAction::ToggleMute => self.toggle(super::mute::Toggle::Mute),
             HotkeyAction::ToggleDeafen => self.toggle(super::mute::Toggle::Deafen),
             HotkeyAction::NextInput | HotkeyAction::NextOutput => {
