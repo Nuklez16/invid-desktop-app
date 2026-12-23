@@ -169,6 +169,13 @@ pub const SCENES: &[&str] = &[
     "invite-checking",
     "invite-join",
     "invite-join-first",
+    // No 1.0.0 pictures: recording and priority speakers (desktop 1.10).
+    "record-menu",
+    "record-own",
+    "record-other",
+    "record-refused",
+    "record-saved",
+    "priority-speaker",
     "invite-over",
     "invite-changed",
     "invite-unreachable",
@@ -945,6 +952,45 @@ fn nicknamed_view() -> View {
     view
 }
 
+/// Ben in Lobby with ana and cara, where he may record.
+fn recording_view(state: &str) -> View {
+    let mut view = server_view();
+    let mut members = (*view.members).clone();
+    members.push(member(CARA, "cara", Some("lobby")));
+    for m in &mut members {
+        m.recording = match state {
+            "record-own" => m.id == BEN,
+            "record-other" => m.id == ANA,
+            _ => false,
+        };
+        m.priority = state == "priority-speaker" && m.id == ANA;
+    }
+    view.members = Arc::new(members);
+    let server = &mut view.community.server;
+    server
+        .features
+        .extend(["voice.record", "voice.priority"].map(String::from));
+    let recording = &mut view.voice.recording;
+    recording.can = state != "record-other";
+    recording.since = (state == "record-own").then(std::time::Instant::now);
+    view.voice.speaking = vec![ANA];
+    let who = match state {
+        "record-own" => (BEN, "ben"),
+        _ => (ANA, "ana"),
+    };
+    if matches!(state, "record-own" | "record-other") {
+        let log = Arc::make_mut(&mut view.board.log.entries);
+        log.push_back(super::fixtures::log_entry(
+            3,
+            invid_core::moderation::LogKind::Status,
+            "radio_button_checked",
+            Some(who),
+            "started recording in Lobby",
+        ));
+    }
+    view
+}
+
 fn as_me(view: &mut View, me: u64) {
     view.board.standing.me = me;
     let admin = view.members.iter().any(|m| m.id == me && m.admin);
@@ -1237,6 +1283,8 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
             (fns(), Some(live(view, None)), None)
         }
         "invite-join-first" => (Vec::new(), None, None),
+        "record-menu" | "record-own" | "record-other" | "record-refused" | "record-saved"
+        | "priority-speaker" => (fns(), Some(live(recording_view(state), None)), None),
         s if s.starts_with("invite-") => {
             let mut view = invites_view(
                 if state.starts_with("invite-made")
@@ -2447,7 +2495,29 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
                 });
             }
         }
-        "voice-bar-menu" => s.bar().update(cx, |b, cx| b.open_menu(cx)),
+        "voice-bar-menu" | "record-menu" => s.bar().update(cx, |b, cx| b.open_menu(cx)),
+        "record-own" => {
+            s.session.update(cx, |s, _| {
+                let since = (s.connected_view()).and_then(|v| v.voice.recording.since);
+                s.frozen = since.map(|at| at + std::time::Duration::from_secs(754));
+            });
+            s.chat().update(cx, |c, cx| c.open_panel(Panel::Log, cx));
+        }
+        "record-other" | "priority-speaker" => {
+            s.chat().update(cx, |c, cx| c.open_panel(Panel::Users, cx));
+        }
+        "record-refused" => s.session.update(cx, |s, cx| {
+            let why = "Can't record: cara has an older version of Invid, which can't show that you are recording.";
+            s.tell_recording_for_preview(invid_core::recording::Told::Failed(why.into()), cx);
+        }),
+        "record-saved" => s.session.update(cx, |s, cx| {
+            let told = invid_core::recording::Told::Saved {
+                path: "/home/ben/Music/Invid Recordings/Friday Night Squad - Lobby - 2026-12-24 07.55.12.ogg".into(),
+                seconds: 754.,
+                why: invid_core::recording::Why::Notice,
+            };
+            s.tell_recording_for_preview(told, cx);
+        }),
         "voice-share-picker" => {
             // Patch notes picked, at 1080p and 30 fps.
             let thumbnails = s

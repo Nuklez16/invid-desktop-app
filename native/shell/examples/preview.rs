@@ -100,6 +100,11 @@ const STATES: &[(&str, &str, Build)] = &[
         screens::settings_hotkeys,
     ),
     (
+        "settings-recordings",
+        "no 1.0.0 picture: playback and recordings in Voice audio",
+        screens::settings_recordings,
+    ),
+    (
         "settings-overlay",
         "no 1.0.0 picture: the overlay's settings",
         screens::settings_overlay,

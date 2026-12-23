@@ -191,6 +191,10 @@ any of `top-right`, `bottom-left`, `bottom-right`, `small`, `large` and
 that can show it: the game under it counts the clicks that reach it, those on
 the overlay included.
 
+Recording and priority speakers: `record-menu`, `record-own`, `record-other`,
+`record-refused`, `record-saved`, `priority-speaker` and `settings-recordings`.
+`overlay` has one of each in its list.
+
 ## Known differences from 1.0.0
 
 - The window's own buttons are hidden on X11 without a compositor, where the
