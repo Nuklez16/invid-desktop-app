@@ -1212,6 +1212,7 @@ impl Session<'_> {
                     return self.publish();
                 }
                 let id = self.request(op.record())?;
+                self.view.voice.watch.asked(&op, local_ms());
                 self.together.insert(id, op);
                 return Ok(());
             }
@@ -1901,6 +1902,7 @@ impl Session<'_> {
                         .find(|m| m.id == id)
                         .map(|m| m.username.clone())
                 });
+                self.view.voice.watch.unasked(&op);
                 self.view.voice.watch.refused(words);
                 return self.publish();
             }
@@ -2080,7 +2082,7 @@ impl Session<'_> {
                 self.view
                     .voice
                     .watch
-                    .state(&event, channel.as_deref(), local_ms(), rtt);
+                    .state(&event, channel.as_deref(), self.me, local_ms(), rtt);
             }
             "watch.sync" => {
                 // Not while this device's own play, pause or seek is on its
