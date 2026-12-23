@@ -34,6 +34,7 @@ The Members panel shows your status under your name. In the channel list there i
 
 ## Good to know
 
+- You can't change your status while you're timed out, but you can clear it. The app keeps a new one and shows it to others when the time-out ends.
 - Your status is separate from being away. If you're away with a message, people see both.
 - The app remembers your status and shows it on every server you connect to that has custom statuses.
 - An emoji that belongs to one server only shows on that server. Others see just your text.

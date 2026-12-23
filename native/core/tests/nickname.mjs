@@ -46,8 +46,8 @@ try {
   const port = Number(String(line).split(":")[1]);
   const fixture = { port, server: serverId, offline: 14, pin: new X509Certificate(pair.cert).fingerprint256,
     clients: [11, 12].map(id => ({ account: id,
-      // The second connects twice.
-      passes: [1, 2].map(() => issuer.pass(serverId, { id, name: `probe${id}` })) })) };
+      // The second connects three times.
+      passes: [1, 2, 3].map(() => issuer.pass(serverId, { id, name: `probe${id}` })) })) };
   const run = spawn(probe, [], { stdio: ["pipe", "pipe", "inherit"] });
   children.push(run);
   const said = createInterface({ input: run.stdout })[Symbol.asyncIterator]();
@@ -63,6 +63,7 @@ try {
     ["Refused", "A member without the permission could not rename the admin"],
     ["Renamed", "The admin renamed the member and someone offline, and removed a nickname"],
     ["Again", "After connecting again the saved status was sent and the nickname was still there"],
+    ["Waited", "A status set during a time-out was kept over a new connection and sent when it was lifted"],
     ["Over", "A status ended on time, here and for the other client"],
   ]) {
     assert.equal(await word(), step);

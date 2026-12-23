@@ -906,7 +906,9 @@ impl Session<'_> {
 
     /// Send the custom status to a server that has them. The server reads
     /// a missing `muted` or `deafened` as off, so both always go along.
-    fn tell_status(&mut self) -> Result<(), Error> {
+    /// `asked` is whether the person just set or cleared it.
+    fn tell_status(&mut self, asked: bool) -> Result<(), Error> {
+        self.community.status_settled();
         let community = &self.view.community;
         if !community.server.has("member.status") {
             return Ok(());
@@ -916,10 +918,12 @@ impl Session<'_> {
             json!({"op":"voice.state","muted":v.muted,"deafened":v.deafened,
             "status":community.status.as_ref().map(|s| s.to_json())}),
         )?;
-        self.community.sent(
-            id,
-            crate::community::Pending::Plain(crate::community::Kind::Status),
-        );
+        let pending = if asked {
+            crate::community::Pending::Plain(crate::community::Kind::Status)
+        } else {
+            crate::community::Pending::SavedStatus
+        };
+        self.community.sent(id, pending);
         Ok(())
     }
 
@@ -930,6 +934,7 @@ impl Session<'_> {
             .take_if(|s| s.over(crate::community::now_ms()))
             .is_some()
         {
+            self.community.status_settled();
             self.save_status();
             self.publish()?;
         }
@@ -1676,7 +1681,7 @@ impl Session<'_> {
                 }
                 if status {
                     self.save_status();
-                    self.tell_status()?;
+                    self.tell_status(true)?;
                 }
                 // A new message while away is sent at once.
                 if away && self.view.voice.away != crate::away::Status::Here {
@@ -2567,6 +2572,9 @@ impl Session<'_> {
             "me" => {
                 self.hello["me"] = event["me"].take();
                 self.standing();
+                if self.view.board.standing.timeout_until.is_none() {
+                    self.community.timeout_over();
+                }
             }
             "roles" => {
                 self.hello["roles"] = event["roles"].take();
@@ -2802,6 +2810,7 @@ impl Session<'_> {
             self.rejoin.as_ref().map(|r| r.until),
             self.files.as_ref().and_then(|w| w.deadline()),
             self.whispers.next(),
+            self.community.status_again().map(Into::into),
             // By the clock on the wall, worked out again on each wake.
             (self.view.community.status.as_ref())
                 .and_then(|s| s.until)
@@ -2817,6 +2826,9 @@ impl Session<'_> {
 
     fn overdue(&mut self) -> Result<(), Error> {
         self.expire_status()?;
+        if (self.community.status_again()).is_some_and(|at| at <= std::time::Instant::now()) {
+            self.tell_status(false)?;
+        }
         if self.files.as_ref().is_some_and(|w| w.ready(Instant::now())) {
             self.list_files()?;
         }
@@ -3094,7 +3106,7 @@ impl Connected {
             session.request(json!({"op":"voice.state","muted":muted,"deafened":deafened}))?;
         }
         if session.view.community.status.is_some() {
-            session.tell_status()?;
+            session.tell_status(false)?;
         }
         // Back where this device was before the first view is shown, so
         // the shell never sees it out of voice on the way.
