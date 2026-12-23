@@ -293,7 +293,9 @@ impl NativeProfile {
             .invited(link, &preview.id, &preview.name, preview.public)
             .map_err(|e| {
                 Error::Discovery(match e {
-                    crate::invite::JoinError::Changed => Failure::Changed(link.fingerprint),
+                    crate::invite::JoinError::Changed | crate::invite::JoinError::Distrusted => {
+                        Failure::Changed(link.fingerprint)
+                    }
                     crate::invite::JoinError::Full => Failure::InvalidBookmark,
                     crate::invite::JoinError::Failed(failure) => failure,
                 })

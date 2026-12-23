@@ -460,6 +460,12 @@ impl TextField {
         cx.notify();
     }
 
+    /// Shows the start of a value too long for the field, rather than its end.
+    pub fn show_start(&mut self, cx: &mut Context<Self>) {
+        self.buffer.move_to(0, false);
+        cx.notify();
+    }
+
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.set_value("", cx);
     }

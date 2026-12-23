@@ -417,7 +417,7 @@ impl VoiceScreen {
             let muted = session
                 .profile()
                 .is_some_and(|p| p.server_notify(&view.community.server.id).muted);
-            (unread, muted)
+            (unread, muted, super::invites::may_invite(view))
         });
         let groups = super::bookmarks::menu_groups(session);
         let full = saved.len() >= super::bookmarks::MAX;
@@ -623,9 +623,19 @@ impl VoiceScreen {
                     ),
             );
         }
-        if let Some((unread, muted)) = this_server {
+        if let Some((unread, muted, invite)) = this_server {
             list = list
                 .child(menu_rule())
+                .when(invite, |d| {
+                    d.child(
+                        MenuRow::new("vserver-invite", "Invite people…")
+                            .icon("person_add")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.switcher = false;
+                                this.open_ask(Ask::Invite(None), window, cx);
+                            })),
+                    )
+                })
                 .child(
                     MenuRow::new("vserver-read", "Mark server as read")
                         .icon("mark_chat_read")

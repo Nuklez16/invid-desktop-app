@@ -249,9 +249,12 @@ impl Reached {
 /// Why a link can't be used to join.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JoinError {
-    /// The server shows, or was trusted with, another certificate or
-    /// identity than the link's. Never settled by asking the person.
+    /// The server shows another certificate or identity than the link's.
+    /// Never settled by asking the person.
     Changed,
+    /// The link's certificate or identity is not the one a bookmark trusts
+    /// for this server. The bookmark is right until the person says so.
+    Distrusted,
     /// The list holds as many servers as it can.
     Full,
     Failed(crate::discovery::Failure),
@@ -318,7 +321,7 @@ impl Servers {
     /// The list for joining the server that calls itself `id` with a link,
     /// adding a bookmark if it has none. The link's certificate is the only
     /// one accepted: a bookmark that trusts another one, or another identity
-    /// at that address, is `Changed`.
+    /// at that address, is `Distrusted`.
     pub(crate) fn invited(
         &self,
         link: &Link,
@@ -328,7 +331,7 @@ impl Servers {
     ) -> Result<Invited, JoinError> {
         let at = self.at(&link.address());
         if at.is_some_and(|i| self.saved[i].server_id.as_deref().is_some_and(|s| s != id)) {
-            return Err(JoinError::Changed);
+            return Err(JoinError::Distrusted);
         }
         // The same server may be saved under another address: use that one,
         // where it still has to show the link's certificate.
@@ -337,7 +340,7 @@ impl Servers {
         let index = match known.or(at) {
             Some(i) => {
                 if saved[i].pin.is_some_and(|pin| pin != link.fingerprint) {
-                    return Err(JoinError::Changed);
+                    return Err(JoinError::Distrusted);
                 }
                 i
             }
@@ -347,7 +350,7 @@ impl Servers {
                 }
                 saved.push(crate::Bookmark {
                     host: link.host.clone(),
-                    port: NonZeroU16::new(link.port).ok_or(JoinError::Changed)?,
+                    port: NonZeroU16::new(link.port).ok_or(JoinError::Distrusted)?,
                     name: name.to_owned(),
                     pin: None,
                     server_id: None,
@@ -676,7 +679,7 @@ mod tests {
             list.invited(&link, "srv", "Renamed", false)
                 .map(|j| (j.index, j.keep.bookmarks()[1].clone()))
         };
-        let changed = Err(JoinError::Changed);
+        let changed = Err(JoinError::Distrusted);
         // The same address: with the same certificate, one never trusted yet,
         // another certificate, and another identity.
         let mut same = saved("home", Some(FP), Some("srv"));
@@ -828,7 +831,7 @@ mod tests {
             .replace_servers(servers(vec![mine.clone()]))
             .unwrap();
         let refused = profile.preview(link(fingerprint)).await;
-        assert_eq!(refused, Err(JoinError::Changed));
+        assert_eq!(refused, Err(JoinError::Distrusted));
         mine.pin = Some(fingerprint);
         profile.replace_servers(servers(vec![mine])).unwrap();
         let known = profile.preview(link(fingerprint)).await.unwrap();

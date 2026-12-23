@@ -67,6 +67,7 @@ pub fn channel_items(screen: &VoiceScreen, id: &str, cx: &mut Context<VoiceScree
         afk_feature: view.community.server.has("channel.afk"),
         is_afk: c.details.afk.is_some(),
         has_password: c.details.has_password,
+        invite: super::invites::may_invite(view),
         unread: view.text.badges.contains_key(id),
         muted: session
             .profile()
@@ -95,6 +96,7 @@ pub fn channel_items(screen: &VoiceScreen, id: &str, cx: &mut Context<VoiceScree
                     let items = notification_items(screen, &id, cx);
                     crate::ui::context_menu::open(at_pointer(window), items, window, cx);
                 }
+                ChannelAction::Invite => screen.open_ask(Ask::Invite(Some(id)), window, cx),
                 ChannelAction::Edit => screen.open_ask(Ask::Channel(id), window, cx),
                 ChannelAction::Permissions => screen.open_ask(Ask::Permissions(id), window, cx),
                 ChannelAction::MakeDefault => {

@@ -209,7 +209,19 @@ impl MessagesScreen {
         self.give_notifications(cx);
     }
 
-    pub fn attach_voice(&mut self, voice: Entity<crate::screens::voice::session::VoiceSession>) {
+    pub fn attach_voice(
+        &mut self,
+        voice: Entity<crate::screens::voice::session::VoiceSession>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::screens::voice::session::SessionEvent;
+        // Settings would cover the dialog of an invite link that was opened.
+        cx.subscribe(&voice, |this, _, event, cx| {
+            if *event == SessionEvent::LinkOpened && this.settings.take().is_some() {
+                cx.notify();
+            }
+        })
+        .detach();
         self.voice = Some(voice);
     }
 

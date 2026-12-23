@@ -4,6 +4,8 @@
 //! connect dialog's steps, drafts, pictures, sounds and notifications.
 //! One per window, so it survives switching to Messages and back. Views
 //! observe it; nothing here blocks the UI thread.
+pub mod links;
+
 use super::model::{self, Ended, Phase, Reconnect};
 use super::pictures::Pictures;
 use super::seen::Seen;
@@ -154,6 +156,8 @@ pub enum SessionEvent {
         channel: String,
         error: Option<String>,
     },
+    /// An invite link was opened: its dialog is in Voice mode.
+    LinkOpened,
 }
 
 /// How often the activity rules are checked.
@@ -180,6 +184,8 @@ pub struct VoiceSession {
     /// The channel whose text is shown.
     selected: Option<String>,
     pub flow: Option<Flow>,
+    /// The invite link opened, and one waiting.
+    links: links::Links,
     /// Unsent text per channel, by the server's address and the channel:
     /// two servers may use the same channel ids.
     pub drafts: HashMap<(String, String), String>,
@@ -288,6 +294,7 @@ impl VoiceSession {
             ended: None,
             selected: None,
             flow: None,
+            links: Default::default(),
             drafts: HashMap::new(),
             pictures,
             sounds: None,
@@ -754,6 +761,7 @@ impl VoiceSession {
     /// Shows and follows a connection the core is opening.
     fn follow(&mut self, index: usize, mut feed: Feed, land: bool, cx: &mut Context<Self>) {
         self.task = None;
+        self.link_replaced();
         // The Connected sound is moments away: decode it and open the output.
         if let Some(s) = &self.sounds {
             s.warm();
@@ -834,8 +842,9 @@ impl VoiceSession {
                         self.flow = None;
                     }
                     self.refresh_saved();
+                    self.link_joined(cx);
                     if land
-                        && self.land()
+                        && self.land_on_invite(cx).unwrap_or_else(|| self.land())
                         && let Some(s) = &mut self.sounds
                     {
                         // Part of connecting: the Connected sound covers it.
@@ -1118,6 +1127,10 @@ impl VoiceSession {
             cx.notify();
             return;
         }
+        if !opened && self.link_failed(&error, cx) {
+            cx.notify();
+            return;
+        }
         // Going back on launch didn't work: say so wherever the person is.
         // A server that needs a password is left for them to open.
         if live.launch && !opened {
@@ -1216,6 +1229,7 @@ impl VoiceSession {
         self.generation += 1;
         self.task = None;
         self.activity = None;
+        self.link_replaced();
         if self.live.take().is_some()
             && let Some(s) = &mut self.sounds
         {
@@ -1319,6 +1333,11 @@ impl VoiceSession {
         if self.bookmarks.account != name || self.bookmarks.signed_in != signed_in {
             self.bookmarks.account = name;
             self.bookmarks.signed_in = signed_in;
+            if signed_in {
+                self.next_link(cx);
+            } else {
+                self.links_signed_out();
+            }
             cx.notify();
         }
     }
@@ -1612,6 +1631,17 @@ impl VoiceSession {
         password: Option<Zeroizing<String>>,
         cx: &mut Context<Self>,
     ) {
+        if self.flow.is_none() {
+            return;
+        }
+        if let Some(taken) = self.paste_link(&address, cx) {
+            match (taken, self.flow.as_mut()) {
+                (Err(words), Some(flow)) => flow.error = Some(words),
+                _ => self.flow = None,
+            }
+            cx.notify();
+            return;
+        }
         let Some(flow) = self.flow.as_mut() else {
             return;
         };
@@ -1946,6 +1976,7 @@ fn voice_error(cx: &App, friendly: impl Into<String>, failure: &Error) -> String
         Error::Banned(_) => error(cx, friendly, format_args!("Voice::Banned")),
         Error::Closing(_) => error(cx, friendly, format_args!("Voice::Closing")),
         Error::TooManyDevices(_) => error(cx, friendly, format_args!("Voice::TooManyDevices")),
+        Error::InviteInvalid(_) => error(cx, friendly, format_args!("Voice::InviteInvalid")),
         other => error(cx, friendly, format_args!("Voice::{other:?}")),
     }
 }
@@ -1964,6 +1995,7 @@ pub fn error_words(error: &Error) -> String {
             "This server's identity doesn't match the one saved."
         }
         Error::Discovery(Failure::Protocol) => "This server runs a version Invid Desktop can't use.",
+        Error::Discovery(Failure::Storage) => "Cannot save to the protected profile.",
         Error::Discovery(_) | Error::Transport => "Unable to reach this server.",
         Error::Full => "The server is full.",
         Error::Banned(_) => "You're banned from this server.",
@@ -1978,6 +2010,8 @@ pub fn error_words(error: &Error) -> String {
         Error::Registration | Error::BadPass | Error::Invalid => {
             "The server refused this device. Try again."
         }
+        Error::InviteInvalid(message) if !message.is_empty() => return message.clone(),
+        Error::InviteInvalid(_) => "This invite is no longer valid.",
         Error::Left => "You left this server.",
     }
     .into()

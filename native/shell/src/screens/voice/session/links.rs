@@ -1,0 +1,545 @@
+//! Invite links opened from outside the app or pasted into it: the newest one
+//! waits for the person to be signed in, is looked up under the certificate
+//! it names, and joins its server only once they agree.
+use super::{Saved, SessionEvent, VoiceSession, discovery_error, error_words, voice_error};
+use crate::screens::voice::model;
+use crate::ui::{Toast, toast};
+use gpui::{App, Context, Task};
+use invid_core::{
+    community::Service,
+    discovery::Failure,
+    invite::{JoinError, Link, Preview, is_link},
+    session::Error,
+};
+
+/// What to say about a link that can't be read.
+pub const BROKEN: &str = "This invite link isn't complete. Copy it again, or ask for a new one.";
+
+/// Why a link didn't work, in words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// The certificate isn't the link's, or (`trusted`) isn't the one the
+    /// person trusted for this server before. There is no way past it here.
+    Certificate { trusted: bool },
+    /// The server said the invite is over. It is not sent again.
+    Over(String),
+    /// Anything else, which another try may get past.
+    Other(String),
+}
+
+/// How far an opened link has come.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Asking the server for its name.
+    Checking,
+    /// Waiting for the person to join or not.
+    Ready(Preview),
+    Joining(Preview),
+    Refused(Option<Preview>, Refused),
+}
+
+/// The link the join dialog is about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Opened {
+    pub link: Link,
+    pub step: Step,
+}
+
+impl Opened {
+    pub fn preview(&self) -> Option<&Preview> {
+        match &self.step {
+            Step::Ready(p) | Step::Joining(p) => Some(p),
+            Step::Refused(p, _) => p.as_ref(),
+            Step::Checking => None,
+        }
+    }
+
+    pub fn joining(&self) -> bool {
+        matches!(self.step, Step::Joining(_))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Links {
+    /// Opened while signed out or while joining another one.
+    waiting: Option<Link>,
+    opened: Option<Opened>,
+    /// Looks the open one up; dropping it stops that.
+    check: Option<Task<()>>,
+}
+
+impl VoiceSession {
+    /// The link the join dialog shows, if any.
+    pub fn opened_link(&self) -> Option<&Opened> {
+        self.links.opened.as_ref()
+    }
+
+    /// Offers the server a link leads to, once the person is signed in.
+    /// Only the newest link is kept.
+    pub fn offer_link(&mut self, link: Link, cx: &mut Context<Self>) {
+        self.links.waiting = Some(link);
+        self.next_link(cx);
+    }
+
+    /// Reads text pasted where an address goes: None when it isn't a link at
+    /// all, else whether it was taken, or what to say about it.
+    pub fn paste_link(&mut self, text: &str, cx: &mut Context<Self>) -> Option<Result<(), String>> {
+        if !is_link(text) {
+            return None;
+        }
+        Some(match Link::parse(text.trim()) {
+            None => Err(BROKEN.into()),
+            Some(_) if !self.bookmarks.signed_in => {
+                Err("Sign in to Invid to connect to voice servers.".into())
+            }
+            Some(link) => {
+                self.offer_link(link, cx);
+                Ok(())
+            }
+        })
+    }
+
+    /// Shows the waiting link, unless it has to wait longer.
+    pub(super) fn next_link(&mut self, cx: &mut Context<Self>) {
+        if !self.bookmarks.signed_in || self.links.opened.as_ref().is_some_and(Opened::joining) {
+            return;
+        }
+        if let Some(link) = self.links.waiting.take() {
+            self.check_link(link, cx);
+        }
+    }
+
+    /// Signed out: an open link that isn't being joined waits again.
+    pub(super) fn links_signed_out(&mut self) {
+        if self.links.opened.as_ref().is_some_and(|o| !o.joining()) {
+            let opened = self.links.opened.take();
+            self.links.check = None;
+            self.links.waiting = self.links.waiting.take().or(opened.map(|o| o.link));
+        }
+    }
+
+    fn check_link(&mut self, link: Link, cx: &mut Context<Self>) {
+        let job = self
+            .backend
+            .as_ref()
+            .map(|b| b.discovery.preview(link.clone()));
+        self.links.opened = Some(Opened {
+            link,
+            step: Step::Checking,
+        });
+        self.links.check = job.map(|job| {
+            cx.spawn(async move |this, cx| {
+                let found = job.await;
+                let _ = this.update(cx, |session, cx| session.link_checked(found, cx));
+            })
+        });
+        cx.emit(SessionEvent::LinkOpened);
+        cx.notify();
+    }
+
+    /// What the server a link leads to answered.
+    pub(super) fn link_checked(
+        &mut self,
+        found: Result<Preview, JoinError>,
+        cx: &mut Context<Self>,
+    ) {
+        let step = match found {
+            Ok(preview) => {
+                if self.is_connected_to(preview.server_id()) {
+                    self.links.opened = None;
+                    self.show_connected(cx);
+                    toast::show(
+                        Toast::info(
+                            "Already connected",
+                            format!("You're connected to {} now.", self.live_name()),
+                        ),
+                        cx,
+                    );
+                    return;
+                }
+                Step::Ready(preview)
+            }
+            Err(error) => Step::Refused(None, self.refused(error, cx)),
+        };
+        if let Some(opened) = &mut self.links.opened {
+            opened.step = step;
+        }
+        cx.notify();
+    }
+
+    fn is_connected_to(&self, server: &str) -> bool {
+        self.live.as_ref().is_some_and(|l| {
+            l.connected()
+                && l.view
+                    .as_ref()
+                    .is_some_and(|v| v.community.server.id == server)
+        })
+    }
+
+    fn refused(&self, error: JoinError, cx: &App) -> Refused {
+        match error {
+            JoinError::Changed => Refused::Certificate {
+                // A bookmark at the same address trusts the link's.
+                trusted: (self.links.opened.as_ref()).is_some_and(|o| self.is_trusted(&o.link)),
+            },
+            JoinError::Distrusted => Refused::Certificate { trusted: true },
+            JoinError::Full => {
+                Refused::Other("You can keep up to 20 bookmarks. Remove one first.".into())
+            }
+            JoinError::Failed(failure) => Refused::Other(discovery_error(
+                cx,
+                match failure {
+                    Failure::Protocol => "This server runs a version Invid Desktop can't use.",
+                    Failure::InvalidResponse => "This isn't answering as a voice server.",
+                    _ => "Unable to reach this server.",
+                },
+                "preview",
+                failure,
+            )),
+        }
+    }
+
+    /// Whether a bookmark at the link's address has a certificate saved.
+    fn is_trusted(&self, link: &Link) -> bool {
+        let info = self.bookmarks.info(&link.address());
+        info.is_some_and(|i| i.pin.is_some())
+    }
+
+    /// The other server connected now, which joining leaves.
+    pub fn link_leaves(&self) -> Option<String> {
+        self.connecting_or_connected().then(|| self.live_name())
+    }
+
+    /// The join dialog's Join, or its Try again.
+    pub fn join_link(&mut self, cx: &mut Context<Self>) {
+        let Some(opened) = self.links.opened.clone() else {
+            return;
+        };
+        let preview = match opened.step {
+            Step::Ready(preview) => preview,
+            Step::Refused(Some(preview), Refused::Other(_)) => preview,
+            Step::Refused(None, Refused::Other(_)) => {
+                self.check_link(opened.link, cx);
+                return;
+            }
+            _ => return,
+        };
+        self.flow = None;
+        let address = preview.address();
+        let index = match self.saved.iter().position(|s| s.address == address) {
+            Some(index) => index,
+            None => {
+                // Its bookmark is saved once the server lets the person in.
+                self.saved.push(Saved {
+                    name: preview.name.clone(),
+                    address,
+                    startup: false,
+                });
+                self.saved.len() - 1
+            }
+        };
+        if let Some(backend) = &self.backend {
+            let feed = backend.discovery.join(preview.clone());
+            // Off to another server, as in `connect`.
+            if self.remembered.as_ref().is_none_or(|(at, _)| *at != index) {
+                self.forget();
+            }
+            self.follow(index, feed, true, cx);
+        }
+        self.links.opened = Some(Opened {
+            link: opened.link,
+            step: Step::Joining(preview),
+        });
+        cx.notify();
+    }
+
+    /// The join dialog's Cancel. While joining it stops that.
+    pub fn close_link(&mut self, cx: &mut Context<Self>) {
+        self.links.check = None;
+        if let Some(opened) = self.links.opened.take()
+            && opened.joining()
+            && self.live.as_ref().is_some_and(|l| !l.opened)
+        {
+            self.disconnect(cx);
+            self.refresh_saved();
+        }
+        cx.notify();
+    }
+
+    /// Another connection, or none, took the place of the one being joined.
+    pub(super) fn link_replaced(&mut self) {
+        if self.links.opened.as_ref().is_some_and(Opened::joining) {
+            self.links.opened = None;
+        }
+    }
+
+    /// The server let the person in.
+    pub(super) fn link_joined(&mut self, cx: &mut Context<Self>) {
+        self.link_replaced();
+        self.next_link(cx);
+    }
+
+    /// Joining failed before it connected. True when the join dialog says
+    /// so, rather than the server's page.
+    pub(super) fn link_failed(&mut self, error: &Error, cx: &mut Context<Self>) -> bool {
+        let Some(Opened { link, step }) = self.links.opened.take() else {
+            return false;
+        };
+        let Step::Joining(preview) = step else {
+            self.links.opened = Some(Opened { link, step });
+            return false;
+        };
+        // The bookmark that wasn't saved goes from the list.
+        if preview.saved.is_none() {
+            self.saved.retain(|s| s.address != preview.address());
+        }
+        self.refresh_saved();
+        let refused = match error {
+            Error::InviteInvalid(message) => Refused::Over(if message.is_empty() {
+                "This invite is no longer valid.".into()
+            } else {
+                message.clone()
+            }),
+            Error::Discovery(
+                Failure::Changed(_) | Failure::Untrusted(_) | Failure::Identity(_),
+            )
+            | Error::Identity => Refused::Certificate {
+                trusted: preview.saved.is_some(),
+            },
+            Error::Discovery(Failure::Storage) => Refused::Other(voice_error(
+                cx,
+                "Cannot save to the protected profile.",
+                error,
+            )),
+            other => Refused::Other(voice_error(cx, error_words(other), other)),
+        };
+        self.links.opened = Some(Opened {
+            link,
+            step: Step::Refused(Some(preview), refused),
+        });
+        self.next_link(cx);
+        true
+    }
+
+    /// Goes to the channel the link leads to. None when there is none to
+    /// go to; else whether it is joining voice there.
+    pub(super) fn land_on_invite(&mut self, cx: &mut Context<Self>) -> Option<bool> {
+        let view = self.view()?;
+        let id = view.community.invite_channel.clone()?;
+        let channel = model::find_channel(&view.channels, &id)?;
+        let me = view.board.standing.me;
+        // Joining would take voice from this person's other device.
+        let elsewhere = view
+            .members
+            .iter()
+            .any(|m| m.id == me && m.channel_id.is_some());
+        let join = channel.voice
+            && channel.allowed
+            && !elsewhere
+            && view.community.service == Service::Running;
+        let asks = join && model::needs_password(view, &id);
+        self.selected = Some(id.clone());
+        if join {
+            self.join(id, cx);
+        }
+        Some(join && !asks)
+    }
+
+    /// Puts a link's dialog in a state, for previews and tests.
+    #[cfg(any(test, feature = "preview"))]
+    pub fn fixture_link(&mut self, link: Link, step: Step) {
+        self.bookmarks.signed_in = true;
+        self.links.opened = Some(Opened { link, step });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Update, saved};
+    use super::*;
+    use crate::screens::voice::{
+        fixtures,
+        scenes::{self, invite_link},
+    };
+    use gpui::{Entity, TestAppContext};
+
+    fn preview(host: &str) -> Preview {
+        Preview::made_up(invite_link(host), "Raiders", 3)
+    }
+
+    /// A session signed in or not, connected to Friday Night Squad.
+    fn session(signed_in: bool, cx: &mut TestAppContext) -> Entity<VoiceSession> {
+        cx.update(crate::ui::init);
+        let session = cx.update(|cx| scenes::session("invite-new", cx)).unwrap();
+        session.update(cx, |s, _| s.bookmarks.signed_in = signed_in);
+        session
+    }
+
+    fn opened(s: &VoiceSession) -> Option<String> {
+        s.opened_link().map(|o| o.link.host.clone())
+    }
+
+    #[gpui::test]
+    fn the_newest_link_waits_for_signing_in(cx: &mut TestAppContext) {
+        let session = session(false, cx);
+        session.update(cx, |s, cx| {
+            s.offer_link(invite_link("first"), cx);
+            s.offer_link(invite_link("second"), cx);
+            assert_eq!(opened(s), None);
+            s.set_account(Some("ana".into()), cx);
+            assert_eq!(opened(s).as_deref(), Some("second"));
+            // Offered once.
+            s.close_link(cx);
+            s.next_link(cx);
+            assert_eq!(opened(s), None);
+            // Signing out puts an open one back, unless a newer one waits.
+            s.offer_link(invite_link("third"), cx);
+            s.set_account(None, cx);
+            assert_eq!(opened(s), None);
+            s.set_account(Some("ana".into()), cx);
+            assert_eq!(opened(s).as_deref(), Some("third"));
+        });
+    }
+
+    #[gpui::test]
+    fn joining_asks_first_and_says_what_it_leaves(cx: &mut TestAppContext) {
+        let session = session(true, cx);
+        session.update(cx, |s, cx| {
+            s.offer_link(invite_link("raid"), cx);
+            // Nothing to join before the server answered.
+            s.join_link(cx);
+            assert_eq!(s.opened_link().unwrap().step, Step::Checking);
+            s.link_checked(Ok(preview("raid")), cx);
+            assert_eq!(s.link_leaves().as_deref(), Some("Friday Night Squad"));
+            let before = s.saved.len();
+            s.join_link(cx);
+            assert!(s.opened_link().unwrap().joining());
+            // A provisional row, gone again when the server refuses.
+            assert_eq!(s.saved.len(), before + 1);
+            // A link opened meanwhile waits for this one.
+            s.offer_link(invite_link("later"), cx);
+            assert_eq!(opened(s).as_deref(), Some("raid"));
+            assert!(s.link_failed(&Error::Full, cx));
+            assert_eq!(s.saved.len(), before);
+            assert_eq!(opened(s).as_deref(), Some("later"));
+        });
+    }
+
+    #[gpui::test]
+    fn a_dead_invite_or_another_certificate_ends_there(cx: &mut TestAppContext) {
+        let session = session(true, cx);
+        session.update(cx, |s, cx| {
+            for (error, over) in [
+                (Error::InviteInvalid("Over.".into()), true),
+                (Error::Discovery(Failure::Changed([1; 32])), false),
+            ] {
+                s.offer_link(invite_link("raid"), cx);
+                s.link_checked(Ok(preview("raid")), cx);
+                s.join_link(cx);
+                assert!(s.link_failed(&error, cx));
+                let refused = s.opened_link().unwrap().step.clone();
+                assert!(match &refused {
+                    Step::Refused(Some(_), Refused::Over(words)) => over && words == "Over.",
+                    Step::Refused(Some(_), Refused::Certificate { trusted: false }) => !over,
+                    _ => false,
+                });
+                // No way to send it again from here.
+                s.join_link(cx);
+                assert_eq!(s.opened_link().unwrap().step, refused);
+            }
+            // The same before joining, for a server trusted with another one.
+            s.offer_link(invite_link("raid"), cx);
+            s.link_checked(Err(JoinError::Distrusted), cx);
+            assert_eq!(
+                s.opened_link().unwrap().step,
+                Step::Refused(None, Refused::Certificate { trusted: true })
+            );
+            // Not reached: this one may be tried again.
+            s.offer_link(invite_link("raid"), cx);
+            s.link_checked(Err(JoinError::Failed(Failure::Timeout)), cx);
+            s.join_link(cx);
+            assert_eq!(s.opened_link().unwrap().step, Step::Checking);
+        });
+    }
+
+    #[gpui::test]
+    fn a_link_pasted_as_an_address_is_an_invite(cx: &mut TestAppContext) {
+        let session = session(true, cx);
+        session.update(cx, |s, cx| {
+            assert_eq!(s.paste_link("voice.example.com", cx), None);
+            s.open_connect(None, cx);
+            s.submit_connect("invid://join?a=raid".into(), None, cx);
+            let flow = s.flow.as_ref().unwrap();
+            assert_eq!((flow.error.as_deref(), flow.busy), (Some(BROKEN), false));
+            assert_eq!(opened(s), None);
+            s.submit_connect(format!(" {} ", invite_link("raid").url()), None, cx);
+            assert!(s.flow.is_none());
+            assert_eq!(opened(s).as_deref(), Some("raid"));
+            s.close_link(cx);
+            s.bookmarks.signed_in = false;
+            let taken = s.paste_link(&invite_link("raid").url(), cx);
+            assert!(taken.unwrap().is_err());
+        });
+    }
+
+    #[gpui::test]
+    fn an_invites_channel_is_where_it_lands(cx: &mut TestAppContext) {
+        // (channel, selected, joined): a voice channel is joined, a text one
+        // shown, and one that is gone lands as any connection does.
+        for (channel, selected, joined) in [
+            (Some("gaming"), Some("gaming"), Some("gaming")),
+            (Some("chat"), Some("chat"), None),
+            (Some("gone"), None, Some("lobby")),
+            (None, None, Some("lobby")),
+        ] {
+            let session = session(true, cx);
+            session.update(cx, |s, cx| {
+                s.offer_link(invite_link("raid"), cx);
+                s.link_checked(Ok(preview("raid")), cx);
+                s.join_link(cx);
+                let mut view = fixtures::server_view();
+                view.channels = vec![
+                    fixtures::voice_row("lobby", "Lobby", true),
+                    fixtures::voice_row("gaming", "Gaming", false),
+                    invid_core::sidebar::Row::Text {
+                        id: "chat".into(),
+                        name: "chat".into(),
+                        details: Default::default(),
+                        can_send: true,
+                    },
+                ]
+                .into();
+                view.voice.channel = None;
+                let mut members = (*view.members).clone();
+                for m in &mut members {
+                    m.channel_id = None;
+                }
+                view.members = members.into();
+                view.community.invite_channel = channel.map(Into::into);
+                let live = s.live.as_mut().unwrap();
+                (live.opened, live.land) = (false, true);
+                s.selected = None;
+                s.apply(Some(Update::Ready(view)), cx);
+                assert_eq!(s.opened_link(), None);
+                assert_eq!(s.selected.as_deref(), selected, "{channel:?}");
+                let joins: Vec<_> = s.joins.borrow().clone();
+                assert_eq!(joins, Vec::from_iter(joined), "{channel:?}");
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn the_server_already_open_needs_no_joining(cx: &mut TestAppContext) {
+        let session = session(true, cx);
+        session.update(cx, |s, cx| {
+            s.saved.push(saved("Study", "study:9987"));
+            s.view_server(s.saved.len() - 1, cx);
+            let live = s.live.as_mut().and_then(|l| l.view.as_mut()).unwrap();
+            live.community.server.id = preview("raid").server_id().to_owned();
+            s.offer_link(invite_link("raid"), cx);
+            s.link_checked(Ok(preview("raid")), cx);
+            assert_eq!(s.opened_link(), None);
+            assert!(s.here());
+        });
+    }
+}

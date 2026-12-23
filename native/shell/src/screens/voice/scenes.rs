@@ -164,7 +164,117 @@ pub const SCENES: &[&str] = &[
     "status-editor",
     "status-editor-new",
     "status-emoji",
+    // Desktop 1.10: joining with an invite link, and making and managing
+    // them.
+    "invite-checking",
+    "invite-join",
+    "invite-join-first",
+    "invite-over",
+    "invite-changed",
+    "invite-unreachable",
+    "invite-new",
+    "invite-made",
+    "invite-made-local",
+    "invite-list",
+    "invite-revoke",
+    "invite-menu",
+    "invite-channel-menu",
 ];
+
+/// The server the invite scenes' links lead to.
+const RAID: &str = "raid.example.com";
+
+/// A link to a server on the standard port.
+pub fn invite_link(host: &str) -> invid_core::invite::Link {
+    let token = "Vq3xJ0aWm-7tYbLr_2KdNg";
+    invid_core::invite::Link::new(host, 9987, [0x5c; 32], token).expect("a valid link")
+}
+
+/// Members with nicknames, on a server that has invites, with ana an admin;
+/// `list` is the invites made.
+fn invites_view(list: Vec<invid_core::invite::Invite>) -> View {
+    let mut view = nicknamed_view();
+    as_me(&mut view, ANA);
+    view.community.server.name = "Friday Night Squad".into();
+    view.community.server.features.push("invite".into());
+    let link = invite_link("voice.example.com");
+    view.community.reached = Some(invid_core::invite::Reached {
+        host: link.host.clone(),
+        port: link.port,
+        fingerprint: link.fingerprint,
+    });
+    view.community.invites = Some(list);
+    view
+}
+
+/// Live, used-up, expired and revoked invites, as the server orders them.
+fn invites_made() -> Vec<invid_core::invite::Invite> {
+    use invid_core::invite::Invite;
+    let now = super::session::now_ms();
+    let hour = 3_600_000;
+    let invite = |n: u8, creator, name: &str| Invite {
+        token: format!("Vq3xJ0aWm-7tYbLr_2KdN{}", char::from(b'a' + n)),
+        creator,
+        creator_name: name.into(),
+        channel: None,
+        created_at: now - hour,
+        expires_at: None,
+        max_uses: None,
+        uses: 0,
+        revoked: false,
+    };
+    vec![
+        Invite {
+            channel: Some("lobby".into()),
+            expires_at: Some(now + 7 * 24 * hour - 60_000),
+            max_uses: Some(10),
+            uses: 3,
+            ..invite(0, ANA, "ana")
+        },
+        invite(1, EVE, "eve"),
+        Invite {
+            channel: Some("gone".into()),
+            expires_at: Some(now + 40 * 60_000),
+            uses: 1,
+            ..invite(2, 77, "someone-with-a-rather-long-account-name")
+        },
+        Invite {
+            max_uses: Some(1),
+            uses: 1,
+            ..invite(3, ANA, "ana")
+        },
+        Invite {
+            expires_at: Some(now - hour),
+            uses: 12,
+            ..invite(4, EVE, "eve")
+        },
+        Invite {
+            revoked: true,
+            max_uses: Some(5),
+            ..invite(5, ANA, "ana")
+        },
+    ]
+}
+
+/// The join dialog's state for a scene.
+fn invite_step(state: &str) -> Option<super::session::links::Step> {
+    use super::session::links::{Refused, Step};
+    let link = invite_link(RAID);
+    let preview = invid_core::invite::Preview::made_up(link, "Thursday Raiders", 14);
+    Some(match state {
+        "invite-checking" => Step::Checking,
+        "invite-join" | "invite-join-first" => Step::Ready(preview),
+        "invite-over" => Step::Refused(
+            Some(preview),
+            Refused::Over("This invite is no longer valid.".into()),
+        ),
+        "invite-changed" => Step::Refused(None, Refused::Certificate { trusted: true }),
+        "invite-unreachable" => {
+            Step::Refused(None, Refused::Other("Unable to reach this server.".into()))
+        }
+        _ => return None,
+    })
+}
 
 /// The messages with a wide and a small link preview picture in
 /// voice-link-preview.
@@ -1126,6 +1236,24 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
             }
             (fns(), Some(live(view, None)), None)
         }
+        "invite-join-first" => (Vec::new(), None, None),
+        s if s.starts_with("invite-") => {
+            let mut view = invites_view(
+                if state.starts_with("invite-made")
+                    || matches!(state, "invite-list" | "invite-revoke")
+                {
+                    invites_made()
+                } else {
+                    Vec::new()
+                },
+            );
+            if state == "invite-made-local"
+                && let Some(reached) = &mut view.community.reached
+            {
+                reached.host = "192.168.1.20".into();
+            }
+            (fns(), Some(live(view, None)), None)
+        }
         "voice-member-menu"
         | "voice-client-info"
         | "voice-files"
@@ -1821,6 +1949,9 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         signal_bars(view, bars);
     }
     let entity = cx.new(|cx| VoiceSession::fixture(saved, live_now, ended, cx));
+    if let Some(step) = invite_step(state) {
+        entity.update(cx, |s, _| s.fixture_link(invite_link(RAID), step));
+    }
     Some(entity)
 }
 
@@ -2254,7 +2385,24 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             s.drag.over = Some("raid-night".into());
             s.drag.still = Some(Some(("ben".into(), point(px(62.), px(354.)))));
         }
-        "voice-saved-servers" => s.switcher = true,
+        "voice-saved-servers" | "invite-menu" => s.switcher = true,
+        "invite-new" | "invite-list" => s.open_ask(Ask::Invite(None), window, cx),
+        "invite-made" | "invite-made-local" => {
+            s.open_ask(Ask::Invite(Some("lobby".into())), window, cx);
+            if let (Some(editor), Some(invite)) =
+                (s.invite.clone(), invites_made().into_iter().next())
+            {
+                editor.update(cx, |e, cx| e.show_made(invite, cx));
+            }
+        }
+        "invite-revoke" => {
+            s.open_ask(Ask::Invite(None), window, cx);
+            s.ask_revoke("your invite", "token".into(), cx);
+        }
+        "invite-channel-menu" => {
+            let items = super::menus::channel_items(s, "lobby", cx);
+            crate::ui::context_menu::open(point(px(120.), px(200.)), items, window, cx);
+        }
         "voice-search"
         | "voice-search-results"
         | "voice-search-matches"
