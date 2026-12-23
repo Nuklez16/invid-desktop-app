@@ -3,6 +3,7 @@
 pub mod audio;
 pub mod groups;
 pub mod media;
+pub mod ogg;
 pub mod profile;
 pub mod protection;
 pub mod room;
