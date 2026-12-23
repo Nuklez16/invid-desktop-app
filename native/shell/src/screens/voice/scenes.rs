@@ -176,6 +176,12 @@ pub const SCENES: &[&str] = &[
     "record-refused",
     "record-saved",
     "priority-speaker",
+    // No 1.0.0 pictures: whispers (desktop 1.10); the lists and their editor
+    // are in Settings (`whisper-lists`, `whisper-editor`).
+    "whisper-own",
+    "whisper-other",
+    "whisper-both",
+    "whisper-refused",
     "invite-over",
     "invite-changed",
     "invite-unreachable",
@@ -991,6 +997,53 @@ fn recording_view(state: &str) -> View {
     view
 }
 
+/// The whisper lists of [`whisper_view`]'s server, by id, name and keys.
+pub const WHISPER_LISTS: [(&str, &str, &str); 3] = [
+    ("leads", "Raid leads", "F6"),
+    ("raiders", "Raiders", "F7"),
+    ("gaming", "Gaming channel", ""),
+];
+
+/// Ben in Lobby with ana, on a server with whispers: cara and eli are in
+/// Gaming, eli with an app that has none, dana is in no channel.
+pub fn whisper_view(state: &str) -> View {
+    let mut view = server_view();
+    let mut members = (*view.members).clone();
+    members.push(member(CARA, "cara", Some("gaming")));
+    members.push(member(4, "dana", None));
+    members.push(member(6, "eli", Some("gaming")));
+    for m in &mut members {
+        if m.username != "eli" {
+            m.caps = vec!["whisper".into()];
+        }
+        if matches!(m.username.as_str(), "cara" | "dana" | "eli") {
+            m.roles = vec!["raider".into()];
+        }
+    }
+    view.members = Arc::new(members);
+    let community = &mut view.community;
+    community.server.features.push("voice.whisper".into());
+    community.roles.push(Role {
+        id: "raider".into(),
+        name: "Raider".into(),
+        colour: Some("#7fb0f0".into()),
+        position: 1,
+        permissions: Vec::new(),
+        mentionable: false,
+        hoist: false,
+    });
+    view.voice.speaking = Vec::new();
+    let whisper = &mut view.voice.whisper;
+    (whisper.offered, whisper.can) = (true, true);
+    if matches!(state, "whisper-own" | "whisper-both") {
+        whisper.to = Some("leads".into());
+    }
+    if matches!(state, "whisper-other" | "whisper-both") {
+        whisper.from = vec![CARA];
+    }
+    view
+}
+
 fn as_me(view: &mut View, me: u64) {
     view.board.standing.me = me;
     let admin = view.members.iter().any(|m| m.id == me && m.admin);
@@ -1285,6 +1338,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         "invite-join-first" => (Vec::new(), None, None),
         "record-menu" | "record-own" | "record-other" | "record-refused" | "record-saved"
         | "priority-speaker" => (fns(), Some(live(recording_view(state), None)), None),
+        s if s.starts_with("whisper-") => (fns(), Some(live(whisper_view(state), None)), None),
         s if s.starts_with("invite-") => {
             let mut view = invites_view(
                 if state.starts_with("invite-made")
@@ -2505,6 +2559,16 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         }
         "record-other" | "priority-speaker" => {
             s.chat().update(cx, |c, cx| c.open_panel(Panel::Users, cx));
+        }
+        "whisper-own" | "whisper-other" | "whisper-both" => {
+            s.session.update(cx, |s, _| {
+                s.hotkeys.whispers_for_preview(&WHISPER_LISTS);
+            });
+            s.chat().update(cx, |c, cx| c.open_panel(Panel::Users, cx));
+        }
+        "whisper-refused" => {
+            let why = "Nobody on “Raid leads” can be whispered to now.";
+            crate::ui::toast::show(crate::ui::Toast::danger("Not whispering", why), cx);
         }
         "record-refused" => s.session.update(cx, |s, cx| {
             let why = "Can't record: cara has an older version of Invid, which can't show that you are recording.";

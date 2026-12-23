@@ -222,6 +222,8 @@ pub struct VoiceSession {
     remembered: Option<(usize, Option<String>)>,
     /// The last "Not back in voice" told.
     not_back: u64,
+    /// The last "Can't whisper" told.
+    pub(super) not_whispered: u64,
     /// The last password refusal that opened the prompt.
     password_asks: u64,
     /// Recordings asked for (true) and stopped, and the priority speaker key.
@@ -229,6 +231,9 @@ pub struct VoiceSession {
     pub records: std::cell::RefCell<Vec<bool>>,
     #[cfg(test)]
     pub priorities: std::cell::RefCell<Vec<bool>>,
+    /// The whisper lists whose keys are held, each time that changed.
+    #[cfg(test)]
+    pub whispers: std::cell::RefCell<Vec<Vec<String>>>,
     /// The messages a fixture's screens asked the core to send.
     #[cfg(test)]
     pub asked: std::cell::RefCell<Vec<(String, invid_core::text::Write)>>,
@@ -321,11 +326,14 @@ impl VoiceSession {
             pending_removal: None,
             remembered: None,
             not_back: 0,
+            not_whispered: 0,
             hotkeys: Default::default(),
             #[cfg(test)]
             records: Default::default(),
             #[cfg(test)]
             priorities: Default::default(),
+            #[cfg(test)]
+            whispers: Default::default(),
             #[cfg(test)]
             asked: Default::default(),
             #[cfg(test)]
@@ -979,6 +987,7 @@ impl VoiceSession {
             self.not_back = *seq;
             toast::show(Toast::info("Not back in voice", words.clone()), cx);
         }
+        self.whisper_told(&view, old, cx);
         // A join refused for its password: ask (again).
         if let Some(ask) = &view.voice.password
             && ask.seq > self.password_asks

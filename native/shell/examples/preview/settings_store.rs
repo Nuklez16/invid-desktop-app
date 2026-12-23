@@ -46,29 +46,40 @@ impl Sample {
     /// 29: push to talk on F8, mute on Ctrl + Shift + M.
     pub fn hotkeys(&mut self) {
         self.voice.get_mut().hotkeys = vec![
-            Hotkey {
-                action: HotkeyAction::PushToTalk,
-                keys: "F8".into(),
-            },
-            Hotkey {
-                action: HotkeyAction::ToggleMute,
-                keys: "Control+Shift+KeyM".into(),
-            },
+            Hotkey::new(HotkeyAction::PushToTalk, "F8"),
+            Hotkey::new(HotkeyAction::ToggleMute, "Control+Shift+KeyM"),
         ];
+    }
+
+    /// Three whisper lists for the preview's server, two of them with keys.
+    pub fn whispers(&mut self) {
+        use invid_core::voice_settings::{WhisperList, WhisperTarget};
+        use invid_shell::screens::voice::scenes::WHISPER_LISTS;
+        let voice = self.voice.get_mut();
+        let targets = [
+            WhisperTarget::people([1, 3, 4]),
+            WhisperTarget::Role("raider".into()),
+            WhisperTarget::Channel("gaming".into()),
+        ];
+        let lists = (WHISPER_LISTS.iter().zip(targets))
+            .map(|((id, name, _), target)| WhisperList {
+                id: id.to_string(),
+                name: name.to_string(),
+                target,
+            })
+            .collect();
+        voice.set_whisper_lists("fns", lists);
+        for (id, _, keys) in WHISPER_LISTS {
+            voice.bind_whisper(id, keys);
+        }
     }
 
     /// Push to talk on Caps Lock; mute on Num Lock, which keeps its lock.
     pub fn lock_keys(&mut self) {
         let voice = self.voice.get_mut();
         voice.hotkeys = vec![
-            Hotkey {
-                action: HotkeyAction::PushToTalk,
-                keys: "CapsLock".into(),
-            },
-            Hotkey {
-                action: HotkeyAction::ToggleMute,
-                keys: "NumLock".into(),
-            },
+            Hotkey::new(HotkeyAction::PushToTalk, "CapsLock"),
+            Hotkey::new(HotkeyAction::ToggleMute, "NumLock"),
         ];
         voice.set_keep_lock("NumLock", true);
     }

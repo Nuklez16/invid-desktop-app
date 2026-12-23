@@ -953,6 +953,7 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
             let online = view.members.iter().find(|m| m.id == id);
             let recording = online.is_some_and(|m| m.recording);
             let priority = online.is_some_and(|m| m.priority);
+            let whispering = super::whisper::from(view, id);
             let you = if id == me { " (you)" } else { "" };
             let label = [
                 Some(format!("{}{you}", e.name)),
@@ -966,6 +967,7 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
                 Some(detail.clone()),
                 recording.then(|| "recording".into()),
                 priority.then(|| "priority speaker".into()),
+                whispering.then(|| "whispering to you".into()),
                 status.as_ref().map(|s| s.words.clone()),
                 (!held.is_empty()).then(|| {
                     held.iter()
@@ -994,6 +996,7 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
                 admin: e.admin,
                 recording,
                 priority,
+                whispering,
                 icon,
                 tone,
                 detail: detail.into(),
@@ -1107,6 +1110,7 @@ struct MemberRow {
     admin: bool,
     recording: bool,
     priority: bool,
+    whispering: bool,
     icon: Option<&'static str>,
     tone: gpui::Rgba,
     detail: SharedString,
@@ -1233,6 +1237,7 @@ fn member_item(
                                         .child(r.name.clone()),
                                 )
                                 .when(r.recording, |d| d.child(super::recording::mark(14.)))
+                                .when(r.whispering, |d| d.child(super::whisper::mark(14.)))
                                 .when(r.priority, |d| {
                                     d.child(super::recording::priority_mark(14.))
                                 })

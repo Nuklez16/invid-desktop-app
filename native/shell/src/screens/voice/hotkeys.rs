@@ -15,8 +15,53 @@ use gpui::{Context, Keystroke, Task};
 use invid_core::{
     audio_profile::Activation,
     voice::Command,
-    voice_settings::{HotkeyAction, VoiceSettings},
+    voice_settings::{Hotkey, HotkeyAction, VoiceSettings},
 };
+use std::collections::BTreeMap;
+
+/// What a bound key does: an action and, for a whisper, the list it is for.
+/// Several whisper keys can be held at once, each of its own list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Job {
+    action: HotkeyAction,
+    list: Option<String>,
+}
+
+impl Job {
+    #[cfg(any(test, feature = "preview"))]
+    pub fn whisper(list: &str) -> Self {
+        Self {
+            action: HotkeyAction::Whisper,
+            list: Some(list.to_owned()),
+        }
+    }
+
+    /// Lasts while its key is held.
+    fn held(&self) -> bool {
+        self.action.held()
+    }
+}
+
+impl From<HotkeyAction> for Job {
+    fn from(action: HotkeyAction) -> Self {
+        Self { action, list: None }
+    }
+}
+
+impl From<&Hotkey> for Job {
+    fn from(key: &Hotkey) -> Self {
+        Self {
+            action: key.action,
+            list: key.list.clone(),
+        }
+    }
+}
+
+impl PartialEq<HotkeyAction> for Job {
+    fn eq(&self, action: &HotkeyAction) -> bool {
+        self.action == *action
+    }
+}
 
 /// A keystroke as stored ("Control+Shift+KeyT", "F8", "Space").
 pub fn shortcut(k: &Keystroke) -> Option<String> {
@@ -207,7 +252,9 @@ impl Drop for Grab {
 /// The bound hotkeys while a server is connected.
 #[derive(Default)]
 pub struct Hotkeys {
-    bound: Vec<(String, HotkeyAction)>,
+    bound: Vec<(String, Job)>,
+    /// The names of the connected server's whisper lists, by id.
+    whispers: BTreeMap<String, String>,
     global: bool,
     /// Lock keys that still switch their lock while bound (Windows).
     keep_locks: Vec<String>,
@@ -226,7 +273,8 @@ pub struct Hotkeys {
     pub failed: Vec<String>,
     /// The trigger the desktop chose for a combination, when it differs.
     pub triggers: Vec<(String, String)>,
-    down: Vec<HotkeyAction>,
+    /// The held keys' jobs, the last pressed last.
+    down: Vec<Job>,
     /// The portal's binding; dropping it lets go of the keys.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     portal: Option<futures_channel::oneshot::Sender<()>>,
@@ -238,25 +286,33 @@ pub struct Hotkeys {
 }
 
 impl Hotkeys {
-    /// Binds what the settings say, if it changed.
+    /// Binds what the settings say, if it changed. Whisper keys only for
+    /// the lists of `server`, the one connected to.
     pub fn apply(
         &mut self,
         settings: &VoiceSettings,
+        server: Option<&str>,
         ptt_key: &str,
         activation: Activation,
         cx: &mut Context<VoiceSession>,
     ) {
-        let mut bound: Vec<(String, HotkeyAction)> = settings
+        let lists = server.map_or(&[][..], |id| settings.whisper_lists(id));
+        self.whispers = (lists.iter())
+            .map(|list| (list.id.clone(), list.name.clone()))
+            .collect();
+        let here =
+            |list: &Option<String>| (list.as_ref()).is_none_or(|id| self.whispers.contains_key(id));
+        let mut bound: Vec<(String, Job)> = settings
             .hotkeys
             .iter()
-            .filter(|h| !h.keys.is_empty())
-            .map(|h| (h.keys.clone(), h.action))
+            .filter(|h| !h.keys.is_empty() && here(&h.list))
+            .map(|h| (h.keys.clone(), h.into()))
             .collect();
         if activation == Activation::Ptt
             && !ptt_key.is_empty()
             && !bound.iter().any(|(_, a)| *a == HotkeyAction::PushToTalk)
         {
-            bound.push((ptt_key.to_owned(), HotkeyAction::PushToTalk));
+            bound.push((ptt_key.to_owned(), HotkeyAction::PushToTalk.into()));
         }
         if bound == self.bound
             && settings.global_hotkeys == self.global
@@ -323,7 +379,7 @@ impl Hotkeys {
                         key,
                         held: action.held(),
                     });
-                    actions.push(*action);
+                    actions.push(action.clone());
                 }
                 None if !self.failed.contains(keys) => self.failed.push(keys.clone()),
                 None => {}
@@ -345,7 +401,7 @@ impl Hotkeys {
         let task = cx.spawn(async move |this, cx| {
             use futures_util::StreamExt;
             while let Some((index, pressed)) = heard.next().await {
-                let Some(action) = actions.get(index).copied() else {
+                let Some(action) = actions.get(index).cloned() else {
                     continue;
                 };
                 if this
@@ -370,7 +426,7 @@ impl Hotkeys {
         };
         // Each combination once; every action bound to it runs.
         let mut keys = Vec::new();
-        let mut ids: Vec<(u32, HotkeyAction)> = Vec::new();
+        let mut ids: Vec<(u32, Job)> = Vec::new();
         let mut combinations: Vec<&String> = Vec::new();
         for (k, _) in &self.bound {
             if !combinations.contains(&k) {
@@ -385,7 +441,7 @@ impl Hotkeys {
                         self.bound
                             .iter()
                             .filter(|(bound, _)| bound == k)
-                            .map(|(_, a)| (h.id(), *a)),
+                            .map(|(_, a)| (h.id(), a.clone())),
                     );
                 }
                 _ => self.failed.push(k.clone()),
@@ -403,10 +459,10 @@ impl Hotkeys {
                 timer.timer(std::time::Duration::from_millis(10)).await;
                 while let Ok(e) = events.try_recv() {
                     let pressed = e.state() == HotKeyState::Pressed;
-                    let actions: Vec<HotkeyAction> = ids
+                    let actions: Vec<Job> = ids
                         .iter()
                         .filter(|(id, _)| *id == e.id())
-                        .map(|(_, a)| *a)
+                        .map(|(_, a)| a.clone())
                         .collect();
                     for action in actions {
                         if this
@@ -435,9 +491,9 @@ impl Hotkeys {
             match shortcuts.iter_mut().find(|(k, _)| k == keys) {
                 Some((_, label)) => {
                     label.push_str(", ");
-                    label.push_str(action.label());
+                    label.push_str(&self.label(action));
                 }
-                None => shortcuts.push((keys.clone(), action.label().to_owned())),
+                None => shortcuts.push((keys.clone(), self.label(action))),
             }
         }
         let (stop, stopped) = futures_channel::oneshot::channel();
@@ -514,12 +570,12 @@ impl Hotkeys {
                     {
                         return;
                     }
-                    let actions: Vec<HotkeyAction> = s
+                    let actions: Vec<Job> = s
                         .hotkeys
                         .bound
                         .iter()
                         .filter(|(k, _)| *k == keys)
-                        .map(|(_, a)| *a)
+                        .map(|(_, a)| a.clone())
                         .collect();
                     for action in actions {
                         s.hotkey(action, pressed, cx);
@@ -535,16 +591,49 @@ impl Hotkeys {
 
     /// The held keys let go of (bindings changed, focus lost): the caller
     /// runs each one's release.
-    pub fn release(&mut self) -> Vec<HotkeyAction> {
+    pub fn release(&mut self) -> Vec<Job> {
         std::mem::take(&mut self.down)
             .into_iter()
             .filter(|a| a.held())
             .collect()
     }
 
-    /// Whether keys are grabbed system-wide, so focus does not matter.
-    pub fn system_wide(&self) -> bool {
-        self.grabbed() || !self.portal_keys.is_empty()
+    /// The held keys let go of as the window loses the focus: all but those
+    /// heard system-wide, whose release is still seen.
+    fn blurred(&mut self) -> Vec<Job> {
+        let (kept, lost) = std::mem::take(&mut self.down).into_iter().partition(|job| {
+            (self.bound.iter()).any(|(keys, bound)| bound == job && self.heard_elsewhere(keys))
+        });
+        self.down = kept;
+        lost.into_iter().filter(Job::held).collect()
+    }
+
+    /// What a key's job is called where the desktop lists shortcuts.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn label(&self, job: &Job) -> String {
+        match job.list.as_deref().and_then(|id| self.whisper_name(id)) {
+            Some(name) => format!("{} to {name}", job.action.label()),
+            None => job.action.label().to_owned(),
+        }
+    }
+
+    /// The name of a whisper list of the connected server.
+    pub fn whisper_name(&self, list: &str) -> Option<&str> {
+        self.whispers.get(list).map(String::as_str)
+    }
+
+    /// The whisper lists whose keys are held, the last pressed last.
+    fn whispering(&self) -> Vec<String> {
+        self.down.iter().filter_map(|j| j.list.clone()).collect()
+    }
+
+    /// Previews and tests: whisper lists by id and name, each on its keys.
+    #[cfg(any(test, feature = "preview"))]
+    pub fn whispers_for_preview(&mut self, lists: &[(&str, &str, &str)]) {
+        for (id, name, keys) in lists {
+            self.whispers.insert(id.to_string(), name.to_string());
+            self.bound.push((keys.to_string(), Job::whisper(id)));
+        }
     }
 
     /// Whether keys are heard system-wide by this app itself, not a portal.
@@ -565,25 +654,25 @@ impl Hotkeys {
 
     /// The actions a combination (a key or button with everything held)
     /// sets off in the window.
-    fn pressed(&self, pressed: &str) -> Vec<HotkeyAction> {
+    fn pressed(&self, pressed: &str) -> Vec<Job> {
         self.bound
             .iter()
             .filter(|(keys, action)| {
                 sets_off(keys, action.held(), pressed) && !self.heard_elsewhere(keys)
             })
-            .map(|(_, a)| *a)
+            .map(|(_, a)| a.clone())
             .collect()
     }
 
     /// The actions that end as a key or button (without modifiers) goes up
     /// in the window.
-    fn released(&self, key: &str) -> Vec<HotkeyAction> {
+    fn released(&self, key: &str) -> Vec<Job> {
         self.bound
             .iter()
             .filter(|(keys, action)| {
                 key_of(keys) == key && self.down.contains(action) && !self.heard_elsewhere(keys)
             })
-            .map(|(_, action)| *action)
+            .map(|(_, action)| action.clone())
             .collect()
     }
 
@@ -594,7 +683,7 @@ impl Hotkeys {
         button: gpui::MouseButton,
         modifiers: gpui::Modifiers,
         pressed: bool,
-    ) -> Vec<HotkeyAction> {
+    ) -> Vec<Job> {
         match (pressed, button_name(button)) {
             (_, None) => Vec::new(),
             (true, _) => button_shortcut(button, modifiers)
@@ -607,12 +696,12 @@ impl Hotkeys {
     /// A key pressed in the window: the actions bound to it (each runs,
     /// as 1.0.0 ran them), when the system-wide grab does not already see
     /// it.
-    pub fn key(&self, k: &Keystroke) -> Vec<HotkeyAction> {
+    pub fn key(&self, k: &Keystroke) -> Vec<Job> {
         shortcut(k).map(|s| self.pressed(&s)).unwrap_or_default()
     }
 
     /// Release the physical key even if its modifiers were released first.
-    pub fn key_up(&self, k: &Keystroke) -> Vec<HotkeyAction> {
+    pub fn key_up(&self, k: &Keystroke) -> Vec<Job> {
         shortcut(&Keystroke {
             modifiers: Default::default(),
             ..k.clone()
@@ -623,10 +712,11 @@ impl Hotkeys {
 
     /// The push-to-mute key is held (1.0.0's `pushMuted`).
     pub fn push_muted(&self) -> bool {
-        self.down.contains(&HotkeyAction::PushToMute)
+        self.down.iter().any(|job| *job == HotkeyAction::PushToMute)
     }
 
-    pub fn mark(&mut self, action: HotkeyAction, pressed: bool) -> bool {
+    pub fn mark(&mut self, action: impl Into<Job>, pressed: bool) -> bool {
+        let action = action.into();
         let was = self.down.contains(&action);
         if pressed {
             if was {
@@ -642,9 +732,16 @@ impl Hotkeys {
 
 impl VoiceSession {
     /// Runs a hotkey's action (`runHotkey`).
-    pub fn hotkey(&mut self, action: HotkeyAction, pressed: bool, cx: &mut Context<Self>) {
-        if !self.hotkeys.mark(action, pressed) {
+    pub fn hotkey(&mut self, job: impl Into<Job>, pressed: bool, cx: &mut Context<Self>) {
+        let job = job.into();
+        let action = job.action;
+        if !self.hotkeys.mark(job, pressed) {
             return;
+        }
+        // Told at once, reconnecting or not: a release is never lost, and
+        // while a key is held the microphone is kept from the channel.
+        if action == HotkeyAction::Whisper {
+            self.whisper(self.hotkeys.whispering());
         }
         let Some(view) = super::mute::live_view(self).cloned() else {
             return;
@@ -690,6 +787,7 @@ impl VoiceSession {
                 }
             }
             _ if !pressed => {}
+            HotkeyAction::Whisper => {}
             HotkeyAction::ToggleMute => self.toggle(super::mute::Toggle::Mute),
             HotkeyAction::ToggleDeafen => self.toggle(super::mute::Toggle::Deafen),
             HotkeyAction::NextInput | HotkeyAction::NextOutput => {
@@ -780,6 +878,11 @@ impl VoiceSession {
             return;
         };
         let settings = profile.voice_settings();
+        // Kept through a reconnect, so that whisper keys are too.
+        let server = self.view().map(|v| v.community.server.id.clone());
+        if let Some(server) = &server {
+            self.send(Command::Whispers(settings.whisper_plan(server)));
+        }
         let (ptt, activation) = self
             .connected_view()
             .map(|v| (v.voice.audio.ptt_key.clone(), v.voice.audio.activation))
@@ -788,7 +891,7 @@ impl VoiceSession {
                 (a.ptt_key, a.activation)
             });
         let mut hotkeys = std::mem::take(&mut self.hotkeys);
-        hotkeys.apply(&settings, &ptt, activation, cx);
+        hotkeys.apply(&settings, server.as_deref(), &ptt, activation, cx);
         self.hotkeys = hotkeys;
     }
 
@@ -806,10 +909,7 @@ impl VoiceSession {
     /// The window lost the focus: keys held in it are let go of, so push to
     /// talk never stays on (system-wide keys still see their release).
     pub fn window_blurred(&mut self, cx: &mut Context<Self>) {
-        if self.hotkeys.system_wide() {
-            return;
-        }
-        for action in self.hotkeys.release() {
+        for action in self.hotkeys.blurred() {
             self.hotkey(action, false, cx);
         }
     }
@@ -897,8 +997,11 @@ mod tests {
                 assert!(invid_core::voice_settings::keys_ok(&name));
                 let mut hotkeys = Hotkeys {
                     bound: vec![
-                        (name, HotkeyAction::ToggleMute),
-                        (format!("{modifiers}{stored}"), HotkeyAction::PushToTalk),
+                        (name, HotkeyAction::ToggleMute.into()),
+                        (
+                            format!("{modifiers}{stored}"),
+                            HotkeyAction::PushToTalk.into(),
+                        ),
                     ],
                     ..Default::default()
                 };
@@ -909,8 +1012,8 @@ mod tests {
                         [HotkeyAction::ToggleMute, HotkeyAction::PushToTalk]
                     );
                     for action in actions {
-                        assert!(hotkeys.mark(action, true));
-                        assert!(!hotkeys.mark(action, true));
+                        assert!(hotkeys.mark(action.clone(), true));
+                        assert!(!hotkeys.mark(action.clone(), true));
                         assert!(
                             hotkeys
                                 .key_up(&Keystroke::parse(key).unwrap())
@@ -937,9 +1040,9 @@ mod tests {
     fn push_to_talk_starts_with_other_modifiers_held_and_ends_with_its_key() {
         let mut hotkeys = Hotkeys {
             bound: vec![
-                ("CapsLock".into(), HotkeyAction::PushToTalk),
-                ("CapsLock".into(), HotkeyAction::ToggleMute),
-                ("Alt+KeyV".into(), HotkeyAction::PushToMute),
+                ("CapsLock".into(), HotkeyAction::PushToTalk.into()),
+                ("CapsLock".into(), HotkeyAction::ToggleMute.into()),
+                ("Alt+KeyV".into(), HotkeyAction::PushToMute.into()),
             ],
             ..Default::default()
         };
@@ -1014,8 +1117,8 @@ mod tests {
 
         let mut hotkeys = Hotkeys {
             bound: vec![
-                ("Mouse4".into(), HotkeyAction::PushToTalk),
-                ("Mouse5".into(), HotkeyAction::ToggleMute),
+                ("Mouse4".into(), HotkeyAction::PushToTalk.into()),
+                ("Mouse5".into(), HotkeyAction::ToggleMute.into()),
             ],
             ..Default::default()
         };
@@ -1057,9 +1160,9 @@ mod tests {
     fn one_combination_runs_every_action_bound_to_it() {
         let hotkeys = Hotkeys {
             bound: vec![
-                ("Control+KeyM".into(), HotkeyAction::ToggleMute),
-                ("F8".into(), HotkeyAction::PushToTalk),
-                ("Control+KeyM".into(), HotkeyAction::ToggleDeafen),
+                ("Control+KeyM".into(), HotkeyAction::ToggleMute.into()),
+                ("F8".into(), HotkeyAction::PushToTalk.into()),
+                ("Control+KeyM".into(), HotkeyAction::ToggleDeafen.into()),
             ],
             ..Default::default()
         };
@@ -1076,5 +1179,56 @@ mod tests {
         assert!(bare("KeyM") && bare("Space") && !bare("F8") && !bare("F12"));
         assert!(!bare("Control+KeyM") && !bare(""));
         assert!(!bare("CapsLock") && !bare("Pause") && bare("Home"));
+    }
+
+    #[gpui::test]
+    fn whisper_keys_are_bound_on_their_own_server_only(cx: &mut gpui::TestAppContext) {
+        use invid_core::voice_settings::{WhisperList, WhisperTarget};
+        let session = cx.update(|cx| super::super::fixtures::session("voice-server", cx));
+        let mut settings = VoiceSettings {
+            global_hotkeys: false,
+            ..Default::default()
+        };
+        let list = |name| WhisperList::new(name, WhisperTarget::people([1])).unwrap();
+        let (here, there) = (list("Leads"), list("Others"));
+        settings.set_whisper_lists("fns", vec![here.clone()]);
+        settings.set_whisper_lists("other", vec![there.clone()]);
+        settings.bind(HotkeyAction::PushToTalk, "F8");
+        settings.bind_whisper(&here.id, "F9");
+        settings.bind_whisper(&there.id, "F9");
+        let f9 = Keystroke::parse("f9").unwrap();
+        session.update(cx, |_, cx| {
+            let mut hotkeys = Hotkeys::default();
+            let voice = Activation::Voice;
+            hotkeys.apply(&settings, Some("fns"), "", voice, cx);
+            assert_eq!(hotkeys.key(&f9), [Job::whisper(&here.id)]);
+            assert_eq!(hotkeys.label(&Job::whisper(&here.id)), "Whisper to Leads");
+            hotkeys.apply(&settings, Some("other"), "", voice, cx);
+            assert_eq!(hotkeys.key(&f9), [Job::whisper(&there.id)]);
+            // Before the server is known, none; the others work on.
+            hotkeys.apply(&settings, None, "", voice, cx);
+            assert!(hotkeys.key(&f9).is_empty());
+            assert_eq!(
+                hotkeys.key(&Keystroke::parse("f8").unwrap()),
+                [HotkeyAction::PushToTalk]
+            );
+        });
+    }
+
+    #[test]
+    fn losing_the_focus_lets_go_of_what_only_the_window_hears() {
+        let mut hotkeys = Hotkeys {
+            bound: vec![
+                ("F6".into(), Job::whisper("a")),
+                ("F8".into(), HotkeyAction::PushToTalk.into()),
+            ],
+            // The desktop took F8 and not F6.
+            portal_keys: vec!["F8".into()],
+            ..Default::default()
+        };
+        hotkeys.mark(Job::whisper("a"), true);
+        hotkeys.mark(HotkeyAction::PushToTalk, true);
+        assert_eq!(hotkeys.blurred(), [Job::whisper("a")]);
+        assert_eq!(hotkeys.down, [HotkeyAction::PushToTalk]);
     }
 }

@@ -6,6 +6,7 @@ use super::{
     mute::{Toggle, live_view},
     session::VoiceSession,
     share::{self, SharePanel},
+    whisper,
 };
 use crate::ui::Keyboard as _;
 use crate::{
@@ -160,6 +161,9 @@ impl VoiceBar {
             session.live_name()
         };
         let voice = view.map(|v| &v.voice);
+        // Whom this person whispers to, and who whispers to them.
+        let whispering = view.and_then(|v| whisper::own(session, v));
+        let whispered = view.and_then(whisper::heard);
         let channel = view.and_then(|v| {
             let id = v.voice.channel.as_deref()?;
             model::find_channel(&v.channels, id).map(|c| c.name.to_owned())
@@ -646,6 +650,8 @@ impl VoiceBar {
             .flex()
             .flex_col()
             .flex_none()
+            .children(whispering.map(|words| whisper::strip("voicebar-whispering", words)))
+            .children(whispered.map(|words| whisper::strip("voicebar-whispered", words)))
             .children(strip)
             .child(bar)
     }

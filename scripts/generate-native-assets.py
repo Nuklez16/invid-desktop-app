@@ -49,6 +49,8 @@ GLYPHS = {
     "coffee": '<path d="M4 5h13v7a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5z"/><path d="M17 7h1.5a2.5 2.5 0 0 1 0 5H17M4 20h14"/>',
     # The AFK channel's moon (the Material font here has no bedtime).
     "bedtime": '<path d="M20 14.6A8.5 8.5 0 1 1 9.4 4a7 7 0 0 0 10.6 10.6z"/>',
+    # An ear: someone whispering to this person.
+    "whisper": '<path d="M6.5 9.5a5.5 5.5 0 0 1 11 0c0 3.2-2.3 4.1-3.4 5.9-.8 1.3-.6 2.6-1.5 3.9a3 3 0 0 1-5.3-1.2"/><path d="M9.6 9.6a2.4 2.4 0 0 1 4.8 0c0 1.7-1.8 1.9-2 3.6"/>',
 }
 WINDOW_STYLE = 'fill="none" stroke="#000" stroke-width="1"'
 WINDOW = {

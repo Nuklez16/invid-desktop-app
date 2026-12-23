@@ -933,7 +933,13 @@ pub fn signal_label(q: &Quality) -> Option<String> {
 }
 
 /// What a person's row says to a screen reader (`MemberRow`'s status).
-pub fn member_status(m: &Member, elsewhere: bool, timed_out: bool, speaking: bool) -> String {
+pub fn member_status(
+    m: &Member,
+    elsewhere: bool,
+    timed_out: bool,
+    speaking: bool,
+    whispering: bool,
+) -> String {
     let parts: Vec<&str> = [
         (elsewhere, "in voice on your other device, not this one"),
         (m.away, "away"),
@@ -944,6 +950,7 @@ pub fn member_status(m: &Member, elsewhere: bool, timed_out: bool, speaking: boo
         (m.recording, "recording"),
         (m.priority, "priority speaker"),
         (speaking, "talking"),
+        (whispering, "whispering to you"),
     ]
     .into_iter()
     .filter_map(|(on, s)| on.then_some(s))
@@ -1910,7 +1917,7 @@ mod members_panel_tests {
         assert_eq!(found("wl"), Vec::<String>::new());
         assert_eq!(found("").len(), 3);
         assert_eq!(
-            member_status(&members[1], false, false, true),
+            member_status(&members[1], false, false, true, false),
             "Alpha, talking"
         );
     }
