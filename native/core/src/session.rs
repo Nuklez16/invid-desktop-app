@@ -525,11 +525,15 @@ pub(crate) struct Waits {
     offline: std::sync::atomic::AtomicBool,
 }
 
+/// The lists whose whisper keys are held: see `Remote::whisper`.
+pub(crate) type WhisperKeys = Vec<String>;
+
 #[derive(Clone)]
 pub struct Remote(
     tokio::sync::mpsc::Sender<crate::voice::Command>,
     tokio::sync::watch::Sender<Option<bool>>,
     std::sync::Arc<Waits>,
+    tokio::sync::watch::Sender<WhisperKeys>,
 );
 impl Remote {
     /// When the next attempt to reconnect is due, while reconnecting.
@@ -563,6 +567,17 @@ impl Remote {
         self.1.send_replace(held);
     }
 
+    /// The whisper keys held now, as the ids of their lists, the last
+    /// pressed last. A release is never lost, as with push to talk: until it
+    /// the microphone is kept from the channel.
+    pub fn whisper(&self, down: Vec<String>) {
+        self.3.send_if_modified(|now| {
+            let changed = *now != down;
+            *now = down;
+            changed
+        });
+    }
+
     pub fn voice(&self, command: crate::voice::Command) {
         let _ = self.try_voice(command);
     }
@@ -577,6 +592,7 @@ pub struct Feed(
     tokio::sync::mpsc::Sender<crate::voice::Command>,
     tokio::sync::watch::Sender<Option<bool>>,
     std::sync::Arc<Waits>,
+    tokio::sync::watch::Sender<WhisperKeys>,
 );
 impl Feed {
     /// Dropping the feed cancels login or closes the existing connection.
@@ -595,7 +611,12 @@ impl Feed {
     /// A handle for the same requests, for a window that gave the feed to
     /// its reader. It does nothing once the session has ended.
     pub fn remote(&self) -> Remote {
-        Remote(self.2.clone(), self.3.clone(), self.4.clone())
+        Remote(
+            self.2.clone(),
+            self.3.clone(),
+            self.4.clone(),
+            self.5.clone(),
+        )
     }
 
     /// Wait for the endpoint to drain before shutting the runtime down.
@@ -660,6 +681,7 @@ impl Feed {
         use std::time::Instant;
         let (tx, rx) = tokio::sync::watch::channel(None);
         let (hold, mut held) = tokio::sync::watch::channel(None);
+        let (whisper, mut whispering) = tokio::sync::watch::channel(WhisperKeys::new());
         let (commands, mut requests) = tokio::sync::mpsc::channel(16);
         let retries = std::sync::Arc::new(Waits::default());
         let waits = retries.clone();
@@ -716,7 +738,7 @@ impl Feed {
                             biased;
                             _ = &mut stop=>Ok(()),
                             _ = tx.closed()=>Ok(()),
-                            result = peer.follow(&tx, &mut requests, &mut held, &mut away)=>result,
+                            result = peer.follow(&tx, &mut requests, &mut held, &mut whispering, &mut away)=>result,
                         };
                         peer.transport.shutdown().await;
                         rejoin = peer.rejoin.take();
@@ -799,7 +821,7 @@ impl Feed {
             };
             let _ = tx.send(Some(Update::Ended(error)));
         });
-        Self(rx, job, commands, hold, retries)
+        Self(rx, job, commands, hold, retries, whisper)
     }
 }
 
@@ -1062,7 +1084,8 @@ mod tests {
 fn release_survives_a_full_command_queue() {
     let (tx, _rx) = tokio::sync::mpsc::channel(1);
     let (hold, mut state) = tokio::sync::watch::channel(None);
-    let remote = Remote(tx, hold, Default::default());
+    let (whisper, mut keys) = tokio::sync::watch::channel(WhisperKeys::new());
+    let remote = Remote(tx, hold, Default::default(), whisper);
     remote.voice(crate::voice::Command::Leave);
     assert_eq!(remote.0.capacity(), 0);
     remote.push_to_talk(Some(true));
@@ -1072,4 +1095,7 @@ fn release_survives_a_full_command_queue() {
     remote.push_to_talk(Some(true));
     remote.push_to_talk(None);
     assert_eq!(*state.borrow_and_update(), None);
+    remote.whisper(vec!["a".into()]);
+    remote.whisper(Vec::new());
+    assert!(keys.borrow_and_update().is_empty());
 }
