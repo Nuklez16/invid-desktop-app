@@ -67,6 +67,8 @@ pub struct Person {
     pub deafened: bool,
     pub recording: bool,
     pub priority: bool,
+    /// Whispering to this person, from whichever channel.
+    pub whispering: bool,
 }
 
 /// Everyone in this device's voice channel, in the channel list's order;
@@ -79,12 +81,14 @@ pub fn people(view: &View) -> Vec<Person> {
     let me = view.board.standing.me;
     view.members
         .iter()
-        .filter(|m| m.channel_id.as_deref() == Some(channel))
+        .filter(|m| m.channel_id.as_deref() == Some(channel) || super::whisper::from(view, m.id))
         .map(|m| Person {
             id: m.id,
             name: stage::name_of(view, m.id),
             avatar: m.avatar.clone(),
-            talking: voice.speaking.contains(&m.id) || (m.id == me && voice.talking),
+            talking: voice.speaking.contains(&m.id)
+                || (m.id == me && voice.talking)
+                || super::whisper::from(view, m.id),
             mic: if m.server_muted {
                 Mic::ServerMuted
             } else if m.muted {
@@ -95,6 +99,7 @@ pub fn people(view: &View) -> Vec<Person> {
             deafened: m.deafened,
             recording: m.recording,
             priority: m.priority,
+            whispering: super::whisper::from(view, m.id),
         })
         .collect()
 }
@@ -690,6 +695,7 @@ fn row(
         )
         .child(div().min_w_0().truncate().child(person.name.clone()))
         .when(person.recording, |d| d.child(super::recording::mark(14.)))
+        .when(person.whispering, |d| d.child(super::whisper::mark(14.)))
         .when(person.priority, |d| {
             d.child(super::recording::priority_mark(14.))
         })
@@ -731,6 +737,7 @@ mod tests {
             deafened: false,
             recording: false,
             priority: false,
+            whispering: false,
         }
     }
 
@@ -753,6 +760,13 @@ mod tests {
             (Mic::Muted, Mic::Muted, Mic::ServerMuted)
         );
         assert!(all[3].deafened && !all[2].deafened);
+        assert!(all.iter().all(|p| !p.whispering));
+        // Eli whispers from his channel: he is there while he does.
+        view.voice.whisper.from = vec![5];
+        let all = people(&view);
+        let eli = all.iter().find(|p| p.name == "eli").expect("eli");
+        assert!(eli.whispering && eli.talking);
+        assert_eq!(all.iter().filter(|p| p.whispering).count(), 1);
         view.voice.channel = None;
         assert!(people(&view).is_empty());
     }

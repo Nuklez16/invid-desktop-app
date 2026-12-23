@@ -61,6 +61,8 @@ pub struct ServerNotify {
 
 /// The most hotkey rows kept.
 const MAX_HOTKEYS: usize = 64;
+/// The most servers whisper lists are kept for.
+const MAX_WHISPER_SERVERS: usize = 100;
 /// The most channels with their own settings kept for one server.
 const MAX_CHANNELS: usize = 1000;
 /// The most folded categories kept for one server.
@@ -161,10 +163,13 @@ pub enum HotkeyAction {
     ToggleRecording,
     /// Held: speak over the others in the channel.
     PrioritySpeaker,
+    /// Held: whisper to one of the whisper lists, `Hotkey::list`.
+    Whisper,
 }
 
 impl HotkeyAction {
-    /// Every action, in 1.0.0's order, then those added since.
+    /// Every action a row of the Hotkeys tab can be given, in 1.0.0's
+    /// order, then those added since. A whisper key comes with its list.
     pub const ALL: [Self; 16] = [
         Self::PushToTalk,
         Self::PushToMute,
@@ -203,6 +208,7 @@ impl HotkeyAction {
             Self::ToggleOverlay => "toggle_overlay",
             Self::ToggleRecording => "toggle_recording",
             Self::PrioritySpeaker => "priority_speaker",
+            Self::Whisper => "whisper",
         }
     }
 
@@ -225,6 +231,7 @@ impl HotkeyAction {
             Self::ToggleOverlay => "Show or hide overlay",
             Self::ToggleRecording => "Start or stop recording",
             Self::PrioritySpeaker => "Priority speaker",
+            Self::Whisper => "Whisper",
         }
     }
 
@@ -232,12 +239,14 @@ impl HotkeyAction {
     pub fn held(self) -> bool {
         matches!(
             self,
-            Self::PushToTalk | Self::PushToMute | Self::PrioritySpeaker
+            Self::PushToTalk | Self::PushToMute | Self::PrioritySpeaker | Self::Whisper
         )
     }
 
     pub fn from_id(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|a| a.id() == id)
+        (Self::ALL.into_iter())
+            .chain([Self::Whisper])
+            .find(|a| a.id() == id)
     }
 }
 
@@ -247,6 +256,146 @@ impl HotkeyAction {
 pub struct Hotkey {
     pub action: HotkeyAction,
     pub keys: String,
+    /// The whisper list (`WhisperList::id`) of a whisper key; None for every
+    /// other action.
+    pub list: Option<String>,
+}
+
+impl Hotkey {
+    /// Any action but a whisper.
+    pub fn new(action: HotkeyAction, keys: impl Into<String>) -> Self {
+        Self {
+            action,
+            keys: keys.into(),
+            list: None,
+        }
+    }
+
+    fn from_json(item: &Value) -> Option<Self> {
+        let action = HotkeyAction::from_id(item["action"].as_str()?)?;
+        let list = match action {
+            HotkeyAction::Whisper => Some(item["list"].as_str()?.to_owned()),
+            _ => None,
+        };
+        let keys = item["keys"].as_str().filter(|k| row_keys_ok(k))?.to_owned();
+        Some(Self { action, keys, list })
+    }
+
+    fn to_json(&self) -> Value {
+        let mut row = json!({"action": self.action.id(), "keys": self.keys});
+        if let Some(list) = &self.list {
+            row["list"] = json!(list);
+        }
+        row
+    }
+}
+
+/// Whom a whisper list is for. The server takes one of these for a whisper.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WhisperTarget {
+    /// Up to [`WhisperList::MOST_PEOPLE`], by user id.
+    People(Vec<u64>),
+    /// Everyone with a role, by its id (`everyone` for all).
+    Role(String),
+    /// Everyone in a voice channel, by its id.
+    Channel(String),
+}
+
+impl WhisperTarget {
+    fn from_json(value: &Value) -> Option<Self> {
+        let id = |key: &str| (value[key].as_str().filter(|id| id_ok(id))).map(str::to_owned);
+        if let Some(users) = value["users"].as_array() {
+            return Some(Self::people(users.iter().filter_map(Value::as_u64)));
+        }
+        (id("roleId").map(Self::Role)).or_else(|| id("channelId").map(Self::Channel))
+    }
+
+    /// People, each once and in order; those past the most are left out.
+    pub fn people(users: impl IntoIterator<Item = u64>) -> Self {
+        let mut kept: Vec<u64> = Vec::new();
+        for user in users {
+            if user > 0 && !kept.contains(&user) && kept.len() < WhisperList::MOST_PEOPLE {
+                kept.push(user);
+            }
+        }
+        Self::People(kept)
+    }
+
+    /// As `whisper.targets` takes it, and as it is saved.
+    pub(crate) fn to_json(&self) -> Value {
+        match self {
+            Self::People(users) => json!({ "users": users }),
+            Self::Role(id) => json!({ "roleId": id }),
+            Self::Channel(id) => json!({ "channelId": id }),
+        }
+    }
+}
+
+/// People on one server to whisper to with one key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WhisperList {
+    /// Made here and never changed: what its key is bound to.
+    pub id: String,
+    pub name: String,
+    pub target: WhisperTarget,
+}
+
+impl WhisperList {
+    /// The most lists kept for one server, and people named in one: what the
+    /// server lets one connection have open, and one whisper reach.
+    pub const MOST: usize = 8;
+    pub const MOST_PEOPLE: usize = 32;
+    pub const NAME_MAX: usize = 40;
+
+    /// A new list. None without a name, or a source of random ids.
+    pub fn new(name: &str, target: WhisperTarget) -> Option<Self> {
+        let id = crate::e2ee::random::<8>().ok()?;
+        Some(Self {
+            id: format!("{:016x}", u64::from_be_bytes(id)),
+            name: Self::name(name)?,
+            target,
+        })
+    }
+
+    /// A name as it is kept, or None for an empty one.
+    pub fn name(name: &str) -> Option<String> {
+        let name = crate::inbox::display_text(name.trim(), Self::NAME_MAX);
+        (!name.trim().is_empty()).then_some(name)
+    }
+
+    fn from_json(value: &Value) -> Option<Self> {
+        Some(Self {
+            id: value["id"].as_str().filter(|id| id_ok(id))?.to_owned(),
+            name: Self::name(value["name"].as_str()?)?,
+            target: WhisperTarget::from_json(value)?,
+        })
+    }
+
+    fn to_json(&self) -> Value {
+        let mut list = self.target.to_json();
+        list["id"] = json!(self.id);
+        list["name"] = json!(self.name);
+        list
+    }
+}
+
+type WhisperLists = BTreeMap<String, Vec<WhisperList>>;
+
+fn read_whispers(value: &Value) -> WhisperLists {
+    let mut ids = std::collections::HashSet::new();
+    (value.as_object().into_iter().flatten())
+        .filter(|(server, _)| id_ok(server))
+        .map(|(server, lists)| {
+            let lists: Vec<WhisperList> = (lists.as_array().into_iter().flatten())
+                .filter_map(WhisperList::from_json)
+                .filter(|list| ids.insert(list.id.clone()))
+                .take(WhisperList::MOST)
+                .collect();
+            (server.clone(), lists)
+        })
+        .filter(|(_, lists)| !lists.is_empty())
+        .take(MAX_WHISPER_SERVERS)
+        .collect()
 }
 
 /// The lock keys, as stored.
@@ -430,6 +579,11 @@ pub struct VoiceSettings {
     /// Where recordings are saved; None is the usual folder
     /// (`recording::default_folder`).
     pub recordings: Option<std::path::PathBuf>,
+    /// Whisper lists by server id. Versions before 1.10.0 don't know these,
+    /// their keys or the next choice, and drop them when they save.
+    pub whispers: BTreeMap<String, Vec<WhisperList>>,
+    /// Others may whisper to this person: everyone, or nobody.
+    pub allow_whispers: bool,
 }
 
 impl Default for VoiceSettings {
@@ -452,6 +606,8 @@ impl Default for VoiceSettings {
             developer_stats: false,
             overlay: Overlay::default(),
             recordings: None,
+            whispers: BTreeMap::new(),
+            allow_whispers: true,
         }
     }
 }
@@ -460,22 +616,14 @@ impl VoiceSettings {
     pub(crate) fn from_json(value: &Value) -> Self {
         let d = Self::default();
         let flag = |key: &str, fallback: bool| value[key].as_bool().unwrap_or(fallback);
-        let mut hotkeys: Vec<Hotkey> = Vec::new();
-        for item in value["hotkeys"].as_array().into_iter().flatten() {
-            let (Some(action), Some(keys)) = (
-                item["action"].as_str().and_then(HotkeyAction::from_id),
-                item["keys"].as_str().filter(|k| row_keys_ok(k)),
-            ) else {
-                continue;
-            };
-            if hotkeys.len() == MAX_HOTKEYS {
-                break;
-            }
-            hotkeys.push(Hotkey {
-                action,
-                keys: keys.to_owned(),
-            });
-        }
+        let whispers = read_whispers(&value["whispers"]);
+        let known = |id: &str| whispers.values().flatten().any(|list| list.id == id);
+        // A key for a whisper list that is gone goes too.
+        let hotkeys: Vec<Hotkey> = (value["hotkeys"].as_array().into_iter().flatten())
+            .filter_map(Hotkey::from_json)
+            .filter(|h| h.list.as_deref().is_none_or(known))
+            .take(MAX_HOTKEYS)
+            .collect();
         let height = value["shareHeight"].as_u64().map(|h| h as u32);
         let fps = value["shareFps"].as_u64().map(|f| f as u32);
         Self {
@@ -514,6 +662,8 @@ impl VoiceSettings {
                 .as_str()
                 .map(std::path::PathBuf::from)
                 .filter(|p| p.is_absolute()),
+            whispers,
+            allow_whispers: value["whispersFrom"] != "nobody",
         }
     }
 
@@ -522,8 +672,21 @@ impl VoiceSettings {
             .hotkeys
             .iter()
             .filter(|h| row_keys_ok(&h.keys))
-            .map(|h| json!({"action": h.action.id(), "keys": h.keys}))
+            .map(Hotkey::to_json)
             .collect();
+        let whispers = |lists: &WhisperLists| -> Map<String, Value> {
+            (lists.iter())
+                .map(|(server, lists)| {
+                    let lists: Vec<Value> = lists.iter().map(WhisperList::to_json).collect();
+                    (server.clone(), json!(lists))
+                })
+                .collect()
+        };
+        let from = if self.allow_whispers {
+            "everyone"
+        } else {
+            "nobody"
+        };
         let clean = Self::from_json(&json!({
             "hotkeys": hotkeys, "globalHotkeys": self.global_hotkeys, "keepLocks": self.keep_locks,
             "rememberMute": self.remember_mute, "muted": self.muted, "deafened": self.deafened,
@@ -534,12 +697,9 @@ impl VoiceSettings {
             "developerStats": self.developer_stats,
             "overlay": self.overlay.to_json(),
             "recordings": self.recordings.as_ref().and_then(|p| p.to_str()),
+            "whispers": whispers(&self.whispers), "whispersFrom": from,
         }));
-        let hotkeys: Vec<Value> = clean
-            .hotkeys
-            .iter()
-            .map(|h| json!({"action": h.action.id(), "keys": h.keys}))
-            .collect();
+        let hotkeys: Vec<Value> = clean.hotkeys.iter().map(Hotkey::to_json).collect();
         json!({
             "hotkeys": hotkeys, "globalHotkeys": clean.global_hotkeys, "keepLocks": clean.keep_locks,
             "rememberMute": clean.remember_mute, "muted": clean.muted, "deafened": clean.deafened,
@@ -550,6 +710,7 @@ impl VoiceSettings {
             "developerStats": clean.developer_stats,
             "overlay": clean.overlay.to_json(),
             "recordings": clean.recordings.as_ref().and_then(|p| p.to_str()),
+            "whispers": whispers(&clean.whispers), "whispersFrom": from,
         })
     }
 
@@ -582,13 +743,7 @@ impl VoiceSettings {
     pub fn rows(&self, ptt_key: &str) -> Vec<Hotkey> {
         let mut rows = self.hotkeys.clone();
         if keys_ok(ptt_key) && !rows.iter().any(|h| h.action == HotkeyAction::PushToTalk) {
-            rows.insert(
-                0,
-                Hotkey {
-                    action: HotkeyAction::PushToTalk,
-                    keys: ptt_key.to_owned(),
-                },
-            );
+            rows.insert(0, Hotkey::new(HotkeyAction::PushToTalk, ptt_key));
         }
         rows
     }
@@ -606,10 +761,57 @@ impl VoiceSettings {
     pub fn bind(&mut self, action: HotkeyAction, keys: &str) {
         self.hotkeys.retain(|h| h.action != action);
         if !keys.is_empty() && keys_ok(keys) {
+            self.hotkeys.push(Hotkey::new(action, keys));
+        }
+    }
+
+    /// The lists for one server.
+    pub fn whisper_lists(&self, server: &str) -> &[WhisperList] {
+        self.whispers.get(server).map_or(&[], Vec::as_slice)
+    }
+
+    /// Replaces a server's lists, dropping those past the most and the keys
+    /// of those gone.
+    pub fn set_whisper_lists(&mut self, server: &str, mut lists: Vec<WhisperList>) {
+        lists.truncate(WhisperList::MOST);
+        if lists.is_empty() {
+            self.whispers.remove(server);
+        } else {
+            self.whispers.insert(server.to_owned(), lists);
+        }
+        let whispers = &self.whispers;
+        let known = |id: &str| whispers.values().flatten().any(|list| list.id == id);
+        (self.hotkeys).retain(|h| h.list.as_deref().is_none_or(known));
+    }
+
+    /// The keys a whisper list is bound to, if any.
+    pub fn whisper_keys(&self, list: &str) -> Option<&str> {
+        (self.hotkeys.iter())
+            .find(|h| h.list.as_deref() == Some(list) && !h.keys.is_empty())
+            .map(|h| h.keys.as_str())
+    }
+
+    /// Bind a whisper list to keys or, with empty ones, unbind it.
+    pub fn bind_whisper(&mut self, list: &str, keys: &str) {
+        self.hotkeys.retain(|h| h.list.as_deref() != Some(list));
+        if keys_ok(keys) {
             self.hotkeys.push(Hotkey {
-                action,
+                action: HotkeyAction::Whisper,
                 keys: keys.to_owned(),
+                list: Some(list.to_owned()),
             });
+        }
+    }
+
+    /// What a connection to `server` needs to know of whispers: the lists
+    /// with a key, and whether others may whisper here.
+    pub fn whisper_plan(&self, server: &str) -> crate::whisper::Plan {
+        let bound = |list: &&WhisperList| self.whisper_keys(&list.id).is_some();
+        crate::whisper::Plan {
+            lists: (self.whisper_lists(server).iter().filter(bound))
+                .cloned()
+                .collect(),
+            allow: self.allow_whispers,
         }
     }
 }
@@ -881,10 +1083,7 @@ mod tests {
         );
         let every: Vec<Hotkey> = HotkeyAction::ALL
             .into_iter()
-            .map(|action| Hotkey {
-                action,
-                keys: String::new(),
-            })
+            .map(|action| Hotkey::new(action, ""))
             .collect();
         assert_eq!(
             VoiceSettings::unused_action(&every),
@@ -913,6 +1112,84 @@ mod tests {
                 .len(),
             64
         );
+    }
+
+    fn list(name: &str, target: WhisperTarget) -> WhisperList {
+        WhisperList::new(name, target).unwrap()
+    }
+
+    #[test]
+    fn whisper_lists_and_their_keys_round_trip_and_older_settings_have_none() {
+        let old = VoiceSettings::from_json(&json!({"hotkeys":[
+            {"action":"priority_speaker","keys":"F6"},{"action":"whisper","keys":"F7"},
+            {"action":"whisper","keys":"F8","list":"gone"}]}));
+        assert!(old.whispers.is_empty() && old.allow_whispers);
+        // A whisper key without its list is no key.
+        assert_eq!(
+            old.hotkeys,
+            [Hotkey::new(HotkeyAction::PrioritySpeaker, "F6")]
+        );
+        let mut s = old.clone();
+        let lists = [
+            list("  Raid leads ", WhisperTarget::people([5, 4, 5, 0])),
+            list("Crew", WhisperTarget::Role("role_1".into())),
+            list("Studio", WhisperTarget::Channel("ch_2".into())),
+        ];
+        assert_eq!(lists[0].name, "Raid leads");
+        assert_eq!(lists[0].target, WhisperTarget::People(vec![5, 4]));
+        s.set_whisper_lists("srv1", lists.to_vec());
+        s.set_whisper_lists("srv2", vec![list("Other", WhisperTarget::people([9]))]);
+        for (list, keys) in lists.iter().zip(["F7", "Control+KeyW"]) {
+            s.bind_whisper(&list.id, keys);
+        }
+        s.bind_whisper(&lists[0].id, "F9");
+        s.allow_whispers = false;
+        let read = VoiceSettings::from_json(&s.to_json());
+        assert_eq!(read, s);
+        assert_eq!(read.whisper_keys(&lists[0].id), Some("F9"));
+        assert_eq!(read.whisper_keys(&lists[2].id), None);
+        // Several whisper keys, each of its own list; the rest is untouched.
+        assert_eq!(read.hotkeys.len(), 3);
+        assert_eq!(read.keys_for(HotkeyAction::PrioritySpeaker), Some("F6"));
+        // A connection hears of its own server's lists that have a key.
+        let plan = read.whisper_plan("srv1");
+        assert_eq!(plan.lists, lists[..2]);
+        assert!(!plan.allow && read.whisper_plan("srv2").lists.is_empty());
+        // Unbound, or its list deleted, the key goes.
+        s.bind_whisper(&lists[1].id, "");
+        assert_eq!(s.whisper_keys(&lists[1].id), None);
+        s.set_whisper_lists("srv1", Vec::new());
+        assert_eq!(s.hotkeys, old.hotkeys);
+        assert_eq!(s.whispers.len(), 1);
+    }
+
+    #[test]
+    fn whisper_lists_have_their_limits() {
+        assert_eq!(list("All", WhisperTarget::people(1..100)).target, {
+            WhisperTarget::People((1..=32).collect())
+        });
+        assert!(WhisperList::new("  ", WhisperTarget::people([1])).is_none());
+        let many = |n: usize| -> Vec<WhisperList> {
+            (0..n)
+                .map(|n| list(&format!("List {n}"), WhisperTarget::people([1])))
+                .collect()
+        };
+        let mut s = VoiceSettings::default();
+        s.set_whisper_lists("srv1", many(9));
+        assert_eq!(s.whisper_lists("srv1").len(), 8);
+        // The same for a file someone else wrote.
+        let lists: Vec<Value> = many(12).iter().map(WhisperList::to_json).collect();
+        let users: Vec<u64> = (1..=50).collect();
+        let read = VoiceSettings::from_json(&json!({"whispers":{"srv1":lists,
+            "srv2":[{"id":"a","name":"Big","users":users},{"id":"a","name":"Twice","users":[1]},
+                {"id":"b","name":"","users":[1]},{"id":"c","name":"Nobody"},{"id":"d\n","name":"x","users":[]}],
+            "srv3":"junk"}}));
+        assert_eq!(read.whisper_lists("srv1").len(), 8);
+        assert_eq!(read.whisper_lists("srv2").len(), 1);
+        assert_eq!(read.whisper_lists("srv2")[0].target, {
+            WhisperTarget::People((1..=32).collect())
+        });
+        assert_eq!(read.whispers.len(), 2);
     }
 
     #[test]

@@ -37,6 +37,8 @@ use invid_core::{
 };
 use std::{path::Path, rc::Rc, sync::Arc};
 
+mod whispers;
+
 /// Lock keys as the Hotkeys tab would show them on Windows, for previews
 /// and tests on other systems: the locks named here are on.
 #[cfg(any(test, feature = "preview"))]
@@ -281,11 +283,22 @@ fn settings_row(
         .into_any_element()
 }
 
-/// What a confirmation in the Security tab runs.
+/// Whose keys are being recorded in the Hotkeys tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Capturing {
+    /// A row of the list, among all of the settings' hotkeys.
+    Row(usize),
+    /// A whisper list, by id.
+    Whisper(String),
+}
+
+/// What a confirmation runs.
 #[derive(Clone)]
 enum Ask {
     RemoveDevice(String),
     ResetKeys(String),
+    /// Removes a whisper list, by server and id.
+    RemoveWhispers(String, String),
 }
 
 /// `.vsettings__group`: a legend, then its rows 12px apart.
@@ -394,8 +407,10 @@ pub struct VoicePrefs {
     pub tab: &'static str,
     test: Option<MicTest>,
     test_error: Option<String>,
-    /// The Hotkeys row whose keys are being recorded.
-    capturing: Option<usize>,
+    /// Whose keys are being recorded in the Hotkeys tab.
+    capturing: Option<Capturing>,
+    /// The whisper list being made or changed.
+    whispers: Option<whispers::Editor>,
     /// Caps Lock's last known state, to see it change on Linux.
     caps_lock: Option<bool>,
     focus: gpui::FocusHandle,
@@ -441,6 +456,7 @@ impl VoicePrefs {
             test: None,
             test_error: None,
             capturing: None,
+            whispers: None,
             caps_lock: None,
             focus: cx.focus_handle(),
             store: None,
@@ -1674,18 +1690,27 @@ impl VoicePrefs {
         let settings = store.voice();
         let audio = self.audio(cx);
         let rows = settings.rows(&audio.ptt_key);
+        // Whisper keys are set beside their lists, under this list; those of
+        // another server's lists are at rest while connected here.
+        let server = self.whisper_server(cx);
+        let here = |h: &Hotkey| {
+            let id = h.list.as_deref();
+            id.is_none_or(|id| {
+                (server.iter()).any(|s| settings.whisper_lists(s).iter().any(|l| l.id == id))
+            })
+        };
         let refs: Vec<(usize, &str)> = rows
             .iter()
             .enumerate()
+            .filter(|(_, h)| here(h))
             .map(|(i, h)| (i, h.keys.as_str()))
             .collect();
         let clashes = model::hotkey_conflicts(&refs);
-        let all_keys: Vec<&str> = rows
+        let all_keys: Vec<&str> = refs
             .iter()
-            .map(|h| h.keys.as_str())
+            .map(|(_, k)| *k)
             .filter(|k| !k.is_empty())
             .collect();
-        let locks_kept = locks_kept_from_system(cx);
         let session = self.session.read(cx);
         let connected = session.connected_view().is_some();
         let bound = &session.hotkeys;
@@ -1693,7 +1718,7 @@ impl VoicePrefs {
         let labels: Vec<&'static str> = HotkeyAction::ALL.iter().map(|a| a.label()).collect();
 
         let mut group_rows: Vec<AnyElement> = Vec::new();
-        if rows.is_empty() {
+        if rows.iter().all(|h| h.list.is_some()) {
             group_rows.push(small(
                 "No hotkeys yet. Add one to mute, talk or switch microphone from the keyboard.",
             ));
@@ -1707,73 +1732,19 @@ impl VoicePrefs {
             .flex()
             .flex_col()
             .gap(theme::sp(4.));
-        for (index, row) in rows.iter().enumerate() {
+        for (index, row) in rows.iter().enumerate().filter(|(_, h)| h.list.is_none()) {
             let label = row.action.label();
             let at = HotkeyAction::ALL
                 .iter()
                 .position(|a| *a == row.action)
                 .unwrap_or(0);
-            let capturing = self.capturing == Some(index);
-            let keys_text = if capturing {
-                "Press keys or a mouse button…".to_string()
-            } else if row.keys.is_empty() {
-                "Not set".to_string()
-            } else {
-                model::hotkey_label(&row.keys)
-            };
-            let mut notes: Vec<String> = Vec::new();
-            if clashes.contains(&index) {
-                notes.push("These keys are bound twice; both actions will run.".into());
-            }
-            if !row.keys.is_empty() && bound.failed.contains(&row.keys) {
-                notes.push(format!(
-                    "{}, so they only work while Invid Desktop has the focus.",
-                    if cfg!(target_os = "linux") {
-                        "Your desktop didn't take these keys"
-                    } else {
-                        "Another app holds these keys"
-                    }
-                ));
-            }
-            if let Some((_, trigger)) = bound.triggers.iter().find(|(k, _)| *k == row.keys) {
-                notes.push(format!(
-                    "Your desktop triggers this with {trigger}. Change it in your desktop's keyboard settings."
-                ));
-            }
-            if global && hotkeys::bare(&row.keys) {
-                notes.push(if cfg!(windows) {
-                    "A single key also sets this off while you type, in any app. Pick a key you don't type with, or add Ctrl, Alt or Shift.".into()
-                } else {
-                    "A single key is taken from other apps while you are connected. Pick a key you don't type with, or add Ctrl, Alt or Shift.".into()
-                });
-            }
-            // A lock key kept from its lock: a switch to keep the lock
-            // working, and while it's off, how to switch the lock anyway.
-            let lock = (locks_kept && global && hotkeys::lock_key(&row.keys))
-                .then(|| row.keys.rsplit('+').next().unwrap_or_default().to_owned());
-            let keep = lock.as_deref().is_some_and(|k| settings.keeps_lock(k));
-            if let Some(key) = lock.as_deref()
-                && !keep
-                && let Some(note) = hotkeys::lock_note(&row.keys, &all_keys, lock_is_on(key, cx))
-            {
-                notes.push(format!(
-                    "While you are connected, {} sets this off without switching its lock. {note}",
-                    model::hotkey_label(key)
-                ));
-            }
-            let keep_switch = lock.map(|key| {
-                let (name, job) = hotkeys::lock_job(&key);
-                Switch::new(
-                    ("vs-hotkey-keep-lock", index),
-                    keep,
-                    format!("{name} also {job}"),
-                )
-                .on_change(style::owned(cx.listener(
-                    move |this, on: &bool, _, cx| {
-                        this.change_voice(|s| s.set_keep_lock(&key, *on), cx);
-                    },
-                )))
-            });
+            let (notes, keep_switch) = self.key_notes(
+                &row.keys,
+                clashes.contains(&index),
+                &all_keys,
+                &settings,
+                cx,
+            );
             let edit = rows.clone();
             let remove = rows.clone();
             list = list.child(
@@ -1803,57 +1774,13 @@ impl VoicePrefs {
                                         ))),
                                 ),
                             )
-                            .child(
-                                div()
-                                    .id(("vs-hotkey-keys", index))
-                                    .keyboard()
-                                    .role(gpui::Role::Button)
-                                    .aria_label(if capturing {
-                                        format!("Press the keys for {label}")
-                                    } else {
-                                        format!("Keys for {label}: {keys_text}")
-                                    })
-                                    .flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .justify_center()
-                                    .min_w(theme::sp(140.))
-                                    .min_h(theme::CONTROL_SM)
-                                    .px(theme::sp(10.))
-                                    .border_1()
-                                    .rounded(theme::RADIUS_CONTROL)
-                                    .border_color(if capturing {
-                                        theme::ACCENT_LINE
-                                    } else {
-                                        theme::CONTROL_BORDER
-                                    })
-                                    .bg(if capturing {
-                                        theme::ACCENT_TINT
-                                    } else {
-                                        theme::RAISED
-                                    })
-                                    .text_size(theme::TEXT_CONTROL)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::TEXT)
-                                    .font_features(theme::tabular_nums())
-                                    .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .when(!capturing, |d| {
-                                        d.hover(|s| {
-                                            s.border_color(theme::CONTROL_HOVER).bg(theme::OVERLAY)
-                                        })
-                                    })
-                                    .child(keys_text)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.capturing = if this.capturing == Some(index) {
-                                            None
-                                        } else {
-                                            Some(index)
-                                        };
-                                        window.focus(&this.focus, cx);
-                                        cx.notify();
-                                    })),
-                            )
+                            .child(self.keys_button(
+                                ("vs-hotkey-keys", index),
+                                label,
+                                &row.keys,
+                                Capturing::Row(index),
+                                cx,
+                            ))
                             .child(
                                 IconButton::new(
                                     ("vs-hotkey-remove", index),
@@ -1874,13 +1801,7 @@ impl VoicePrefs {
                             ),
                     )
                     .children(keep_switch)
-                    .children(notes.into_iter().map(|n| {
-                        div()
-                            .text_size(theme::sp(12.))
-                            .line_height(theme::sp(18.))
-                            .text_color(theme::TEXT_3)
-                            .child(n)
-                    })),
+                    .children(notes.into_iter().map(small)),
             );
         }
         group_rows.push(list.into_any_element());
@@ -1895,10 +1816,7 @@ impl VoicePrefs {
                         .icon_size(theme::sp(18.))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let mut rows = add.clone();
-                            rows.push(Hotkey {
-                                action: VoiceSettings::unused_action(&rows),
-                                keys: String::new(),
-                            });
+                            rows.push(Hotkey::new(VoiceSettings::unused_action(&rows), ""));
                             this.set_hotkeys(rows, cx);
                         })),
                 )
@@ -1919,8 +1837,138 @@ impl VoicePrefs {
             .flex_col()
             .gap(theme::sp(24.))
             .child(group("Hotkeys", group_rows))
+            .child(self.whisper_lists(&settings, &all_keys, cx))
             .child(group("While in another app", other))
             .into_any_element()
+    }
+
+    /// What there is to say under a key: bound twice, or not system-wide;
+    /// and the switch of a lock key kept from its lock.
+    fn key_notes(
+        &self,
+        keys: &str,
+        clash: bool,
+        all_keys: &[&str],
+        settings: &VoiceSettings,
+        cx: &mut Context<Self>,
+    ) -> (Vec<String>, Option<Switch>) {
+        let bound = &self.session.read(cx).hotkeys;
+        let global = settings.global_hotkeys;
+        let mut notes: Vec<String> = Vec::new();
+        if clash {
+            notes.push("These keys are bound twice; both actions will run.".into());
+        }
+        if !keys.is_empty() && bound.failed.iter().any(|f| f == keys) {
+            notes.push(format!(
+                "{}, so they only work while Invid Desktop has the focus.",
+                if cfg!(target_os = "linux") {
+                    "Your desktop didn't take these keys"
+                } else {
+                    "Another app holds these keys"
+                }
+            ));
+        }
+        if let Some((_, trigger)) = bound.triggers.iter().find(|(k, _)| k == keys) {
+            notes.push(format!(
+                    "Your desktop triggers this with {trigger}. Change it in your desktop's keyboard settings."
+                ));
+        }
+        if global && hotkeys::bare(keys) {
+            notes.push(if cfg!(windows) {
+                    "A single key also sets this off while you type, in any app. Pick a key you don't type with, or add Ctrl, Alt or Shift.".into()
+                } else {
+                    "A single key is taken from other apps while you are connected. Pick a key you don't type with, or add Ctrl, Alt or Shift.".into()
+                });
+        }
+        // A lock key kept from its lock: a switch to keep the lock
+        // working, and while it's off, how to switch the lock anyway.
+        let lock = (locks_kept_from_system(cx) && global && hotkeys::lock_key(keys))
+            .then(|| keys.rsplit('+').next().unwrap_or_default().to_owned());
+        let keep = lock.as_deref().is_some_and(|k| settings.keeps_lock(k));
+        if let Some(key) = lock.as_deref()
+            && !keep
+            && let Some(note) = hotkeys::lock_note(keys, all_keys, lock_is_on(key, cx))
+        {
+            notes.push(format!(
+                "While you are connected, {} sets this off without switching its lock. {note}",
+                model::hotkey_label(key)
+            ));
+        }
+        let id_keys = keys.to_owned();
+        let keep_switch = lock.map(|key| {
+            let (name, job) = hotkeys::lock_job(&key);
+            Switch::new(
+                SharedString::from(format!("vs-hotkey-keep-lock-{id_keys}")),
+                keep,
+                format!("{name} also {job}"),
+            )
+            .on_change(style::owned(cx.listener(move |this, on: &bool, _, cx| {
+                this.change_voice(|s| s.set_keep_lock(&key, *on), cx);
+            })))
+        });
+        (notes, keep_switch)
+    }
+
+    /// The button that shows a key and, pressed, records another.
+    fn keys_button(
+        &self,
+        id: (&'static str, usize),
+        label: &str,
+        keys: &str,
+        of: Capturing,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let capturing = self.capturing.as_ref() == Some(&of);
+        let keys_text = if capturing {
+            "Press keys or a mouse button…".to_string()
+        } else if keys.is_empty() {
+            "Not set".to_string()
+        } else {
+            model::hotkey_label(keys)
+        };
+        div()
+            .id(id)
+            .keyboard()
+            .role(gpui::Role::Button)
+            .aria_label(if capturing {
+                format!("Press the keys for {label}")
+            } else {
+                format!("Keys for {label}: {keys_text}")
+            })
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .min_w(theme::sp(140.))
+            .min_h(theme::CONTROL_SM)
+            .px(theme::sp(10.))
+            .border_1()
+            .rounded(theme::RADIUS_CONTROL)
+            .border_color(if capturing {
+                theme::ACCENT_LINE
+            } else {
+                theme::CONTROL_BORDER
+            })
+            .bg(if capturing {
+                theme::ACCENT_TINT
+            } else {
+                theme::RAISED
+            })
+            .text_size(theme::TEXT_CONTROL)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme::TEXT)
+            .font_features(theme::tabular_nums())
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .when(!capturing, |d| {
+                d.hover(|s| s.border_color(theme::CONTROL_HOVER).bg(theme::OVERLAY))
+            })
+            .child(keys_text)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.capturing = (this.capturing.as_ref() != Some(&of)).then(|| of.clone());
+                window.focus(&this.focus, cx);
+                cx.notify();
+            }))
     }
 
     /// A key pressed while a row records: Escape cancels; a combination
@@ -1988,13 +2036,19 @@ impl VoicePrefs {
 
     /// Sets the recording row to a stored combination.
     fn capture_keys(&mut self, keys: String, cx: &mut Context<Self>) {
-        let Some(index) = self.capturing else { return };
+        let index = match self.capturing.take() {
+            None => return,
+            Some(Capturing::Row(index)) => index,
+            Some(Capturing::Whisper(list)) => {
+                self.change_voice(|s| s.bind_whisper(&list, &keys), cx);
+                return;
+            }
+        };
         let Some(store) = self.store(cx) else { return };
         let mut rows = store.voice().rows(&self.audio(cx).ptt_key);
         if let Some(row) = rows.get_mut(index) {
             row.keys = keys;
         }
-        self.capturing = None;
         self.set_hotkeys(rows, cx);
     }
 
@@ -2446,6 +2500,7 @@ impl VoicePrefs {
                 }
             }
             Ask::ResetKeys(_) => super::screen::reset_confirm(&self.session.read(cx).viewed_name()),
+            Ask::RemoveWhispers(server, list) => self.remove_whispers(server, list, cx)?,
         };
         let this = cx.entity().downgrade();
         let close = this.clone();
@@ -2468,6 +2523,14 @@ impl VoicePrefs {
                             Some(Ask::ResetKeys(address)) => {
                                 v.session.update(cx, |s, cx| s.reset_keys_at(address, cx))
                             }
+                            Some(Ask::RemoveWhispers(server, list)) => v.change_voice(
+                                |s| {
+                                    let mut lists = s.whisper_lists(&server).to_vec();
+                                    lists.retain(|l| l.id != list);
+                                    s.set_whisper_lists(&server, lists);
+                                },
+                                cx,
+                            ),
                             None => {}
                         }
                         cx.notify();
@@ -2514,6 +2577,9 @@ impl Render for VoicePrefs {
             _ => self.audio_tab(cx),
         };
         let ask = self.ask_dialog(cx);
+        let editor = (self.tab == "hotkeys")
+            .then(|| self.whisper_editor(cx))
+            .flatten();
         if self.capturing.is_none() {
             self.caps_lock = Some(window.capslock().on);
         }
@@ -2526,6 +2592,7 @@ impl Render for VoicePrefs {
             .w_full()
             .child(body)
             .children(ask)
+            .children(editor)
     }
 }
 

@@ -15,6 +15,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use invid_engine::{
     groups::Result,
     session::{self, Input, Queues},
+    whisper::{Hold, Order},
     text::Groups,
 };
 use rustls::{
@@ -747,5 +748,146 @@ async fn a_recording_has_both_sides_and_a_priority_speaker_over_the_rest() {
     assert!(part(900, 440.) > 0.2 && part(4_900, 440.) < 0.01);
     if keep.is_none() {
         std::fs::remove_file(path).unwrap();
+    }
+}
+
+/// Records what `client` plays in `channel` until the tap is dropped.
+async fn record(client: &Client, channel: &str) -> (PathBuf, tokio::sync::oneshot::Receiver<()>) {
+    let name = format!("invid-e2e-whisper-{}-{}.ogg", client.user, std::process::id());
+    let path = std::env::temp_dir().join(name);
+    let (tell, told) = tokio::sync::oneshot::channel();
+    let file = std::fs::File::create(&path).unwrap();
+    let tap = invid_engine::recording::start(file, channel.into(), move |finished| {
+        assert!(finished.error.is_none(), "{:?}", finished.error);
+        let _ = tell.send(());
+    })
+    .unwrap();
+    client.local.send(Input::Record(Some(tap))).await.unwrap();
+    (path, told)
+}
+
+/// The loudest `hz` gets in any 100 ms from `from` to `to` ms.
+fn peak(sound: &[f32], hz: f64, from: usize, to: usize) -> f64 {
+    sound[from * 48..to * 48].as_chunks::<4_800>().0.iter().map(|part| level(part, hz)).fold(0., f64::max)
+}
+
+/// Ana whispers to ben, beside her, and dan, in another channel. Carl, beside
+/// her too, hears nothing of it and not her either meanwhile: judged by the
+/// sound each plays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_whisper_is_played_to_its_targets_and_to_nobody_else() {
+    let Some(server) = Server::start() else { return };
+    let (mut ana, lobby) = connected(&server, 1, "ana", Voice::Honest).await;
+    let features = ana.ask(json!({"op":"key.redeem","key":server.initial_key})).await;
+    assert_eq!(features["ok"], true, "{features}");
+    let (mut ben, _) = connected(&server, 2, "ben", Voice::Honest).await;
+    let (mut carl, _) = connected(&server, 3, "carl", Voice::Honest).await;
+    let (mut dan, _) = connected(&server, 4, "dan", Voice::Honest).await;
+    let made = ana.ask(json!({"op":"channel.create","name":"Studio","kind":"voice"})).await;
+    assert_eq!(made["ok"], true, "{made}");
+    let studio = made["channel"]["id"].as_str().unwrap().to_owned();
+    for client in [&mut ana, &mut ben, &mut carl, &mut dan] {
+        let told = client.ask(json!({"op":"client.caps","caps":["voice.red","whisper"]})).await;
+        assert_eq!(told["ok"], true, "{told}");
+    }
+    dan.join(&studio).await;
+    dan.secured().await;
+    for client in [&mut ana, &mut ben, &mut carl] {
+        client.join(&lobby).await;
+    }
+    let hello = ana.speak(20_000);
+    ben.hears(1).await;
+    carl.hears(1).await;
+    hello.abort();
+
+    let found = ana.ask(json!({"op":"whisper.targets","users":[2, 4]})).await;
+    if found["error"] == "unknown_op" || std::env::var_os("INVID_VOICE_NATIVE").is_none() {
+        eprintln!("skipped: this server has no whispers");
+        return;
+    }
+    assert_eq!(found["ok"], true, "{found}");
+    let id = found["id"].as_u64().unwrap();
+    let sender = {
+        let grant = ana.next(|f| f["event"] == "voice.grant" && f["epoch"] == 1).await;
+        grant["sender"].as_u64().unwrap()
+    };
+    let commit = |epoch: u8| {
+        server.ask(json!({"op":"commit","device":ana.device,"scope":"whisper",
+            "channelId":format!("whisper:{id}"),"epoch":epoch,"recipients":[ben.device, dan.device]}))["commit"]
+            .take()
+    };
+    let commits = [commit(1), commit(2)];
+    let opened = ana.ask(json!({"op":"whisper.open","commit":commits[0]})).await;
+    assert_eq!(opened["to"], json!([2, 4]), "{opened}");
+    let first = opened["mediaEpoch"].as_u64().unwrap() as u32;
+    let key = |n: u8| zeroize::Zeroizing::new([n; 32]);
+    let hear = |epoch, n, last| Order::Hear { user: 1, sender, epoch, key: key(n), last };
+    let own = |epoch, n| Order::Own { id, sender, epoch, key: key(n), red: true };
+    for client in [&mut ben, &mut dan] {
+        let told = client.next(|f| f["event"] == "whisper.key").await;
+        assert_eq!((told["from"].as_u64(), told["sender"].as_u64()), (Some(1), Some(sender)));
+        client.local.send(Input::Whisper(hear(first, 1, None))).await.unwrap();
+    }
+    assert!(!carl.seen.iter().any(|f| f["event"] == "whisper.key"));
+    ana.local.send(Input::Whisper(own(first, 1))).await.unwrap();
+
+    let mut tapes = Vec::new();
+    for (client, channel) in [(&ben, &lobby), (&carl, &lobby), (&dan, &studio)] {
+        tapes.push(record(client, channel).await);
+    }
+    // To the channel at 440 Hz, whispering at 1200, and to the channel again.
+    ana.sound(1_500, 440.).await.unwrap();
+    ana.local.send(Input::Whisper(Order::Hold(Some(Hold::Whisper(id))))).await.unwrap();
+    ana.sound(1_000, 1200.).await.unwrap();
+    // The next key comes in the middle of the whisper.
+    let opened = ana.ask(json!({"op":"whisper.open","whisperId":id,"commit":commits[1]})).await;
+    let next = opened["mediaEpoch"].as_u64().unwrap() as u32;
+    for client in [&ben, &dan] {
+        client.local.send(Input::Whisper(hear(next, 2, Some(first)))).await.unwrap();
+    }
+    ana.local.send(Input::Whisper(own(next, 2))).await.unwrap();
+    ana.sound(1_000, 1200.).await.unwrap();
+    ana.local.send(Input::Whisper(Order::Hold(None))).await.unwrap();
+    // The whisper goes on for the 100 ms of the push-to-talk release. What is
+    // said up to there must not reach the channel after; what follows starts
+    // only once it is over, so it is the channel's alone.
+    ana.sound(90, 1200.).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    ana.sound(1_500, 440.).await.unwrap();
+    for client in [&ben, &carl, &dan] {
+        client.local.send(Input::Record(None)).await.unwrap();
+    }
+
+    let mut sounds = Vec::new();
+    for (path, done) in tapes {
+        timeout(WAIT, done).await.unwrap().unwrap();
+        let pcm = played(&std::fs::read(&path).unwrap());
+        std::fs::remove_file(path).unwrap();
+        sounds.push(pcm.iter().step_by(2).copied().collect::<Vec<f32>>());
+    }
+    let all = |sound: &[f32], hz| peak(sound, hz, 0, sound.len() / 48);
+    let table: Vec<[f64; 3]> = (sounds.iter())
+        .map(|s| [all(s, 1200.), peak(s, 440., 2_000, 3_300), peak(s, 440., 200, 1_300)])
+        .collect();
+    eprintln!("ben, carl and dan; the whisper, ana to the channel meanwhile and before: {table:.4?}");
+    let [ben_heard, carl_heard, dan_heard] = [table[0], table[1], table[2]];
+    // Ben hears both, the whisper instead of the channel's.
+    assert!(ben_heard[0] > 0.2 && ben_heard[1] < 0.01 && ben_heard[2] > 0.2);
+    // Carl hears ana before, and then nothing at all.
+    assert!(carl_heard[2] > 0.2, "{carl_heard:?}");
+    assert!(carl_heard[0] < 0.01, "carl heard the whisper");
+    let silence = sounds[1][2_000 * 48..3_300 * 48].iter().fold(0f32, |m, s| m.max(s.abs()));
+    assert!(silence < 0.001, "carl heard something: {silence}");
+    // Dan, elsewhere, hears the whisper alone.
+    assert!(dan_heard[0] > 0.2 && all(&sounds[2], 440.) < 0.01, "{dan_heard:?}");
+    // Both targets hear it through the change of key.
+    for sound in [&sounds[0], &sounds[2]] {
+        let parts: Vec<f64> = (1_900..3_200).step_by(100).map(|at| peak(sound, 1200., at, at + 100)).collect();
+        assert!(parts.iter().all(|part| *part > 0.1), "{parts:.3?}");
+    }
+    for client in [&mut ben, &mut dan] {
+        for active in [true, false] {
+            client.next(|f| f["event"] == "native.whisper" && f["user"] == 1 && f["active"] == active).await;
+        }
     }
 }

@@ -6,9 +6,10 @@ use crate::recording::{Answer, Event as RecordEvent, NOTICE, RECORD, Recorder, S
 use crate::{
     audio_profile::{AudioDevice, AudioPrefs},
     pins::Verdict,
-    session::{Connected, Error, Member, Update, View, apply_event, members},
+    session::{Connected, Error, Member, Update, View, WhisperKeys, apply_event, members},
     share::{Area, Choice, Event as ShareEvent, Permit, ShareView, Sharing},
     sidebar::{Row, snapshot},
+    whisper::{Act, CAPABILITY, Done, Plan, Scene, WHISPER, Whispers},
 };
 use invid_engine::session::{Input, Queues, attach};
 use serde_json::{Value, json};
@@ -70,6 +71,13 @@ pub enum Command {
     /// talk does, and turns the others in the channel down for everyone
     /// where this person may do that.
     Priority(bool),
+    /// The whisper lists or their keys changed, or whether others may
+    /// whisper to this person (`VoiceSettings::whisper_plan`).
+    Whispers(Plan),
+    /// Hands out the engine's own queue, for a probe to give it tones and
+    /// record what it plays (examples/whisper_probe.rs).
+    #[cfg(feature = "test-audio")]
+    Engine(tokio::sync::oneshot::Sender<mpsc::Sender<Input>>),
     /// The endpoints now present, as the shell listed them. A chosen device
     /// that is not among them is replaced by the default meanwhile.
     Devices(Vec<AudioDevice>),
@@ -309,6 +317,8 @@ pub struct Voice {
     pub recording: Box<crate::recording::RecordingView>,
     /// The server has priority speakers and lets this person be one here.
     pub can_priority: bool,
+    /// Whispers from and to this device.
+    pub whisper: Box<crate::whisper::View>,
     /// The media connection's smoothed round trip in ms, from the engine's
     /// figures once a second while in voice.
     pub rtt_ms: Option<u32>,
@@ -385,7 +395,7 @@ struct Named {
 
 /// The server feature, and the capability this app declares, for voice
 /// redundancy (`docs/native/voice-redundancy.md`).
-const RED: &str = "voice.red";
+pub(crate) const RED: &str = "voice.red";
 
 /// What this app tells a server it can do, right after hello: only to a
 /// server that lists the feature.
@@ -396,10 +406,17 @@ fn local_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-fn caps_record(server: &crate::community::ServerInfo) -> Option<Value> {
-    let caps: Vec<&str> = [(RED, RED), (FEEDBACK, KEYFRAMES), (RECORD, NOTICE)]
-        .into_iter()
+/// `whispers` is whether this person takes any.
+fn caps_record(server: &crate::community::ServerInfo, whispers: bool) -> Option<Value> {
+    let every = [
+        (RED, RED),
+        (FEEDBACK, KEYFRAMES),
+        (RECORD, NOTICE),
+        (WHISPER, CAPABILITY),
+    ];
+    let caps: Vec<&str> = (every.into_iter())
         .filter(|(feature, _)| server.has(feature))
+        .filter(|(feature, _)| whispers || *feature != WHISPER)
         .map(|(_, cap)| cap)
         .collect();
     (!caps.is_empty()).then(|| json!({"op":"client.caps","caps":caps}))
@@ -492,6 +509,22 @@ fn listener_loss(
         .fold(0., f64::max)
 }
 
+/// The server as this device's whispers see it. `refusal` as
+/// `Session::whisper_refusal` gives it.
+fn scene<'a>(view: &'a View, me: u64, sender: Option<u64>, refusal: Option<String>) -> Scene<'a> {
+    let afk = view.channels.iter().find_map(|row| match row {
+        Row::Voice { id, details, .. } if details.afk.is_some() => Some(id.as_str()),
+        _ => None,
+    });
+    Scene {
+        me,
+        refusal,
+        members: &view.members,
+        afk,
+        sender,
+    }
+}
+
 struct Session<'a> {
     reorder: Option<u64>,
     change: Option<(u64, u64, &'static str, crate::sidebar::Change)>,
@@ -512,6 +545,13 @@ struct Session<'a> {
     recorder: Recorder,
     /// Where news of a recording's file comes from.
     record_events: mpsc::Sender<RecordEvent>,
+    whispers: Whispers,
+    /// Where commits made or opened for whispers come back from.
+    whisper_done: mpsc::Sender<Done>,
+    /// Who is whispering to this person now.
+    whispered: Vec<u64>,
+    /// This device's media sender number, once a grant has said it.
+    sender: Option<u64>,
     hello: &'a mut Value,
     pins: Option<&'a mut crate::pins::Pins>,
     device: Option<&'a crate::device::Device>,
@@ -601,11 +641,13 @@ impl Session<'_> {
         *self.view.voice.recording = self.recorder.view(self.may(RECORD));
         self.view.voice.can_priority = self.may(PRIORITY);
         self.tell_priority()?;
+        self.step_whispers()?;
         self.refresh_share();
         self.tell_watching()?;
         self.view.voice.back.pending = self.rejoin.is_some() || self.rejoining.is_some();
         let ptt = self.view.voice.audio.activation == crate::audio_profile::Activation::Ptt;
-        self.view.voice.ptt_open = self.hold == Some(true) || (ptt && self.priority);
+        self.view.voice.ptt_open =
+            self.hold == Some(true) || (ptt && (self.priority || self.whispers.talks()));
         let update = if self.settling.is_some() {
             Update::Synchronising
         } else {
@@ -635,11 +677,118 @@ impl Session<'_> {
             && (v.channel.as_deref().and_then(|id| self.row(id))).is_some_and(|(_, talk)| talk)
     }
 
+    /// Why nobody can be whispered to from here, in words, if so. The
+    /// server closes this device's whispers for the same reasons.
+    fn whisper_refusal(&self) -> Option<String> {
+        let refusal = if !self.view.community.server.has(WHISPER) {
+            "This server doesn't have whispers."
+        } else if self.view.voice.channel.is_none() {
+            "Join a voice channel to whisper."
+        } else if (self.view.board.standing).timed_out(crate::community::now_ms()) {
+            "You are timed out and can't whisper for now."
+        } else if !self.may(WHISPER) {
+            "You can't whisper from this channel."
+        } else {
+            return None;
+        };
+        Some(refusal.into())
+    }
+
+    /// The whisper keys held changed.
+    fn whisper_keys(&mut self, down: Vec<String>) -> Result<(), Error> {
+        let v = &self.view.voice;
+        let refusal = if self.may_hold() {
+            None
+        } else if v.server_muted {
+            Some("You are muted on this server and can't whisper.")
+        } else if v.muted || v.deafened {
+            Some("Unmute to whisper.")
+        } else if !v.secured || v.joining || self.settling.is_some() {
+            Some("Voice isn't ready yet. Try again in a moment.")
+        } else {
+            Some("You can't speak in this channel.")
+        };
+        let blocked = self.whisper_refusal();
+        let scene = scene(&self.view, self.me, self.sender, blocked);
+        (self.whispers).keys(down, refusal.map(str::to_owned), &scene);
+        if self.whispers.talks() {
+            // As the priority speaker key.
+            self.hold = self.hold.or(Some(false));
+        }
+        // Where the microphone goes changes before it opens or closes.
+        self.step_whispers()?;
+        self.reconfigure()?;
+        self.publish()
+    }
+
+    /// Whispers follow whatever changed.
+    fn step_whispers(&mut self) -> Result<(), Error> {
+        let refusal = self.whisper_refusal();
+        let can = refusal.is_none();
+        let scene = scene(&self.view, self.me, self.sender, refusal);
+        let acts = self.whispers.step(&scene, Instant::now());
+        self.carry(acts)?;
+        let offered = self.view.community.server.has(WHISPER);
+        *self.view.voice.whisper = self.whispers.view(offered, can, &self.whispered);
+        Ok(())
+    }
+
+    /// Carries out what whispers ask for.
+    fn carry(&mut self, acts: impl IntoIterator<Item = Act>) -> Result<(), Error> {
+        for act in acts {
+            match act {
+                Act::Ask(record) => {
+                    let id = self.request(record)?;
+                    self.whispers.asked(id);
+                }
+                Act::Tell(record) => {
+                    let id = self.request(record)?;
+                    self.watch_requests.insert(id);
+                }
+                Act::Engine(order) => {
+                    (self.local.try_send(Input::Whisper(order))).map_err(|_| Error::Transport)?
+                }
+                Act::Seal(seal) => self.away(|keys| seal.run(keys)),
+                Act::Open(opening) => self.away(|keys| opening.run(keys)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs `work` with this device's keys on a thread of its own: the key
+    /// store may be slow, or ask for its password.
+    fn away(&self, work: impl FnOnce(&crate::e2ee::Protected) -> Done + Send + 'static) {
+        // Without an identity there is no voice, so nothing to whisper.
+        let Some(device) = self.device else {
+            return;
+        };
+        let keys = crate::e2ee::Protected {
+            device: device.bundle.device_id.clone(),
+            credential: zeroize::Zeroizing::new(device.credential.clone()),
+        };
+        let done = self.whisper_done.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = done.blocking_send(work(&keys));
+        });
+    }
+
+    fn whisper_done(&mut self, done: Done) -> Result<(), Error> {
+        let acts = match done {
+            Done::Sealed(serial, commit) => self.whispers.sealed(serial, commit, Instant::now()),
+            Done::Opened(opening, secret) => {
+                self.whispers.opened(opening, secret).into_iter().collect()
+            }
+        };
+        self.carry(acts)?;
+        self.publish()
+    }
+
     /// Lets go of the held keys: whatever ends them (a mute, another
     /// channel), they have to be pressed again.
     fn let_go(&mut self) {
         self.hold = None;
         self.priority = false;
+        self.whispers.let_go();
     }
 
     /// Tells the server when this device starts or stops being a priority
@@ -827,8 +976,8 @@ impl Session<'_> {
         // Voice redundancy: read it (this device declared it), and send
         // it (everyone else in the channel declared it too).
         "redCaps":red_caps,"redPeers":red_peers,
-        // The priority speaker key talks too.
-        "held":self.hold == Some(true) || self.priority,"pushMuted":self.push_mute || (voice.audio.activation == crate::audio_profile::Activation::Ptt && self.hold.is_none()),
+        // The priority speaker and whisper keys talk too.
+        "held":self.hold == Some(true) || self.priority || self.whispers.talks(),"pushMuted":self.push_mute || (voice.audio.activation == crate::audio_profile::Activation::Ptt && self.hold.is_none()),
         // The figures stay on this computer, for Copy diagnostics.
         "debug":true,
         // Viewers ask for keyframes and report how shares arrive.
@@ -870,6 +1019,8 @@ impl Session<'_> {
         voice.secured = false;
         voice.talking = false;
         voice.speaking.clear();
+        self.whispers.left();
+        self.whispered.clear();
         if notice.is_some() {
             voice.notice = notice;
         }
@@ -1236,6 +1387,24 @@ impl Session<'_> {
                 // Let go, the microphone closes as it does after push to talk.
                 self.hold = self.hold.or(Some(false));
                 self.reconfigure()?;
+            }
+            Command::Whispers(plan) => {
+                let was = self.whispers.allow();
+                let acts = self.whispers.set(plan);
+                self.carry(acts)?;
+                let allow = self.whispers.allow();
+                if allow != was
+                    && self.view.community.server.has(WHISPER)
+                    && let Some(record) = caps_record(&self.view.community.server, allow)
+                {
+                    let id = self.request(record)?;
+                    self.watch_requests.insert(id);
+                }
+            }
+            #[cfg(feature = "test-audio")]
+            Command::Engine(to) => {
+                let _ = to.send(self.local.clone());
+                return Ok(());
             }
             Command::Record(start) => match start {
                 Some(start) => self.start_recording(start),
@@ -2030,7 +2199,10 @@ impl Session<'_> {
             }
             match self.view.voice.channel.clone() {
                 Some(current) => self.configure(&current)?,
-                None => self.engine(json!({"op":"local.leave"}))?,
+                None => {
+                    self.whispers.left();
+                    self.engine(json!({"op":"local.leave"}))?;
+                }
             }
             return self.publish();
         }
@@ -2053,7 +2225,10 @@ impl Session<'_> {
         // A refused switch leaves this device where it was.
         match self.view.voice.channel.clone() {
             Some(current) => self.configure(&current)?,
-            None => self.engine(json!({"op":"local.leave"}))?,
+            None => {
+                self.whispers.left();
+                self.engine(json!({"op":"local.leave"}))?;
+            }
         }
         self.publish()
     }
@@ -2074,6 +2249,7 @@ impl Session<'_> {
         if let Some(text) = self.text.as_mut() {
             text.trust(trust);
         }
+        self.whispers.trusted(Instant::now());
         // Changed keys are trusted as they come (see `Pins::apply`), so
         // nothing here asks anyone to check them.
         self.approve()
@@ -2115,6 +2291,17 @@ impl Session<'_> {
                 && self.watch_requests.remove(&id)
             {
                 return Ok(());
+            }
+            {
+                let refusal = self.whisper_refusal();
+                let scene = scene(&self.view, self.me, self.sender, refusal);
+                let pins = self.pins.as_deref();
+                let known = |id: &str| pins?.device(id).cloned();
+                let answered = (self.whispers).reply(&event, &scene, known, Instant::now());
+                if let Some(acts) = answered {
+                    self.carry(acts)?;
+                    return self.publish();
+                }
             }
             let names = |id| self.view.name_of(id).map(str::to_owned);
             match self.recorder.answered(&event, names) {
@@ -2355,6 +2542,25 @@ impl Session<'_> {
             "recording.stopped" => {
                 self.end_recording(Why::from_reason(event["reason"].as_str()))?;
             }
+            "whisper.key" => {
+                // None can arrive out of voice, and leaving forgot them all.
+                if self.view.voice.channel.is_some() || self.asked.is_some() {
+                    let pins = self.pins.as_deref();
+                    let known = |id: &str| pins?.device(id).cloned();
+                    let own = (self.device).map_or("", |d| d.bundle.device_id.as_str());
+                    let act = self.whispers.offered(&event, self.me, own, known);
+                    self.carry(act)?;
+                }
+                return Ok(());
+            }
+            "whisper.closed" => {
+                let acts = self.whispers.closed(&event);
+                return self.carry(acts);
+            }
+            "whisper.changed" => {
+                self.whispers.changed(&event, Instant::now());
+                return Ok(());
+            }
             "watch.notice" => self.view.voice.watch.notice(&event),
             "devices" => return self.devices(&event["devices"]),
             "poke" => self.poked(&event),
@@ -2467,7 +2673,9 @@ impl Session<'_> {
                     return Ok(());
                 }
                 self.view.voice.secured = event["active"] == true;
-                if !self.view.voice.secured && (self.hold.is_some() || self.priority) {
+                if !self.view.voice.secured
+                    && (self.hold.is_some() || self.priority || self.whispers.talks())
+                {
                     self.let_go();
                     self.reconfigure()?;
                 }
@@ -2490,7 +2698,20 @@ impl Session<'_> {
                     }
                 }
             }
+            "native.whisper" => {
+                if !here(&self.view.voice) {
+                    return Ok(());
+                }
+                if let Some(user) = event["user"].as_u64() {
+                    self.whispered.retain(|id| *id != user);
+                    if event["active"] == true {
+                        self.whispered.push(user);
+                    }
+                }
+            }
             "voice.grant" => {
+                // The same for as long as the connection lasts.
+                self.sender = event["sender"].as_u64().or(self.sender);
                 let room = event["room"].as_str();
                 if event["epoch"] == 1 {
                     // A held generation's grant is the engine's business.
@@ -2580,6 +2801,7 @@ impl Session<'_> {
             self.roster.as_ref().map(|(_, until)| *until),
             self.rejoin.as_ref().map(|r| r.until),
             self.files.as_ref().and_then(|w| w.deadline()),
+            self.whispers.next(),
             // By the clock on the wall, worked out again on each wake.
             (self.view.community.status.as_ref())
                 .and_then(|s| s.until)
@@ -2597,6 +2819,9 @@ impl Session<'_> {
         self.expire_status()?;
         if self.files.as_ref().is_some_and(|w| w.ready(Instant::now())) {
             self.list_files()?;
+        }
+        if (self.whispers.next()).is_some_and(|at| at <= Instant::now()) {
+            self.publish()?;
         }
         if self.settling.is_some_and(|at| at <= Instant::now()) {
             return Err(Error::Invalid);
@@ -2684,6 +2909,7 @@ impl Connected {
         tx: &watch::Sender<Option<Update>>,
         commands: &mut mpsc::Receiver<Command>,
         held: &mut watch::Receiver<Option<bool>>,
+        whispering: &mut watch::Receiver<WhisperKeys>,
         away: &mut crate::away::Away,
     ) -> Result<(), Error> {
         let initial = std::mem::take(&mut self.initial_events);
@@ -2701,6 +2927,7 @@ impl Connected {
         let (text_tx, text_rx) = mpsc::channel(256);
         let (named, mut named_rx) = mpsc::channel::<Named>(8);
         let (record_events, mut recordings) = mpsc::channel::<RecordEvent>(8);
+        let (whisper_done, mut whisper_work) = mpsc::channel::<Done>(64);
         let (local, local_rx) = mpsc::channel(1024);
         let (capture, capture_rx) = mpsc::channel(8);
         let (share_events, mut shares) = mpsc::channel(16);
@@ -2735,6 +2962,15 @@ impl Connected {
             priority_told: false,
             recorder: Recorder::default(),
             record_events,
+            whispers: Whispers::new(
+                (self.profile.as_deref())
+                    .map(|p| p.voice_settings().whisper_plan(&server))
+                    .unwrap_or_default(),
+                whispering.borrow_and_update().clone(),
+            ),
+            whisper_done,
+            whispered: Vec::new(),
+            sender: None,
             hello: &mut self.hello,
             pins: self.pins.as_mut(),
             device: self.device.as_ref(),
@@ -2822,7 +3058,8 @@ impl Connected {
             .hello(&mut session.view.community, session.hello);
         session.view.community.reached = Some(self.media.reached());
         session.view.community.invite_channel = self.invite_channel.take();
-        if let Some(record) = caps_record(&session.view.community.server) {
+        if let Some(record) = caps_record(&session.view.community.server, session.whispers.allow())
+        {
             // The answer says nothing worth showing.
             let id = session.request(record)?;
             session.watch_requests.insert(id);
@@ -2897,6 +3134,11 @@ impl Connected {
                             }
                         }
                     }
+                    change = whispering.changed() => {
+                        if change.is_err() { break Ok(()) }
+                        let down = whispering.borrow_and_update().clone();
+                        session.whisper_keys(down)?;
+                    }
                     record = records.recv() => match record {
                         Some(record) => session.record(&record)?,
                         None => break Err(Error::Transport),
@@ -2922,6 +3164,7 @@ impl Connected {
                     }
                     Some(event) = shares.recv() => session.share_event(event)?,
                     Some(event) = recordings.recv() => session.record_event(event)?,
+                    Some(done) = whisper_work.recv() => session.whisper_done(done)?,
                     Some(named) = named_rx.recv() => session.files_named(named)?,
                     command = commands.recv() => match command {
                         Some(command) => session.command(command)?,
@@ -3062,29 +3305,40 @@ mod tests {
     #[test]
     fn caps_are_declared_only_to_a_server_that_lists_their_features() {
         let mut server = crate::community::ServerInfo::default();
-        assert_eq!(caps_record(&server), None);
+        assert_eq!(caps_record(&server, true), None);
         server.features = vec!["members.list".into(), "share.viewers".into()];
-        assert_eq!(caps_record(&server), None);
+        assert_eq!(caps_record(&server, true), None);
         server.features.push("voice.red".into());
         assert_eq!(
-            caps_record(&server),
+            caps_record(&server, true),
             Some(json!({"op":"client.caps","caps":["voice.red"]}))
         );
         server.features.push("share.feedback".into());
         assert_eq!(
-            caps_record(&server),
+            caps_record(&server, true),
             Some(json!({"op":"client.caps","caps":["voice.red","share.keyframe"]}))
         );
         server.features = vec!["voice.record".into()];
         assert_eq!(
-            caps_record(&server),
+            caps_record(&server, true),
             Some(json!({"op":"client.caps","caps":["record.notice"]}))
         );
         server.features = vec!["share.feedback".into()];
         assert_eq!(
-            caps_record(&server),
+            caps_record(&server, true),
             Some(json!({"op":"client.caps","caps":["share.keyframe"]}))
         );
+    }
+
+    #[test]
+    fn a_person_who_takes_no_whispers_declares_none() {
+        let server = crate::community::ServerInfo {
+            features: vec!["voice.whisper".into(), "voice.red".into()],
+            ..Default::default()
+        };
+        let caps = |whispers| caps_record(&server, whispers).unwrap()["caps"].clone();
+        assert_eq!(caps(true), json!(["voice.red", "whisper"]));
+        assert_eq!(caps(false), json!(["voice.red"]));
     }
 
     #[test]

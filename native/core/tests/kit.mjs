@@ -26,11 +26,14 @@ async function end(child) {
 }
 
 /**
+ * `clients` are who connects, by account: 11 is an Admin, 12 has the extra
+ * permission, 14 has nothing.
+ *
  * Runs `probe` against `program` (invid-control). Its lines have to be those
  * in `steps`: `[line, note]`, or `[line, async server => {}]` for what the
  * probe asks to be done, answered when that is.
  */
-export async function run({ program, probe, permission, steps }) {
+export async function run({ program, probe, permission, steps, clients = [11, 12] }) {
   const dir = mkdtempSync(join(tmpdir(), "invid-kit-"));
   const issuer = makeIssuer();
   const children = [];
@@ -97,7 +100,7 @@ export async function run({ program, probe, permission, steps }) {
       },
     };
     const fixture = { port, server: serverId, channels, role: role.id, pin: new X509Certificate(pair.cert).fingerprint256,
-      clients: [11, 12].map(id => ({ account: id,
+      clients: clients.map(id => ({ account: id,
         passes: [1, 2].map(() => issuer.pass(serverId, { id, name: `probe${id}` })) })) };
     const asked = spawn(probe, [], { stdio: ["pipe", "pipe", "inherit"] });
     children.push(asked);

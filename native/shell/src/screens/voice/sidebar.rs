@@ -1449,6 +1449,7 @@ impl VoiceScreen {
             && model::outranks(standing, m.id, &m.roles, m.admin);
         let speaking =
             in_mine && (view.voice.speaking.contains(&m.id) || (me && view.voice.talking));
+        let whispering = super::whisper::from(view, m.id);
         let timed_out = session::timed_out(m.timeout_until);
         let quality = view.community.quality.get(&m.id).copied();
         let colour = if me {
@@ -1472,7 +1473,7 @@ impl VoiceScreen {
         // This device watches with them.
         let joined =
             (view.voice.watch.session.as_ref()).is_some_and(|s| s.viewers.contains(&ctx.me));
-        let mut status = model::member_status(m, elsewhere, timed_out, speaking);
+        let mut status = model::member_status(m, elsewhere, timed_out, speaking, whispering);
         if together {
             status.push_str(", watching together");
         }
@@ -1718,6 +1719,15 @@ impl VoiceScreen {
                         .debug_selector(move || format!("vmember-recording-{id}"))
                         .tooltip(crate::ui::tooltip("Recording this channel"))
                         .child(super::recording::mark(14.)),
+                )
+            })
+            .when(whispering, |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("vmember-whispering-{id}")))
+                        .debug_selector(move || format!("vmember-whispering-{id}"))
+                        .tooltip(crate::ui::tooltip(super::whisper::MARK))
+                        .child(super::whisper::mark(14.)),
                 )
             })
             .when(m.priority, |d| {

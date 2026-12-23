@@ -136,6 +136,14 @@ _Avoid_: Capture, clip, voice message (that is recorded to be sent in chat)
 A person whose voice turns everyone else in the voice **Channel** down while they hold a key and talk. Each listener's app does the turning down, and a listener may turn that off. Needs a permission and the `voice.priority` **Feature**.
 _Avoid_: Broadcaster, announcer, priority mode
 
+**Whisper**:
+Speech to chosen people on a **Voice server** while a key is held, whatever voice **Channel** they are in. The speaker's own channel doesn't hear it. The people it is for are its targets; each is shown who whispers to them, and can turn whispers off. Needs a permission and the `voice.whisper` **Feature**.
+_Avoid_: Private call, direct talk, poke (that is a note, not speech)
+
+**Whisper list**:
+Whom one whisper key is for on one **Voice server**: people by name, everyone with a role, or everyone in a channel. Kept on this computer with the hotkeys; other people don't see it.
+_Avoid_: Group, whisper group, contact list
+
 **Voice pass**:
 A short-lived statement from Invid.au of who a person is, made out to one **Voice server**. It is how the server knows the person's name without ever seeing their Invid session.
 _Avoid_: Token, ticket, login

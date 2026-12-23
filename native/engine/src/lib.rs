@@ -11,6 +11,7 @@ pub mod room;
 pub mod session;
 pub mod transport;
 pub mod voice;
+pub mod whisper;
 #[cfg(devices)]
 pub use invid_devices::endpoints;
 pub mod share;

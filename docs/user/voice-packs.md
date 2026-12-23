@@ -154,7 +154,7 @@ A TeamSpeak 3 sound pack is a folder with a `settings.ini` and its sound files. 
 
 After adding, Invid says how many sounds it imported and how many TeamSpeak sounds have no matching event in Invid. **Show what was left out** lists them.
 
-TeamSpeak features Invid doesn't have are left out: whispering, talk power, TeamSpeak's own recording sounds, the 3D sound test, channel groups, renaming, other channels' events and the per-voice variants.
+Sounds for what Invid has no sound of its own for are left out: whispering, talk power, TeamSpeak's own recording sounds, the 3D sound test, channel groups, renaming, other channels' events and the per-voice variants.
 
 ## Audio requirements
 

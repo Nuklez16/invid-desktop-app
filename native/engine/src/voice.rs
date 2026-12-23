@@ -5,12 +5,12 @@ use crate::{
         Activity, Duplex, FrameSize, Gate, Mode, Playout, Settings, Suppression, VoiceEncoder,
     },
     groups::{Device, Group, Result},
-    media::{Receiver, Sender},
+    media::{Receiver, Sender, WHISPER},
 };
 use quinn::Connection;
 use std::{
     collections::HashMap,
-    sync::Weak,
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
@@ -42,8 +42,40 @@ impl Permission {
     }
 }
 
+/// Whom the microphone goes to.
+#[derive(Clone, Default)]
+pub(crate) enum Aim {
+    #[default]
+    Channel,
+    /// Not even the channel: a whisper key is held, but nobody can be
+    /// whispered to.
+    Nobody,
+    Whisper(Arc<Whispering>),
+}
+
+/// One key of a whisper of this device's.
+pub(crate) struct Whispering {
+    /// The whisper, whose later keys go on from this one.
+    pub id: u64,
+    pub sender: Mutex<Sender>,
+    /// Everyone it goes to reads RED.
+    pub red: bool,
+}
+
+impl Aim {
+    /// Whether what is said to one may be heard by the other.
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Channel, Self::Channel) | (Self::Nobody, Self::Nobody) => true,
+            (Self::Whisper(a), Self::Whisper(b)) => a.id == b.id,
+            _ => false,
+        }
+    }
+}
+
 pub struct Microphone {
     sender: Sender,
+    aim: Aim,
     gate: Gate,
     encoder: VoiceEncoder,
     size: FrameSize,
@@ -81,6 +113,7 @@ impl Microphone {
             encoder: VoiceEncoder::new(size, bitrate)?,
             size,
             sender: Sender::new(group, device, handle, 1)?,
+            aim: Aim::Channel,
             gate: Gate::default(),
             duplex: None,
             echo: false,
@@ -154,6 +187,22 @@ impl Microphone {
     pub(crate) fn heard(&mut self, keep: bool) -> Vec<f32> {
         let next = keep.then(Vec::new);
         std::mem::replace(&mut self.heard, next).unwrap_or_default()
+    }
+
+    /// Whom to send to from the next frame. Between two audiences everything
+    /// that holds sound starts afresh (the filters, the encoder with its FEC,
+    /// the frame RED repeats), so nothing said to one reaches the other.
+    /// Authorise again after.
+    pub(crate) fn aim(&mut self, aim: Aim) -> Result<()> {
+        if !self.aim.same(&aim) {
+            self.close()?;
+        }
+        self.aim = aim;
+        Ok(())
+    }
+
+    pub(crate) fn whispering(&self) -> bool {
+        matches!(self.aim, Aim::Whisper(_))
     }
 
     fn close(&mut self) -> Result<()> {
@@ -305,7 +354,13 @@ impl Microphone {
                 let samples = self.size.samples() as u32;
                 // The frame just before, sent in the datagram before this
                 // one, while both fit one frame of the grant.
-                let red = match (&self.last, self.red_budget) {
+                let whisper = match &self.aim {
+                    Aim::Channel => None,
+                    Aim::Whisper(whisper) => Some(whisper),
+                    Aim::Nobody => return self.close(),
+                };
+                let budget = (self.red_budget).filter(|_| whisper.is_none_or(|w| w.red));
+                let red = match (&self.last, budget) {
                     (Some((stamp, previous)), Some(budget))
                         if stamp.wrapping_add(samples) == timestamp
                             && crate::protection::RED_HEADER + previous.len() + n <= budget =>
@@ -314,7 +369,15 @@ impl Microphone {
                     }
                     _ => None,
                 };
-                self.sender.seal(
+                let mut lent;
+                let sender = match whisper {
+                    None => &mut self.sender,
+                    Some(whisper) => {
+                        lent = whisper.sender.lock().unwrap_or_else(|e| e.into_inner());
+                        &mut *lent
+                    }
+                };
+                sender.seal(
                     red.as_deref().unwrap_or(current),
                     timestamp,
                     false,
@@ -325,13 +388,28 @@ impl Microphone {
                         Ok(())
                     },
                 )?;
-                self.last = self.red_budget.map(|_| (timestamp, current.to_vec()));
+                self.last = budget.map(|_| (timestamp, current.to_vec()));
             }
             if !self.gate.eligible() || !valid() {
                 return self.close();
             }
         }
         Ok(())
+    }
+}
+
+/// The length of the frame a voice payload carries, if it is one we play.
+fn frame_size(payload: &[u8], red: bool) -> Option<FrameSize> {
+    use crate::protection::{Payload, red_unpack};
+    let frame = match red.then(|| red_unpack(payload)) {
+        None | Some(Payload::Plain(_)) => payload,
+        Some(Payload::Red(_, current)) => current,
+        Some(Payload::Malformed) => return None,
+    };
+    match opus::packet::get_nb_samples(frame, crate::audio::RATE).ok()? {
+        240 => Some(FrameSize::Five),
+        480 => Some(FrameSize::Ten),
+        _ => None,
     }
 }
 
@@ -370,6 +448,7 @@ impl Duck {
 struct Incoming {
     receiver: Receiver,
     audio: Playout,
+    size: FrameSize,
     volume: f32,
     meter: Option<Gate>,
     second: Option<StereoBlock>,
@@ -379,10 +458,32 @@ struct Incoming {
     duck: Duck,
 }
 
+impl Incoming {
+    fn new(receiver: Receiver, size: FrameSize, meter: Option<Gate>) -> Result<Self> {
+        Ok(Self {
+            receiver,
+            // Opus places mono packets in both output channels.
+            audio: Playout::new(size, true)?,
+            size,
+            volume: 1.,
+            meter,
+            second: None,
+            speaking: false,
+            priority: false,
+            duck: Duck(1.),
+        })
+    }
+}
+
+/// A stream's media sender number, datagram kind and, for a whisper, media
+/// epoch: someone's whispers and their next keys are streams of their own.
+type Key = (u64, u8, u32);
+
 pub struct Mixer {
     active: Weak<()>,
-    streams: HashMap<(u64, u8), Incoming>,
-    size: FrameSize,
+    streams: HashMap<Key, Incoming>,
+    /// The playout delay voice starts from, for whispers still to come.
+    base: Duration,
     mono_voice: bool,
     /// This device declared `voice.red`: voice payloads may be RED.
     red: bool,
@@ -408,7 +509,7 @@ pub struct Diagnostics {
 }
 impl Mixer {
     pub fn new(group: &mut Group, device: &Device, peers: &[u64], size: FrameSize) -> Result<Self> {
-        let mut streams = HashMap::new();
+        let mut mixer = Self::empty(group.lease()?);
         for &peer in peers {
             for kind in [1, 2] {
                 let meter = (kind == 1).then(|| {
@@ -420,37 +521,38 @@ impl Mixer {
                     gate.authorise(true, false);
                     gate
                 });
-                streams.insert(
-                    (peer, kind),
-                    Incoming {
-                        receiver: Receiver::new(group, device, peer, kind)?,
-                        // Opus places mono packets in both output channels.
-                        audio: {
-                            let mut audio =
-                                Playout::new(if kind == 2 { FrameSize::Ten } else { size }, true)?;
-                            if kind == 2 {
-                                audio.set_ceiling(crate::audio::SHARE_CEILING);
-                            }
-                            audio
-                        },
-                        volume: 1.,
-                        meter,
-                        second: None,
-                        speaking: false,
-                        priority: false,
-                        duck: Duck(1.),
-                    },
-                );
+                let receiver = Receiver::new(group, device, peer, kind)?;
+                let size = if kind == 2 { FrameSize::Ten } else { size };
+                let mut stream = Incoming::new(receiver, size, meter)?;
+                if kind == 2 {
+                    stream.audio.set_ceiling(crate::audio::SHARE_CEILING);
+                }
+                mixer.streams.insert((peer, kind, 0), stream);
             }
         }
-        Ok(Self {
-            active: group.lease()?,
-            streams,
-            size,
+        Ok(mixer)
+    }
+    /// With no streams yet: whispers come and go (`listen`).
+    pub(crate) fn empty(active: Weak<()>) -> Self {
+        Self {
+            active,
+            streams: HashMap::new(),
+            base: Playout::BASE,
             mono_voice: false,
             red: false,
             mixed: [0.; 480],
-        })
+        }
+    }
+    /// Plays whispered audio of `sender` under `epoch`, sealed with `key`.
+    pub(crate) fn listen(&mut self, sender: u64, epoch: u32, key: &[u8; 32]) -> Result<()> {
+        let receiver = Receiver::whisper(sender, epoch, key, self.active.clone())?;
+        let mut stream = Incoming::new(receiver, FrameSize::Ten, None)?;
+        stream.audio.set_base(self.base);
+        self.streams.insert((sender, WHISPER, epoch), stream);
+        Ok(())
+    }
+    pub(crate) fn forget(&mut self, sender: u64, epoch: u32) {
+        self.streams.remove(&(sender, WHISPER, epoch));
     }
     /// Whether this device declared `voice.red`, so voice payloads that
     /// start with the RED magic are read as RED.
@@ -463,7 +565,13 @@ impl Mixer {
         self.mono_voice = enabled;
     }
     pub fn volume(&mut self, peer: u64, share: bool, gain: f32) {
-        if let Some(stream) = self.streams.get_mut(&(peer, if share { 2 } else { 1 })) {
+        self.gain((peer, if share { 2 } else { 1 }, 0), gain)
+    }
+    pub(crate) fn whisper_volume(&mut self, sender: u64, epoch: u32, gain: f32) {
+        self.gain((sender, WHISPER, epoch), gain)
+    }
+    fn gain(&mut self, key: Key, gain: f32) {
+        if let Some(stream) = self.streams.get_mut(&key) {
             stream.volume = if gain.is_finite() {
                 gain.clamp(0., 2.)
             } else {
@@ -473,7 +581,7 @@ impl Mixer {
     }
     /// Whether others in the channel give way to `peer`'s voice.
     pub fn priority(&mut self, peer: u64, on: bool) {
-        if let Some(stream) = self.streams.get_mut(&(peer, 1)) {
+        if let Some(stream) = self.streams.get_mut(&(peer, 1, 0)) {
             stream.priority = on;
         }
     }
@@ -494,21 +602,37 @@ impl Mixer {
     /// The playout delay voice streams start from: the voice profile's
     /// jitter target. Shared screen audio keeps its own, as it follows video.
     pub fn jitter_target(&mut self, base: Duration) {
-        for (&(_, kind), stream) in &mut self.streams {
-            if kind == 1 {
+        self.base = base;
+        for (&(_, kind, _), stream) in &mut self.streams {
+            if kind != 2 {
                 stream.audio.set_base(base)
             }
         }
     }
     pub fn receive(&mut self, packet: &[u8], now: Instant) -> Result<()> {
         let id = u64::from_be_bytes(packet.get(8..16).ok_or("short datagram")?.try_into()?);
+        let epoch = match packet[0] {
+            WHISPER => u32::from_be_bytes(packet.get(16..20).ok_or("short datagram")?.try_into()?),
+            _ => 0,
+        };
         let stream = self
             .streams
-            .get_mut(&(id, packet[0]))
+            .get_mut(&(id, packet[0], epoch))
             .ok_or("unknown stream")?;
         if let Some(frame) = stream.receiver.receive(packet, now)? {
             // Screen-share sound never carries RED.
-            let red = self.red && packet[0] == 1;
+            let red = self.red && packet[0] != 2;
+            // A whisper's frames are as long as those of the channel it
+            // comes from, which may be another, or change.
+            if packet[0] == WHISPER
+                && let Some(size) = frame_size(&frame.payload, red)
+                && size.samples() != stream.size.samples()
+            {
+                stream.audio = Playout::new(size, true)?;
+                stream.audio.set_base(self.base);
+                stream.size = size;
+                stream.second = None;
+            }
             stream
                 .audio
                 .receive(frame.sequence, frame.timestamp, &frame.payload, now, red);
@@ -516,7 +640,7 @@ impl Mixer {
         Ok(())
     }
     pub fn timing(&self, peer: u64) -> Option<(u32, Instant)> {
-        self.streams.get(&(peer, 2))?.audio.played
+        self.streams.get(&(peer, 2, 0))?.audio.played
     }
     pub fn diagnostics(&self) -> Diagnostics {
         self.streams
@@ -541,7 +665,7 @@ impl Mixer {
         let active = self.active.strong_count() > 0;
         // By what was heard up to the last block.
         let ducking = active && (self.streams.values()).any(|s| s.priority && s.speaking);
-        for (&(peer, kind), stream) in &mut self.streams {
+        for (&(peer, kind, _), stream) in &mut self.streams {
             if !active {
                 if stream.speaking {
                     activity(peer, false);
@@ -551,7 +675,7 @@ impl Mixer {
             }
             let mut block = stream.second.take().unwrap_or_else(|| {
                 let mut pcm = [0.; 960];
-                let len = if kind == 2 { 480 } else { self.size.samples() };
+                let len = stream.size.samples();
                 if stream.audio.pull(now, &mut pcm[..len * 2]).ok() != Some(len) {
                     pcm.fill(0.)
                 }

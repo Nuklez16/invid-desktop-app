@@ -267,6 +267,67 @@ pub fn settings_recordings(state: &Entity<AppState>, window: &mut Window, cx: &m
     )
 }
 
+/// The Hotkeys tab with whisper lists, scrolled down by `scroll` pixels;
+/// `edit` opens one's editor.
+fn whispers(
+    edit: Option<usize>,
+    scroll: f32,
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    use invid_shell::screens::voice::{fixtures, settings as voice_settings};
+    let (screen, _) = messages::screen(state, None, window, cx);
+    let session = fixtures::session("whisper-lists", cx);
+    let store = crate::settings_store::sample(|s| {
+        s.hotkeys();
+        s.whispers();
+    });
+    let list = edit.and_then(|at| store.voice().whisper_lists("fns").get(at).cloned());
+    let prefs = cx.new(|cx| voice_settings::VoicePrefs::new(session, cx).with_store(store));
+    if list.is_some() {
+        prefs.update(cx, |p, cx| p.edit_whispers("fns".into(), list, cx));
+    }
+    for t in voice_settings::tabs_of(prefs) {
+        settings::register(t.id, t.panel, cx);
+    }
+    screen.update(cx, |s, cx| s.open_settings("hotkeys", window, cx));
+    let mut built = Built::view(view(&screen));
+    built.after = Some(Box::new(move |window: &mut Window, cx: &mut App| {
+        if let Some(settings) = screen.read(cx).settings_dialog() {
+            let handle = settings.read(cx).scroll().clone();
+            handle.set_offset(gpui::point(gpui::px(0.), gpui::px(-scroll)));
+        }
+        window.refresh();
+    }));
+    built
+}
+
+pub fn whisper_lists(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    whispers(None, 0., state, window, cx)
+}
+
+/// The same scrolled down: a list without a key, and who may whisper here.
+pub fn whisper_lists_end(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    whispers(None, 260., state, window, cx)
+}
+
+pub fn whisper_editor(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    whispers(Some(0), 0., state, window, cx)
+}
+
+pub fn whisper_editor_role(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    whispers(Some(1), 0., state, window, cx)
+}
+
+/// The overlay while cara whispers from another channel.
+pub fn whisper_overlay(_: &Entity<AppState>, _: &mut Window, cx: &mut App) -> Built {
+    let session = invid_shell::screens::voice::fixtures::session("whisper-other", cx);
+    session.update(cx, |s, _| s.overlay = overlay_prefs());
+    let list = cx.new(|cx| OverlayView::new(session, true, cx));
+    game(Some(list), cx)
+}
+
 /// 30: an added sound pack chosen.
 pub fn voice_settings_sounds(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
     settings_over_voice_with(

@@ -105,6 +105,31 @@ const STATES: &[(&str, &str, Build)] = &[
         screens::settings_recordings,
     ),
     (
+        "whisper-lists",
+        "no 1.0.0 picture: whisper lists and their keys, in Hotkeys",
+        screens::whisper_lists,
+    ),
+    (
+        "whisper-lists-end",
+        "The same scrolled down: a list without a key, and who may whisper here",
+        screens::whisper_lists_end,
+    ),
+    (
+        "whisper-editor",
+        "no 1.0.0 picture: a whisper list's editor, with people ticked",
+        screens::whisper_editor,
+    ),
+    (
+        "whisper-editor-role",
+        "The same for a role",
+        screens::whisper_editor_role,
+    ),
+    (
+        "whisper-overlay",
+        "The overlay while cara whispers from another channel",
+        screens::whisper_overlay,
+    ),
+    (
         "settings-overlay",
         "no 1.0.0 picture: the overlay's settings",
         screens::settings_overlay,

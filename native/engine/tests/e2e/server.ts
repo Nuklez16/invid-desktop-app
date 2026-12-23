@@ -8,7 +8,7 @@
 //   out {"ready":true,"serverId","port","cert","initialKey","lobby","native"}
 //   in  {"id","op":"session","user":{"id","name"}}
 //   out {"re","ticket","port","token","deviceId","bundle","seed"}
-//   in  {"id","op":"commit","device","channelId","epoch","recipients"}
+//   in  {"id","op":"commit","device","channelId","epoch","recipients","scope"?}
 //   in  {"id","op":"sealed","device","epoch"}
 //   in  {"op":"stop"}
 // Closing stdin stops the server.
@@ -112,7 +112,7 @@ async function handle(command: any): Promise<object> {
   }
   const device = devices.get(command.device);
   if (!device) throw new Error("unknown device");
-  if (command.op === "commit") return { commit: makeCommit(device, "text", command.channelId, command.epoch, command.recipients) };
+  if (command.op === "commit") return { commit: makeCommit(device, command.scope ?? "text", command.channelId, command.epoch, command.recipients) };
   if (command.op === "sealed") return { sealed: makeSealed(device, command.epoch) };
   throw new Error("unknown op");
 }
