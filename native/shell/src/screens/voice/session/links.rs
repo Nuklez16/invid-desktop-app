@@ -315,9 +315,12 @@ impl VoiceSession {
         info.is_some_and(|i| i.pin.is_some())
     }
 
-    /// The other server connected now, which joining leaves.
+    /// The other server connected now, which joining leaves. None when the
+    /// link leads to the one that is open.
     pub fn link_leaves(&self) -> Option<String> {
-        self.connecting_or_connected().then(|| self.live_name())
+        let live = self.live.as_ref()?;
+        let opened = self.links.opened.as_ref()?;
+        (self.saved_for(&opened.link) != Some(live.index)).then(|| self.live_name())
     }
 
     /// The join dialog's Continue, Join or Try again.
@@ -780,6 +783,18 @@ mod tests {
             s.link_checked(Ok(preview("raid")), cx);
             assert_eq!(s.opened_link(), None);
             assert!(s.here());
+        });
+    }
+    #[gpui::test]
+    fn a_link_to_the_open_server_leaves_nothing(cx: &mut TestAppContext) {
+        let session = session(true, cx);
+        session.update(cx, |s, cx| {
+            s.fixture_saved("Raiders", "raid");
+            s.offer_link(invite_link("raid"), cx);
+            assert_eq!(s.link_leaves().as_deref(), Some("Friday Night Squad"));
+            s.live.as_mut().unwrap().index = s.saved.len() - 1;
+            assert_eq!(s.link_known().as_deref(), Some("Raiders"));
+            assert_eq!(s.link_leaves(), None);
         });
     }
 }
