@@ -132,6 +132,10 @@ pub const SCENES: &[&str] = &[
     "voice-watch-menu",
     "voice-watch-stop",
     "voice-watch-handed",
+    // Watch together and ben's share both open: one large, the other a
+    // small tile beside it (F1, F2).
+    "both-watch-large",
+    "both-share-large",
 ];
 
 /// The messages with a wide and a small link preview picture in
@@ -515,11 +519,14 @@ fn cards_view(state: &str) -> View {
     view
 }
 
-/// Ana and ben watching together in Lobby (E1 to E6), nothing shared.
+/// Ana and ben watching together in Lobby (E1 to E6), nothing shared, or
+/// with ben's share open too (F1, F2).
 fn watch_scene_view(state: &str) -> View {
     let mut view = share_view();
     as_me(&mut view, ANA);
-    view.voice.share = Default::default();
+    if !state.starts_with("both-") {
+        view.voice.share = Default::default();
+    }
     view.community.server.features.push("watch".into());
     if state == "voice-watch-stop" {
         // A server that can end it for everyone (E4).
@@ -906,7 +913,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
             (fns(), Some(live(cards_view(state), None)), None)
         }
         "voice-watch" | "voice-watch-queue" | "voice-watch-viewer" | "voice-watch-menu"
-        | "voice-watch-stop" | "voice-watch-handed" => {
+        | "voice-watch-stop" | "voice-watch-handed" | "both-watch-large" | "both-share-large" => {
             (fns(), Some(live(watch_scene_view(state), None)), None)
         }
         "share-viewers"
@@ -1710,6 +1717,7 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         }
     }
     if state.starts_with("share-")
+        || state.starts_with("both-")
         || matches!(
             state,
             "voice-share-reduced" | "voice-watching-lossy" | "voice-unstable"
@@ -1721,7 +1729,7 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         if let Some(frame) = solid(1280, 720, [0x50, 0x30, 0x20, 0xff]) {
             super::stage::put(ANA, frame);
         }
-        let stage = screen.read(cx).chat().read(cx).stage.clone();
+        let stage = screen.read(cx).chat().read(cx).panes.read(cx).stage.clone();
         match state {
             "share-full" => stage.update(cx, |s, cx| s.enter_full(BEN, window, cx)),
             "share-volume" => stage.update(cx, |s, cx| {
@@ -1777,14 +1785,18 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             s.chat().update(cx, |c, cx| c.open_panel(Panel::Info, cx))
         }),
         "voice-watch" | "voice-watch-queue" | "voice-watch-viewer" | "voice-watch-menu"
-        | "voice-watch-stop" | "voice-watch-handed" => {
-            let together = screen.read(cx).chat().read(cx).together.clone();
+        | "voice-watch-stop" | "voice-watch-handed" | "both-watch-large" | "both-share-large" => {
+            let panes = screen.read(cx).chat().read(cx).panes.clone();
+            if state == "both-share-large" {
+                panes.update(cx, |p, cx| p.make_large(super::model::Live::Share(BEN), cx));
+            }
+            let together = panes.read(cx).together.clone();
             together.update(cx, |t, cx| {
                 // The preview has no player to say how long the item is.
                 t.heard_for_preview(600_000, cx);
                 // The queue is closed in E1 and E3 to E7, though it fits;
-                // E2 has it as it starts.
-                if state != "voice-watch-queue" {
+                // E2 and F1 have it as it starts.
+                if state != "voice-watch-queue" && !state.starts_with("both-") {
                     t.choose_queue_for_preview(false, cx);
                 }
                 match state {
@@ -2111,8 +2123,13 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             if state == "voice-sharing"
                 && let Some(frame) = screen_frame()
             {
-                s.chat()
-                    .update(cx, |c, cx| c.stage.update(cx, |st, _| st.put(BEN, frame)));
+                s.chat().update(cx, |c, cx| {
+                    c.panes
+                        .read(cx)
+                        .stage
+                        .clone()
+                        .update(cx, |st, _| st.put(BEN, frame))
+                });
             }
             s.bar().update(cx, |b, cx| {
                 b.open_share(window, cx);
@@ -2125,7 +2142,7 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             let who = if state == "voice-share" { BEN } else { ANA };
             if let Some(frame) = screen_frame() {
                 s.chat().update(cx, |c, cx| {
-                    c.stage.update(cx, |st, cx| {
+                    c.panes.read(cx).stage.clone().update(cx, |st, cx| {
                         st.put(who, frame);
                         cx.notify();
                     })

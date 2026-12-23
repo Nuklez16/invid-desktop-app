@@ -1,5 +1,6 @@
 //! Watch together in the voice screen: its pane (`pane.rs`) with the
-//! player, its controls and its queue, under the screen shares.
+//! player, its controls and its queue, or its small tile while something
+//! else open is the large one. `panes.rs` decides which and lays it out.
 //!
 //! The server's state is the truth (`invid_core::watch`). This device's
 //! player follows it: the item, playing or paused, and the position. Small
@@ -13,8 +14,8 @@
 //! open or the voice screen isn't showing. On Linux it is its own window.
 
 use super::{
-    model::{self, QueuePanel},
-    pane::{self, Pane, Side, Video},
+    model::{self, ColumnPart},
+    pane::{self, Others, Pane, Side, SmallTile, Swap, Video},
     session::VoiceSession,
     stage,
 };
@@ -31,8 +32,8 @@ use crate::{
 };
 use gpui::{
     AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, Context, Entity, FocusHandle, FontWeight,
-    Global, IntoElement, Pixels, Render, ScrollHandle, SharedString, Subscription, Task, Window,
-    anchored, canvas, deferred, div, point, prelude::*, px, relative,
+    Global, IntoElement, Pixels, ScrollHandle, SharedString, Subscription, Task, Window, anchored,
+    canvas, deferred, div, point, prelude::*, px, relative,
 };
 use invid_core::{
     session::View,
@@ -45,6 +46,10 @@ use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
+
+/// The height of the small tile's player. YouTube asks for a player of at
+/// least 200 × 200.
+const SMALL_PLAYER: f32 = 200.;
 
 /// The app's state, for whether the voice screen is the one showing.
 pub struct AppMode(pub Entity<AppState>);
@@ -93,6 +98,12 @@ fn shape(item: &str, playing: bool, position: u64, at: i64) -> (String, bool, i6
         position as i64
     };
     (item.to_owned(), playing, line)
+}
+
+/// Whether this device watches together in its voice channel.
+pub fn watching(view: &View) -> bool {
+    view.voice.channel.is_some()
+        && (view.voice.watch.session.as_ref()).is_some_and(|s| s.watching(view.board.standing.me))
 }
 
 /// This device's clock, in ms since 1970, as the core reads it.
@@ -177,8 +188,6 @@ pub struct Together {
     queue_choice: Option<bool>,
     /// The voice channel whose session that choice is for, while watching.
     queue_for: Option<String>,
-    /// The width inside the pane, in 100% pixels, when last laid out.
-    content: Rc<Cell<Option<f32>>>,
     queue_focus: FocusHandle,
     queue_scroll: ScrollHandle,
     /// The web view is shown (Windows).
@@ -222,7 +231,6 @@ impl Together {
             area: Rc::new(RefCell::new(None)),
             queue_choice: None,
             queue_for: None,
-            content: Rc::new(Cell::new(None)),
             queue_focus: cx.focus_handle().tab_stop(true),
             queue_scroll: ScrollHandle::new(),
             shown: false,
@@ -235,7 +243,7 @@ impl Together {
         }
     }
 
-    /// Fills the voice screen, in place of the shares and the chat.
+    /// Fills the voice screen, in place of the chat.
     pub fn full(&self) -> bool {
         self.full
     }
@@ -251,7 +259,8 @@ impl Together {
 
     /// Joins the session in this device's voice channel, as its card in
     /// the chat and its icon in the channel list do; a player closed or
-    /// failed before opens again. Nothing happens while already watching.
+    /// failed before opens again. Nothing happens while already watching
+    /// (`Panes::open` makes it the large one).
     pub fn join(&mut self, cx: &mut Context<Self>) {
         let Some(view) = self.view(cx) else {
             return;
@@ -261,7 +270,6 @@ impl Together {
             return;
         };
         if session.watching(me) {
-            // Already open. Step 5 makes it the large one here.
             return;
         }
         self.dismissed = false;
@@ -692,7 +700,7 @@ impl Together {
     }
 
     /// Back above the chat, and the window as it was before.
-    fn leave_full(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn leave_full(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.full {
             return;
         }
@@ -705,17 +713,6 @@ impl Together {
         }
         self.full_made = false;
         cx.notify();
-    }
-
-    /// Leaves full screen once this frame is drawn: what it showed went.
-    fn settle_full(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.stopping = false;
-        if self.full {
-            let this = cx.entity().downgrade();
-            window.defer(cx, move |window, cx| {
-                let _ = this.update(cx, |t, cx| t.leave_full(window, cx));
-            });
-        }
     }
 
     /// Leave: stops watching here; the others carry on.
@@ -770,24 +767,14 @@ impl Together {
         }
     }
 
-    /// The width inside the pane, in 100% pixels: as last measured, or
-    /// before the pane was ever drawn, what the channel list and the
-    /// pane's padding leave of the window.
-    fn content_width(&self, window: &Window) -> f32 {
-        self.content.get().unwrap_or_else(|| {
-            window.viewport_size().width / theme::scaled(1., window)
-                - theme::design(theme::SIDEBAR_WIDTH)
-                - 2. * pane::PADDING
-        })
-    }
-
-    /// How the queue shows now.
-    fn queue_panel(&self, window: &Window, cx: &App) -> QueuePanel {
+    /// How the queue shows now in a pane `width` wide inside, in 100%
+    /// pixels.
+    fn queue_panel(&self, width: f32, cx: &App) -> ColumnPart {
         let queued = self
             .view(cx)
             .and_then(|v| v.voice.watch.session.as_ref())
             .map_or(0, |s| s.queue.len());
-        model::queue_panel(self.content_width(window), self.queue_choice, queued)
+        model::queue_panel(width, self.queue_choice, queued)
     }
 
     /// Opens or closes the queue, for as long as this session is watched.
@@ -799,8 +786,8 @@ impl Together {
 
     /// Show queue, after "ana added …" in the chat. Nothing happens when
     /// it already shows.
-    pub fn show_queue(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.queue_panel(window, cx) == QueuePanel::Closed {
+    pub fn show_queue(&mut self, width: f32, cx: &mut Context<Self>) {
+        if self.queue_panel(width, cx) == ColumnPart::Closed {
             self.choose_queue(true, cx);
         }
     }
@@ -951,8 +938,11 @@ pub fn clock(ms: u64) -> String {
     }
 }
 
-impl Render for Together {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl Together {
+    /// Readies the player's place for a frame, before anything is drawn:
+    /// none, until its box is laid out. Unless this is the `large` one, its
+    /// question goes.
+    pub fn prepare(&mut self, large: bool, window: &mut Window, cx: &mut Context<Self>) {
         // Windows can open the player only once the window is known: follow
         // the session then, as a quiet channel may not change again.
         if self.window.replace(window.window_handle()).is_none() {
@@ -964,32 +954,27 @@ impl Render for Together {
                 });
             });
         }
-        let Some(view) = self.view(cx).cloned() else {
-            self.settle_full(window, cx);
-            return div().into_any_element();
-        };
-        let watch = &view.voice.watch;
-        let me = view.board.standing.me;
-        let Some(session) = watch
-            .session
-            .clone()
-            .filter(|_| view.voice.channel.is_some())
-        else {
-            self.settle_full(window, cx);
-            *self.area.borrow_mut() = None;
-            return div().into_any_element();
-        };
-        if !session.watching(me) {
-            // Its card in the chat joins it.
-            *self.area.borrow_mut() = None;
-            self.settle_full(window, cx);
-            return div().into_any_element();
-        }
-        let controller = session.controller_id == me;
-        if !controller {
+        *self.area.borrow_mut() = None;
+        if !large || !self.controller(cx) {
             self.stopping = false;
         }
-        let controller_name = stage::name_of(&view, session.controller_id);
+    }
+
+    /// Watch together as the large one: its pane, `width` wide inside, in
+    /// 100% pixels, with `others` and the queue in its side column.
+    pub fn pane(
+        &mut self,
+        view: &View,
+        mut others: Others,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Pane> {
+        let watch = &view.voice.watch;
+        let me = view.board.standing.me;
+        let session = watch.session.clone()?;
+        let controller = session.controller_id == me;
+        let controller_name = stage::name_of(view, session.controller_id);
         let current = session.current.clone();
         let title: SharedString = current
             .as_ref()
@@ -1009,25 +994,26 @@ impl Render for Together {
         } else {
             format!("Watch together · {provider} · {in_control}")
         };
-        let queue = self.queue_panel(window, cx);
-        let mut video = self.player_area(&current, window, cx);
-        let side = queue.open().then(|| {
+        let queue = self.queue_panel(width, cx);
+        let mut video = self.player_area(&current, false, cx);
+        let others_button = others.button.take();
+        let queue_side = queue.open().then(|| {
             let place = match (&video, queue) {
                 // The player is in its own window: there is room under the
                 // box that says so.
                 (Video::Note(_), _) => Side::Under,
-                (_, QueuePanel::Instead) => Side::Instead,
+                (_, ColumnPart::Instead) => Side::Instead,
                 _ => Side::Beside,
             };
-            (place, self.queue(&view, &session, controller, cx))
+            (place, self.queue(view, &session, controller, cx))
         });
+        let side = others.side(queue_side, &self.queue_scroll);
         if matches!(side, Some((Side::Instead, _))) {
             // Nothing is laid out for the web view to follow, so it hides
             // (`place`); it is kept, and its sound carries on.
-            *self.area.borrow_mut() = None;
             video = Video::Frame(div().into_any_element());
         }
-        let controls = self.controls(&view, &session, controller, queue, window, cx);
+        let controls = self.controls(view, &session, controller, queue, others_button, window, cx);
         let mut pane = Pane::new(
             "watch-together",
             "Watch together",
@@ -1037,17 +1023,6 @@ impl Render for Together {
             video,
         )
         .side(side)
-        .on_width({
-            let content = self.content.clone();
-            move |width, window, cx| {
-                let fits = |w: f32| w >= model::BESIDE_FROM;
-                let before = content.replace(Some(width));
-                if before.map(fits) != Some(fits(width)) {
-                    // The queue may go elsewhere: draw again.
-                    window.defer(cx, |window, _| window.refresh());
-                }
-            }
-        })
         .controls(controls)
         .full(self.full);
         if controller || watch.can_take {
@@ -1062,16 +1037,23 @@ impl Render for Together {
                 cx,
             ));
         }
-        let pane = pane.action(
-            div().debug_selector(|| "watch-leave".into()).child(
-                Button::new("watch-leave", "Leave")
-                    .small()
-                    .title("Stop watching; the others carry on")
-                    .on_click(cx.listener(|this, _, window, cx| this.leave(window, cx))),
+        Some(
+            pane.action(
+                div().debug_selector(|| "watch-leave".into()).child(
+                    Button::new("watch-leave", "Leave")
+                        .small()
+                        .title("Stop watching; the others carry on")
+                        .on_click(cx.listener(|this, _, window, cx| this.leave(window, cx))),
+                ),
             ),
-        );
+        )
+    }
+
+    /// "Stop for everyone?", while it is asked.
+    pub fn question(&self, view: &View, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let session = view.voice.watch.session.as_ref()?;
         let ends = view.community.server.has(invid_core::watch::STOP);
-        let dialog = self.stopping.then(|| {
+        self.stopping.then(|| {
             ConfirmDialog::new(
                 "watch-stop",
                 Confirm {
@@ -1096,40 +1078,85 @@ impl Render for Together {
                     }
                 },
             )
-        });
-        if self.full {
-            // Over the whole window, as a full-screen share is; the web view
-            // follows the player's place.
-            let size = window.viewport_size();
-            let tile = pane
-                .build(window)
-                .occlude()
-                .w(size.width)
-                .min_w(size.width)
-                .max_w(size.width)
-                .h(size.height);
-            return div()
-                .child(deferred(
-                    anchored().position(point(px(0.), px(0.))).child(tile),
-                ))
-                .children(dialog)
-                .into_any_element();
-        }
-        pane.build(window).children(dialog).into_any_element()
+            .into_any_element()
+        })
     }
-}
 
-impl Together {
+    /// Its pane, described while in full screen, over the whole window, as
+    /// a full-screen share is; the web view follows the player's place.
+    pub fn full_view(pane: Pane, window: &Window) -> AnyElement {
+        let size = window.viewport_size();
+        let tile = pane
+            .build(window)
+            .occlude()
+            .w(size.width)
+            .min_w(size.width)
+            .max_w(size.width)
+            .h(size.height);
+        deferred(anchored().position(point(px(0.), px(0.))).child(tile)).into_any_element()
+    }
+
+    /// Watch together as a small tile: the player's box over the bar. The
+    /// web view follows its box there. Where the player has a window of
+    /// its own, the tile is the bar alone, with Show player.
+    pub fn small_tile(
+        &mut self,
+        view: &View,
+        swap: Swap,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let current = view.voice.watch.session.as_ref()?.current.clone();
+        let tip = current.as_ref().map(|item| item.title.clone().into());
+        let has_item = current.is_some();
+        let (video, extra) = if embedded() {
+            let (Video::Frame(player) | Video::Note(player)) = self.player_area(&current, true, cx);
+            (Some((SMALL_PLAYER, player)), None)
+        } else {
+            let show = IconButton::new("tile-show-player", "open_in_new", "Show player")
+                .icon_size(theme::sp(18.))
+                // Why it isn't playing, if it couldn't start.
+                .title(
+                    self.unavailable
+                        .clone()
+                        .unwrap_or_else(|| "Show player".into()),
+                )
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.show_player(raise_token(window), cx)),
+                );
+            let show = div()
+                .debug_selector(|| "tile-show-player".into())
+                .child(show)
+                .into_any_element();
+            (None, has_item.then_some(show))
+        };
+        let tile = SmallTile {
+            key: "watch".into(),
+            icon: "smart_display",
+            name: "Watch together".into(),
+            tip,
+            video,
+            extra,
+            muted: self.muted,
+            swap,
+            on_mute: Box::new(cx.listener(|this, _, _, cx| this.toggle_mute(cx))),
+            leave: "Leave Watch together".into(),
+            on_leave: Box::new(cx.listener(|this, _, window, cx| this.leave(window, cx))),
+        };
+        Some(tile.build())
+    }
+
     /// What the pane shows in the video's place: the web view's place on
-    /// Windows, a box with Show player on Linux, or why it can't play.
+    /// Windows, a box with Show player on Linux, or why it can't play. In
+    /// the small tile the column may scroll the box partly out of sight;
+    /// the web view isn't clipped to the column, so it hides until all of
+    /// its box shows.
     fn player_area(
         &mut self,
         current: &Option<WatchItem>,
-        _window: &mut Window,
+        small: bool,
         cx: &mut Context<Self>,
     ) -> Video {
         if current.is_none() {
-            *self.area.borrow_mut() = None;
             return Video::Frame(
                 pane::notice(
                     "playlist_play",
@@ -1139,7 +1166,6 @@ impl Together {
             );
         }
         if let Some(why) = self.unavailable.clone() {
-            *self.area.borrow_mut() = None;
             return Video::Frame(
                 pane::notice("warning", why)
                     .child(Button::new("watch-retry", "Try again").small().on_click(
@@ -1151,15 +1177,21 @@ impl Together {
             );
         }
         if let Some(why) = self.error.clone() {
-            *self.area.borrow_mut() = None;
             return Video::Frame(pane::notice("warning", why).into_any_element());
         }
         if embedded() {
             let area = self.area.clone();
             return Video::Frame(
                 canvas(
-                    move |bounds, _, _| {
-                        *area.borrow_mut() = Some(bounds);
+                    move |bounds, window, _| {
+                        let whole = !small || {
+                            let seen = window.content_mask().bounds;
+                            // The box's border may be at the column's edge.
+                            let edge = theme::scaled(2., window);
+                            seen.top() <= bounds.top() + edge
+                                && seen.bottom() + edge >= bounds.bottom()
+                        };
+                        *area.borrow_mut() = whole.then_some(bounds);
                     },
                     |_, _, _, _| {},
                 )
@@ -1167,7 +1199,6 @@ impl Together {
                 .into_any_element(),
             );
         }
-        *self.area.borrow_mut() = None;
         let text = if self.dismissed {
             "The player window is closed."
         } else {
@@ -1183,14 +1214,16 @@ impl Together {
 
     /// The controls row: pause or play and skip for the person in
     /// control, the position (only they can move it), the time, the
-    /// volume, the queue while something waits in it, and full screen on
-    /// Windows.
+    /// volume, the queue while something waits in it, `others`' button, and
+    /// full screen on Windows.
+    #[allow(clippy::too_many_arguments)]
     fn controls(
         &mut self,
         view: &View,
         session: &invid_core::watch::Session,
         controller: bool,
-        queue: QueuePanel,
+        queue: ColumnPart,
+        others: Option<AnyElement>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -1295,24 +1328,26 @@ impl Together {
                 })
                 .into_any_element(),
         );
-        if queue != QueuePanel::Empty {
+        if queue != ColumnPart::Empty {
             let open = queue.open();
+            let label = if open {
+                "Hide the queue"
+            } else {
+                "Show the queue"
+            };
             controls.push(pane::count_button(
                 "watch-queue-button",
                 "playlist_play",
                 session.queue.len(),
-                if open {
-                    "Hide the queue"
-                } else {
-                    "Show the queue"
-                },
-                format_args!("{} up next", session.queue.len()),
+                label,
+                format!("{label}, {} up next", session.queue.len()),
                 open,
                 &self.queue_focus,
                 cx.listener(move |this, _, _, cx| this.choose_queue(!open, cx)),
                 window,
             ));
         }
+        controls.extend(others);
         if embedded() {
             controls.push(
                 IconButton::new(
@@ -1518,8 +1553,10 @@ impl Together {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use super::super::panes::Panes;
     use super::*;
+    use gpui::Render;
 
     thread_local! {
         /// Lays the pane out as on Windows, for this test's thread.
@@ -1590,9 +1627,9 @@ mod tests {
         assert_ne!(shape("w1", true, 0, 0), shape("w2", true, 0, 0));
     }
 
-    /// Watch together with the window's menus, as the app's root shows
-    /// them.
-    struct Host(Entity<Together>);
+    /// What is open above the chat, with the window's menus, as the app's
+    /// root shows them.
+    struct Host(Entity<Panes>);
 
     impl Render for Host {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1611,24 +1648,37 @@ mod tests {
         Entity<VoiceSession>,
         &'a mut gpui::VisualTestContext,
     ) {
-        cx.update(crate::ui::init);
-        cx.update(|cx| cx.set_global(NoPlayer));
-        let session = cx.update(|cx| super::super::fixtures::session(state, cx));
-        let together = cx.new(|cx| Together::new(session.clone(), cx));
-        let shown = together.clone();
-        let (_, cx) = cx.add_window_view(|_, _| Host(shown));
-        frame(cx);
+        let (panes, session, cx) = open_panes(state, cx);
+        let together = panes.read_with(cx, |p, _| p.together.clone());
         (together, session, cx)
     }
 
-    fn frame(cx: &mut gpui::VisualTestContext) {
+    pub fn open_panes<'a>(
+        state: &str,
+        cx: &'a mut gpui::TestAppContext,
+    ) -> (
+        Entity<Panes>,
+        Entity<VoiceSession>,
+        &'a mut gpui::VisualTestContext,
+    ) {
+        cx.update(crate::ui::init);
+        cx.update(|cx| cx.set_global(NoPlayer));
+        let session = cx.update(|cx| super::super::fixtures::session(state, cx));
+        let panes = cx.new(|cx| Panes::new(session.clone(), cx));
+        let shown = panes.clone();
+        let (_, cx) = cx.add_window_view(|_, _| Host(shown));
+        frame(cx);
+        (panes, session, cx)
+    }
+
+    pub fn frame(cx: &mut gpui::VisualTestContext) {
         for _ in 0..3 {
             cx.update(|window, _| window.refresh());
             cx.run_until_parked();
         }
     }
 
-    fn click(at: &'static str, cx: &mut gpui::VisualTestContext) {
+    pub fn click(at: &'static str, cx: &mut gpui::VisualTestContext) {
         let bounds = cx
             .debug_bounds(at)
             .unwrap_or_else(|| panic!("{at} on screen"));
@@ -1640,7 +1690,7 @@ mod tests {
         cx.update(|window, cx| context_menu::is_open(window, cx))
     }
 
-    fn asked(session: &Entity<VoiceSession>, cx: &mut gpui::VisualTestContext) -> Vec<Op> {
+    pub fn asked(session: &Entity<VoiceSession>, cx: &mut gpui::VisualTestContext) -> Vec<Op> {
         session.read_with(cx, |s, _| s.together.borrow().clone())
     }
 
@@ -1787,15 +1837,28 @@ mod tests {
     }
 
     /// What the player was told, first to last.
-    fn told(together: &Entity<Together>, cx: &mut gpui::VisualTestContext) -> Vec<Play> {
+    pub fn told(together: &Entity<Together>, cx: &mut gpui::VisualTestContext) -> Vec<Play> {
         together.read_with(cx, |t, _| match t.player.borrow().as_ref() {
             Some(Player::Recorded(sent)) => sent.clone(),
             _ => panic!("no player"),
         })
     }
 
+    /// As if the player's page came up, so it is given the item.
+    pub fn page_up(together: &Entity<Together>, cx: &mut gpui::VisualTestContext) {
+        together.update(cx, |t, cx| t.heard(Event::Loaded, cx));
+    }
+
+    /// The place laid out for the web view, if any.
+    pub fn area(
+        together: &Entity<Together>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> Option<Bounds<Pixels>> {
+        together.read_with(cx, |t, _| *t.area.borrow())
+    }
+
     /// The window at a width whose pane is `content` wide inside.
-    fn widen(content: f32, cx: &mut gpui::VisualTestContext) {
+    pub fn widen(content: f32, cx: &mut gpui::VisualTestContext) {
         cx.simulate_resize(gpui::size(px(content + 2. * pane::PADDING), px(800.)));
         frame(cx);
     }
@@ -1829,7 +1892,7 @@ mod tests {
     }
 
     /// Enter, pressed and let go, on what has the keyboard.
-    fn press_enter(cx: &mut gpui::VisualTestContext) {
+    pub fn press_enter(cx: &mut gpui::VisualTestContext) {
         cx.simulate_keystrokes("enter");
         cx.simulate_event(gpui::KeyUpEvent {
             keystroke: gpui::Keystroke::parse("enter").unwrap(),

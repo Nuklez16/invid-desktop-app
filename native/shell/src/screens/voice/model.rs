@@ -3242,10 +3242,11 @@ pub fn video_height(window_height: f32) -> f32 {
 /// pane's video. Under it, the column takes the video's place.
 pub const BESIDE_FROM: f32 = 900.;
 
-/// How Watch together's queue shows in the pane.
+/// How a part of the pane's side column shows: Watch together's queue, or
+/// the small tiles of the other things open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QueuePanel {
-    /// Nothing waits: no panel, and no button for it.
+pub enum ColumnPart {
+    /// Nothing is in it, and there is no button for it.
     Empty,
     Closed,
     /// Open, beside the video.
@@ -3254,7 +3255,7 @@ pub enum QueuePanel {
     Instead,
 }
 
-impl QueuePanel {
+impl ColumnPart {
     pub fn open(self) -> bool {
         matches!(self, Self::Beside | Self::Instead)
     }
@@ -3263,16 +3264,70 @@ impl QueuePanel {
 /// How the queue shows with `queued` items in a pane whose content is
 /// `width` 100% pixels wide: as the person chose for this session, or open
 /// where it fits beside the video while they haven't chosen.
-pub fn queue_panel(width: f32, choice: Option<bool>, queued: usize) -> QueuePanel {
+pub fn queue_panel(width: f32, choice: Option<bool>, queued: usize) -> ColumnPart {
     let fits = width >= BESIDE_FROM;
     if queued == 0 {
-        QueuePanel::Empty
+        ColumnPart::Empty
     } else if !choice.unwrap_or(fits) {
-        QueuePanel::Closed
+        ColumnPart::Closed
     } else if fits {
-        QueuePanel::Beside
+        ColumnPart::Beside
     } else {
-        QueuePanel::Instead
+        ColumnPart::Instead
+    }
+}
+
+/// How the small tiles of the `others` things open show: always beside
+/// the video where they fit; under that width only while `opened` with
+/// their button, in the video's place.
+pub fn others_panel(width: f32, opened: bool, others: usize) -> ColumnPart {
+    queue_panel(width, Some(opened || width >= BESIDE_FROM), others)
+}
+
+/// Which of the things open here is large, and in what order they were
+/// opened. This device's own choice: nothing of it is told to the server.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Layout {
+    /// The things open, the one opened last at the end.
+    order: Vec<Live>,
+    /// Always one of `order`, and there whenever anything is open.
+    large: Option<Live>,
+}
+
+impl Layout {
+    /// Takes in what is `open` now, however it was opened or ended: what
+    /// is new becomes large, and when the large one went, the one opened
+    /// last of the rest does. Says whether another is large than before.
+    pub fn follow(&mut self, open: &[Live]) -> bool {
+        let before = self.large;
+        self.order.retain(|live| open.contains(live));
+        for live in open {
+            if !self.order.contains(live) {
+                self.order.push(*live);
+                self.large = Some(*live);
+            }
+        }
+        if self.large.is_none_or(|live| !self.order.contains(&live)) {
+            self.large = self.order.last().copied();
+        }
+        self.large != before
+    }
+
+    /// Makes `live` the large one, if it is open.
+    pub fn make_large(&mut self, live: Live) {
+        if self.order.contains(&live) {
+            self.large = Some(live);
+        }
+    }
+
+    pub fn large(&self) -> Option<Live> {
+        self.large
+    }
+
+    /// The small ones, in the order they were opened.
+    pub fn others(&self) -> Vec<Live> {
+        let others = self.order.iter().copied();
+        others.filter(|live| Some(*live) != self.large).collect()
     }
 }
 
@@ -3310,28 +3365,101 @@ mod pane_tests {
 
     #[test]
     fn the_queue_starts_open_where_it_fits_beside_the_video() {
-        assert_eq!(queue_panel(948., None, 3), QueuePanel::Beside);
-        assert_eq!(queue_panel(900., None, 3), QueuePanel::Beside);
-        assert_eq!(queue_panel(899., None, 3), QueuePanel::Closed);
+        assert_eq!(queue_panel(948., None, 3), ColumnPart::Beside);
+        assert_eq!(queue_panel(900., None, 3), ColumnPart::Beside);
+        assert_eq!(queue_panel(899., None, 3), ColumnPart::Closed);
     }
 
     #[test]
     fn the_choice_about_the_queue_wins_over_the_width() {
-        assert_eq!(queue_panel(948., Some(false), 3), QueuePanel::Closed);
-        assert_eq!(queue_panel(948., Some(true), 3), QueuePanel::Beside);
-        assert_eq!(queue_panel(608., Some(true), 3), QueuePanel::Instead);
-        assert_eq!(queue_panel(608., Some(false), 3), QueuePanel::Closed);
+        assert_eq!(queue_panel(948., Some(false), 3), ColumnPart::Closed);
+        assert_eq!(queue_panel(948., Some(true), 3), ColumnPart::Beside);
+        assert_eq!(queue_panel(608., Some(true), 3), ColumnPart::Instead);
+        assert_eq!(queue_panel(608., Some(false), 3), ColumnPart::Closed);
     }
 
     #[test]
     fn an_empty_queue_has_no_panel_and_no_button() {
         for choice in [None, Some(true), Some(false)] {
             for width in [608., 948.] {
-                assert_eq!(queue_panel(width, choice, 0), QueuePanel::Empty);
+                assert_eq!(queue_panel(width, choice, 0), ColumnPart::Empty);
             }
         }
-        assert!(!QueuePanel::Empty.open() && !QueuePanel::Closed.open());
-        assert!(QueuePanel::Beside.open() && QueuePanel::Instead.open());
+        assert!(!ColumnPart::Empty.open() && !ColumnPart::Closed.open());
+        assert!(ColumnPart::Beside.open() && ColumnPart::Instead.open());
+    }
+
+    #[test]
+    fn the_others_are_beside_the_video_or_behind_their_button() {
+        assert_eq!(others_panel(948., false, 2), ColumnPart::Beside);
+        assert_eq!(others_panel(948., true, 2), ColumnPart::Beside);
+        assert_eq!(others_panel(899., false, 2), ColumnPart::Closed);
+        assert_eq!(others_panel(899., true, 2), ColumnPart::Instead);
+        assert_eq!(others_panel(948., true, 0), ColumnPart::Empty);
+        assert_eq!(others_panel(608., true, 0), ColumnPart::Empty);
+    }
+
+    const BEN: Live = Live::Share(2);
+    const CARA: Live = Live::Share(3);
+
+    #[test]
+    fn the_one_opened_last_is_large() {
+        let mut layout = Layout::default();
+        assert!(!layout.follow(&[]));
+        assert_eq!(layout.large(), None);
+        assert!(layout.follow(&[BEN]));
+        assert_eq!((layout.large(), layout.others()), (Some(BEN), vec![]));
+        // Wherever it is among what is open.
+        assert!(layout.follow(&[CARA, BEN]));
+        assert_eq!(layout.large(), Some(CARA));
+        assert!(layout.follow(&[CARA, BEN, Live::Together]));
+        assert_eq!(layout.large(), Some(Live::Together));
+        assert_eq!(layout.others(), [BEN, CARA]);
+        // Nothing changed.
+        assert!(!layout.follow(&[CARA, BEN, Live::Together]));
+        assert_eq!(layout.large(), Some(Live::Together));
+    }
+
+    #[test]
+    fn a_small_one_made_large_stays_so() {
+        let mut layout = Layout::default();
+        let open = [BEN, Live::Together];
+        layout.follow(&open);
+        layout.make_large(BEN);
+        assert!(!layout.follow(&open));
+        assert_eq!(layout.large(), Some(BEN));
+        assert_eq!(layout.others(), [Live::Together]);
+        // Already large, or not open: nothing changes.
+        layout.make_large(BEN);
+        layout.make_large(CARA);
+        assert_eq!(layout.large(), Some(BEN));
+    }
+
+    #[test]
+    fn the_one_opened_last_of_the_rest_takes_over() {
+        let mut layout = Layout::default();
+        layout.follow(&[BEN]);
+        layout.follow(&[BEN, Live::Together]);
+        layout.follow(&[BEN, Live::Together, CARA]);
+        layout.make_large(BEN);
+        assert!(layout.follow(&[Live::Together, CARA]));
+        assert_eq!(layout.large(), Some(CARA));
+        assert!(layout.follow(&[Live::Together]));
+        assert_eq!(layout.large(), Some(Live::Together));
+        assert!(layout.follow(&[]));
+        assert_eq!(layout, Layout::default());
+    }
+
+    #[test]
+    fn a_small_one_that_ends_is_dropped_and_opened_again_is_large() {
+        let mut layout = Layout::default();
+        layout.follow(&[BEN]);
+        layout.follow(&[BEN, Live::Together]);
+        assert!(!layout.follow(&[Live::Together]));
+        assert_eq!(layout.large(), Some(Live::Together));
+        assert!(layout.others().is_empty());
+        layout.follow(&[BEN, Live::Together]);
+        assert_eq!(layout.large(), Some(BEN));
     }
 
     #[test]

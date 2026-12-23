@@ -5,15 +5,17 @@
 //!
 //! The pane knows nothing of shares or players: it takes a description and
 //! returns the element, which its owner may decorate (full screen's keys)
-//! or wrap (drawn over the window).
+//! or wrap (drawn over the window). With more than one thing open, the
+//! others are small tiles ([`SmallTile`]) in the large one's pane.
 use super::model;
 use crate::{
     theme,
-    ui::{Icon, IconButton, Slider, context_menu, focus, tooltip},
+    ui::{Icon, IconButton, Scrollbar, Slider, context_menu, focus, tooltip},
 };
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Div, ElementId, FocusHandle, FontWeight, IntoElement,
-    Pixels, RenderOnce, SharedString, Stateful, Window, canvas, div, prelude::*, relative,
+    Pixels, RenderOnce, ScrollHandle, SharedString, Stateful, Window, canvas, div, prelude::*,
+    relative,
 };
 use std::{cell::Cell, rc::Rc};
 
@@ -29,6 +31,8 @@ pub enum Video {
     /// screen), with rounded corners. The element fills the box.
     Frame(AnyElement),
     /// A 96px box instead: it plays in its own window ([`own_window`]).
+    /// As high as the video box while a column is beside it or in its
+    /// place, so the column has room.
     Note(AnyElement),
 }
 
@@ -219,6 +223,7 @@ impl Pane {
                 Side::Under => &mut under,
             } = Some(side);
         }
+        let column_shown = beside.is_some() || instead.is_some();
         let column = || div().flex().flex_col().min_h_0().overflow_hidden();
         let (note, video) = match self.video {
             Video::Frame(video) => (false, video),
@@ -243,7 +248,7 @@ impl Pane {
             .w_full()
             .gap(theme::sp(8.))
             .map(|d| {
-                if note {
+                if note && !column_shown {
                     d.h(theme::sp(NOTE_HEIGHT))
                 } else if self.full {
                     d.flex_1().min_h_0()
@@ -379,15 +384,15 @@ pub fn figures(id: impl Into<ElementId>, figures: &str, poor: bool) -> AnyElemen
 
 /// A 28px control that opens and closes the pane's side column: an icon
 /// and how many are in it, lit while open. `label` says what pressing it
-/// does ("Show the queue") and is its tooltip; `count_label` puts the
-/// count in words for screen readers.
+/// does ("Show the queue") and is its tooltip; `name` says it to screen
+/// readers, with the count in words.
 #[allow(clippy::too_many_arguments)]
 pub fn count_button(
     id: &'static str,
     icon: &'static str,
     count: usize,
-    label: &'static str,
-    count_label: impl std::fmt::Display,
+    label: impl Into<SharedString>,
+    name: impl Into<SharedString>,
     open: bool,
     handle: &FocusHandle,
     press: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -400,7 +405,7 @@ pub fn count_button(
         .group(id)
         .track_focus(handle)
         .role(gpui::Role::Button)
-        .aria_label(SharedString::from(format!("{label}, {count_label}")))
+        .aria_label(name.into())
         .aria_expanded(open)
         .relative()
         .flex()
@@ -429,12 +434,205 @@ pub fn count_button(
                 .hover_color(id, theme::TEXT),
         )
         .child(count.to_string())
-        .tooltip(tooltip(label))
+        .tooltip(tooltip(label.into()))
         .when(focus::visible(handle, window), |d| {
             d.child(focus::ring(theme::RADIUS_CONTROL))
         })
         .on_click(press)
         .into_any_element()
+}
+
+/// The least height the queue keeps under small tiles; the column scrolls
+/// when that doesn't fit.
+const QUEUE_MIN_HEIGHT: f32 = 120.;
+
+/// What the large pane shows of the other things open.
+#[derive(Default)]
+pub struct Others {
+    /// Their small tiles, while the side column shows them.
+    pub tiles: Vec<AnyElement>,
+    /// The button that opens the column, where it doesn't fit beside the
+    /// video. For the controls row.
+    pub button: Option<AnyElement>,
+    /// The column goes in the video's place, not beside it.
+    pub instead: bool,
+    pub scroll: ScrollHandle,
+}
+
+impl Others {
+    /// The pane's side column: the small tiles with `queue`, if it is open,
+    /// under them, all of it scrolling; without tiles, `queue` where it
+    /// goes alone. `queue_scroll` is the queue's own list.
+    pub fn side(
+        self,
+        queue: Option<(Side, AnyElement)>,
+        queue_scroll: &ScrollHandle,
+    ) -> Option<(Side, AnyElement)> {
+        if self.tiles.is_empty() {
+            return queue;
+        }
+        let list = queue_scroll.clone();
+        let queue = queue.map(|(_, queue)| {
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(theme::sp(QUEUE_MIN_HEIGHT))
+                // The wheel moves the queue's list, and the column only
+                // once the list is at its end.
+                .on_scroll(move |e, window, cx| {
+                    let delta = e.delta.pixel_delta(window.line_height()).y;
+                    let (at, end) = (-list.offset().y, list.max_offset().y);
+                    if (delta < Pixels::ZERO && at < end)
+                        || (delta > Pixels::ZERO && at > Pixels::ZERO)
+                    {
+                        cx.stop_propagation();
+                    }
+                })
+                .child(queue)
+        });
+        let column = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_grow_1()
+            .min_h_0()
+            .child(
+                div()
+                    .id("pane-column")
+                    .debug_selector(|| "pane-column".into())
+                    .role(gpui::Role::Group)
+                    .aria_label("Also open")
+                    .flex()
+                    .flex_col()
+                    .flex_grow_1()
+                    .min_h_0()
+                    .gap(theme::sp(8.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .children(self.tiles)
+                    .children(queue),
+            )
+            .child(Scrollbar::new("pane-column-scrollbar", &self.scroll));
+        let place = if self.instead {
+            Side::Instead
+        } else {
+            Side::Beside
+        };
+        Some((place, column.into_any_element()))
+    }
+}
+
+type Press = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// What a small tile's swap button does, and the focus it keeps while the
+/// two change places.
+pub struct Swap {
+    pub press: Press,
+    pub focus: FocusHandle,
+}
+
+/// Something open that isn't the large one: its video over a 36px bar with
+/// its name and buttons. The bar is under the video, never over it: on
+/// Windows nothing can be drawn over the player's web view.
+pub struct SmallTile {
+    /// Tells its elements from another tile's.
+    pub key: String,
+    pub icon: &'static str,
+    pub name: SharedString,
+    /// A tooltip on the name.
+    pub tip: Option<SharedString>,
+    /// The video and its height, in 100% pixels. Without one the tile is
+    /// its bar alone.
+    pub video: Option<(f32, AnyElement)>,
+    /// A button before the others.
+    pub extra: Option<AnyElement>,
+    pub muted: bool,
+    pub swap: Swap,
+    pub on_mute: Press,
+    /// What leaving it is called ("Stop watching ben's screen").
+    pub leave: String,
+    pub on_leave: Press,
+}
+
+impl SmallTile {
+    pub fn build(self) -> AnyElement {
+        let (key, name) = (self.key, self.name);
+        let button = |what: &str, icon: &'static str, label: String| {
+            let id = SharedString::from(format!("tile-{what}-{key}"));
+            (
+                div().debug_selector({
+                    let id = id.clone();
+                    move || id.to_string()
+                }),
+                IconButton::new(id, icon, label).icon_size(theme::sp(18.)),
+            )
+        };
+        let (swap_at, swap) = button("swap", "swap_horiz", format!("Make {name} the large one"));
+        let (mute_at, mute) = if self.muted {
+            button("mute", "volume_off", format!("Unmute {name}"))
+        } else {
+            button("mute", "volume_up", format!("Mute {name}"))
+        };
+        let (leave_at, leave) = button("leave", "close", self.leave);
+        let bar = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(theme::sp(36.))
+            .pl(theme::sp(10.))
+            .pr(theme::sp(4.))
+            .gap(theme::sp(2.))
+            .child(
+                Icon::new(self.icon)
+                    .size(theme::sp(16.))
+                    .color(theme::ACCENT_TEXT),
+            )
+            .child(
+                div()
+                    .id("tile-name")
+                    .flex_1()
+                    .min_w_0()
+                    .pl(theme::sp(4.))
+                    .truncate()
+                    .text_size(theme::TEXT_META)
+                    .line_height(relative(1.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::TEXT)
+                    .child(name.clone())
+                    .when_some(self.tip, |d, tip| d.tooltip(tooltip(tip))),
+            )
+            .children(self.extra)
+            .child(swap_at.child(swap.track_focus(&self.swap.focus).on_click(self.swap.press)))
+            .child(mute_at.child(mute.pressed(self.muted).on_click(self.on_mute)))
+            .child(leave_at.child(leave.on_click(self.on_leave)));
+        let selector = format!("tile-{key}");
+        div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector)
+            .role(gpui::Role::Group)
+            .aria_label(name)
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(theme::sp(SIDE_WIDTH))
+            .overflow_hidden()
+            .rounded(theme::RADIUS_PANEL)
+            .border_1()
+            .border_color(theme::CONTROL_BORDER)
+            .bg(theme::SURFACE)
+            .children(self.video.map(|(height, video)| {
+                div()
+                    .flex()
+                    .flex_none()
+                    .w_full()
+                    .h(theme::sp(height))
+                    .bg(theme::VIDEO_BACKDROP)
+                    .child(video)
+            }))
+            .child(bar)
+            .into_any_element()
+    }
 }
 
 /// The ⋯ button of a title row. Pressing it again closes its menu

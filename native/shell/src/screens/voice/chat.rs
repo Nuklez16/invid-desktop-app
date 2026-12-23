@@ -6,9 +6,9 @@ use super::{
     lines::{self, Piece},
     media,
     model::{self, Mark},
+    panes::Panes,
     screen::Panel,
     session::VoiceSession,
-    stage::Stage,
     style,
 };
 use crate::ui::Keyboard as _;
@@ -256,9 +256,8 @@ pub struct Chat {
     typing_sent: Option<Instant>,
     /// New messages below while scrolled up.
     unseen: usize,
-    pub stage: Entity<Stage>,
-    /// Watch together, under the shares.
-    pub together: Entity<super::together::Together>,
+    /// The screen shares and Watch together open here, above the messages.
+    pub panes: Entity<Panes>,
     /// Shares and Watch together as the chat follows them, for its cards
     /// and lines.
     live: model::LiveMemory,
@@ -340,8 +339,7 @@ impl Chat {
             let bottom = event.is_following_tail;
             let _ = weak.update(cx, |chat, cx| chat.scrolled(top, bottom, cx));
         });
-        let stage = cx.new(|cx| Stage::new(session.clone(), cx));
-        let together = cx.new(|cx| super::together::Together::new(session.clone(), cx));
+        let panes = cx.new(|cx| Panes::new(session.clone(), cx));
         let subscriptions = vec![
             cx.observe(&session, |this: &mut Self, _, cx| this.sync(cx)),
             cx.subscribe_in(&composer, window, Self::composer_event),
@@ -412,8 +410,7 @@ impl Chat {
             kept_draft: None,
             restored: None,
             unseen: 0,
-            stage,
-            together,
+            panes,
             live: Default::default(),
             lines_seen: Default::default(),
             log_seen: 0,
@@ -4410,7 +4407,7 @@ impl Render for Chat {
         }
         let channel_owned = (channel.id.to_owned(), channel.voice);
         let channel_name = channel.name.to_owned();
-        let watch_full = self.together.read(cx).full();
+        let watch_full = self.panes.read(cx).together.read(cx).full();
         let empty = self.messages.is_empty()
             && !view.text.loading
             && view.text.channel.as_deref() == Some(shown.as_str());
@@ -4586,8 +4583,7 @@ impl Render for Chat {
                     .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .when(!watch_full, |d| d.child(self.stage.clone()))
-                    .child(self.together.clone())
+                    .child(self.panes.clone())
                     .when(!watch_full, |d| d.child(
                         div()
                             .relative()
@@ -4732,10 +4728,7 @@ impl Chat {
 
     /// Opens what a card or the channel list's button stands for.
     pub fn open_live(&mut self, live: model::Live, cx: &mut Context<Self>) {
-        match live {
-            model::Live::Share(user) => self.stage.update(cx, |s, cx| s.open(user, cx)),
-            model::Live::Together => self.together.update(cx, |t, cx| t.join(cx)),
-        }
+        self.panes.update(cx, |p, cx| p.open(live, cx));
     }
 
     /// What goes above the message box: the newest plain lines, then the
@@ -4880,7 +4873,7 @@ impl Chat {
                 .hover(|s| s.text_color(theme::DANGER_TEXT))
                 .child("Show queue")
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.together.update(cx, |t, cx| t.show_queue(window, cx));
+                    this.panes.update(cx, |p, cx| p.show_queue(window, cx));
                 }))
                 .into_any_element()
         });
@@ -5359,7 +5352,7 @@ mod tests {
                 item: "w3".into(),
             }]
         });
-        let together = chat.read_with(cx, |c, _| c.together.clone());
+        let together = chat.read_with(cx, |c, cx| c.panes.read(cx).together.clone());
         together.update(cx, |t, cx| t.choose_queue_for_preview(false, cx));
         frame(cx);
         assert!(cx.debug_bounds("watch-queue").is_none());

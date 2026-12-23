@@ -1,12 +1,12 @@
-//! The screen shares in the channel you are in, above its chat: one pane
-//! per share watched (`pane.rs`), each with its own sound mute, viewer
-//! count, full screen and own window. The core and the
-//! engine do all media work. The viewer decodes on its own thread and puts
-//! its newest picture in a store any number of views read without taking
-//! it: the stage, the full-screen view, picture-in-picture and the share
-//! popover's preview.
+//! The screen shares in the channel you are in. `panes.rs` lays them out
+//! above the chat: the large one is drawn here as a pane (`pane.rs`), with
+//! its viewer count, volume, full screen and own window, and the others as
+//! small tiles. The core and the engine do all media work. The viewer
+//! decodes on its own thread and puts its newest picture in a store any
+//! number of views read without taking it: the pane or tile, the
+//! full-screen view, picture-in-picture and the share popover's preview.
 use super::{
-    pane::{self, Pane, Video},
+    pane::{self, Others, Pane, SmallTile, Swap, Video},
     pip::Pip,
     session::VoiceSession,
     viewers,
@@ -16,7 +16,7 @@ use crate::{
     ui::{Button, IconButton, layers::Layer},
 };
 use gpui::{
-    AnyElement, AnyWindowHandle, App, Context, Entity, FocusHandle, IntoElement, ObjectFit, Render,
+    AnyElement, AnyWindowHandle, App, Context, Entity, FocusHandle, IntoElement, ObjectFit,
     RenderImage, SharedString, Subscription, Task, Window, anchored, deferred, div, img, point,
     prelude::*, px,
 };
@@ -29,6 +29,9 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+/// The height of a small tile's video, 16:9 at the tile's 300px width.
+const SMALL_VIDEO: f32 = 169.;
 
 /// How long full screen's controls stay after the pointer stops.
 const CONTROLS_LINGER: Duration = Duration::from_millis(2500);
@@ -375,20 +378,16 @@ impl Stage {
         });
     }
 
-    /// Opens `user`'s share, as its card in the chat and its LIVE badge in
-    /// the channel list do: the first share shown is watched, the others
-    /// are tiles beside it. Nothing happens when as many are shown as can
-    /// be, or when it already shows.
+    /// Starts watching `user`'s share: the first share shown is watched, the
+    /// others are tiles beside it. Nothing happens when as many are shown
+    /// as can be, or when it already shows (`Panes::open` makes it the
+    /// large one).
     pub fn open(&mut self, user: u64, cx: &mut Context<Self>) {
         let Some(view) = self.session.read(cx).connected_view() else {
             return;
         };
         let watched = watched(view);
-        if watched.contains(&user) {
-            // Already open. Step 5 makes it the large one here.
-            return;
-        }
-        if watched.len() >= invid_core::share::MAX_TILES {
+        if watched.contains(&user) || watched.len() >= invid_core::share::MAX_TILES {
             return;
         }
         self.watch(user, true, watched.is_empty(), cx);
@@ -448,7 +447,12 @@ impl Stage {
         cx.notify();
     }
 
-    /// Back to the stage, and the window as it was before.
+    /// Whose share fills the window, if any.
+    pub fn full(&self) -> Option<u64> {
+        self.full.as_ref().map(|f| f.user)
+    }
+
+    /// Back above the chat, and the window as it was before.
     pub fn leave_full(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(full) = self.full.take() else {
             return;
@@ -528,26 +532,35 @@ impl Stage {
         }
     }
 
-    /// Ends full screen and picture-in-picture for shares no longer shown:
-    /// the share ended, watching stopped, or the channel or server was left.
-    fn settle(&mut self, watched: &[u64], window: &mut Window, cx: &mut Context<Self>) {
-        if self
-            .full
-            .as_ref()
-            .is_some_and(|f| !watched.contains(&f.user))
-        {
-            let this = cx.entity().downgrade();
-            window.defer(cx, move |window, cx| {
-                let _ = this.update(cx, |stage, cx| stage.leave_full(window, cx));
-            });
+    /// Readies the shares `watched` for a frame, before any is drawn: lets
+    /// go of the pictures of the others, and of their own window.
+    pub fn prepare(
+        &mut self,
+        view: Option<&View>,
+        watched: &[u64],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drawn.sweep(window);
+        self.drawn.keep(watched);
+        if let Some(view) = view {
+            // Your own preview stays for the share popover.
+            keep_only(&[watched, &[view.board.standing.me]].concat());
         }
+        // The share ended, watching stopped, or the channel or server was
+        // left.
         if let Some(user) = self.popped_out().filter(|u| !watched.contains(u)) {
             self.close_pip_of(user, cx);
+        }
+        if watched.is_empty() {
+            self.poll = None;
+        } else {
+            self.follow(cx);
         }
     }
 
     /// The share's video in its pane's video box: the picture letterboxed,
-    /// never cropped or stretched, or why there is none. In the stage it
+    /// never cropped or stretched, or why there is none. Above the chat it
     /// takes focus, so F fills the window with it; a double click does in
     /// either place.
     fn video(
@@ -558,7 +571,7 @@ impl Stage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let picture = self.drawn.picture(user);
+        let picture = self.picture(user, name);
         let focus =
             (!full).then(|| crate::ui::focus::handle(("vstage-focus", user as usize), window, cx));
         let ring = focus
@@ -595,30 +608,38 @@ impl Stage {
                     window.focus(focus, cx);
                 }
             }))
-            .child(match picture {
-                Some(p) => img(p)
-                    .size_full()
-                    .object_fit(ObjectFit::Contain)
-                    .into_any_element(),
-                None => div()
-                    .p(theme::sp(12.))
-                    .text_size(theme::TEXT_META)
-                    .text_color(theme::TEXT_3)
-                    .child(waiting_text(user, name))
-                    .into_any_element(),
-            })
+            .child(picture)
             .into_any_element()
     }
 
-    /// `user`'s share as a pane: in the stage, or filling the window.
-    fn pane(
+    /// The share's newest picture, letterboxed in the room it gets, or why
+    /// there is none.
+    fn picture(&mut self, user: u64, name: &str) -> AnyElement {
+        match self.drawn.picture(user) {
+            Some(p) => img(p)
+                .size_full()
+                .object_fit(ObjectFit::Contain)
+                .into_any_element(),
+            None => div()
+                .p(theme::sp(12.))
+                .text_size(theme::TEXT_META)
+                .text_color(theme::TEXT_3)
+                .child(waiting_text(user, name))
+                .into_any_element(),
+        }
+    }
+
+    /// `user`'s share as a pane: above the chat, with `others` beside its
+    /// video, or filling the window.
+    pub fn pane(
         &mut self,
         view: &View,
         user: u64,
         full: bool,
+        mut others: Others,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
+    ) -> Pane {
         let name = name_of(view, user);
         let in_pip = !full && self.popped_out() == Some(user);
         let quiet = quiet(view, user);
@@ -713,6 +734,7 @@ impl Stage {
             this.toggle_full(user, window, cx);
         }));
         let rows_hidden = full && !self.controls_drawn;
+        let others_button = others.button.take();
         let pane = Pane::new(
             (key, user as usize),
             format!("{name}'s screen"),
@@ -732,12 +754,14 @@ impl Stage {
         )
         .control(div().flex().flex_1().min_w_0().children(figures))
         .control(volume)
+        .controls(others_button)
         .control(own_window)
         .control(full_button)
+        .side(others.side(None, &Default::default()))
         .full(full)
         .rows_hidden(rows_hidden);
         if !full {
-            return pane.build(window);
+            return pane;
         }
         let this = cx.entity().downgrade();
         pane.on_rows_hover(move |on, _, cx| {
@@ -749,12 +773,51 @@ impl Stage {
                 cx.notify();
             });
         })
-        .build(window)
+    }
+
+    /// `user`'s share as a small tile. One in its own window stays there:
+    /// its tile is the bar alone.
+    pub fn small_tile(
+        &mut self,
+        view: &View,
+        user: u64,
+        swap: Swap,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let name = name_of(view, user);
+        let video = (self.popped_out() != Some(user)).then(|| {
+            let picture = div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(self.picture(user, &name))
+                .into_any_element();
+            (SMALL_VIDEO, picture)
+        });
+        SmallTile {
+            key: format!("share-{user}"),
+            icon: "cast",
+            name: format!("{name}'s screen").into(),
+            tip: None,
+            video,
+            extra: None,
+            muted: quiet(view, user),
+            swap,
+            on_mute: Box::new(cx.listener(move |this, _, _, cx| {
+                toggle_quiet(this.session.read(cx), user);
+            })),
+            leave: format!("Stop watching {name}'s screen"),
+            on_leave: Box::new(cx.listener(move |this, _, window, cx| {
+                this.stop_watching(user, window, cx);
+            })),
+        }
+        .build()
     }
 
     /// The whole window as the share's pane; its rows hide after the
     /// pointer rests.
-    fn full_view(
+    pub fn full_view(
         &mut self,
         view: &View,
         window: &mut Window,
@@ -766,7 +829,8 @@ impl Stage {
         let name = name_of(view, user);
         let viewport = window.viewport_size();
         let body = self
-            .pane(view, user, true, window, cx)
+            .pane(view, user, true, Others::default(), window, cx)
+            .build(window)
             .occlude()
             .track_focus(&self.focus)
             .role(gpui::Role::Group)
@@ -793,48 +857,6 @@ impl Stage {
                 .priority(Z::Viewer.priority())
                 .into_any_element(),
         )
-    }
-}
-
-impl Render for Stage {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.drawn.sweep(window);
-        let Some(view) = self.session.read(cx).connected_view().cloned() else {
-            self.poll = None;
-            self.settle(&[], window, cx);
-            self.drawn.keep(&[]);
-            return div().into_any_element();
-        };
-        let in_channel = view.voice.channel.is_some();
-        let me = view.board.standing.me;
-        let watched = if in_channel {
-            watched(&view)
-        } else {
-            Vec::new()
-        };
-        self.settle(&watched, window, cx);
-        // Your own preview stays for the share popover.
-        keep_only(&[watched.as_slice(), &[me]].concat());
-        self.drawn.keep(&watched);
-        if !in_channel || watched.is_empty() {
-            self.poll = None;
-            return div().into_any_element();
-        }
-        self.follow(cx);
-        let full_view = self.full_view(&view, window, cx);
-        // One pane for each share watched, in the order they were opened.
-        // (Step 5 of the streams rework makes one large and the rest small.)
-        let mut column = div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .id("vrole-2-197")
-            .role(gpui::Role::Region)
-            .aria_label("Screen shares");
-        for user in watched.iter().copied() {
-            column = column.child(self.pane(&view, user, false, window, cx));
-        }
-        column.children(full_view).into_any_element()
     }
 }
 
