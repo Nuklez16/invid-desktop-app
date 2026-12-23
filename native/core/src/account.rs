@@ -1168,6 +1168,19 @@ impl NativeProfile {
         Ok(peer.with_profile(self.clone()))
     }
 
+    /// As `connect_account`, for a link to a server saved here already.
+    pub(crate) async fn connect_account_opened(
+        self: &Arc<Self>,
+        index: usize,
+        user: u64,
+        link: &crate::invite::Link,
+    ) -> Result<Connected, crate::session::Error> {
+        let peer = self
+            .connect_opened(index, user, link, |server| self.website_pass(user, server))
+            .await?;
+        Ok(peer.with_profile(self.clone()))
+    }
+
     /// As `connect_account`, joining the server an invite link leads to.
     pub(crate) async fn connect_account_link(
         self: &Arc<Self>,

@@ -168,6 +168,8 @@ pub const SCENES: &[&str] = &[
     // them.
     "invite-offered",
     "invite-offered-local",
+    "invite-offered-saved",
+    "vstate-invite-over",
     "invite-checking",
     "invite-join",
     "invite-join-first",
@@ -259,6 +261,7 @@ fn invites_made() -> Vec<invid_core::invite::Invite> {
             uses: 1,
             ..invite(3, ANA, "ana")
         },
+        invite(7, invid_core::invite::PANEL, "The web panel"),
         Invite {
             uses: 2,
             paused: Some(invid_core::invite::Pause::Permission),
@@ -283,7 +286,7 @@ fn invite_step(state: &str) -> Option<super::session::links::Step> {
     let link = invite_link(RAID);
     let preview = invid_core::invite::Preview::made_up(link, "Thursday Raiders", 14);
     Some(match state {
-        "invite-offered" | "invite-offered-local" => Step::Offered,
+        "invite-offered" | "invite-offered-local" | "invite-offered-saved" => Step::Offered,
         "invite-checking" => Step::Checking,
         "invite-join" | "invite-join-first" => Step::Ready(preview),
         "invite-over" => Step::Refused(
@@ -1776,7 +1779,14 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         "vstate-password-wrong" => (
             outage(),
             None,
-            Some(outage_ended(Ended::Password { wrong: true })),
+            Some(outage_ended(Ended::Password(super::model::Asked::Wrong))),
+        ),
+        "vstate-invite-over" => (
+            outage(),
+            None,
+            Some(outage_ended(Ended::Password(
+                super::model::Asked::InviteOver,
+            ))),
         ),
         "vstate-voice-offline" => {
             let mut view = outage_view();
@@ -2065,7 +2075,12 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
             "invite-offered-local" => "192.168.1.20",
             _ => RAID,
         };
-        entity.update(cx, |s, _| s.fixture_link(invite_link(host), step));
+        entity.update(cx, |s, _| {
+            if state == "invite-offered-saved" {
+                s.fixture_saved("Thursday Raiders", host);
+            }
+            s.fixture_link(invite_link(host), step);
+        });
     }
     Some(entity)
 }

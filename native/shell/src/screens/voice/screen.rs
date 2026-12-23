@@ -1076,7 +1076,7 @@ impl VoiceScreen {
         // The one pane that asks for something takes the focus; the others
         // leave it where it was.
         if ended != self.pane_ended {
-            if matches!(ended, Some(Ended::Password { .. })) {
+            if matches!(ended, Some(Ended::Password(_))) {
                 window.focus(&self.fields.pane_password.focus_handle(cx), cx);
             }
             self.pane_ended = ended.clone();
@@ -1168,7 +1168,7 @@ impl VoiceScreen {
             Some(Ended::Certificate(f)) => Some(model::fingerprint(f)),
             _ => None,
         };
-        let password = matches!(ended, Some(Ended::Password { .. }));
+        let password = matches!(ended, Some(Ended::Password(_)));
         let action = |a: PaneAction, primary: bool, disabled: bool, cx: &mut Context<Self>| {
             let mut b = Button::new(SharedString::from(format!("vstate-{a:?}")), a.label())
                 .icon(a.icon())

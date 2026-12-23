@@ -47,9 +47,9 @@ try {
   const [line] = await once(child.stdout, "data", { signal: AbortSignal.timeout(10000) });
   const port = Number(String(line).split(":")[1]);
   const fixture = { port, server: serverId, password, pin: new X509Certificate(pair.cert).fingerprint256,
-    clients: [11, 12, 13].map(id => ({ account: id,
+    clients: [11, 12, 13, 14].map(id => ({ account: id,
       // One for each sign-in, with some to spare for refused ones.
-      passes: Array.from({ length: 8 }).map(() => issuer.pass(serverId, { id, name: `probe${id}` })) })) };
+      passes: Array.from({ length: 16 }).map(() => issuer.pass(serverId, { id, name: `probe${id}` })) })) };
   // Folders of its own, where the probe installs the application afresh.
   const own = Object.fromEntries(["DATA", "CONFIG", "CACHE"].map(kind => [`XDG_${kind}_HOME`, join(dir, kind)]));
   const run = spawn(probe, [], { stdio: ["pipe", "pipe", "inherit"], env: { ...process.env, ...own } });
@@ -67,7 +67,9 @@ try {
     ["Joined", "A member joined by the link without the server password"],
     ["Used up", "The link was over for the next person"],
     ["Again", "The member connected again with the invite kept"],
-    ["Revoked", "After it was revoked the member was asked for the password, and it let them in"],
+    ["Revoked", "After it was revoked the member was asked for the password, kept the bookmark, and the password let them in"],
+    ["Saved", "With the server saved, a dead link stopped nobody it lets in and a live one stood in for the password"],
+    ["Left", "After its maker left, a link still let someone new in"],
   ]) {
     assert.equal(await word(), step);
     console.log(note);

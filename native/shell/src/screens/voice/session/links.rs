@@ -1,7 +1,8 @@
 //! Invite links opened from outside the app or pasted into it: the newest one
 //! waits for the person to be signed in, is looked up, and joins its server
 //! only once they agree. Any page or program can open one, so from outside
-//! the app nothing is connected to before the person says so.
+//! the app nothing is connected to before the person says so. One to a
+//! server that is saved here already opens that server, as its bookmark does.
 use super::{Saved, SessionEvent, VoiceSession, discovery_error, error_words, voice_error};
 use crate::screens::voice::model;
 use crate::ui::{Toast, toast};
@@ -119,7 +120,7 @@ impl VoiceSession {
             return;
         }
         match self.links.waiting.take() {
-            Some(Waiting { link, pasted: true }) => self.check_link(link, cx),
+            Some(Waiting { link, pasted: true }) => self.follow_link(link, cx),
             Some(Waiting { link, .. }) => {
                 // Also ends the look-up of the one it takes the place of.
                 self.links.check = None;
@@ -144,6 +145,81 @@ impl VoiceSession {
                 link: o.link,
                 pasted: false,
             }));
+        }
+    }
+
+    /// The saved server a link leads to, by its address and what its bookmark
+    /// trusts: no server is asked.
+    fn saved_for(&self, link: &Link) -> Option<usize> {
+        let known = (self.bookmarks.info.iter()).find(|b| link.leads_to(b))?;
+        (self.saved.iter()).position(|s| s.address == known.address)
+    }
+
+    /// The saved server that answered to a link, under whatever address.
+    fn saved_as(&self, preview: &Preview) -> Option<usize> {
+        let address = preview.saved.as_ref()?;
+        let id = self.bookmarks.info(address)?.server_id.as_deref()?;
+        (self.saved.iter())
+            .position(|s| s.address == *address)
+            .filter(|_| id == preview.server_id())
+    }
+
+    /// The name of the saved server the open link leads to, if it does.
+    pub fn link_known(&self) -> Option<String> {
+        let opened = self.links.opened.as_ref()?;
+        let index = match &opened.step {
+            Step::Offered => self.saved_for(&opened.link),
+            Step::Ready(preview) => self.saved_as(preview),
+            _ => None,
+        }?;
+        Some(self.saved[index].label().to_owned())
+    }
+
+    /// Opens the server of a link that is saved here, else asks the one the
+    /// link leads to who it is.
+    fn follow_link(&mut self, link: Link, cx: &mut Context<Self>) {
+        match self.saved_for(&link) {
+            Some(index) => self.open_saved(index, link, cx),
+            None => self.check_link(link, cx),
+        }
+    }
+
+    /// Opens a saved server a link leads to, as its bookmark does. Whether
+    /// the invite still works matters only if the server wants its password.
+    fn open_saved(&mut self, index: usize, link: Link, cx: &mut Context<Self>) {
+        self.links.check = None;
+        self.links.opened = None;
+        self.flow = None;
+        cx.emit(SessionEvent::LinkOpened);
+        if self.live.as_ref().is_some_and(|l| l.index == index) {
+            self.already_there(cx);
+            return;
+        }
+        let address = self.saved[index].address.clone();
+        #[cfg(test)]
+        self.opens.borrow_mut().push(address.clone());
+        if let Some(backend) = &self.backend {
+            let feed = backend.discovery.open_saved(address, link);
+            // Off to another server, as in `connect`.
+            if self.remembered.as_ref().is_none_or(|(at, _)| *at != index) {
+                self.forget();
+            }
+            self.follow(index, feed, true, cx);
+        }
+        cx.notify();
+    }
+
+    /// Shows the server that is open already, in place of joining it.
+    fn already_there(&mut self, cx: &mut Context<Self>) {
+        self.show_connected(cx);
+        if self.live.as_ref().is_some_and(super::Live::connected) {
+            toast::show(
+                Toast::info(
+                    "Already connected",
+                    format!("You're connected to {} now.", self.live_name()),
+                ),
+                cx,
+            );
         }
     }
 
@@ -180,14 +256,15 @@ impl VoiceSession {
             Ok(preview) => {
                 if self.is_connected_to(preview.server_id()) {
                     self.links.opened = None;
-                    self.show_connected(cx);
-                    toast::show(
-                        Toast::info(
-                            "Already connected",
-                            format!("You're connected to {} now.", self.live_name()),
-                        ),
-                        cx,
-                    );
+                    self.already_there(cx);
+                    return;
+                }
+                // Another server is only left once the person agreed to it.
+                if let Some(index) = self.saved_as(&preview)
+                    && !self.connecting_or_connected()
+                    && let Some(opened) = &self.links.opened
+                {
+                    self.open_saved(index, opened.link.clone(), cx);
                     return;
                 }
                 Step::Ready(preview)
@@ -249,10 +326,16 @@ impl VoiceSession {
             return;
         };
         let preview = match opened.step {
-            Step::Ready(preview) => preview,
+            Step::Ready(preview) => match self.saved_as(&preview) {
+                Some(index) => {
+                    self.open_saved(index, opened.link, cx);
+                    return;
+                }
+                None => preview,
+            },
             Step::Refused(Some(preview), Refused::Other(_)) => preview,
             Step::Offered | Step::Refused(None, Refused::Other(_)) => {
-                self.check_link(opened.link, cx);
+                self.follow_link(opened.link, cx);
                 return;
             }
             _ => return,
@@ -376,6 +459,22 @@ impl VoiceSession {
             self.join(id, cx);
         }
         Some(join && !asks)
+    }
+
+    /// Saves a server that is known by its identity, for previews and tests.
+    #[cfg(any(test, feature = "preview"))]
+    pub fn fixture_saved(&mut self, name: &str, host: &str) {
+        let address = format!("{host}:9987");
+        self.saved.push(super::saved(name, &address));
+        self.bookmarks
+            .info
+            .push(invid_core::discovery::BookmarkInfo {
+                name: name.into(),
+                address,
+                startup: false,
+                pin: None,
+                server_id: Some("preview".into()),
+            });
     }
 
     /// Puts a link's dialog in a state, for previews and tests.
@@ -597,6 +696,76 @@ mod tests {
                 assert_eq!(joins, Vec::from_iter(joined), "{channel:?}");
             });
         }
+    }
+
+    #[gpui::test]
+    fn a_link_to_a_saved_server_opens_it_and_joins_nothing(cx: &mut TestAppContext) {
+        let session = session(true, cx);
+        session.update(cx, |s, cx| {
+            s.fixture_saved("Raiders", "raid");
+            let before = s.saved.len();
+            // From outside, the person is still asked first, and no server is.
+            s.offer_link(invite_link("raid"), cx);
+            assert_eq!(s.opened_link().unwrap().step, Step::Offered);
+            assert_eq!(s.link_known().as_deref(), Some("Raiders"));
+            assert!(s.opens.borrow().is_empty());
+            s.join_link(cx);
+            assert_eq!(*s.opens.borrow(), ["raid:9987"]);
+            // Pasted, it opens at once.
+            s.pasted(invite_link("raid"), cx);
+            assert_eq!(*s.opens.borrow(), ["raid:9987", "raid:9987"]);
+            assert_eq!(s.opened_link(), None);
+            // Nobody was asked who they are, and the bookmark is the one it was.
+            assert!(s.lookups.borrow().is_empty());
+            assert_eq!(s.saved.len(), before);
+            // A bookmark that trusts another certificate settles nothing.
+            s.bookmarks.info.last_mut().unwrap().pin = Some("AA".into());
+            s.pasted(invite_link("raid"), cx);
+            assert_eq!(s.opened_link().unwrap().step, Step::Checking);
+            assert_eq!(s.opens.borrow().len(), 2);
+        });
+    }
+
+    #[gpui::test]
+    fn a_saved_server_is_known_under_another_address(cx: &mut TestAppContext) {
+        let session = session(true, cx);
+        session.update(cx, |s, cx| {
+            s.fixture_saved("Raiders", "lan");
+            let answer = || {
+                let mut p = preview("raid");
+                p.saved = Some("lan:9987".into());
+                Ok(p)
+            };
+            // Connected elsewhere: that is left only once they agree.
+            s.pasted(invite_link("raid"), cx);
+            s.link_checked(answer(), cx);
+            assert!(matches!(s.opened_link().unwrap().step, Step::Ready(_)));
+            assert_eq!(s.link_known().as_deref(), Some("Raiders"));
+            assert!(s.opens.borrow().is_empty());
+            s.join_link(cx);
+            assert_eq!(*s.opens.borrow(), ["lan:9987"]);
+            // With nothing to leave it opens at once.
+            s.live = None;
+            s.pasted(invite_link("raid"), cx);
+            s.link_checked(answer(), cx);
+            assert_eq!(s.opens.borrow().len(), 2);
+            assert_eq!(s.opened_link(), None);
+        });
+    }
+
+    #[gpui::test]
+    fn a_password_wanted_once_the_invite_is_over_keeps_the_bookmark(cx: &mut TestAppContext) {
+        let session = session(true, cx);
+        session.update(cx, |s, cx| {
+            let before = s.saved.len();
+            let index = s.live.as_ref().unwrap().index;
+            s.live.as_mut().unwrap().opened = false;
+            s.ended(Error::InviteOver, cx);
+            assert_eq!(s.saved.len(), before);
+            let ended = s.ended.as_ref().unwrap();
+            assert_eq!(ended.index, index);
+            assert_eq!(ended.why, model::Ended::Password(model::Asked::InviteOver));
+        });
     }
 
     #[gpui::test]

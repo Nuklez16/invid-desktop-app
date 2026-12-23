@@ -28,9 +28,11 @@ When you click a link, or another program opens one, the app first asks **Open t
 
 The app then asks the server who it is, shows its name, its address and how many people are online, and joins only when you press **Join**. If you're connected to another server, joining leaves it.
 
+If you already have the server saved, there is nothing to join: **Open server** (or pasting the link) opens it as its bookmark does. That uses up nothing on the invite, and it doesn't matter whether the invite still works. The app recognises the server by the address in the link and the identity saved with the bookmark. If you saved it under another address, the app has to ask the server who it is first. The link's invite is only used if the server would otherwise ask you for its password.
+
 If you're signed out, a link you click waits until you sign in. Only the last link you opened is kept.
 
-The server is added to your bookmarks. If it has a password, the app keeps the invite and uses it whenever you connect again. Once the invite has expired or been revoked, the app asks for the password.
+The server is added to your bookmarks, and stays there until you remove it, whatever happens to the invite. If it has a password, or is given one later, the app keeps the invite and uses it whenever you connect again. Once the invite has expired, been revoked or stopped working, the app says so and asks for the password. A server without a password just lets you in.
 
 The app checks that it has reached the right server by the certificate named in the link. A certificate from a public authority, such as Let's Encrypt, is replaced every few weeks, so the app also accepts a newer one if a public authority confirms it for the address in the link. Links to such a server keep working.
 
@@ -38,9 +40,9 @@ With any other certificate the app refuses to join and doesn't offer to trust it
 
 ## Managing invites
 
-The same dialog lists the invites with who made them, how often they were used and when they expire. You see your own; people with the **Manage the server** permission see everyone's.
+The same dialog lists the invites with who made them, how often they were used and when they expire. You see your own; people with the **Manage the server** permission see everyone's, and those made in the server's web panel. The web panel can also change when an invite expires and how often it can be used.
 
-A link works only while the person who made it is on the server, isn't banned and may still create invites. Otherwise the list says **Not working** with the reason, and there is no link to copy. It works again once that changes, so revoke it if it shouldn't.
+A link keeps working after the person who made it leaves the server, until it expires or is revoked. It stops working while they are banned or may no longer create invites. Then the list says **Not working** with the reason, and there is no link to copy. It works again once that changes, so revoke it if it shouldn't.
 
 **Revoke** stops a link at once. People who joined with it stay on the server, but if it has a password they need it to connect again.
 

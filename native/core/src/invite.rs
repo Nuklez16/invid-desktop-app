@@ -23,6 +23,8 @@ pub const LINK_MAX: usize = 1024;
 pub const HOURS: [u32; 6] = [1, 6, 12, 24, 168, 720];
 /// The most uses an invite can be limited to.
 pub const USES_MAX: u32 = 1000;
+/// The creator of invites made in the server's web panel. No account has it.
+pub const PANEL: u64 = 0;
 /// The most invites a server lists.
 const LISTED: usize = 1000;
 
@@ -153,6 +155,18 @@ impl Link {
     pub(crate) fn token(&self) -> &str {
         &self.token
     }
+
+    /// Whether it leads to the server of the bookmark at its address: one
+    /// known by its identity, with nothing in the link against what the
+    /// bookmark trusts. Told without asking any server.
+    pub fn leads_to(&self, bookmark: &crate::discovery::BookmarkInfo) -> bool {
+        let shown: Vec<_> = (self.fingerprint.iter())
+            .map(|b| format!("{b:02X}"))
+            .collect();
+        bookmark.address == self.address()
+            && bookmark.server_id.is_some()
+            && (bookmark.pin.as_ref()).is_none_or(|pin| *pin == shown.join(":"))
+    }
 }
 
 /// An invite as the server lists it.
@@ -180,8 +194,6 @@ pub struct Invite {
 pub enum Pause {
     /// Its maker is banned.
     Banned,
-    /// Its maker left the server.
-    Left,
     /// Its maker may no longer make invites.
     Permission,
     /// A reason this version doesn't know.
@@ -203,10 +215,17 @@ pub enum State {
 impl Invite {
     pub(crate) fn read(v: &Value) -> Option<Self> {
         let count = |v: &Value| v.as_u64().map(|n| n.min(u64::from(u32::MAX)) as u32);
+        let creator = match &v["creator"]["id"] {
+            id if *id == PANEL => PANEL,
+            id => user_id(id)?,
+        };
         Some(Self {
             token: v["token"].as_str().filter(|t| is_token(t))?.to_owned(),
-            creator: user_id(&v["creator"]["id"])?,
-            creator_name: display(&v["creator"]["username"], 64),
+            creator,
+            creator_name: match creator {
+                PANEL => "The web panel".into(),
+                _ => display(&v["creator"]["username"], 64),
+            },
             channel: plain_id(&v["channelId"], 128),
             created_at: v["createdAt"].as_u64()?,
             expires_at: v["expiresAt"].as_u64(),
@@ -215,7 +234,6 @@ impl Invite {
             revoked: v["revoked"] == true,
             paused: v["paused"].as_str().map(|why| match why {
                 "banned" => Pause::Banned,
-                "left" => Pause::Left,
                 "permission" => Pause::Permission,
                 _ => Pause::Other,
             }),
@@ -466,11 +484,11 @@ impl NativeProfile {
 
     /// The invite `user` joined a server with, if it is still worth sending.
     pub(crate) fn invite(&self, server: &str, user: u64) -> Option<Zeroizing<String>> {
-        let _guard = self.invites.lock().unwrap_or_else(|p| p.into_inner());
+        let refused = self.invites.lock().unwrap_or_else(|p| p.into_inner());
         self.kept_invites()
             .ok()?
             .remove(&slot(server, user))
-            .filter(|t| is_token(t))
+            .filter(|t| is_token(t) && !refused.contains(t))
             .map(Zeroizing::new)
     }
 
@@ -482,6 +500,8 @@ impl NativeProfile {
             let id = key.rsplit_once('\0').map(|(id, _)| id);
             (servers.bookmarks().iter()).any(|b| b.server_id.as_deref() == id && id.is_some())
         };
+        // One that was over may have been given a later end.
+        (self.invites.lock().unwrap_or_else(|p| p.into_inner())).remove(token);
         self.change_invites(|kept| {
             kept.retain(|key, _| saved(key));
             kept.insert(slot(server, user), token.to_owned());
@@ -489,7 +509,12 @@ impl NativeProfile {
     }
 
     /// Forgets the invite `user` joined a server with, once it is refused.
+    /// It is not sent again even where that can't be saved.
     pub(crate) fn forget_invite(&self, server: &str, user: u64) -> io::Result<()> {
+        if let Some(token) = self.invite(server, user) {
+            let mut refused = self.invites.lock().unwrap_or_else(|p| p.into_inner());
+            refused.insert(token.to_string());
+        }
         self.change_invites(|kept| {
             kept.remove(&slot(server, user));
         })
@@ -502,21 +527,52 @@ impl NativeProfile {
     }
 }
 
-/// Connects with the invite kept for a server, and once more without it when
-/// the server no longer takes it: then a server with a password asks for it.
-/// `attempt` is told whether it may use the kept invite. A refused invite is
-/// never sent again, because each one counts as a wrong password.
-pub(crate) async fn with_kept<T, F>(
+/// What a sign-in to a saved server sends in place of its password.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stand {
+    /// The invite kept from joining.
+    Kept,
+    Nothing,
+    /// The invite of the link that was just opened.
+    Opened,
+}
+
+/// Signs in to a saved server: with the invite kept for it, if there is one;
+/// without it once the server no longer takes it; and only when the server
+/// then wants its password, with the invite of a link just opened. So someone
+/// the server lets in anyway spends no use of a link, and one that is over
+/// stops nobody. Each invite is sent at most once, because a refused one
+/// counts as a wrong password. Where one was refused and the password is
+/// still wanted, that is `InviteOver`. Also answers what let them in.
+pub(crate) async fn with_invites<T, F>(
     kept: bool,
-    mut attempt: impl FnMut(bool) -> F,
-) -> Result<T, crate::session::Error>
+    opened: bool,
+    mut attempt: impl FnMut(Stand) -> F,
+) -> Result<(Stand, T), crate::session::Error>
 where
     F: Future<Output = Result<T, crate::session::Error>>,
 {
-    match attempt(kept).await {
-        Err(crate::session::Error::InviteInvalid(_)) if kept => attempt(false).await,
-        result => result,
+    use crate::session::Error;
+    let mut over = false;
+    for (stand, given) in [
+        (Stand::Kept, kept),
+        (Stand::Nothing, true),
+        (Stand::Opened, opened),
+    ] {
+        if !given {
+            continue;
+        }
+        match (stand, attempt(stand).await) {
+            (Stand::Nothing, Err(Error::PasswordRequired)) => {}
+            (Stand::Kept | Stand::Opened, Err(Error::InviteInvalid(_))) => over = true,
+            (_, result) => return result.map(|done| (stand, done)),
+        }
     }
+    Err(if over {
+        Error::InviteOver
+    } else {
+        Error::PasswordRequired
+    })
 }
 
 #[cfg(test)]
@@ -563,6 +619,23 @@ pub(crate) mod tests {
         assert_eq!(Link::parse(&upper).unwrap().address(), "home:9000");
         // The token stays out of logs.
         assert!(!format!("{:?}", link("home").unwrap()).contains(TOKEN));
+    }
+
+    #[test]
+    fn the_web_panels_links_are_these_same_ones() {
+        // As the server's test/inviteLink.test.ts expects of its panel.
+        for (address, host, port) in [
+            ("voice.example.org", "voice.example.org", 9987),
+            ("203.0.113.7:9000", "203.0.113.7", 9000),
+            ("%5B2001:db8::7%5D:9000", "2001:db8::7", 9000),
+            ("%5B::1%5D", "::1", 9987),
+        ] {
+            let token = "AbCdEfGhIjKlMnOpQrSt-_";
+            let made = format!("invid://join?a={address}&fp={}&t={token}", "ab".repeat(32));
+            let read = Link::parse(&made).unwrap();
+            assert_eq!((read.host.as_str(), read.port), (host, port));
+            assert_eq!(read.url(), made);
+        }
     }
 
     #[test]
@@ -791,19 +864,24 @@ pub(crate) mod tests {
             (json!({"revoked":true,"expiresAt":1}), State::Revoked),
             (json!({"paused":null}), State::Live),
             (json!({"paused":"banned"}), State::Paused(Pause::Banned)),
-            (json!({"paused":"left"}), State::Paused(Pause::Left)),
             (
                 json!({"paused":"permission","maxUses":5,"uses":5}),
                 State::Paused(Pause::Permission),
             ),
             (json!({"paused":"new"}), State::Paused(Pause::Other)),
-            (json!({"paused":"left","expiresAt":1}), State::Expired),
+            (json!({"paused":"banned","expiresAt":1}), State::Expired),
             (json!({"paused":"left","revoked":true}), State::Revoked),
         ] {
             assert_eq!(one(change.clone()).unwrap().state(100), state, "{change}");
         }
         assert!(one(json!({"token":"short"})).is_none());
         assert!(one(json!({"creator":null})).is_none());
+        // The web panel's have no account behind them.
+        let panel = one(json!({"creator":{"id":0,"username":"panel"}})).unwrap();
+        assert_eq!(
+            (panel.creator, panel.creator_name.as_str()),
+            (PANEL, "The web panel")
+        );
         assert_eq!(invites(&json!([1, {}, "x"])), []);
         assert_eq!(invites(&json!(null)), []);
     }
@@ -958,6 +1036,14 @@ pub(crate) mod tests {
         assert!(!sealed.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()));
         let profile = NativeProfile::open(dir.path()).unwrap();
         assert_eq!(profile.invite("srv", 7).unwrap().as_str(), TOKEN);
+        // One that was refused is not sent again, saved or not, until it lets
+        // the person in once more.
+        let sealed = std::fs::read(dir.path().join(FILE)).unwrap();
+        profile.forget_invite("srv", 7).unwrap();
+        std::fs::write(dir.path().join(FILE), sealed).unwrap();
+        assert!(profile.invite("srv", 7).is_none());
+        profile.keep_invite("srv", 7, TOKEN).unwrap();
+        assert_eq!(profile.invite("srv", 7).unwrap().as_str(), TOKEN);
         // Another account on this computer, or another server, has none.
         assert!(profile.invite("srv", 8).is_none());
         assert!(profile.invite("else", 7).is_none());
@@ -979,42 +1065,100 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_kept_invite_is_dropped_once() {
-        let dead = || Error::InviteInvalid("gone".into());
-        // What each attempt answers, and what comes of it.
-        for (kept, answers, result, asked) in [
-            (true, vec![Ok(1)], Ok(1), vec![true]),
+    async fn each_invite_is_sent_once_and_only_where_it_is_needed() {
+        use Stand::{Kept, Nothing, Opened};
+        let dead = || Err(Error::InviteInvalid("gone".into()));
+        let asks = || Err(Error::PasswordRequired);
+        // (kept, opened), what each attempt answers, and what comes of it.
+        for (kept, opened, answers, result, sent) in [
+            // A kept one that works is all it takes; no other use is spent.
+            (true, true, vec![Ok(1)], Ok(1), vec![Kept]),
+            // One that is over: in without it, or the password is asked for.
+            (true, false, vec![dead(), Ok(2)], Ok(2), vec![Kept, Nothing]),
             (
                 true,
-                vec![Err(dead()), Err(Error::PasswordRequired)],
-                Err(Error::PasswordRequired),
-                vec![true, false],
+                false,
+                vec![dead(), asks()],
+                Err(Error::InviteOver),
+                vec![Kept, Nothing],
             ),
-            (true, vec![Err(dead()), Ok(2)], Ok(2), vec![true, false]),
+            (false, false, vec![asks()], asks(), vec![Nothing]),
+            // A link to a server that lets this person in is not used up,
+            // and it does not matter whether it still works.
+            (false, true, vec![Ok(3)], Ok(3), vec![Nothing]),
+            // It stands in for a password the person would be asked for.
+            (
+                false,
+                true,
+                vec![asks(), Ok(4)],
+                Ok(4),
+                vec![Nothing, Opened],
+            ),
+            (
+                false,
+                true,
+                vec![asks(), dead()],
+                Err(Error::InviteOver),
+                vec![Nothing, Opened],
+            ),
             (
                 true,
-                vec![Err(dead()), Err(dead())],
-                Err(dead()),
-                vec![true, false],
+                true,
+                vec![dead(), asks(), dead()],
+                Err(Error::InviteOver),
+                vec![Kept, Nothing, Opened],
             ),
-            // A link's own invite, or any other refusal, is told as it is.
-            (false, vec![Err(dead())], Err(dead()), vec![false]),
+            // Any other refusal ends it there.
             (
+                true,
                 true,
                 vec![Err(Error::SlowDown)],
                 Err(Error::SlowDown),
-                vec![true],
+                vec![Kept],
+            ),
+            (
+                false,
+                true,
+                vec![Err(Error::Banned(String::new()))],
+                Err(Error::Banned(String::new())),
+                vec![Nothing],
             ),
         ] {
             let mut answers = answers.into_iter();
             let mut seen = Vec::new();
-            let got = with_kept(kept, |kept| {
-                seen.push(kept);
+            let got = with_invites(kept, opened, |stand| {
+                seen.push(stand);
                 std::future::ready(answers.next().unwrap())
             })
             .await;
-            assert_eq!(got, result);
-            assert_eq!(seen, asked);
+            assert_eq!(got, result.map(|n| (*sent.last().unwrap(), n)));
+            assert_eq!(seen, sent);
+        }
+    }
+
+    #[test]
+    fn a_link_to_a_saved_server_is_known_without_asking_it() {
+        let link = link("home").unwrap();
+        let pin = |b: u8| Some(vec![format!("{b:02X}"); 32].join(":"));
+        let info = |address: &str, pin, id: Option<&str>| crate::discovery::BookmarkInfo {
+            name: "Home".into(),
+            address: address.into(),
+            startup: false,
+            pin,
+            server_id: id.map(Into::into),
+        };
+        for (bookmark, known) in [
+            (info("home:9987", pin(0xab), Some("srv")), true),
+            // Vouched for by a public authority, so not pinned.
+            (info("home:9987", None, Some("srv")), true),
+            // Trusting another certificate than the link's: never passed over.
+            (info("home:9987", pin(0xac), Some("srv")), false),
+            // Added by its address and never reached.
+            (info("home:9987", None, None), false),
+            (info("home:9000", pin(0xab), Some("srv")), false),
+            (info("else:9987", pin(0xab), Some("srv")), false),
+        ] {
+            assert_eq!(link.leads_to(&bookmark), known, "{}", bookmark.address);
         }
     }
 }

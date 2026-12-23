@@ -237,6 +237,9 @@ pub struct VoiceSession {
     /// The servers asked who they are for an invite link.
     #[cfg(test)]
     pub lookups: std::cell::RefCell<Vec<String>>,
+    /// The saved servers opened for an invite link.
+    #[cfg(test)]
+    pub opens: std::cell::RefCell<Vec<String>>,
     /// The whisper lists whose keys are held, each time that changed.
     #[cfg(test)]
     pub whispers: std::cell::RefCell<Vec<Vec<String>>>,
@@ -342,6 +345,8 @@ impl VoiceSession {
             push_mutes: Default::default(),
             #[cfg(test)]
             lookups: Default::default(),
+            #[cfg(test)]
+            opens: Default::default(),
             #[cfg(test)]
             whispers: Default::default(),
             #[cfg(test)]
@@ -1163,7 +1168,10 @@ impl VoiceSession {
         // Going back on launch didn't work: say so wherever the person is.
         // A server that needs a password is left for them to open.
         if live.launch && !opened {
-            if matches!(error, Error::PasswordRequired | Error::WrongPassword) {
+            if matches!(
+                error,
+                Error::PasswordRequired | Error::WrongPassword | Error::InviteOver
+            ) {
                 cx.notify();
                 return;
             }
@@ -1208,6 +1216,11 @@ impl VoiceSession {
                     flow.needs_password = true;
                     flow.error = None;
                 }
+                Error::InviteOver => {
+                    flow.step = Step::Address;
+                    flow.needs_password = true;
+                    flow.error = Some(voice_error(cx, model::INVITE_OVER, &Error::InviteOver));
+                }
                 Error::WrongPassword => {
                     flow.step = Step::Address;
                     flow.needs_password = true;
@@ -1231,8 +1244,9 @@ impl VoiceSession {
             Error::Banned(reason) => Ended::Banned(reason),
             Error::Replaced => Ended::Replaced,
             Error::Discovery(Failure::Changed(f) | Failure::Untrusted(f)) => Ended::Certificate(f),
-            Error::PasswordRequired => Ended::Password { wrong: false },
-            Error::WrongPassword => Ended::Password { wrong: true },
+            Error::PasswordRequired => Ended::Password(model::Asked::Changed),
+            Error::InviteOver => Ended::Password(model::Asked::InviteOver),
+            Error::WrongPassword => Ended::Password(model::Asked::Wrong),
             Error::Credential => Ended::DeviceKeys(voice_error(
                 cx,
                 error_words(&Error::Credential),
@@ -2038,6 +2052,7 @@ pub fn error_words(error: &Error) -> String {
         Error::Credential => "This computer's encryption keys for this server can't be used. Reset the keys for this server to continue.",
         Error::PasswordRequired => "This server needs a password.",
         Error::WrongPassword => "That password is wrong.",
+        Error::InviteOver => model::INVITE_OVER,
         Error::Discovery(Failure::Identity(_)) | Error::Identity => {
             "This server's identity doesn't match the one saved."
         }

@@ -42,6 +42,9 @@ pub enum Error {
     /// The invite was revoked, expired, used up or never made: the server's
     /// message.
     InviteInvalid(String),
+    /// The server wants its password now: the invite that stood in for it
+    /// no longer works.
+    InviteOver,
 }
 
 #[derive(Serialize)]

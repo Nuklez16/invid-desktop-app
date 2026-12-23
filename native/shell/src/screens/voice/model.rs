@@ -115,12 +115,22 @@ pub enum Ended {
     Replaced,
     /// The server presented another certificate; its fingerprint.
     Certificate([u8; 32]),
-    /// Its password changed; `wrong` once one typed here was refused.
-    Password {
-        wrong: bool,
-    },
+    /// Its password is needed: it changed, one typed here was refused, or
+    /// the invite that stood in for it no longer works.
+    Password(Asked),
     /// This computer's keys for the server cannot be used.
     DeviceKeys(String),
+}
+
+/// Said where a server wants its password from someone an invite let in.
+pub const INVITE_OVER: &str = "Your invite to this server no longer works. Enter the server's password, or ask for a new invite.";
+
+/// Why a server's password is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+    Changed,
+    Wrong,
+    InviteOver,
 }
 
 /// A connection being made or won back.
@@ -250,15 +260,18 @@ pub fn connection_view(
                 "Disconnected · certificate changed",
                 None,
             ),
-            Ended::Password { wrong } => gone(
+            Ended::Password(asked) => gone(
                 Tone::Warn,
-                "Password changed",
+                match asked {
+                    Asked::InviteOver => "Password needed",
+                    Asked::Changed | Asked::Wrong => "Password changed",
+                },
                 "password",
                 "password",
-                if *wrong {
-                    format!("{name} didn't accept that password")
-                } else {
-                    format!("{name} needs its new password")
+                match asked {
+                    Asked::Wrong => format!("{name} didn't accept that password"),
+                    Asked::Changed => format!("{name} needs its new password"),
+                    Asked::InviteOver => format!("{name} needs its password"),
                 },
                 "Disconnected",
                 "Enter the password to connect again.",
@@ -474,11 +487,13 @@ pub fn pane_text(phase: Option<&Phase>, ended: Option<&Ended>, name: &str) -> Pa
                 t.note = "That happens when the server was reinstalled, and also when someone is intercepting the connection. Only trust it if the server's owner confirms this fingerprint.".into();
                 t.primary = Some(PaneAction::Trust);
             }
-            Ended::Password { wrong } => {
-                t.note = if *wrong {
-                    "Check the password with the server's owner and try again."
-                } else {
-                    "The password was changed while you were connected. Ask the server's owner for the new one."
+            Ended::Password(asked) => {
+                t.note = match asked {
+                    Asked::Wrong => "Check the password with the server's owner and try again.",
+                    Asked::Changed => {
+                        "The password was changed while you were connected. Ask the server's owner for the new one."
+                    }
+                    Asked::InviteOver => INVITE_OVER,
                 }
                 .into();
                 t.primary = Some(PaneAction::Connect);
@@ -2112,9 +2127,16 @@ mod tests {
         assert_eq!(t.primary, None);
         let v = connection_view(None, Some(&Ended::Banned(String::new())), "Squad", "a").unwrap();
         assert_eq!(v.status, "You were banned from Squad");
-        let v =
-            connection_view(None, Some(&Ended::Password { wrong: true }), "Squad", "a").unwrap();
+        let v = connection_view(None, Some(&Ended::Password(Asked::Wrong)), "Squad", "a").unwrap();
         assert_eq!(v.status, "Squad didn't accept that password");
+        let over = Ended::Password(Asked::InviteOver);
+        let v = connection_view(None, Some(&over), "Squad", "a").unwrap();
+        assert_eq!(v.status, "Squad needs its password");
+        let t = pane_text(None, Some(&over), "Squad");
+        assert_eq!(
+            (t.note.as_str(), t.primary),
+            (INVITE_OVER, Some(PaneAction::Connect))
+        );
     }
 
     #[test]
