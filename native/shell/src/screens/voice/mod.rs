@@ -37,6 +37,7 @@ pub mod share;
 pub mod sidebar;
 pub mod sounds;
 pub mod stage;
+pub mod status;
 pub mod style;
 pub mod together;
 pub mod video;
@@ -105,7 +106,10 @@ pub fn start(
     cx.subscribe(
         &bar,
         move |_, event: &voice_bar::BarEvent, cx| match event {
-            voice_bar::BarEvent::Open => mode_state.update(cx, |s, cx| s.set_mode(Mode::Voice, cx)),
+            // The status dialog is the screen's, which opens it.
+            voice_bar::BarEvent::Open | voice_bar::BarEvent::Status => {
+                mode_state.update(cx, |s, cx| s.set_mode(Mode::Voice, cx))
+            }
         },
     )
     .detach();

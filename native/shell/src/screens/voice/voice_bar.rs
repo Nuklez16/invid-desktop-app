@@ -23,6 +23,8 @@ use invid_core::{community::Service, share::Local};
 pub enum BarEvent {
     /// The person asked to see the server (`onOpen`).
     Open,
+    /// They asked to edit their custom status.
+    Status,
 }
 
 impl gpui::EventEmitter<BarEvent> for VoiceBar {}
@@ -380,6 +382,12 @@ impl VoiceBar {
             this.session.read(cx).toggle(Toggle::Deafen);
         }));
         let open = self.menu;
+        // Only for a server that has them, while connected to it.
+        let status = (self.session.read(cx).connected_view())
+            .filter(|v| v.community.server.has("member.status"))
+            .map(|v| v.community.status.is_some());
+        let statuses = status.is_some();
+        let status_label = super::status::menu_label(status == Some(true));
         let more = IconButton::new("voicebar-more", "more_horiz", "More voice options")
             .medium()
             .icon_size(theme::sp(20.))
@@ -429,6 +437,22 @@ impl VoiceBar {
                                 }
                             },
                         )),
+                    )
+                    .child(menu_rule())
+                })
+                .when(statuses, |d| {
+                    d.child(
+                        MenuRow::new("voicebar-status", status_label)
+                            .icon("mood")
+                            .text_size(theme::TEXT_BODY)
+                            .gap(theme::sp(12.))
+                            .text_colour(theme::TEXT)
+                            .icon_colour(theme::TEXT_3)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.menu = false;
+                                cx.emit(BarEvent::Status);
+                                cx.notify();
+                            })),
                     )
                     .child(menu_rule())
                 })

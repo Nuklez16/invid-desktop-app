@@ -255,9 +255,11 @@ fn detail(value: &Value) -> String {
     }
 }
 
-/// " by {name}" for whoever did it, or nothing when not given.
-fn by(event: &Value) -> String {
-    let name = event["by"].as_str().map(clean).unwrap_or_default();
+/// " by {name}" for whoever did it, or nothing when not given. The server
+/// gives their account name.
+fn by(view: &View, event: &Value) -> String {
+    let name = event["by"].as_str().unwrap_or_default();
+    let name = clean(view.name_for_account(name));
     if name.is_empty() {
         name
     } else {
@@ -303,7 +305,7 @@ fn log_outage(view: &mut View, me: u64, before: &[Member], after: &[Member]) {
     {
         let who = LogWho {
             id: member.id,
-            name: clean(&member.username),
+            name: clean(member.shown()),
         };
         view.board
             .log
@@ -393,7 +395,7 @@ impl Moderation {
         {
             let who = LogWho {
                 id: member.id,
-                name: clean(&member.username),
+                name: clean(member.shown()),
             };
             let (kind, icon, change) = match before.get(&member.id) {
                 None => (LogKind::People, "person_add", "connected".into()),
@@ -445,7 +447,7 @@ impl Moderation {
                 "person_remove",
                 Some(LogWho {
                     id: member.id,
-                    name: clean(&member.username),
+                    name: clean(member.shown()),
                 }),
                 "disconnected".into(),
             );
@@ -508,12 +510,20 @@ impl Moderation {
             Some("kicked") => (
                 LogKind::Server,
                 "gavel",
-                format!("You were kicked{}{}", by(event), detail(&event["reason"])),
+                format!(
+                    "You were kicked{}{}",
+                    by(view, event),
+                    detail(&event["reason"])
+                ),
             ),
             Some("banned") => (
                 LogKind::Server,
                 "block",
-                format!("You were banned{}{}", by(event), detail(&event["reason"])),
+                format!(
+                    "You were banned{}{}",
+                    by(view, event),
+                    detail(&event["reason"])
+                ),
             ),
             Some("replaced") => (
                 LogKind::Server,
@@ -538,23 +548,19 @@ impl Moderation {
         let Some(id) = event["userId"].as_u64() else {
             return false;
         };
-        let name = event["username"].as_str().map(clean).unwrap_or_default();
-        let name = if name.is_empty() {
-            let known = view.members.iter().find(|m| m.id == id);
-            clean(known.map_or("Someone", |m| m.username.as_str()))
-        } else {
-            name
-        };
+        let given = event["username"].as_str().map(clean).unwrap_or_default();
+        let given = if given.is_empty() { "Someone" } else { &given };
+        let name = clean(view.author_name(id, given));
         let (icon, text) = match event["cause"].as_str() {
             Some("lost") => ("wifi_off", "lost connection".into()),
             Some("left") => ("logout", "left the server".into()),
             Some("kicked") => (
                 "gavel",
-                format!("was kicked{}{}", by(event), detail(&event["reason"])),
+                format!("was kicked{}{}", by(view, event), detail(&event["reason"])),
             ),
             Some("banned") => (
                 "block",
-                format!("was banned{}{}", by(event), detail(&event["reason"])),
+                format!("was banned{}{}", by(view, event), detail(&event["reason"])),
             ),
             _ => ("person_remove", "disconnected".into()),
         };
@@ -580,7 +586,7 @@ impl Moderation {
                 Some(name) if event["cause"] == "afk" => {
                     format!("was moved to {}: away too long", clean(name))
                 }
-                Some(name) => format!("was moved to {}{}", clean(name), by(event)),
+                Some(name) => format!("was moved to {}{}", clean(name), by(view, event)),
                 None => return false,
             },
             None => {
@@ -588,12 +594,12 @@ impl Moderation {
                 if from.and_then(|c| channel_name(&view.channels, c)).is_none() {
                     return false;
                 }
-                format!("was removed from the channel{}", by(event))
+                format!("was removed from the channel{}", by(view, event))
             }
         };
         let who = LogWho {
             id,
-            name: clean(&member.username),
+            name: clean(member.shown()),
         };
         self.log_moved.insert(id, to.map(str::to_owned));
         view.board
@@ -1028,6 +1034,25 @@ mod tests {
         let moved = json!([person(1, "Me", None), person(2, "Ana", Some("lobby"))]);
         presence(&mut log, &mut view, &moved);
         assert_eq!(lines(&view, 1)[1..], ["Ana joined Lobby"]);
+    }
+
+    #[test]
+    fn lines_use_nicknames_for_who_and_by_whom() {
+        let named = |id, name: &str, nickname: &str| {
+            let mut p = person(id, name, None);
+            p["nickname"] = json!(nickname);
+            p
+        };
+        let here = json!([
+            person(1, "Me", None),
+            named(2, "Ana", "Wren"),
+            named(3, "Ben", "Boss")
+        ]);
+        let (mut log, mut view) = started(&here);
+        let gone =
+            json!({"event":"member.gone","userId":2,"username":"Ana","cause":"kicked","by":"Ben"});
+        assert!(log.log_event(&mut view, &gone, true));
+        assert_eq!(lines(&view, 1)[1..], ["Wren was kicked by Boss"]);
     }
 
     #[test]

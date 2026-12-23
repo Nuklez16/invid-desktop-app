@@ -4,7 +4,7 @@
 use crate::{
     theme::{self, sp},
     ui::{
-        Avatar,
+        Avatar, StatusLine,
         context_menu::{self, Item},
     },
 };
@@ -59,24 +59,28 @@ pub fn hover(id: u64, name: &str, hovered: bool, cx: &mut App) {
     cx.default_global::<Resting>().0 = Some(task);
 }
 
-struct Card {
-    id: u64,
-    name: String,
-    status: Option<String>,
-    avatar: Option<Arc<RenderImage>>,
+/// Whose card to show, and what the caller knows of them.
+#[derive(Clone, Default)]
+pub struct Person {
+    pub id: u64,
+    /// Their account name, which finds their profile.
+    pub name: String,
+    /// What they are called on the voice server the card opens on, shown
+    /// with the account name under it.
+    pub nickname: Option<String>,
+    pub status: Option<String>,
+    /// Their custom status there.
+    pub custom: Option<StatusLine>,
+    pub avatar: Option<Arc<RenderImage>>,
 }
 
 /// Opens a person's card where `click` was, or closes it when a click on
 /// the same name opened it: the card is a menu its opener toggles
 /// (CLAUDE.md). `opener` is the clicked element's id, so another of the
 /// person's names opens the card again where it was clicked.
-#[allow(clippy::too_many_arguments)]
 pub fn show(
     opener: impl Into<gpui::SharedString>,
-    id: u64,
-    name: String,
-    status: Option<String>,
-    avatar: Option<Arc<RenderImage>>,
+    person: Person,
     click: &gpui::ClickEvent,
     window: &mut Window,
     cx: &mut App,
@@ -86,14 +90,9 @@ pub fn show(
         return;
     }
     let at = click.position();
-    let card = Arc::new(Card {
-        id,
-        name,
-        status,
-        avatar,
-    });
+    let card = Arc::new(person);
     let lookup = cx.try_global::<Directory>().map(|dir| {
-        let job = dir.discovery.profile_preview(id, card.name.clone());
+        let job = dir.discovery.profile_preview(card.id, card.name.clone());
         (job, dir.mutual_friends.clone())
     });
     let menu = context_menu::open_card(at, card.items(None, None, cx), window, cx);
@@ -113,7 +112,7 @@ pub fn show(
     }
 }
 
-impl Card {
+impl Person {
     fn items(&self, preview: Option<Preview>, mutual: Option<Vec<String>>, cx: &App) -> Vec<Item> {
         let cover = preview
             .as_ref()
@@ -125,7 +124,9 @@ impl Card {
                 .and_then(|p| p.avatar.as_ref())
                 .and_then(|image| crate::video_frame(image.width, image.height, image.bgra()))
         });
-        let (name, status) = (self.name.clone(), self.status.clone());
+        let account = self.nickname.is_some().then(|| self.name.clone());
+        let name = self.nickname.as_ref().unwrap_or(&self.name).clone();
+        let (status, custom) = (self.status.clone(), self.custom.clone());
         let mut items = vec![Item::custom(move |_, _| {
             let mut avatar = Avatar::new(name.clone()).size(sp(56.)).round(true);
             if let Some(picture) = &picture {
@@ -176,6 +177,23 @@ impl Card {
                                 .truncate()
                                 .child(name.clone()),
                         )
+                        .when_some(account.clone(), |d, account| {
+                            d.child(
+                                div()
+                                    .text_size(theme::TEXT_CONTROL)
+                                    .text_color(theme::TEXT_2)
+                                    .truncate()
+                                    .child(account),
+                            )
+                        })
+                        .when_some(custom.clone(), |d, custom| {
+                            d.child(
+                                custom
+                                    .wrapped()
+                                    .text_size(theme::TEXT_CONTROL)
+                                    .text_color(theme::TEXT),
+                            )
+                        })
                         .when_some(status.clone(), |d, status| {
                             d.child(
                                 div()

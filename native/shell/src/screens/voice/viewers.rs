@@ -16,21 +16,9 @@ pub fn watching(view: &View, sharer: u64) -> Option<Vec<String>> {
     if !view.community.server.has("share.viewers") {
         return None;
     }
-    let known = view.community.known.iter().flatten();
     Some(
         (view.voice.share.viewers_of(sharer).iter())
-            .map(|id| {
-                (view.members.iter())
-                    .find(|m| m.id == *id)
-                    .map(|m| m.username.clone())
-                    .or_else(|| {
-                        known
-                            .clone()
-                            .find(|k| k.user_id == *id)
-                            .map(|k| k.name.clone())
-                    })
-                    .unwrap_or_else(|| "Someone".into())
-            })
+            .map(|id| view.name_of(*id).unwrap_or("Someone").to_owned())
             .collect(),
     )
 }

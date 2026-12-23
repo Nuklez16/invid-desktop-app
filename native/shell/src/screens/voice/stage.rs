@@ -255,11 +255,11 @@ pub fn set_share_volume(session: &VoiceSession, user: u64, volume: f32) {
     }
 }
 
-/// A person's name, from the members connected.
+/// The name to show for a person, or their number when the server hasn't
+/// said who they are.
 pub fn name_of(view: &View, user: u64) -> String {
-    (view.members.iter())
-        .find(|m| m.id == user)
-        .map_or_else(|| format!("#{user}"), |m| m.username.clone())
+    view.name_of(user)
+        .map_or_else(|| format!("#{user}"), str::to_owned)
 }
 
 /// The shares this device shows, the first watched one first, without your

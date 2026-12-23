@@ -571,6 +571,47 @@ impl Session<'_> {
         self.tx.send(Some(update)).map_err(|_| Error::Transport)
     }
 
+    /// Keep the custom status for the next connection.
+    fn save_status(&self) {
+        if let Some(profile) = self.profile {
+            let mut saved = profile.voice_settings();
+            saved.status = self.view.community.status.clone();
+            let _ = profile.save_voice_settings(&saved);
+        }
+    }
+
+    /// Send the custom status to a server that has them. The server reads
+    /// a missing `muted` or `deafened` as off, so both always go along.
+    fn tell_status(&mut self) -> Result<(), Error> {
+        let community = &self.view.community;
+        if !community.server.has("member.status") {
+            return Ok(());
+        }
+        let v = &self.view.voice;
+        let id = self.request(
+            json!({"op":"voice.state","muted":v.muted,"deafened":v.deafened,
+            "status":community.status.as_ref().map(|s| s.to_json())}),
+        )?;
+        self.community.sent(
+            id,
+            crate::community::Pending::Plain(crate::community::Kind::Status),
+        );
+        Ok(())
+    }
+
+    /// The custom status ends once its time passes, here as on the server.
+    fn expire_status(&mut self) -> Result<(), Error> {
+        let status = &mut self.view.community.status;
+        if status
+            .take_if(|s| s.over(crate::community::now_ms()))
+            .is_some()
+        {
+            self.save_status();
+            self.publish()?;
+        }
+        Ok(())
+    }
+
     fn request(&mut self, mut record: Value) -> Result<u64, Error> {
         self.next += 1;
         record["id"] = json!(self.next);
@@ -1086,13 +1127,8 @@ impl Session<'_> {
                     })
                     .collect();
                 let community = &self.view.community;
-                let mut users: std::collections::HashMap<u64, String> = community
-                    .known
-                    .iter()
-                    .flatten()
-                    .map(|m| (m.user_id, m.name.clone()))
-                    .collect();
-                users.extend(self.view.members.iter().map(|m| (m.id, m.username.clone())));
+                let users = self.view.names();
+                let accounts = self.view.accounts_behind();
                 let roles = community
                     .roles
                     .iter()
@@ -1104,6 +1140,7 @@ impl Session<'_> {
                         crate::text::search::Scope {
                             channels,
                             users,
+                            accounts,
                             roles,
                         },
                     ));
@@ -1269,6 +1306,7 @@ impl Session<'_> {
             Command::Community(request) => {
                 let developer = matches!(request, crate::community::Request::DeveloperStats(_));
                 let away = matches!(request, crate::community::Request::AwayMessage(_));
+                let status = matches!(request, crate::community::Request::Status(_));
                 if let (crate::community::Request::AwayMessage(text), Some(profile)) =
                     (&request, self.profile)
                 {
@@ -1285,6 +1323,10 @@ impl Session<'_> {
                 }
                 if developer {
                     self.reconfigure()?;
+                }
+                if status {
+                    self.save_status();
+                    self.tell_status()?;
                 }
                 // A new message while away is sent at once.
                 if away && self.view.voice.away != crate::away::Status::Here {
@@ -1905,7 +1947,7 @@ impl Session<'_> {
                     members
                         .iter()
                         .find(|m| m.id == id)
-                        .map(|m| m.username.clone())
+                        .map(|m| m.shown().to_owned())
                 });
                 self.view.voice.watch.unasked(&op);
                 self.view.voice.watch.refused(words);
@@ -1917,7 +1959,12 @@ impl Session<'_> {
             if self.moderation.reply(&mut self.view, &event) {
                 return self.publish();
             }
+            let status = self.view.community.status.is_some();
             if let Some(follow) = self.community.reply(&mut self.view.community, &event) {
+                // Refused: not sent again with every connection.
+                if status && self.view.community.status.is_none() {
+                    self.save_status();
+                }
                 match follow {
                     crate::community::Follow::Nothing => {}
                     crate::community::Follow::Send(record, pending) => {
@@ -2331,6 +2378,13 @@ impl Session<'_> {
             self.roster.as_ref().map(|(_, until)| *until),
             self.rejoin.as_ref().map(|r| r.until),
             self.files.as_ref().and_then(|w| w.deadline()),
+            // By the clock on the wall, worked out again on each wake.
+            (self.view.community.status.as_ref())
+                .and_then(|s| s.until)
+                .map(|until| {
+                    let left = until.saturating_sub(crate::community::now_ms());
+                    Instant::now() + Duration::from_millis(left)
+                }),
         ]
         .into_iter()
         .flatten()
@@ -2338,6 +2392,7 @@ impl Session<'_> {
     }
 
     fn overdue(&mut self) -> Result<(), Error> {
+        self.expire_status()?;
         if self.files.as_ref().is_some_and(|w| w.ready(Instant::now())) {
             self.list_files()?;
         }
@@ -2566,6 +2621,12 @@ impl Connected {
         if let Some(profile) = session.profile {
             let saved = profile.voice_settings();
             session.view.community.away_message = saved.away_message;
+            // One that ended meanwhile is forgotten.
+            let over = (saved.status.as_ref()).is_some_and(|s| s.over(crate::community::now_ms()));
+            session.view.community.status = saved.status.filter(|_| !over);
+            if over {
+                session.save_status();
+            }
             session.view.community.developer_on = saved.developer_stats;
         }
         session.view.channels = snapshot(session.hello, &[])?.into();
@@ -2580,11 +2641,14 @@ impl Connected {
         session.away.restore(&mut session.view.voice);
         let v = &session.view.voice;
         if v.away != crate::away::Status::Here {
-            session.request(
-                json!({"op":"voice.state","away":true,"muted":v.muted,"deafened":v.deafened}),
-            )?;
+            session.request(json!({"op":"voice.state","away":true,
+                "awayMessage":session.view.community.away_message,
+                "muted":v.muted,"deafened":v.deafened}))?;
         } else if muted || deafened {
             session.request(json!({"op":"voice.state","muted":muted,"deafened":deafened}))?;
+        }
+        if session.view.community.status.is_some() {
+            session.tell_status()?;
         }
         // Back where this device was before the first view is shown, so
         // the shell never sees it out of voice on the way.

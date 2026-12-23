@@ -371,7 +371,7 @@ impl Chat {
         };
         let me = view.board.standing.me;
         let member = view.members.iter().find(|m| m.id == me);
-        let author = member.map_or_else(|| "You".to_owned(), |m| m.username.clone());
+        let author = member.map_or_else(|| "You".to_owned(), |m| m.shown().to_owned());
         let avatar_url = member.and_then(|m| m.avatar.clone());
         let key = p.key;
         let stage = p.stage.clone();
@@ -524,7 +524,8 @@ impl Chat {
                 Content::Text { body, .. } => markup::plain(body).chars().take(160).collect(),
                 _ => String::new(),
             };
-            Some(format!("Replying to {}: {words}", original.author))
+            let author = view.author_name(original.author_id, &original.author);
+            Some(format!("Replying to {author}: {words}"))
         });
         let picture = (!grouped)
             .then(|| self.avatar(avatar_url.as_deref(), cx))

@@ -242,7 +242,14 @@ fn empty(icon: &'static str, title: &'static str, sub: &'static str) -> AnyEleme
         .into_any_element()
 }
 
-fn card(m: &Message, channel: &str, can_manage: bool, cx: &mut Context<Chat>) -> AnyElement {
+fn card(
+    view: &View,
+    m: &Message,
+    channel: &str,
+    can_manage: bool,
+    cx: &mut Context<Chat>,
+) -> AnyElement {
+    let author = view.author_name(m.author_id, &m.author).to_owned();
     let channel = channel.to_owned();
     let id = m.id;
     let body = match &m.content {
@@ -275,16 +282,12 @@ fn card(m: &Message, channel: &str, can_manage: bool, cx: &mut Context<Chat>) ->
                 .flex()
                 .items_center()
                 .gap(theme::sp(8.))
-                .child(
-                    Avatar::new(m.author.clone())
-                        .size(theme::sp(20.))
-                        .round(true),
-                )
+                .child(Avatar::new(author.clone()).size(theme::sp(20.)).round(true))
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(theme::TEXT_CONTROL)
-                        .child(m.author.clone()),
+                        .child(author),
                 )
                 .child(
                     div()
@@ -452,7 +455,7 @@ fn search(view: &View, cx: &mut Context<Chat>) -> AnyElement {
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::TEXT_2)
-                                .child(hit.author.clone()),
+                                .child(view.author_name(hit.author_id, &hit.author).to_owned()),
                         )
                         .child(where_)
                         .child(invid_core::local_time::message_time(
@@ -495,6 +498,7 @@ fn pins(view: &View, cx: &mut Context<Chat>) -> AnyElement {
             .gap(theme::sp(8.))
             .children(p.iter().map(|m| {
                 card(
+                    view,
                     m,
                     view.text.channel.as_deref().unwrap_or_default(),
                     view.text.can_manage && view.text.channel.is_some(),
@@ -943,9 +947,13 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
                 model::Presence::Away => Presence::Idle,
                 model::Presence::Offline => Presence::Offline,
             };
+            let status = (e.status.as_ref())
+                .map(|s| super::status::line(&chat.session, view, s, cx))
+                .filter(|s| !s.words.is_empty());
             let you = if id == me { " (you)" } else { "" };
             let label = [
                 Some(format!("{}{you}", e.name)),
+                (e.account != e.name).then(|| format!("account name {}", e.account)),
                 e.admin.then(|| "Admin".to_string()),
                 Some(match e.presence {
                     model::Presence::Online => "online".into(),
@@ -953,6 +961,7 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
                     model::Presence::Offline => "offline".into(),
                 }),
                 Some(detail.clone()),
+                status.as_ref().map(|s| s.words.clone()),
                 (!held.is_empty()).then(|| {
                     held.iter()
                         .map(|r| r.name.clone())
@@ -981,6 +990,7 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
                 icon,
                 tone,
                 detail: detail.into(),
+                status,
                 top: top.map(|(role, more)| {
                     let dot = role
                         .colour
@@ -1069,7 +1079,8 @@ impl MemberItem {
         match self {
             MemberItem::Empty(_) => 0,
             MemberItem::Head { .. } => 1,
-            MemberItem::Row(r) => 2 + r.id,
+            // A person's row is taller with a status.
+            MemberItem::Row(r) => 2 + r.id * 2 + u64::from(r.status.is_some()),
         }
     }
 }
@@ -1090,6 +1101,8 @@ struct MemberRow {
     icon: Option<&'static str>,
     tone: gpui::Rgba,
     detail: SharedString,
+    /// Their custom status, on a line of its own.
+    status: Option<crate::ui::StatusLine>,
     top: Option<(gpui::Rgba, SharedString, usize)>,
 }
 
@@ -1158,7 +1171,7 @@ fn member_item(
                 .flex()
                 .items_center()
                 .gap(theme::sp(10.))
-                .h(theme::sp(44.))
+                .h(theme::sp(if r.status.is_some() { 60. } else { 44. }))
                 .px(theme::sp(8.))
                 .when(!r.last, |d| d.mb(theme::sp(1.)))
                 .rounded(theme::RADIUS_CONTROL)
@@ -1230,7 +1243,16 @@ fn member_item(
                                     d.child(Icon::new(i).size(theme::sp(14.)).color(r.tone))
                                 })
                                 .child(div().truncate().child(r.detail.clone())),
-                        ),
+                        )
+                        .when_some(r.status.clone(), |d, status| {
+                            d.child(
+                                status
+                                    .element()
+                                    .h(theme::sp(16.2))
+                                    .text_size(theme::TEXT_META)
+                                    .text_color(theme::TEXT_2),
+                            )
+                        }),
                 )
                 .when_some(r.top.clone(), |d, (dot, role, more)| {
                     d.child(

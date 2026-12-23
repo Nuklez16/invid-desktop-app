@@ -392,7 +392,7 @@ impl Moderation {
             }
             Action::Info => json!({"op":"member.info","userId":user}),
         };
-        Some((record, target.username, action))
+        Some((record, target.shown().to_owned(), action))
     }
 
     pub(crate) fn sent(&mut self, id: u64, name: String, action: Action) {
@@ -440,9 +440,7 @@ impl Moderation {
                 .filter(|s| s.from == from)
                 .and_then(|s| open(&s))
         });
-        let name = (view.members.iter())
-            .find(|m| m.id == from)
-            .map_or_else(|| "Someone".to_owned(), |m| m.username.clone());
+        let name = view.name_of(from).unwrap_or("Someone").to_owned();
         let id = self.next();
         let pokes = &mut view.board.pokes;
         pokes.push(Poke {

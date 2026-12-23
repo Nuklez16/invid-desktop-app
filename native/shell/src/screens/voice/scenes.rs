@@ -2,7 +2,7 @@
 //! (`reference-100/INDEX.md`): Modes Server and Outage Server, dialogs,
 //! panels and menus. Like `fixtures`, no core runs.
 use super::{
-    fixtures::{ANA, BEN, member, message, server_view, voice_row},
+    fixtures::{ANA, BEN, EVE, member, message, server_view, voice_row},
     model::{Ended, Phase, Reconnect},
     screen::{Ask, NewKind, Panel, VoiceScreen},
     session::{EndedAt, Live, VoiceSession, saved},
@@ -153,6 +153,17 @@ pub const SCENES: &[&str] = &[
     "share-pip-failed",
     "both-watch-blocked",
     "both-share-failed",
+    // Desktop 1.10: nicknames and custom statuses.
+    "nickname-members",
+    "nickname-member-menu",
+    "nickname-client-info",
+    "nickname-card",
+    "nickname-dialog",
+    "nickname-dialog-long",
+    "status-menu",
+    "status-editor",
+    "status-editor-new",
+    "status-emoji",
 ];
 
 /// The messages with a wide and a small link preview picture in
@@ -761,6 +772,69 @@ fn people(view: &mut View, list: &[(u64, &str, Option<&str>)], speaking: &[u64])
 
 /// Signs the view in as `me`: their standing, and which messages are theirs.
 /// Only an admin keeps the admin standing `make_admin` gave.
+/// People with nicknames and statuses: ana (Wren, away with a message and
+/// a status), eve (Captain, a long status), dana (a server emoji) and fay,
+/// offline, with a nickname.
+fn nicknamed_view() -> View {
+    use invid_core::status::CustomStatus;
+    let mut view = super::fixtures::members_view();
+    make_admin(&mut view, ANA);
+    for feature in ["member.nickname", "member.status"] {
+        view.community.server.features.push(feature.into());
+    }
+    view.community.emojis = vec![invid_core::community::Emoji {
+        id: "e1".into(),
+        name: "topkek".into(),
+    }];
+    let status = |text: &str, emoji: &str, until| {
+        CustomStatus::new(text, Some(emoji).filter(|e| !e.is_empty()), until).unwrap_or_default()
+    };
+    let mine = status(
+        "Playing ranked",
+        "🎮",
+        Some(super::session::now_ms() + 90 * 60_000),
+    );
+    view.community.status = mine.clone();
+    let mut members = (*view.members).clone();
+    for m in &mut members {
+        match m.username.as_str() {
+            "ana" => {
+                m.nickname = Some("Wren".into());
+                (m.away, m.away_message) = (true, "back in 5".into());
+                m.status = mine.clone();
+            }
+            "eve" => {
+                m.nickname = Some("Captain".into());
+                m.status = status(
+                    "Running the raid tonight, ask me for a spot before eight o'clock please",
+                    "⚔️",
+                    None,
+                );
+            }
+            _ => m.status = status("Drawing", ":topkek:", None),
+        }
+    }
+    view.members = Arc::new(members);
+    if let Some(known) = &mut view.community.known {
+        for k in known.iter_mut().filter(|k| k.name == "fay") {
+            k.nickname = Some("Moss".into());
+        }
+    }
+    let eve = view.members.iter().find(|m| m.username == "eve");
+    view.community.info = eve.map(|m| MemberInfo {
+        id: m.id,
+        username: m.username.clone(),
+        admin: false,
+        channel_id: Some("lobby".into()),
+        connected_ms: 8_000,
+        idle_ms: 0,
+        ping: Some(24),
+        devices: Some(1),
+        stats: None,
+    });
+    view
+}
+
 fn as_me(view: &mut View, me: u64) {
     view.board.standing.me = me;
     let admin = view.members.iter().any(|m| m.id == me && m.admin);
@@ -1033,6 +1107,22 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                     make_admin(&mut view, ANA);
                 }
                 _ => {}
+            }
+            (fns(), Some(live(view, None)), None)
+        }
+        "nickname-members"
+        | "nickname-member-menu"
+        | "nickname-client-info"
+        | "nickname-card"
+        | "nickname-dialog"
+        | "nickname-dialog-long"
+        | "status-menu"
+        | "status-editor"
+        | "status-editor-new"
+        | "status-emoji" => {
+            let mut view = nicknamed_view();
+            if state == "status-editor-new" {
+                view.community.status = None;
             }
             (fns(), Some(live(view, None)), None)
         }
@@ -1734,6 +1824,21 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
     Some(entity)
 }
 
+/// A press and release at one place.
+fn click_at(x: f32, y: f32) -> gpui::ClickEvent {
+    let position = point(px(x), px(y));
+    gpui::ClickEvent::Mouse(gpui::MouseClickEvent {
+        down: gpui::MouseDownEvent {
+            position,
+            ..Default::default()
+        },
+        up: gpui::MouseUpEvent {
+            position,
+            ..Default::default()
+        },
+    })
+}
+
 /// Opens what a scene shows over the screen: a dialog, panel or menu.
 pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, cx: &mut App) {
     use crate::ui::toast::{self, Toast};
@@ -1893,6 +1998,14 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         _ => {}
     }
     if matches!(state, "voice-stress" | "voice-stress-scroll") {
+        let chat = screen.read(cx).chat().clone();
+        chat.update(cx, |c, cx| c.open_panel(Panel::Users, cx));
+    }
+    if state.starts_with("nickname-") || state.starts_with("status-") {
+        let pictures = screen.read(cx).session.read(cx).pictures.clone();
+        pictures.update(cx, |p, _| {
+            p.insert("emoji:e1".into(), solid(32, 32, [0x2b, 0xb3, 0xf4, 0xff]))
+        });
         let chat = screen.read(cx).chat().clone();
         chat.update(cx, |c, cx| c.open_panel(Panel::Users, cx));
     }
@@ -2159,6 +2272,33 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             });
             cx.notify();
         }),
+        "nickname-dialog" => s.open_ask(Ask::Nickname(EVE), window, cx),
+        "nickname-dialog-long" => {
+            s.open_ask(Ask::Nickname(ANA), window, cx);
+            let long = "The one and only Wren of the north";
+            s.fields.ask.update(cx, |f, cx| f.set_value(long, cx));
+        }
+        "nickname-card" => {
+            let session = s.session.clone();
+            if let Some(view) = session.read(cx).connected_view().cloned() {
+                let person = super::status::person(&session, &view, EVE, "eve", cx);
+                let click = click_at(160., 364.);
+                crate::ui::profile_card::show("preview", person, &click, window, cx);
+            }
+        }
+        "nickname-client-info" => s.open_ask(Ask::Info(EVE), window, cx),
+        "nickname-member-menu" => s.member_menu(ANA, false, point(px(160.), px(324.)), window, cx),
+        "status-menu" => s.bar().update(cx, |b, cx| b.open_menu(cx)),
+        "status-editor" | "status-editor-new" => s.open_ask(Ask::Status, window, cx),
+        "status-emoji" => {
+            s.open_ask(Ask::Status, window, cx);
+            if let Some(editor) = s.status.clone() {
+                editor.update(cx, |e, cx| {
+                    let click = click_at(520., 420.);
+                    e.pick(&click, window, cx)
+                });
+            }
+        }
         "voice-bar-menu" => s.bar().update(cx, |b, cx| b.open_menu(cx)),
         "voice-share-picker" => {
             // Patch notes picked, at 1080p and 30 fps.

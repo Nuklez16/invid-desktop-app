@@ -408,6 +408,8 @@ pub struct VoiceSettings {
     pub group_by_role: bool,
     /// The away message last used (up to 80 characters).
     pub away_message: String,
+    /// The custom status last set, sent after each connection.
+    pub status: Option<crate::status::CustomStatus>,
     /// The voice engine's timing figures are shown in Voice audio and
     /// added to Copy diagnostics (1.0.0's `developerStats`).
     pub developer_stats: bool,
@@ -430,6 +432,7 @@ impl Default for VoiceSettings {
             show_users: false,
             group_by_role: false,
             away_message: String::new(),
+            status: None,
             developer_stats: false,
             overlay: Overlay::default(),
         }
@@ -487,6 +490,7 @@ impl VoiceSettings {
                 .as_str()
                 .map(|t| crate::inbox::display_text(t.trim(), crate::community::AWAY_MAX))
                 .unwrap_or_default(),
+            status: crate::status::CustomStatus::read(&value["status"]),
             developer_stats: flag("developerStats", false),
             overlay: Overlay::from_json(&value["overlay"]),
         }
@@ -505,7 +509,8 @@ impl VoiceSettings {
             "shareHeight": self.share_height, "shareFps": self.share_fps, "shareAudio": self.share_audio,
             "showLog": self.show_log, "showUsers": self.show_users,
             "membersGroup": if self.group_by_role { "role" } else { "status" },
-            "awayMessage": self.away_message, "developerStats": self.developer_stats,
+            "awayMessage": self.away_message, "status": self.status.as_ref().map(|s| s.to_json()),
+            "developerStats": self.developer_stats,
             "overlay": self.overlay.to_json(),
         }));
         let hotkeys: Vec<Value> = clean
@@ -519,7 +524,8 @@ impl VoiceSettings {
             "shareHeight": clean.share_height, "shareFps": clean.share_fps, "shareAudio": clean.share_audio,
             "showLog": clean.show_log, "showUsers": clean.show_users,
             "membersGroup": if clean.group_by_role { "role" } else { "status" },
-            "awayMessage": clean.away_message, "developerStats": clean.developer_stats,
+            "awayMessage": clean.away_message, "status": clean.status.as_ref().map(|s| s.to_json()),
+            "developerStats": clean.developer_stats,
             "overlay": clean.overlay.to_json(),
         })
     }
@@ -727,6 +733,18 @@ mod tests {
         );
         let junk = VoiceSettings::from_json(&json!({"overlay": 7}));
         assert_eq!(junk.overlay, Overlay::default());
+    }
+
+    #[test]
+    fn a_custom_status_round_trips_and_older_settings_have_none() {
+        let old = VoiceSettings::from_json(&json!({"awayMessage": "lunch"}));
+        assert_eq!(old.status, None);
+        let mut s = old.clone();
+        s.status = crate::status::CustomStatus::new("Playing ranked", Some("🎮"), Some(9)).unwrap();
+        assert!(s.status.is_some());
+        assert_eq!(VoiceSettings::from_json(&s.to_json()), s);
+        let odd = VoiceSettings::from_json(&json!({"status": 7, "awayMessage": "lunch"}));
+        assert_eq!(odd, old);
     }
 
     #[test]

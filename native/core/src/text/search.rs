@@ -221,7 +221,8 @@ pub(crate) struct Item {
     /// The opened text, mentions as names; empty when unreadable.
     pub body: String,
     pub readable: bool,
-    pub author: String,
+    /// What the author is called here, and their account name.
+    pub author: Vec<String>,
     pub channel: String,
     pub thread: Option<String>,
     /// `image`, `audio` or `video` for each attachment.
@@ -254,7 +255,8 @@ pub(crate) fn matches(query: &Query, item: &Item) -> bool {
     {
         return false;
     }
-    if !query.from.is_empty() && !query.from.contains(&item.author.to_lowercase()) {
+    let from = |name: &String| query.from.contains(&name.to_lowercase());
+    if !query.from.is_empty() && !item.author.iter().any(from) {
         return false;
     }
     if !query.within.is_empty() {
@@ -497,6 +499,9 @@ pub struct Scope {
     pub channels: Vec<(String, String)>,
     /// Names for `<@id>` and `<@&role>`.
     pub users: HashMap<u64, String>,
+    /// Account names of the people who go by a nickname, so `from:` and
+    /// `mentions:` find them by either.
+    pub accounts: HashMap<u64, String>,
     pub roles: HashMap<String, String>,
 }
 
@@ -669,7 +674,11 @@ impl Shared {
                     // What the chat shows: no markers, spoilers hidden.
                     body: visible(&raw, &scope.users, &scope.roles),
                     readable,
-                    author: line.author.clone(),
+                    author: [Some(&line.author), scope.users.get(&line.author_id)]
+                        .into_iter()
+                        .flatten()
+                        .cloned()
+                        .collect(),
                     channel: next.channel_name.clone(),
                     thread: next.thread.as_ref().map(|t| t.1.clone()),
                     kinds: line
@@ -684,7 +693,9 @@ impl Shared {
                     created_at: line.created_at,
                     pinned: line.pinned,
                     mentioned: if readable {
-                        mentioned(&raw, &scope.users, &scope.roles)
+                        let mut names = mentioned(&raw, &scope.users, &scope.roles);
+                        names.extend(mentioned(&raw, &scope.accounts, &HashMap::new()));
+                        names
                     } else {
                         Vec::new()
                     },
@@ -830,7 +841,7 @@ mod tests {
         let item = Item {
             body: "See https://invid.au for the PLAN @Alex".into(),
             readable: true,
-            author: "Sam".into(),
+            author: vec!["Sam".into(), "Captain".into()],
             channel: "general".into(),
             thread: Some("Ideas".into()),
             kinds: vec!["image"],
@@ -845,6 +856,8 @@ mod tests {
             &item
         ));
         assert!(!matches(&q("plan has:video"), &item));
+        // By nickname as well as by account name.
+        assert!(matches(&q("from:captain"), &item));
         assert!(!matches(&q("from:alex"), &item));
         assert!(!matches(&q("in:random"), &item));
         assert!(!matches(&q("mentions:sam"), &item));
@@ -878,7 +891,7 @@ mod tests {
         let item = Item {
             body,
             readable: true,
-            author: "Sam".into(),
+            author: vec!["Sam".into(), "Captain".into()],
             channel: "general".into(),
             thread: None,
             kinds: Vec::new(),

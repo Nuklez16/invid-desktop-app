@@ -350,10 +350,7 @@ impl Chat {
                 if *id == me {
                     "You".to_owned()
                 } else {
-                    view.members
-                        .iter()
-                        .find(|x| x.id == *id)
-                        .map_or("Someone".into(), |x| x.username.clone())
+                    view.name_of(*id).unwrap_or("Someone").to_owned()
                 }
             })
             .collect();
