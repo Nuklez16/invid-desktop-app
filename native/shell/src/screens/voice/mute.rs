@@ -10,8 +10,8 @@ pub enum Toggle {
 }
 
 /// The mute and deafen a toggle asks for, or None when it may not: an
-/// admin's mute is theirs to lift. Unmuting while deafened undeafens too,
-/// or the person would talk into a channel they cannot hear.
+/// admin's mute is theirs to lift. The microphone and the sound are
+/// independent: unmuting while deafened leaves the sound off.
 pub fn toggled(
     muted: bool,
     deafened: bool,
@@ -20,14 +20,14 @@ pub fn toggled(
 ) -> Option<(bool, bool)> {
     match toggle {
         Toggle::Mute if server_muted => None,
-        Toggle::Mute => Some((!muted, deafened && !muted)),
+        Toggle::Mute => Some((!muted, deafened)),
         Toggle::Deafen => Some((muted, !deafened)),
     }
 }
 
 /// The sound for this person's own mute and deafen changing, as 1.0.0
 /// played them: deafening is the headphones' sound, a change of mute the
-/// microphone's (unmuting that also undeafened included), and undeafening
+/// microphone's (with a change of deafen at once included), and undeafening
 /// alone the headphones' again.
 pub fn sound(old: (bool, bool), new: (bool, bool)) -> Option<&'static str> {
     let ((was_muted, was_deaf), (muted, deaf)) = (old, new);
@@ -69,10 +69,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unmuting_while_deafened_undeafens() {
+    fn unmuting_while_deafened_leaves_the_sound_off() {
         assert_eq!(
             toggled(true, true, false, Toggle::Mute),
-            Some((false, false))
+            Some((false, true))
         );
         assert_eq!(
             toggled(true, false, false, Toggle::Mute),
@@ -126,7 +126,7 @@ mod tests {
         assert_eq!(sound((true, false), (false, false)), Some("mic_unmuted"));
         assert_eq!(sound((false, false), (false, true)), Some("sound_muted"));
         assert_eq!(sound((false, true), (false, false)), Some("sound_unmuted"));
-        // Unmuting while deafened: the microphone's sound, as setMuted.
+        // Both lifted at once (coming back from away): the microphone's sound.
         assert_eq!(sound((true, true), (false, false)), Some("mic_unmuted"));
         // Muting and deafening at once (going away): deafened is last.
         assert_eq!(sound((false, false), (true, true)), Some("sound_muted"));

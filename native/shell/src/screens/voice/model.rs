@@ -7,7 +7,7 @@ use invid_core::{
     session::{Member, View},
     sidebar::{Details, Row},
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// 1.0.0's `RETRY_LIMIT`: attempts before reconnecting gives up.
 pub const RETRY_LIMIT: u8 = 15;
@@ -1505,7 +1505,7 @@ pub fn group_users(
     roles: &[Role],
 ) -> [Vec<Entry>; 3] {
     let mut entries: Vec<Entry> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let from_live = |m: &Member, last_seen| Entry {
         id: m.id,
         name: m.username.clone(),
@@ -2595,5 +2595,1427 @@ mod tests {
         assert!(s.starts_with("AB:00:"));
         assert!(s.ends_with(":01"));
         assert_eq!(s.len(), 32 * 3 - 1);
+    }
+}
+
+// ---- Screen shares and Watch together in the chat ------------------------------
+
+/// Something live in this device's voice channel that a chat card opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Live {
+    /// A person's screen share.
+    Share(u64),
+    Together,
+}
+
+/// How a card's first line starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lead {
+    /// "ben started sharing", "ben started Watch together".
+    Started,
+    /// "ben is sharing": the share was on when this device arrived.
+    Sharing,
+    /// "ben is in control of Watch together": no notice of its start.
+    InControl,
+}
+
+/// A card above the message box, with Open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveCard {
+    pub live: Live,
+    /// The person in line 1.
+    pub who: u64,
+    pub lead: Lead,
+    /// Open can't be pressed: as many shares are shown as can be.
+    pub full: bool,
+}
+
+/// The cards to draw, oldest first (the newest nearest the message box),
+/// and how many more are live without one ("2 more are live").
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiveCards {
+    pub cards: Vec<LiveCard>,
+    pub more: usize,
+}
+
+/// The most cards drawn at once.
+pub const LIVE_CARDS: usize = 2;
+
+/// A plain line in the chat about a screen share or Watch together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LiveLine {
+    /// "ben started Watch together: title", to someone already watching.
+    WatchStarted { who: u64, title: String },
+    /// "ana added title". Show queue goes after it while watching.
+    Added { who: u64, title: String },
+    /// "ben stopped sharing".
+    ShareEnded { who: u64 },
+    /// "Watch together ended: title"; no title when nothing played.
+    WatchEnded { title: Option<String> },
+}
+
+/// Which chat line a key is, so lines of each kind keep their own numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum LineKey {
+    /// A `watch.notice`, by its serial.
+    Notice(u64),
+    /// Something the chat saw end, numbered by [`LiveMemory`].
+    Ended(u64),
+    /// A line about who is in control, by its serial.
+    Control(u64),
+}
+
+/// How long a plain line stays in the chat.
+pub const LINE_FOR: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The most plain lines shown at once, control lines counted.
+pub const LINES: usize = 3;
+
+/// What is live in the channel now, as the chat needs it.
+pub struct LiveNow<'a> {
+    pub me: u64,
+    pub connection: u64,
+    /// This device's voice channel.
+    pub channel: Option<&'a str>,
+    /// Others' shares arriving, the newest last, and those already on.
+    pub sharers: &'a [u64],
+    pub already: &'a [u64],
+    /// The shares shown here.
+    pub watched: &'a [u64],
+    /// The channel Watch together's state is for, and the session.
+    pub watch_channel: Option<&'a str>,
+    pub session: Option<&'a invid_core::watch::Session>,
+    pub notices: &'a [invid_core::watch::Notice],
+}
+
+impl LiveNow<'_> {
+    fn session(&self) -> Option<&invid_core::watch::Session> {
+        self.session
+            .filter(|_| self.channel.is_some() && self.watch_channel == self.channel)
+    }
+}
+
+/// What the chat remembers of shares and Watch together between frames:
+/// when each first appeared (for the cards' order), what ended (for the
+/// lines), and how each notice was taken when first seen.
+#[derive(Debug, Default)]
+pub struct LiveMemory {
+    /// Followed once: the first look keeps the notices already there.
+    begun: bool,
+    connection: u64,
+    channel: Option<String>,
+    /// When each live thing was first seen, in a count of appearances.
+    order: HashMap<Live, u64>,
+    appeared: u64,
+    /// The last title Watch together played, for its ended line.
+    title: Option<String>,
+    /// Notices up to this serial belong to an earlier visit or session.
+    floor: u64,
+    /// Each notice's line, decided when it was first seen.
+    decided: HashMap<u64, Option<LiveLine>>,
+    /// What ended, numbered, oldest first.
+    ended: Vec<(u64, LiveLine)>,
+    ends: u64,
+}
+
+/// How many ended lines are remembered; more than are ever shown.
+const ENDED_KEPT: usize = 8;
+
+impl LiveMemory {
+    /// Follows what is live now: what appeared and ended since the last
+    /// look, and how new notices read.
+    pub fn follow(&mut self, now: &LiveNow) {
+        let latest = now.notices.iter().map(|n| n.serial).max().unwrap_or(0);
+        if self.connection != now.connection || self.channel.as_deref() != now.channel {
+            // Another visit: nothing seen before it ends in its lines.
+            let first = !self.begun;
+            *self = Self {
+                begun: true,
+                connection: now.connection,
+                channel: now.channel.map(str::to_owned),
+                floor: if first { 0 } else { latest },
+                ends: self.ends,
+                ..Default::default()
+            };
+        }
+        if now.channel.is_none() {
+            return;
+        }
+        // Ended since the last look.
+        let mut gone: Vec<Live> = (self.order.keys().copied())
+            .filter(|live| match live {
+                Live::Share(user) => !now.sharers.contains(user),
+                Live::Together => now.session().is_none(),
+            })
+            .collect();
+        gone.sort_by_key(|live| self.order[live]);
+        for live in gone {
+            self.order.remove(&live);
+            let line = match live {
+                Live::Share(who) => LiveLine::ShareEnded { who },
+                Live::Together => {
+                    // The next session's notice is a newer one.
+                    self.floor = self.floor.max(latest);
+                    LiveLine::WatchEnded {
+                        title: self.title.take(),
+                    }
+                }
+            };
+            self.ends += 1;
+            self.ended.push((self.ends, line));
+        }
+        if self.ended.len() > ENDED_KEPT {
+            self.ended.drain(..self.ended.len() - ENDED_KEPT);
+        }
+        // Appeared since the last look, shares in the order they started.
+        let appearing = (now.sharers.iter())
+            .filter(|user| **user != now.me)
+            .map(|user| Live::Share(*user))
+            .chain(now.session().map(|_| Live::Together));
+        for live in appearing {
+            if !self.order.contains_key(&live) {
+                self.appeared += 1;
+                self.order.insert(live, self.appeared);
+            }
+        }
+        if let Some(item) = now.session().and_then(|s| s.current.as_ref()) {
+            self.title = Some(item.title.clone());
+        }
+        // Each new notice in this channel, as it reads when first seen.
+        let watching = now.session().is_some_and(|s| s.watching(now.me));
+        self.decided
+            .retain(|serial, _| now.notices.iter().any(|n| n.serial == *serial));
+        for n in now.notices {
+            if n.serial <= self.floor || Some(n.channel.as_str()) != now.channel {
+                continue;
+            }
+            self.decided.entry(n.serial).or_insert_with(|| {
+                if !n.started {
+                    Some(LiveLine::Added {
+                        who: n.user,
+                        title: n.title.clone(),
+                    })
+                } else if watching && n.user != now.me {
+                    Some(LiveLine::WatchStarted {
+                        who: n.user,
+                        title: n.title.clone(),
+                    })
+                } else {
+                    // Its card says it, or the control line does.
+                    None
+                }
+            });
+        }
+    }
+
+    /// The cards for what is live now, after [`LiveMemory::follow`]: a
+    /// share of someone else's not shown here, and Watch together while
+    /// this device isn't watching it.
+    pub fn cards(&self, now: &LiveNow) -> LiveCards {
+        if now.channel.is_none() {
+            return LiveCards::default();
+        }
+        let full = now.watched.len() >= invid_core::share::MAX_TILES;
+        let mut cards: Vec<(u64, LiveCard)> = Vec::new();
+        for user in now.sharers {
+            if *user == now.me || now.watched.contains(user) {
+                continue;
+            }
+            cards.push((
+                self.order.get(&Live::Share(*user)).copied().unwrap_or(0),
+                LiveCard {
+                    live: Live::Share(*user),
+                    who: *user,
+                    lead: if now.already.contains(user) {
+                        Lead::Sharing
+                    } else {
+                        Lead::Started
+                    },
+                    full,
+                },
+            ));
+        }
+        if let Some(session) = now.session().filter(|s| !s.watching(now.me)) {
+            // Who started this session, by its newest notice.
+            let started = (now.notices.iter().rev())
+                .find(|n| {
+                    n.started && n.serial > self.floor && Some(n.channel.as_str()) == now.channel
+                })
+                .map(|n| n.user);
+            cards.push((
+                self.order.get(&Live::Together).copied().unwrap_or(0),
+                LiveCard {
+                    live: Live::Together,
+                    who: started.unwrap_or(session.controller_id),
+                    lead: if started.is_some() {
+                        Lead::Started
+                    } else {
+                        Lead::InControl
+                    },
+                    full: false,
+                },
+            ));
+        }
+        cards.sort_by_key(|(order, _)| *order);
+        let more = cards.len().saturating_sub(LIVE_CARDS);
+        LiveCards {
+            cards: cards.into_iter().skip(more).map(|(_, card)| card).collect(),
+            more,
+        }
+    }
+
+    /// The plain lines there are, keyed, oldest first within each kind.
+    pub fn lines(&self, now: &LiveNow) -> Vec<(LineKey, LiveLine)> {
+        if now.channel.is_none() {
+            return Vec::new();
+        }
+        let mut notices: Vec<(LineKey, LiveLine)> = (self.decided.iter())
+            .filter_map(|(serial, line)| Some((LineKey::Notice(*serial), line.clone()?)))
+            .collect();
+        notices.sort_by_key(|(key, _)| *key);
+        notices.extend(
+            (self.ended.iter()).map(|(serial, line)| (LineKey::Ended(*serial), line.clone())),
+        );
+        notices
+    }
+}
+
+/// Of the lines there are, those to show at `now`: each stays
+/// [`LINE_FOR`] from when it was first seen (`seen`, kept by the caller),
+/// and only the newest [`LINES`] show, oldest first. Lines no longer
+/// there are forgotten.
+pub fn fresh_lines(
+    keys: &[LineKey],
+    seen: &mut HashMap<LineKey, std::time::Instant>,
+    now: std::time::Instant,
+) -> Vec<LineKey> {
+    seen.retain(|key, _| keys.contains(key));
+    let mut fresh: Vec<(std::time::Instant, LineKey)> = keys
+        .iter()
+        .map(|key| (*seen.entry(*key).or_insert(now), *key))
+        .filter(|(at, _)| now.duration_since(*at) < LINE_FOR)
+        .collect();
+    fresh.sort();
+    let skip = fresh.len().saturating_sub(LINES);
+    fresh.into_iter().skip(skip).map(|(_, key)| key).collect()
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use invid_core::watch::{Item, Notice, Session};
+
+    const ME: u64 = 1;
+    const BEN: u64 = 2;
+    const CARA: u64 = 3;
+
+    struct World {
+        channel: Option<&'static str>,
+        sharers: Vec<u64>,
+        already: Vec<u64>,
+        watched: Vec<u64>,
+        session: Option<Session>,
+        notices: Vec<Notice>,
+        connection: u64,
+    }
+
+    impl World {
+        fn new() -> Self {
+            Self {
+                channel: Some("lobby"),
+                sharers: Vec::new(),
+                already: Vec::new(),
+                watched: Vec::new(),
+                session: None,
+                notices: Vec::new(),
+                connection: 1,
+            }
+        }
+
+        fn now(&self) -> LiveNow<'_> {
+            LiveNow {
+                me: ME,
+                connection: self.connection,
+                channel: self.channel,
+                sharers: &self.sharers,
+                already: &self.already,
+                watched: &self.watched,
+                watch_channel: Some("lobby"),
+                session: self.session.as_ref(),
+                notices: &self.notices,
+            }
+        }
+
+        fn look(&self, memory: &mut LiveMemory) -> (LiveCards, Vec<LiveLine>) {
+            let now = self.now();
+            memory.follow(&now);
+            let lines = memory.lines(&now).into_iter().map(|(_, l)| l).collect();
+            (memory.cards(&now), lines)
+        }
+
+        fn notice(&mut self, started: bool, user: u64, title: &str) {
+            let serial = self.notices.last().map_or(1, |n| n.serial + 1);
+            self.notices.push(Notice {
+                serial,
+                channel: "lobby".into(),
+                started,
+                user,
+                title: title.into(),
+                item: String::new(),
+            });
+        }
+    }
+
+    fn session(controller: u64, viewers: &[u64], title: Option<&str>) -> Session {
+        Session {
+            controller_id: controller,
+            viewers: viewers.to_vec(),
+            current: title.map(|t| Item {
+                title: t.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn shown(cards: &LiveCards) -> Vec<Live> {
+        cards.cards.iter().map(|c| c.live).collect()
+    }
+
+    #[test]
+    fn a_share_has_a_card_until_it_is_open_and_again_after_leaving_it() {
+        let mut memory = LiveMemory::default();
+        let mut world = World::new();
+        world.sharers = vec![BEN];
+        let (cards, _) = world.look(&mut memory);
+        assert_eq!(
+            cards.cards,
+            [LiveCard {
+                live: Live::Share(BEN),
+                who: BEN,
+                lead: Lead::Started,
+                full: false,
+            }]
+        );
+        // Opened: gone. Left: back.
+        world.watched = vec![BEN];
+        assert!(world.look(&mut memory).0.cards.is_empty());
+        world.watched.clear();
+        assert_eq!(shown(&world.look(&mut memory).0), [Live::Share(BEN)]);
+    }
+
+    #[test]
+    fn no_card_for_your_own_share_nor_outside_voice() {
+        let mut memory = LiveMemory::default();
+        let mut world = World::new();
+        world.sharers = vec![ME];
+        assert!(world.look(&mut memory).0.cards.is_empty());
+        world.sharers = vec![BEN];
+        world.channel = None;
+        assert!(world.look(&mut memory).0.cards.is_empty());
+    }
+
+    #[test]
+    fn a_share_already_on_on_arrival_is_sharing() {
+        let mut memory = LiveMemory::default();
+        let mut world = World::new();
+        world.sharers = vec![BEN];
+        world.already = vec![BEN];
+        assert_eq!(world.look(&mut memory).0.cards[0].lead, Lead::Sharing);
+    }
+
+    #[test]
+    fn watch_together_has_a_card_until_joined_and_again_after_leaving() {
+        let mut memory = LiveMemory::default();
+        let mut world = World::new();
+        world.session = Some(session(BEN, &[BEN, CARA], Some("Highlights")));
+        world.notice(true, BEN, "Highlights");
+        let (cards, lines) = world.look(&mut memory);
+        assert_eq!(
+            cards.cards,
+            [LiveCard {
+                live: Live::Together,
+                who: BEN,
+                lead: Lead::Started,
+                full: false,
+            }]
+        );
+        // Its start is on the card, not a line.
+        assert!(lines.is_empty());
+        world.session = Some(session(BEN, &[BEN, CARA, ME], Some("Highlights")));
+        assert!(world.look(&mut memory).0.cards.is_empty());
+        world.session = Some(session(BEN, &[BEN, CARA], Some("Highlights")));
+        assert_eq!(shown(&world.look(&mut memory).0), [Live::Together]);
+    }
+
+    #[test]
+    fn watch_together_with_no_notice_says_who_is_in_control() {
+        let mut memory = LiveMemory::default();
+        let mut world = World::new();
+        world.session = Some(session(CARA, &[CARA], None));
+        let card = world.look(&mut memory).0.cards[0];
+        assert_eq!((card.who, card.lead), (CARA, Lead::InControl));
+        // A later session's card isn't credited to the first one's notice.
+        world.notice(true, BEN, "First");
+        world.look(&mut memory);
+        world.session = None;
+        world.look(&mut memory);
+        world.session = Some(session(CARA, &[CARA], None));
+        let card = world.look(&mut memory).0.cards[0];
+        assert_eq!((card.who, card.lead), (CARA, Lead::InControl));
+    }
+
+    #[test]
+    fn cards_show_whichever_text_channel_is_read() {
+        // Nothing here depends on the text channel on screen: the cards
+        // follow the voice channel alone.
+        let mut memory = LiveMemory::default();
+        let mut world = World::new();
+        world.sharers = vec![BEN];
+        world.session = Some(session(CARA, &[CARA], None));
+        assert_eq!(world.look(&mut memory).0.cards.len(), 2);
+        // Watch together's state for another channel isn't this one's.
+        let mut now = world.now();
+        now.watch_channel = Some("gaming");
+        memory.follow(&now);
+        assert_eq!(shown(&memory.cards(&now)), [Live::Share(BEN)]);
+    }
+
+    #[test]
+    fn more_than_two_collapse_into_a_count_newest_nearest_the_box() {
+        let mut memory = LiveMemory::default();
+        let mut world = World::new();
+        world.sharers = vec![BEN];
+        world.look(&mut memory);
+        world.session = Some(session(CARA, &[CARA], None));
+        world.look(&mut memory);
+        world.sharers = vec![BEN, CARA];
+        let (cards, _) = world.look(&mut memory);
+        assert_eq!(shown(&cards), [Live::Together, Live::Share(CARA)]);
+        assert_eq!(cards.more, 1);
+        world.sharers = vec![BEN, CARA, 4, 5];
+        let (cards, _) = world.look(&mut memory);
+        assert_eq!(shown(&cards), [Live::Share(4), Live::Share(5)]);
+        assert_eq!(cards.more, 3);
+    }
+
+    #[test]
+    fn open_is_off_with_eight_shares_shown() {
+        let mut memory = LiveMemory::default();
+        let mut world = World::new();
+        world.sharers = (10..19).collect();
+        world.watched = (10..17).collect();
+        assert!(!world.look(&mut memory).0.cards[0].full);
+        world.watched = (10..18).collect();
+        let (cards, _) = world.look(&mut memory);
+        assert_eq!(shown(&cards), [Live::Share(18)]);
+        assert!(cards.cards[0].full);
+        // Watch together opens whatever the shares.
+        world.session = Some(session(CARA, &[CARA], None));
+        let (cards, _) = world.look(&mut memory);
+        assert!(!cards.cards[1].full);
+    }
+
+    #[test]
+    fn what_ends_while_here_gets_a_line_and_leaving_says_nothing() {
+        let mut memory = LiveMemory::default();
+        let mut world = World::new();
+        world.sharers = vec![BEN, ME];
+        world.session = Some(session(CARA, &[CARA, ME], Some("Highlights")));
+        world.look(&mut memory);
+        world.sharers = vec![ME];
+        world.session = None;
+        let (cards, lines) = world.look(&mut memory);
+        assert!(cards.cards.is_empty());
+        assert_eq!(
+            lines,
+            [
+                LiveLine::ShareEnded { who: BEN },
+                LiveLine::WatchEnded {
+                    title: Some("Highlights".into())
+                }
+            ]
+        );
+        // Your own share ending says nothing here.
+        world.sharers.clear();
+        assert_eq!(world.look(&mut memory).1.len(), 2);
+        // Leaving voice isn't an end, and forgets what was told.
+        world.sharers = vec![BEN];
+        world.look(&mut memory);
+        world.channel = None;
+        world.sharers.clear();
+        assert!(world.look(&mut memory).1.is_empty());
+        world.channel = Some("lobby");
+        assert!(world.look(&mut memory).1.is_empty());
+    }
+
+    #[test]
+    fn notices_read_as_lines_by_what_was_true_when_they_came() {
+        let mut memory = LiveMemory::default();
+        let mut world = World::new();
+        world.session = Some(session(BEN, &[BEN, ME], Some("One")));
+        world.look(&mut memory);
+        // Already watching: its start is a line. Your own start isn't.
+        world.notice(true, BEN, "Two");
+        world.notice(true, ME, "Three");
+        world.notice(false, CARA, "Four");
+        assert_eq!(
+            world.look(&mut memory).1,
+            [
+                LiveLine::WatchStarted {
+                    who: BEN,
+                    title: "Two".into()
+                },
+                LiveLine::Added {
+                    who: CARA,
+                    title: "Four".into()
+                }
+            ]
+        );
+        // Leaving later doesn't change how they read.
+        world.session = Some(session(BEN, &[BEN], Some("One")));
+        assert_eq!(world.look(&mut memory).1.len(), 2);
+        // A notice for another channel isn't this one's.
+        world.notices.push(Notice {
+            serial: 9,
+            channel: "gaming".into(),
+            started: false,
+            user: CARA,
+            title: "Elsewhere".into(),
+            item: String::new(),
+        });
+        assert_eq!(world.look(&mut memory).1.len(), 2);
+    }
+
+    #[test]
+    fn a_reconnect_or_another_channel_starts_afresh() {
+        let mut memory = LiveMemory::default();
+        let mut world = World::new();
+        world.notice(false, CARA, "Old");
+        assert_eq!(world.look(&mut memory).1.len(), 1);
+        world.connection = 2;
+        assert!(world.look(&mut memory).1.is_empty());
+        world.notice(false, CARA, "New");
+        assert_eq!(world.look(&mut memory).1.len(), 1);
+    }
+
+    #[test]
+    fn lines_go_after_two_minutes_and_only_the_newest_three_show() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut seen = HashMap::new();
+        let keys = [LineKey::Notice(1), LineKey::Control(1)];
+        assert_eq!(fresh_lines(&keys, &mut seen, start), keys);
+        let later = start + Duration::from_secs(60);
+        let keys = [
+            LineKey::Notice(1),
+            LineKey::Control(1),
+            LineKey::Notice(2),
+            LineKey::Ended(1),
+        ];
+        assert_eq!(
+            fresh_lines(&keys, &mut seen, later),
+            [LineKey::Control(1), LineKey::Notice(2), LineKey::Ended(1)]
+        );
+        // The first two go at two minutes; the others stay.
+        let gone = start + LINE_FOR;
+        assert_eq!(
+            fresh_lines(&keys, &mut seen, gone),
+            [LineKey::Notice(2), LineKey::Ended(1)]
+        );
+        // A line no longer there is forgotten.
+        fresh_lines(&[LineKey::Ended(1)], &mut seen, gone);
+        assert_eq!(seen.len(), 1);
+    }
+}
+
+// ---- The pane a share or Watch together shows in --------------------------------
+
+// Heights are in 100% pixels, so the interface scale counts: a 1280 x 800
+// window at 150% is 853 x 533. "The column" is what is under the channel's
+// header: the pane, then the messages and the message box.
+
+/// What the pane takes besides its video: the title row (37.5, two lines of
+/// text), the controls row (28), the gaps between the three rows (2 x 10),
+/// the padding (2 x 12) and the border.
+pub const PANE_ROWS: f32 = 110.5;
+/// The gap between the pane's rows.
+pub const PANE_GAP: f32 = 10.;
+/// What the video leaves for the messages and the message box together.
+const CHAT_ROOM: f32 = 150.;
+/// With less than this the chat isn't usable beside the video.
+const CHAT_LEAST: f32 = 110.;
+/// The box shown in the place of a video that plays in its own window.
+pub const NOTE_HEIGHT: f32 = 96.;
+/// The most, and the least, the queue takes under that box.
+const UNDER_MOST: f32 = 160.;
+const UNDER_LEAST: f32 = 80.;
+/// In windows under this height the chat can be hidden.
+pub const SMALL_UNDER: f32 = 700.;
+
+/// The height of the large pane's video in a window `window` high whose
+/// column is `column` high: 42% of the window, between 200 and 480, but
+/// never so much that the chat gets under 150, unless that takes it under
+/// 200. A share and Watch together use the same, so they are laid out alike.
+pub fn video_height(window: f32, column: f32) -> f32 {
+    let video = (0.42 * window).clamp(200., 480.);
+    video.min(column - PANE_ROWS - CHAT_ROOM).max(200.)
+}
+
+/// What the large pane holds between its title and its controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Holds {
+    /// The video, or a column at its height.
+    Video,
+    /// The box of a video in its own window.
+    Note,
+    /// That box, with the queue under it.
+    NoteAndQueue,
+}
+
+/// How the chat shows under the large pane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChatPart {
+    #[default]
+    Shown,
+    /// The pane fills the column.
+    Hidden,
+    /// In the video's place, between the pane's rows and the window's
+    /// bottom: shown in a window too small for both.
+    Instead,
+}
+
+/// How the large pane and the chat share the column.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Room {
+    pub chat: ChatPart,
+    /// The window is small enough for a button that hides the chat.
+    pub small: bool,
+    /// The video box. With the chat hidden it takes what is left instead.
+    pub video: f32,
+    /// The most the queue takes under a [`Holds::NoteAndQueue`] box.
+    pub under: f32,
+    /// What is left for the messages and the message box.
+    pub chat_height: f32,
+}
+
+/// Shares out a `column` in a window `window` high. The chat shows or not
+/// as the person chose; while they haven't, it is hidden where the pane
+/// would leave it under 110. Chosen there, it takes the video's place, so
+/// the message box is never pushed off the window. A larger window always
+/// shows both.
+pub fn room(window: f32, column: f32, holds: Holds, choice: Option<bool>) -> Room {
+    let small = window < SMALL_UNDER;
+    let video = video_height(window, column);
+    let beside_note = column - PANE_ROWS - NOTE_HEIGHT - PANE_GAP;
+    let under = (beside_note - CHAT_ROOM).clamp(UNDER_LEAST, UNDER_MOST);
+    let left = column
+        - PANE_ROWS
+        - match holds {
+            Holds::Video => video,
+            Holds::Note => NOTE_HEIGHT,
+            Holds::NoteAndQueue => NOTE_HEIGHT + PANE_GAP + under,
+        };
+    let fits = !small || left >= CHAT_LEAST;
+    let chat = match (choice.unwrap_or(fits) || !small, fits) {
+        (false, _) => ChatPart::Hidden,
+        (true, true) => ChatPart::Shown,
+        (true, false) => ChatPart::Instead,
+    };
+    Room {
+        chat,
+        small,
+        video,
+        under: match chat {
+            ChatPart::Hidden => beside_note.clamp(0., UNDER_MOST),
+            _ => under,
+        },
+        chat_height: match chat {
+            ChatPart::Hidden => 0.,
+            ChatPart::Shown => left,
+            // The rows without the video, and without its gap.
+            ChatPart::Instead => column - PANE_ROWS + PANE_GAP,
+        },
+    }
+}
+
+/// How high the message box's text may grow, and what waits above it in
+/// the box (files, a link's card), in a chat `chat` high, so the box stays
+/// inside it. `strip` is the "Replying to" row; `waiting`, whether anything
+/// waits.
+pub fn message_box_room(chat: f32, strip: bool, waiting: bool) -> (f32, f32) {
+    // Under the box, its padding and border, and the strip.
+    let free = chat - 16. - 10. - if strip { 30. } else { 0. };
+    let text = (free - if waiting { 120. } else { 24. }).clamp(36., 200.);
+    (text, (free - text).max(0.))
+}
+
+/// The content width from which the controls row has room for the time.
+pub const TIME_FROM: f32 = 500.;
+/// The content width from which it has room for the volume's slider, and
+/// for 8px between the controls.
+pub const SLIDER_FROM: f32 = 418.;
+
+/// Something the hidden chat has to show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum News {
+    /// A card for something live.
+    Card(Live),
+    Line(LineKey),
+}
+
+/// What of a channel's chat was there when it was last on screen, to say
+/// when something arrived since.
+#[derive(Debug, Default)]
+pub struct Arrivals {
+    channel: Option<String>,
+    /// The newest message then; `None` until the channel's are loaded.
+    message: Option<u64>,
+    known: HashSet<News>,
+}
+
+impl Arrivals {
+    /// Whether something arrived while the chat is `hidden`. `newest` is the
+    /// newest message's id and the newest from someone else (0 for none),
+    /// or `None` while they load; `there`, the cards and lines there are;
+    /// `open`, what is live and open here, which is no news once left.
+    pub fn look(
+        &mut self,
+        hidden: bool,
+        channel: Option<&str>,
+        newest: Option<(u64, u64)>,
+        there: &[News],
+        open: &[Live],
+    ) -> bool {
+        let open = open.iter().map(|live| News::Card(*live));
+        if !hidden || self.channel.as_deref() != channel {
+            self.channel = channel.map(str::to_owned);
+            self.message = newest.map(|(id, _)| id);
+            self.known = there.iter().copied().chain(open).collect();
+            return false;
+        }
+        let open: Vec<News> = open.collect();
+        // Ended: the same person going live again is news.
+        self.known.retain(|n| there.contains(n) || open.contains(n));
+        self.known.extend(open);
+        if self.message.is_none() {
+            self.message = newest.map(|(id, _)| id);
+        }
+        let message = newest
+            .zip(self.message)
+            .is_some_and(|((_, theirs), seen)| theirs > seen);
+        message || there.iter().any(|n| !self.known.contains(n))
+    }
+}
+
+/// The content width, in 100% pixels, from which a column fits beside the
+/// pane's video. Under it, the column takes the video's place.
+pub const BESIDE_FROM: f32 = 900.;
+
+/// How a part of the pane's side column shows: Watch together's queue, or
+/// the small tiles of the other things open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColumnPart {
+    /// Nothing is in it, and there is no button for it.
+    Empty,
+    Closed,
+    /// Open, beside the video.
+    Beside,
+    /// Open, in the video's place.
+    Instead,
+}
+
+impl ColumnPart {
+    pub fn open(self) -> bool {
+        matches!(self, Self::Beside | Self::Instead)
+    }
+}
+
+/// How the queue shows with `queued` items in a pane whose content is
+/// `width` 100% pixels wide: as the person chose for this session, or open
+/// where it fits beside the video while they haven't chosen.
+pub fn queue_panel(width: f32, choice: Option<bool>, queued: usize) -> ColumnPart {
+    let fits = width >= BESIDE_FROM;
+    if queued == 0 {
+        ColumnPart::Empty
+    } else if !choice.unwrap_or(fits) {
+        ColumnPart::Closed
+    } else if fits {
+        ColumnPart::Beside
+    } else {
+        ColumnPart::Instead
+    }
+}
+
+/// How the small tiles of the `others` things open show: always beside
+/// the video where they fit; under that width only while `opened` with
+/// their button, in the video's place.
+pub fn others_panel(width: f32, opened: bool, others: usize) -> ColumnPart {
+    queue_panel(width, Some(opened || width >= BESIDE_FROM), others)
+}
+
+/// Which of the things open here is large, and in what order they were
+/// opened. This device's own choice: nothing of it is told to the server.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Layout {
+    /// The things open, the one opened last at the end.
+    order: Vec<Live>,
+    /// Always one of `order`, and there whenever anything is open.
+    large: Option<Live>,
+}
+
+impl Layout {
+    /// Takes in what is `open` now, however it was opened or ended: what
+    /// is new becomes large, and when the large one went, the one opened
+    /// last of the rest does. Says whether another is large than before.
+    pub fn follow(&mut self, open: &[Live]) -> bool {
+        let before = self.large;
+        self.order.retain(|live| open.contains(live));
+        for live in open {
+            if !self.order.contains(live) {
+                self.order.push(*live);
+                self.large = Some(*live);
+            }
+        }
+        if self.large.is_none_or(|live| !self.order.contains(&live)) {
+            self.large = self.order.last().copied();
+        }
+        self.large != before
+    }
+
+    /// Makes `live` the large one, if it is open.
+    pub fn make_large(&mut self, live: Live) {
+        if self.order.contains(&live) {
+            self.large = Some(live);
+        }
+    }
+
+    pub fn large(&self) -> Option<Live> {
+        self.large
+    }
+
+    /// The small ones, in the order they were opened.
+    pub fn others(&self) -> Vec<Live> {
+        let others = self.order.iter().copied();
+        others.filter(|live| Some(*live) != self.large).collect()
+    }
+}
+
+/// What "Stop for everyone?" says: who it ends for and what it clears, or,
+/// on a server that can't end it (no `watch.stop`), what it does instead.
+pub fn stop_question(people: usize, queued: usize, ends: bool) -> String {
+    if !ends {
+        return "This stops the video and clears the queue. The others stay until they leave."
+            .into();
+    }
+    let people = match people {
+        1 => "1 person".to_string(),
+        n => format!("{n} people"),
+    };
+    match queued {
+        0 => format!("This ends Watch together for {people}."),
+        1 => format!("This ends Watch together for {people} and clears the 1 video in the queue."),
+        n => {
+            format!("This ends Watch together for {people} and clears the {n} videos in the queue.")
+        }
+    }
+}
+
+// ---- When there is no video to show ---------------------------------------------
+
+/// Why Watch together can't play on a Windows without WebView2.
+#[cfg_attr(not(any(windows, test, feature = "preview")), allow(dead_code))]
+pub const NEEDS_WEBVIEW2: &str = "Install Microsoft Edge WebView2 to watch together.";
+
+/// What the button under the words does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Remedy {
+    /// The next in the queue, for everyone.
+    Skip,
+    /// `/watch ` in the message box, as + › Watch together.
+    AddLink,
+    /// Start the player, or the share, again.
+    TryAgain,
+}
+
+/// Said in the video's place when there is no video to show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CantPlay {
+    pub icon: &'static str,
+    pub words: String,
+    pub remedy: Option<Remedy>,
+}
+
+/// What decides whether Watch together can play here.
+#[derive(Clone, Copy, Debug)]
+pub struct TogetherNow<'a> {
+    /// The session has a current item.
+    pub item: bool,
+    /// Who is in control, when it isn't you.
+    pub controller: Option<&'a str>,
+    /// Why the player couldn't start, in words.
+    pub unavailable: Option<&'a str>,
+    /// The player's error code for the current item.
+    pub error: Option<&'a str>,
+}
+
+/// Why Watch together shows no video, if it can't. An empty queue comes
+/// before a player that couldn't start: there is nothing to play yet.
+pub fn together_cant_play(now: TogetherNow) -> Option<CantPlay> {
+    let yours = |remedy| now.controller.is_none().then_some(remedy);
+    if !now.item {
+        return Some(CantPlay {
+            icon: "playlist_play",
+            words: match now.controller {
+                None => "The queue is empty. Add a link with /watch.".into(),
+                Some(name) => format!("The queue is empty. {name} can add a link."),
+            },
+            remedy: yours(Remedy::AddLink),
+        });
+    }
+    if let Some(why) = now.unavailable {
+        return Some(CantPlay {
+            icon: "warning",
+            words: why.to_owned(),
+            remedy: Some(Remedy::TryAgain),
+        });
+    }
+    let code = now.error?;
+    let words = error_words(code);
+    Some(CantPlay {
+        icon: "warning",
+        words: match now.controller {
+            Some(name) if blocked(code) => format!("{words} {name} can skip it."),
+            _ => words.into(),
+        },
+        remedy: yours(Remedy::Skip),
+    })
+}
+
+/// What a share without a picture says: that it waits for the first, or
+/// why it can't be shown.
+pub fn share_cant_show(name: &str, failure: Option<&str>) -> CantPlay {
+    match failure {
+        Some(why) => CantPlay {
+            icon: "warning",
+            words: why.to_owned(),
+            remedy: Some(Remedy::TryAgain),
+        },
+        None => CantPlay {
+            icon: "cast",
+            words: format!("Waiting for {name}'s screen…"),
+            remedy: None,
+        },
+    }
+}
+
+/// YouTube's codes for a video that plays only on its own site.
+fn blocked(code: &str) -> bool {
+    matches!(code, "youtube-101" | "youtube-150" | "youtube-153")
+}
+
+/// The player's error, in words.
+fn error_words(code: &str) -> &'static str {
+    match code {
+        code if blocked(code) => "Its owner doesn't allow it to play outside YouTube.",
+        "youtube-100" => "This video was removed or made private.",
+        "youtube-2" | "youtube-5" => "YouTube couldn't play this video.",
+        "unreachable" => "The player couldn't reach the site.",
+        _ => "This can't be played here.",
+    }
+}
+
+#[cfg(test)]
+mod cant_play_tests {
+    use super::*;
+
+    const PLAYS: TogetherNow = TogetherNow {
+        item: true,
+        controller: None,
+        unavailable: None,
+        error: None,
+    };
+    const BENS: TogetherNow = TogetherNow {
+        controller: Some("ben"),
+        ..PLAYS
+    };
+
+    fn says(now: TogetherNow) -> (&'static str, String, Option<Remedy>) {
+        let state = together_cant_play(now).expect("a reason");
+        (state.icon, state.words, state.remedy)
+    }
+
+    #[test]
+    fn nothing_is_said_while_it_plays() {
+        assert_eq!(together_cant_play(PLAYS), None);
+        assert_eq!(together_cant_play(BENS), None);
+    }
+
+    #[test]
+    fn a_blocked_video_is_skipped_by_the_person_in_control() {
+        for code in ["youtube-101", "youtube-150", "youtube-153"] {
+            let error = Some(code);
+            assert_eq!(
+                says(TogetherNow { error, ..PLAYS }),
+                (
+                    "warning",
+                    "Its owner doesn't allow it to play outside YouTube.".into(),
+                    Some(Remedy::Skip)
+                )
+            );
+            assert_eq!(
+                says(TogetherNow { error, ..BENS }),
+                (
+                    "warning",
+                    "Its owner doesn't allow it to play outside YouTube. ben can skip it.".into(),
+                    None
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn any_other_error_is_in_words() {
+        for (code, words) in [
+            ("youtube-100", "This video was removed or made private."),
+            ("youtube-2", "YouTube couldn't play this video."),
+            ("youtube-5", "YouTube couldn't play this video."),
+            ("unreachable", "The player couldn't reach the site."),
+            ("soundcloud", "This can't be played here."),
+        ] {
+            let error = Some(code);
+            let expected = |remedy| ("warning", words.to_owned(), remedy);
+            assert_eq!(
+                says(TogetherNow { error, ..PLAYS }),
+                expected(Some(Remedy::Skip))
+            );
+            assert_eq!(says(TogetherNow { error, ..BENS }), expected(None));
+        }
+    }
+
+    #[test]
+    fn an_empty_queue_says_who_can_add_a_link() {
+        // Whatever the player said before.
+        for (unavailable, error) in [(None, None), (Some(NEEDS_WEBVIEW2), Some("youtube-150"))] {
+            let empty = |now| TogetherNow {
+                item: false,
+                unavailable,
+                error,
+                ..now
+            };
+            assert_eq!(
+                says(empty(PLAYS)),
+                (
+                    "playlist_play",
+                    "The queue is empty. Add a link with /watch.".into(),
+                    Some(Remedy::AddLink)
+                )
+            );
+            assert_eq!(
+                says(empty(BENS)),
+                (
+                    "playlist_play",
+                    "The queue is empty. ben can add a link.".into(),
+                    None
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_player_that_couldnt_start_is_tried_again_by_anyone() {
+        for now in [PLAYS, BENS] {
+            assert_eq!(
+                says(TogetherNow {
+                    unavailable: Some(NEEDS_WEBVIEW2),
+                    ..now
+                }),
+                (
+                    "warning",
+                    "Install Microsoft Edge WebView2 to watch together.".into(),
+                    Some(Remedy::TryAgain)
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_share_waits_or_says_why_it_cant_be_shown() {
+        assert_eq!(
+            share_cant_show("ben", None),
+            CantPlay {
+                icon: "cast",
+                words: "Waiting for ben's screen…".into(),
+                remedy: None
+            }
+        );
+        let why = "This screen share can't be shown. The video codec couldn't start.";
+        assert_eq!(
+            share_cant_show("ben", Some(why)),
+            CantPlay {
+                icon: "warning",
+                words: why.into(),
+                remedy: Some(Remedy::TryAgain)
+            }
+        );
+    }
+}
+
+#[cfg(test)]
+mod pane_tests {
+    use super::*;
+
+    /// The title bar (64) and the channel's header (72).
+    const ABOVE: f32 = 136.;
+
+    fn room_at(height: f32, scale: f32, holds: Holds, choice: Option<bool>) -> Room {
+        let window = height / scale;
+        room(window, window - ABOVE, holds, choice)
+    }
+
+    fn near(a: f32, b: f32) {
+        assert!((a - b).abs() < 0.1, "{a} is not {b}");
+    }
+
+    #[test]
+    fn the_video_leaves_the_chat_its_room() {
+        // 1280 x 800: 42% of the window.
+        near(video_height(800., 664.), 336.);
+        // 940 x 600: 464 - 110.5 - 150, not 42% (252).
+        near(video_height(600., 464.), 203.5);
+        // 1280 x 800 at 150%, 533 high: 200, not 136.8.
+        near(video_height(533.33, 397.33), 200.);
+        // Never over 480.
+        near(video_height(1600., 1464.), 480.);
+    }
+
+    #[test]
+    fn the_chat_starts_hidden_only_where_it_would_get_under_110() {
+        let at = |height, scale| room_at(height, scale, Holds::Video, None);
+        let room = at(800., 1.);
+        assert_eq!((room.chat, room.small), (ChatPart::Shown, false));
+        near(room.chat_height, 217.5);
+        let room = at(600., 1.);
+        assert_eq!((room.chat, room.small), (ChatPart::Shown, true));
+        near(room.chat_height, 150.);
+        // 86.8 would be left.
+        assert_eq!(at(800., 1.5).chat, ChatPart::Hidden);
+        assert_eq!(at(600., 1.25).chat, ChatPart::Hidden);
+        assert_eq!(at(600., 1.5).chat, ChatPart::Hidden);
+        // Either side of 110.
+        assert_eq!(at(557., 1.).chat, ChatPart::Shown);
+        assert_eq!(at(556., 1.).chat, ChatPart::Hidden);
+    }
+
+    #[test]
+    fn the_choice_about_the_chat_counts_in_small_windows_only() {
+        let at = |height, choice| room_at(height, 1., Holds::Video, choice);
+        assert_eq!(at(600., Some(false)).chat, ChatPart::Hidden);
+        assert_eq!(at(600., Some(true)).chat, ChatPart::Shown);
+        assert_eq!(at(699., Some(false)).chat, ChatPart::Hidden);
+        assert_eq!(at(700., Some(false)).chat, ChatPart::Shown);
+        assert!(!at(700., None).small);
+        // Shown where both don't fit: the chat has the video's place.
+        let room = at(480., Some(true));
+        assert_eq!(room.chat, ChatPart::Instead);
+        near(room.chat_height, 243.5);
+    }
+
+    #[test]
+    fn at_every_scale_the_message_box_fits_and_the_video_has_200_real_pixels() {
+        // The typing line, a one-line message box and the padding under it.
+        const BOX: f32 = 24. + 46. + 16.;
+        for percent in 80..=150 {
+            let scale = percent as f32 / 100.;
+            for height in [600., 800.] {
+                let column = height / scale - ABOVE;
+                for holds in [Holds::Video, Holds::Note, Holds::NoteAndQueue] {
+                    for choice in [None, Some(true), Some(false)] {
+                        let room = room_at(height, scale, holds, choice);
+                        let at = format!("{height} at {percent}%, {holds:?}, {choice:?}: {room:?}");
+                        let content = match (room.chat, holds) {
+                            (ChatPart::Hidden, _) => column - PANE_ROWS,
+                            (ChatPart::Instead, _) => -PANE_GAP,
+                            (_, Holds::Video) => room.video,
+                            (_, Holds::Note) => NOTE_HEIGHT,
+                            (_, Holds::NoteAndQueue) => NOTE_HEIGHT + PANE_GAP + room.under,
+                        };
+                        // The pane and the chat are the column, no more.
+                        near(PANE_ROWS + content + room.chat_height, column);
+                        match room.chat {
+                            ChatPart::Hidden => assert!(content * scale >= 200., "{at}"),
+                            _ => assert!(room.chat_height >= BOX, "{at}"),
+                        }
+                        if room.chat == ChatPart::Shown && holds == Holds::Video {
+                            assert!(room.video * scale >= 160., "{at}");
+                            assert!(room.video >= 200., "{at}");
+                        }
+                        if choice.is_none() {
+                            assert_ne!(room.chat, ChatPart::Instead, "{at}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_message_box_and_what_waits_in_it_stay_inside_the_chat() {
+        assert_eq!(message_box_room(400., false, false), (200., 174.));
+        for chat in 110..=600 {
+            for (strip, waiting) in [(false, false), (true, false), (false, true), (true, true)] {
+                let (text, above) = message_box_room(chat as f32, strip, waiting);
+                assert!((36. ..=200.).contains(&text));
+                let above = if waiting { above } else { 0. };
+                let strip = if strip { 30. } else { 0. };
+                assert!(strip + above + text + 26. <= chat as f32);
+            }
+        }
+    }
+
+    #[test]
+    fn a_hidden_chat_tells_of_what_arrived_since() {
+        const CARD: News = News::Card(Live::Share(3));
+        const LINE: News = News::Line(LineKey::Notice(1));
+        let mut chat = Arrivals::default();
+        let lobby = Some("lobby");
+        // Hidden from the first look: what is there is no news.
+        assert!(!chat.look(true, lobby, None, &[CARD], &[]));
+        assert!(!chat.look(true, lobby, Some((5, 5)), &[CARD], &[]));
+        // Your own message, then someone else's.
+        assert!(!chat.look(true, lobby, Some((6, 5)), &[CARD], &[]));
+        assert!(chat.look(true, lobby, Some((7, 7)), &[CARD], &[]));
+        // Shown, then hidden again: seen.
+        assert!(!chat.look(false, lobby, Some((7, 7)), &[CARD], &[]));
+        assert!(!chat.look(true, lobby, Some((7, 7)), &[CARD], &[]));
+        assert!(chat.look(true, lobby, Some((7, 7)), &[CARD, LINE], &[]));
+        assert!(!chat.look(false, lobby, Some((7, 7)), &[LINE], &[]));
+        // Opened from elsewhere, then left: its card is no news.
+        assert!(!chat.look(true, lobby, Some((7, 7)), &[LINE], &[Live::Share(3)]));
+        assert!(!chat.look(true, lobby, Some((7, 7)), &[LINE, CARD], &[]));
+        // Ended, then live again.
+        assert!(!chat.look(true, lobby, Some((7, 7)), &[LINE], &[]));
+        assert!(chat.look(true, lobby, Some((7, 7)), &[LINE, CARD], &[]));
+        // Another channel starts afresh.
+        assert!(!chat.look(true, Some("den"), Some((90, 90)), &[CARD], &[]));
+    }
+
+    #[test]
+    fn the_queue_starts_open_where_it_fits_beside_the_video() {
+        assert_eq!(queue_panel(948., None, 3), ColumnPart::Beside);
+        assert_eq!(queue_panel(900., None, 3), ColumnPart::Beside);
+        assert_eq!(queue_panel(899., None, 3), ColumnPart::Closed);
+    }
+
+    #[test]
+    fn the_choice_about_the_queue_wins_over_the_width() {
+        assert_eq!(queue_panel(948., Some(false), 3), ColumnPart::Closed);
+        assert_eq!(queue_panel(948., Some(true), 3), ColumnPart::Beside);
+        assert_eq!(queue_panel(608., Some(true), 3), ColumnPart::Instead);
+        assert_eq!(queue_panel(608., Some(false), 3), ColumnPart::Closed);
+    }
+
+    #[test]
+    fn an_empty_queue_has_no_panel_and_no_button() {
+        for choice in [None, Some(true), Some(false)] {
+            for width in [608., 948.] {
+                assert_eq!(queue_panel(width, choice, 0), ColumnPart::Empty);
+            }
+        }
+        assert!(!ColumnPart::Empty.open() && !ColumnPart::Closed.open());
+        assert!(ColumnPart::Beside.open() && ColumnPart::Instead.open());
+    }
+
+    #[test]
+    fn the_others_are_beside_the_video_or_behind_their_button() {
+        assert_eq!(others_panel(948., false, 2), ColumnPart::Beside);
+        assert_eq!(others_panel(948., true, 2), ColumnPart::Beside);
+        assert_eq!(others_panel(899., false, 2), ColumnPart::Closed);
+        assert_eq!(others_panel(899., true, 2), ColumnPart::Instead);
+        assert_eq!(others_panel(948., true, 0), ColumnPart::Empty);
+        assert_eq!(others_panel(608., true, 0), ColumnPart::Empty);
+    }
+
+    const BEN: Live = Live::Share(2);
+    const CARA: Live = Live::Share(3);
+
+    #[test]
+    fn the_one_opened_last_is_large() {
+        let mut layout = Layout::default();
+        assert!(!layout.follow(&[]));
+        assert_eq!(layout.large(), None);
+        assert!(layout.follow(&[BEN]));
+        assert_eq!((layout.large(), layout.others()), (Some(BEN), vec![]));
+        // Wherever it is among what is open.
+        assert!(layout.follow(&[CARA, BEN]));
+        assert_eq!(layout.large(), Some(CARA));
+        assert!(layout.follow(&[CARA, BEN, Live::Together]));
+        assert_eq!(layout.large(), Some(Live::Together));
+        assert_eq!(layout.others(), [BEN, CARA]);
+        // Nothing changed.
+        assert!(!layout.follow(&[CARA, BEN, Live::Together]));
+        assert_eq!(layout.large(), Some(Live::Together));
+    }
+
+    #[test]
+    fn a_small_one_made_large_stays_so() {
+        let mut layout = Layout::default();
+        let open = [BEN, Live::Together];
+        layout.follow(&open);
+        layout.make_large(BEN);
+        assert!(!layout.follow(&open));
+        assert_eq!(layout.large(), Some(BEN));
+        assert_eq!(layout.others(), [Live::Together]);
+        // Already large, or not open: nothing changes.
+        layout.make_large(BEN);
+        layout.make_large(CARA);
+        assert_eq!(layout.large(), Some(BEN));
+    }
+
+    #[test]
+    fn the_one_opened_last_of_the_rest_takes_over() {
+        let mut layout = Layout::default();
+        layout.follow(&[BEN]);
+        layout.follow(&[BEN, Live::Together]);
+        layout.follow(&[BEN, Live::Together, CARA]);
+        layout.make_large(BEN);
+        assert!(layout.follow(&[Live::Together, CARA]));
+        assert_eq!(layout.large(), Some(CARA));
+        assert!(layout.follow(&[Live::Together]));
+        assert_eq!(layout.large(), Some(Live::Together));
+        assert!(layout.follow(&[]));
+        assert_eq!(layout, Layout::default());
+    }
+
+    #[test]
+    fn a_small_one_that_ends_is_dropped_and_opened_again_is_large() {
+        let mut layout = Layout::default();
+        layout.follow(&[BEN]);
+        layout.follow(&[BEN, Live::Together]);
+        assert!(!layout.follow(&[Live::Together]));
+        assert_eq!(layout.large(), Some(Live::Together));
+        assert!(layout.others().is_empty());
+        layout.follow(&[BEN, Live::Together]);
+        assert_eq!(layout.large(), Some(BEN));
+    }
+
+    #[test]
+    fn stopping_for_everyone_says_who_and_what_it_clears() {
+        assert_eq!(
+            stop_question(2, 3, true),
+            "This ends Watch together for 2 people and clears the 3 videos in the queue."
+        );
+        assert_eq!(
+            stop_question(1, 1, true),
+            "This ends Watch together for 1 person and clears the 1 video in the queue."
+        );
+        assert_eq!(
+            stop_question(3, 0, true),
+            "This ends Watch together for 3 people."
+        );
+        assert_eq!(
+            stop_question(2, 3, false),
+            "This stops the video and clears the queue. The others stay until they leave."
+        );
     }
 }

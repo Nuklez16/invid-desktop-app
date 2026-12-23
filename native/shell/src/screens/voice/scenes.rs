@@ -122,6 +122,37 @@ pub const SCENES: &[&str] = &[
     // while a link is typed.
     "voice-link-preview",
     "voice-link-preview-composer",
+    // Streams and Watch together: the cards over the message box (C1, C4,
+    // C3 in docs/local/streams-watch-together/screens).
+    "share-card",
+    "share-card-two",
+    "share-and-watch-cards",
+    // The pane's ⋯ menu, Stop for everyone's question and the line when
+    // control is handed to you (E3, E4, E5).
+    "voice-watch-menu",
+    "voice-watch-stop",
+    "voice-watch-handed",
+    // Watch together and ben's share both open: one large, the other a
+    // small tile beside it (F1, F2).
+    "both-watch-large",
+    "both-share-large",
+    // Watch together in the smallest window, 940x600, with the chat and
+    // with it hidden (F3, F4). Larger windows show no difference.
+    "voice-watch-small",
+    "voice-watch-small-no-chat",
+    // When it can't play (G2): with ana in control and with ben, and with
+    // Windows' WebView2 missing; then ben's share, waited for and failed.
+    "voice-watch-blocked",
+    "voice-watch-blocked-viewer",
+    "voice-watch-empty",
+    "voice-watch-empty-viewer",
+    "voice-watch-webview2",
+    "share-waiting",
+    "share-failed",
+    // The same in a share's own window's box, and in small tiles.
+    "share-pip-failed",
+    "both-watch-blocked",
+    "both-share-failed",
 ];
 
 /// The messages with a wide and a small link preview picture in
@@ -433,7 +464,116 @@ fn share_view() -> View {
     view.voice.share.sharers = vec![BEN];
     view.voice.share.watching = Some(BEN);
     view.voice.share.viewers.insert(BEN, vec![ANA, CARA]);
+    // How ben's share arrives here (D1).
+    view.voice.share.arriving.insert(
+        BEN,
+        invid_core::share::Arriving {
+            fps: 30,
+            loss_tenths: 0,
+            delay_ms: 80,
+            keyframes_expired: 0,
+        },
+    );
     view.voice.speaking = Vec::new();
+    view
+}
+
+/// Ana in Lobby, watching nothing, with cards for what is live: ben's
+/// Watch together (C2), ben's share (C1), ben's and cara's (C4), or
+/// cara's share and then ben's Watch together (C3).
+fn cards_view(state: &str) -> View {
+    let mut view = share_view();
+    as_me(&mut view, ANA);
+    let share = &mut view.voice.share;
+    share.watching = None;
+    share.viewers.clear();
+    share.sharers = match state {
+        "share-card" => vec![BEN],
+        "share-card-two" => vec![BEN, CARA],
+        "share-and-watch-cards" => vec![CARA],
+        _ => Vec::new(),
+    };
+    // A viewer the channel list doesn't show, so the counts match.
+    const DANA: u64 = 4;
+    if share.sharers.contains(&BEN) {
+        share.viewers.insert(BEN, vec![CARA, DANA]);
+    }
+    if share.sharers.contains(&CARA) {
+        share.viewers.insert(CARA, vec![BEN]);
+    }
+    if matches!(state, "voice-watch-join" | "share-and-watch-cards") {
+        use invid_core::watch::{Item, Notice, Session};
+        let title = "Ranked scrim highlights — week 12";
+        view.community.server.features.push("watch".into());
+        view.voice.watch = Box::new(invid_core::watch::View {
+            channel: Some("lobby".into()),
+            session: Some(Session {
+                controller_id: BEN,
+                viewers: vec![BEN, CARA],
+                current: Some(Item {
+                    id: "w1".into(),
+                    provider: "youtube".into(),
+                    media_id: "M7lc1UVf-VE".into(),
+                    url: "https://www.youtube.com/watch?v=M7lc1UVf-VE".into(),
+                    title: title.into(),
+                    added_by: BEN,
+                }),
+                playing: true,
+                ..Default::default()
+            }),
+            can_start: true,
+            notices: vec![Notice {
+                serial: 1,
+                channel: "lobby".into(),
+                started: true,
+                user: BEN,
+                title: title.into(),
+                item: "w1".into(),
+            }],
+            ..Default::default()
+        });
+    }
+    view
+}
+
+/// Ana and ben watching together in Lobby (E1 to E6), nothing shared, or
+/// with ben's share open too (F1, F2).
+fn watch_scene_view(state: &str) -> View {
+    let mut view = share_view();
+    as_me(&mut view, ANA);
+    if !state.starts_with("both-") {
+        view.voice.share = Default::default();
+    }
+    view.community.server.features.push("watch".into());
+    if state == "voice-watch-stop" {
+        // A server that can end it for everyone (E4).
+        view.community
+            .server
+            .features
+            .push(invid_core::watch::STOP.into());
+    }
+    let mut watch = super::fixtures::watch_view(state);
+    if state == "voice-watch-handed" {
+        // Ben had been in control and handed it to ana.
+        watch.control.push(invid_core::watch::ControlMessage {
+            serial: 1,
+            channel: "lobby".into(),
+            control: invid_core::watch::Control::Handed { by: BEN },
+        });
+        watch.controls = 1;
+    }
+    if state == "voice-watch-queue" {
+        // Ana added one, told in the chat with Show queue (E2).
+        watch.notices.push(invid_core::watch::Notice {
+            serial: 1,
+            channel: "lobby".into(),
+            started: false,
+            user: ANA,
+            title: "Flickermood by Forss".into(),
+            item: "w3".into(),
+        });
+    }
+    view.voice.watch = Box::new(watch);
     view
 }
 
@@ -786,10 +926,33 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
     let outage = || vec![saved("Outage Server", "127.0.0.1:37589")];
     let lobby = Some("lobby");
     let (saved, live_now, ended) = match state {
+        "voice-watch-join" | "share-card" | "share-card-two" | "share-and-watch-cards" => {
+            (fns(), Some(live(cards_view(state), None)), None)
+        }
+        "voice-watch"
+        | "voice-watch-queue"
+        | "voice-watch-viewer"
+        | "voice-watch-menu"
+        | "voice-watch-stop"
+        | "voice-watch-handed"
+        | "both-watch-large"
+        | "both-share-large"
+        | "voice-watch-small"
+        | "voice-watch-small-no-chat"
+        | "voice-watch-blocked"
+        | "voice-watch-blocked-viewer"
+        | "voice-watch-empty"
+        | "voice-watch-empty-viewer"
+        | "voice-watch-webview2"
+        | "both-watch-blocked"
+        | "both-share-failed" => (fns(), Some(live(watch_scene_view(state), None)), None),
         "share-viewers"
         | "share-volume"
         | "share-full"
         | "share-pip"
+        | "share-waiting"
+        | "share-failed"
+        | "share-pip-failed"
         | "share-sharing-viewers"
         | "voice-share-reduced"
         | "voice-watching-lossy"
@@ -1587,25 +1750,35 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         }
     }
     if state.starts_with("share-")
+        || state.starts_with("both-")
         || matches!(
             state,
             "voice-share-reduced" | "voice-watching-lossy" | "voice-unstable"
         )
     {
-        if let Some(frame) = screen_frame() {
+        if matches!(
+            state,
+            "share-failed" | "share-pip-failed" | "both-share-failed"
+        ) {
+            super::stage::set_failure(BEN, Some("The video codec couldn't start."));
+        } else if state != "share-waiting"
+            && let Some(frame) = screen_frame()
+        {
             super::stage::put(BEN, frame);
         }
         if let Some(frame) = solid(1280, 720, [0x50, 0x30, 0x20, 0xff]) {
             super::stage::put(ANA, frame);
         }
-        let stage = screen.read(cx).chat().read(cx).stage.clone();
+        let stage = screen.read(cx).chat().read(cx).panes.read(cx).stage.clone();
         match state {
             "share-full" => stage.update(cx, |s, cx| s.enter_full(BEN, window, cx)),
             "share-volume" => stage.update(cx, |s, cx| {
                 s.point_at(BEN);
                 cx.notify();
             }),
-            "share-pip" => stage.update(cx, |s, cx| s.pop_out(BEN, window, cx)),
+            "share-pip" | "share-pip-failed" => {
+                stage.update(cx, |s, cx| s.pop_out(BEN, window, cx))
+            }
             "share-sharing-viewers" => {
                 let bar = screen.read(cx).bar().clone();
                 bar.update(cx, |b, cx| b.open_share(window, cx));
@@ -1653,6 +1826,58 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         "voice-afk" => screen.update(cx, |s, cx| {
             s.chat().update(cx, |c, cx| c.open_panel(Panel::Info, cx))
         }),
+        "voice-watch"
+        | "voice-watch-queue"
+        | "voice-watch-viewer"
+        | "voice-watch-menu"
+        | "voice-watch-stop"
+        | "voice-watch-handed"
+        | "both-watch-large"
+        | "both-share-large"
+        | "voice-watch-small"
+        | "voice-watch-small-no-chat"
+        | "voice-watch-blocked"
+        | "voice-watch-blocked-viewer"
+        | "voice-watch-empty"
+        | "voice-watch-empty-viewer"
+        | "voice-watch-webview2"
+        | "both-watch-blocked"
+        | "both-share-failed" => {
+            let panes = screen.read(cx).chat().read(cx).panes.clone();
+            if state == "voice-watch-small-no-chat" {
+                panes.update(cx, |p, cx| p.choose_chat(false, cx));
+            }
+            if matches!(state, "both-share-large" | "both-watch-blocked") {
+                panes.update(cx, |p, cx| p.make_large(super::model::Live::Share(BEN), cx));
+            }
+            let together = panes.read(cx).together.clone();
+            together.update(cx, |t, cx| {
+                match state {
+                    "voice-watch-blocked" | "voice-watch-blocked-viewer" | "both-watch-blocked" => {
+                        t.cant_play_for_preview(None, Some("youtube-150"), cx)
+                    }
+                    "voice-watch-webview2" => {
+                        t.cant_play_for_preview(Some(super::model::NEEDS_WEBVIEW2), None, cx)
+                    }
+                    "voice-watch-empty" | "voice-watch-empty-viewer" => {}
+                    // The preview has no player to say how long the item is.
+                    _ => t.heard_for_preview(600_000, cx),
+                }
+                // The queue is closed in E1 and E3 to E7, though it fits;
+                // E2 and F1 have it as it starts.
+                if state != "voice-watch-queue" && !state.starts_with("both-") {
+                    t.choose_queue_for_preview(false, cx);
+                }
+                match state {
+                    "voice-watch-menu" => {
+                        t.open_menu(false, window, cx);
+                        crate::ui::context_menu::opened_by("watch-more", cx);
+                    }
+                    "voice-watch-stop" => t.ask_to_stop(cx),
+                    _ => {}
+                }
+            });
+        }
         "voice-afk-menu" | "voice-afk-menu-on" => screen.update(cx, |s, cx| {
             let on = if state == "voice-afk-menu" {
                 "gaming"
@@ -1967,8 +2192,13 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             if state == "voice-sharing"
                 && let Some(frame) = screen_frame()
             {
-                s.chat()
-                    .update(cx, |c, cx| c.stage.update(cx, |st, _| st.put(BEN, frame)));
+                s.chat().update(cx, |c, cx| {
+                    c.panes
+                        .read(cx)
+                        .stage
+                        .clone()
+                        .update(cx, |st, _| st.put(BEN, frame))
+                });
             }
             s.bar().update(cx, |b, cx| {
                 b.open_share(window, cx);
@@ -1981,7 +2211,7 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             let who = if state == "voice-share" { BEN } else { ANA };
             if let Some(frame) = screen_frame() {
                 s.chat().update(cx, |c, cx| {
-                    c.stage.update(cx, |st, cx| {
+                    c.panes.read(cx).stage.clone().update(cx, |st, cx| {
                         st.put(who, frame);
                         cx.notify();
                     })

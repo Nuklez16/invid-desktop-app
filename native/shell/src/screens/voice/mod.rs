@@ -16,7 +16,9 @@ pub mod media;
 pub mod menus;
 pub mod model;
 pub mod mute;
+pub mod pane;
 pub mod panels;
+pub mod panes;
 pub mod pictures;
 pub mod pip;
 #[cfg(target_os = "linux")]

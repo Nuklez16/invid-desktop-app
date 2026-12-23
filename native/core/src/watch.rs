@@ -311,6 +311,18 @@ pub struct View {
     /// The latest chat notices, oldest first.
     pub notices: Vec<Notice>,
     pub refusal: Option<Refusal>,
+    /// The latest lines about who is in control, oldest first. A "You're
+    /// in control" line goes when this device's user stops being in
+    /// control.
+    pub control: Vec<ControlMessage>,
+    /// How many control lines there have been, to number them.
+    pub controls: u64,
+    /// A `watch.state` for `channel` has been followed since connecting
+    /// or joining it. The first one says nothing about who is in control.
+    pub heard: bool,
+    /// This device's request that may change who is in control, still
+    /// waiting to be seen in a `watch.state`.
+    pub pending: Option<Pending>,
 }
 
 impl View {
@@ -328,10 +340,13 @@ impl View {
     /// Follows a `watch.state` for `voice_channel` (this device's), received
     /// at `local_ms` with a round trip of `rtt_ms`. Others' channels are
     /// ignored.
+    /// `me` is this device's user: a change of who is in control adds a
+    /// line to `control`.
     pub(crate) fn state(
         &mut self,
         event: &Value,
         voice_channel: Option<&str>,
+        me: u64,
         local_ms: i64,
         rtt_ms: u32,
     ) {
@@ -342,8 +357,72 @@ impl View {
         if let Some(now) = event["nowMs"].as_i64() {
             self.offset_ms = self.clock.read(now, local_ms, rtt_ms);
         }
+        let first = !self.heard || self.channel.as_deref() != channel;
         self.channel = channel.map(str::to_owned);
-        self.session = serde_json::from_value(event["session"].clone()).ok();
+        let next: Option<Session> = serde_json::from_value(event["session"].clone()).ok();
+        let prev = std::mem::replace(&mut self.session, next);
+        self.heard = true;
+        // A request the server took without changing anything is not
+        // waited on for ever.
+        self.pending = self
+            .pending
+            .take()
+            .filter(|p| local_ms.saturating_sub(p.at_ms) <= PENDING_MS);
+        if !self.controller(me) {
+            self.control.retain(|line| !line.control.yours());
+        }
+        // The first state has nothing before it to compare with: only a
+        // session this device has just started is told.
+        let prev = if first { None } else { prev };
+        let Some(control) = control_message(
+            prev.as_ref(),
+            self.session.as_ref(),
+            me,
+            self.pending.as_ref(),
+        ) else {
+            return;
+        };
+        if self.pending.as_ref().is_some_and(|p| p.credited(&control)) {
+            self.pending = None;
+        }
+        self.controls += 1;
+        self.control.push(ControlMessage {
+            serial: self.controls,
+            channel: channel.unwrap_or_default().into(),
+            control,
+        });
+        if self.control.len() > CONTROL_LINES {
+            self.control.remove(0);
+        }
+    }
+
+    /// This device sent `op` at `local_ms`. A hand-over, a take, or an add
+    /// that starts a session (there is none yet) is kept, so the change
+    /// it brings is told as this device's.
+    pub(crate) fn asked(&mut self, op: &Op, local_ms: i64) {
+        let asked = match op {
+            Op::Add { .. } if self.session.is_none() => Asked::Start,
+            Op::Take => Asked::Take,
+            Op::HandOver(user) => Asked::HandOver(*user),
+            _ => return,
+        };
+        self.pending = Some(Pending {
+            asked,
+            at_ms: local_ms,
+        });
+    }
+
+    /// The server refused `op`: a pending request of its kind no longer
+    /// waits, so a later change isn't credited to it.
+    pub(crate) fn unasked(&mut self, op: &Op) {
+        let matches = |asked: Asked| match (op, asked) {
+            (Op::Add { .. }, Asked::Start) | (Op::Take, Asked::Take) => true,
+            (Op::HandOver(a), Asked::HandOver(b)) => *a == b,
+            _ => false,
+        };
+        if self.pending.is_some_and(|p| matches(p.asked)) {
+            self.pending = None;
+        }
     }
 
     /// Follows a `watch.sync` (servers with [`SYNC`]): a reading of the
@@ -418,6 +497,9 @@ impl View {
         self.channel = None;
         self.session = None;
         self.clock = Clock::default();
+        self.heard = false;
+        self.pending = None;
+        self.control.retain(|line| !line.control.yours());
     }
 
     pub(crate) fn refused(&mut self, words: String) {
@@ -428,6 +510,149 @@ impl View {
 
 /// How many chat notices are kept.
 const NOTICES: usize = 20;
+
+/// How many lines about who is in control are kept.
+const CONTROL_LINES: usize = 4;
+
+/// How long a request that may change who is in control is waited on.
+const PENDING_MS: i64 = 10_000;
+
+/// A request of this device's that may change who is in control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+    /// An add with no session, which starts one.
+    Start,
+    Take,
+    HandOver(u64),
+}
+
+/// An [`Asked`] request and when it was sent, in ms by this device's clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pending {
+    pub asked: Asked,
+    pub at_ms: i64,
+}
+
+impl Pending {
+    /// Whether `control` is the change this request asked for.
+    fn credited(&self, control: &Control) -> bool {
+        match (self.asked, control) {
+            (Asked::Start, Control::Started) | (Asked::Take, Control::Took { .. }) => true,
+            (Asked::HandOver(a), Control::HandedTo { to }) => a == *to,
+            _ => false,
+        }
+    }
+}
+
+/// A change of who is in control of Watch together, as this device's user
+/// sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Control {
+    /// You started Watch together.
+    Started,
+    /// You took control from `from`.
+    Took { from: u64 },
+    /// `by` handed control to you.
+    Handed { by: u64 },
+    /// The person in control, `who`, left, and control passed to you.
+    HostLeft { who: u64 },
+    /// You handed control to `to`.
+    HandedTo { to: u64 },
+    /// `who` took control from you.
+    TakenBy { who: u64 },
+    /// Control moved between others, to `to`.
+    Moved { to: u64 },
+}
+
+impl Control {
+    /// A "You're in control" line.
+    pub fn yours(&self) -> bool {
+        matches!(
+            self,
+            Control::Started
+                | Control::Took { .. }
+                | Control::Handed { .. }
+                | Control::HostLeft { .. }
+        )
+    }
+
+    /// The line in plain words; `name` gives a member's display name.
+    pub fn text(&self, name: impl Fn(u64) -> String) -> String {
+        const CAN: &str = "so you can pause, skip and seek for everyone.";
+        match *self {
+            Control::Started => format!("You're in control. You started Watch together, {CAN}"),
+            Control::Took { from } => {
+                format!(
+                    "You're in control. You took over from {}, {CAN}",
+                    name(from)
+                )
+            }
+            Control::Handed { by } => {
+                format!("You're in control. {} handed over to you, {CAN}", name(by))
+            }
+            Control::HostLeft { who } => {
+                format!("You're in control. {} left, {CAN}", name(who))
+            }
+            Control::HandedTo { to } => format!("You handed control to {}.", name(to)),
+            Control::TakenBy { who } => format!("{} took control.", name(who)),
+            Control::Moved { to } => format!("{} is in control now.", name(to)),
+        }
+    }
+}
+
+/// A line in the channel's chat about who is in control; not kept in
+/// history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ControlMessage {
+    /// Numbers the lines, so a view can tell new ones.
+    pub serial: u64,
+    pub channel: String,
+    pub control: Control,
+}
+
+/// What changed in who is in control between `prev` and `next`, for `me`,
+/// with `pending` the request of `me`'s still waiting. Nothing when the
+/// controller is the same, when `me` isn't a viewer of `next`, or when
+/// `me` has just joined (wasn't a viewer of `prev` and didn't take
+/// control or start the session).
+pub fn control_message(
+    prev: Option<&Session>,
+    next: Option<&Session>,
+    me: u64,
+    pending: Option<&Pending>,
+) -> Option<Control> {
+    let next = next?;
+    if !next.watching(me) {
+        return None;
+    }
+    let asked = pending.map(|p| p.asked);
+    let Some(prev) = prev else {
+        return (asked == Some(Asked::Start) && next.controller_id == me)
+            .then_some(Control::Started);
+    };
+    let (old, new) = (prev.controller_id, next.controller_id);
+    let took = asked == Some(Asked::Take) && new == me;
+    if old == new || (!prev.watching(me) && !took) {
+        return None;
+    }
+    Some(if new == me {
+        if took {
+            Control::Took { from: old }
+        } else if next.watching(old) {
+            Control::Handed { by: old }
+        } else {
+            Control::HostLeft { who: old }
+        }
+    } else if old == me {
+        if asked == Some(Asked::HandOver(new)) {
+            Control::HandedTo { to: new }
+        } else {
+            Control::TakenBy { who: new }
+        }
+    } else {
+        Control::Moved { to: new }
+    })
+}
 
 /// Something to ask of the voice channel's session.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -885,17 +1110,18 @@ mod tests {
     fn the_position_runs_on_the_servers_clock() {
         let mut view = View::default();
         // This clock is 500 ms behind the server's.
-        view.state(&state(true), Some("12"), 10_000, 0);
+        view.state(&state(true), Some("12"), 7, 10_000, 0);
         assert_eq!(view.offset_ms, 500);
         assert_eq!(view.position_now(10_000), Some(60_500));
         assert_eq!(view.position_now(12_000), Some(62_500));
         assert!(view.controller(42) && !view.controller(7));
-        view.state(&state(false), Some("12"), 20_000, 0);
+        view.state(&state(false), Some("12"), 7, 20_000, 0);
         assert_eq!(view.position_now(30_000), Some(60_000));
         // Another channel's state is not this device's.
         view.state(
             &json!({"event":"watch.state","channelId":"13","session":null}),
             Some("12"),
+            7,
             0,
             0,
         );
@@ -903,6 +1129,7 @@ mod tests {
         view.state(
             &json!({"event":"watch.state","channelId":"12","session":null}),
             Some("12"),
+            7,
             0,
             0,
         );
@@ -913,7 +1140,7 @@ mod tests {
     fn half_the_round_trip_is_added_to_the_clock() {
         let mut view = View::default();
         // Sent at 10_500 by the server, here 100 ms later by its clock.
-        view.state(&state(true), Some("12"), 10_100, 200);
+        view.state(&state(true), Some("12"), 7, 10_100, 200);
         assert_eq!(view.offset_ms, 400 + 100);
         assert_eq!(view.position_now(10_100), Some(60_600));
     }
@@ -964,7 +1191,7 @@ mod tests {
     #[test]
     fn a_sync_is_followed_only_for_the_playing_current_item() {
         let mut view = View::default();
-        view.state(&state(true), Some("12"), 10_000, 0);
+        view.state(&state(true), Some("12"), 7, 10_000, 0);
         // Another channel, or not in one.
         assert!(!view.sync(&sync("w1", 20_000, 70_000), Some("13"), 30_000, 0, false));
         assert!(!view.sync(&sync("w1", 20_000, 70_000), None, 30_000, 0, false));
@@ -984,7 +1211,7 @@ mod tests {
         assert_eq!(view.offset_ms, 500);
         assert_eq!(view.position_now(29_500), Some(80_100));
         // Paused here: a sync can't start it again.
-        view.state(&state(false), Some("12"), 10_000, 0);
+        view.state(&state(false), Some("12"), 7, 10_000, 0);
         assert!(!view.sync(&sync("w1", 20_000, 70_000), Some("12"), 30_000, 0, false));
         assert_eq!(view.position_now(40_000), Some(60_000));
         // With nothing current.
@@ -993,6 +1220,7 @@ mod tests {
                 "controllerId":42,"viewers":[42],"current":null,"playing":false,
                 "positionMs":0,"atMs":0,"queue":[]}}),
             Some("12"),
+            7,
             10_000,
             0,
         );
@@ -1233,6 +1461,415 @@ mod tests {
             add.refusal(&json!({"error":"invalid"}), name)
                 .starts_with("That link")
         );
+    }
+
+    /// This device's user, and two others.
+    const ME: u64 = 7;
+    const BEN: u64 = 42;
+    const CARA: u64 = 9;
+
+    fn name(id: u64) -> String {
+        match id {
+            BEN => "ben".into(),
+            CARA => "cara".into(),
+            _ => id.to_string(),
+        }
+    }
+
+    fn controlled(controller: u64, viewers: &[u64]) -> Session {
+        Session {
+            controller_id: controller,
+            viewers: viewers.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    fn controlled_state(controller: u64, viewers: &[u64]) -> Value {
+        json!({"event":"watch.state","channelId":"12","nowMs":10_500,"session":{
+            "controllerId":controller,"viewers":viewers,"current":null,"playing":false,
+            "positionMs":0,"atMs":0,"queue":[]}})
+    }
+
+    fn ended() -> Value {
+        json!({"event":"watch.state","channelId":"12","session":null})
+    }
+
+    fn pending(asked: Asked) -> Pending {
+        Pending { asked, at_ms: 0 }
+    }
+
+    /// The control line for a change from `prev` to `next`.
+    fn change(prev: &Session, next: &Session, asked: Option<Asked>) -> Option<Control> {
+        control_message(Some(prev), Some(next), ME, asked.map(pending).as_ref())
+    }
+
+    /// A view that has heard a session `controller` controls.
+    fn hearing(controller: u64, viewers: &[u64]) -> View {
+        let mut view = View::default();
+        view.state(&controlled_state(controller, viewers), Some("12"), ME, 0, 0);
+        assert!(view.control.is_empty());
+        view
+    }
+
+    fn lines(view: &View) -> Vec<Control> {
+        view.control.iter().map(|line| line.control).collect()
+    }
+
+    #[test]
+    fn you_started_it() {
+        let next = controlled(ME, &[ME]);
+        let control = control_message(None, Some(&next), ME, Some(&pending(Asked::Start)));
+        assert_eq!(control, Some(Control::Started));
+        assert!(Control::Started.yours());
+        assert_eq!(
+            Control::Started.text(name),
+            "You're in control. You started Watch together, so you can pause, skip and \
+             seek for everyone."
+        );
+        // Through the view: no session, then this device's add starts one.
+        let mut view = View::default();
+        view.state(&ended(), Some("12"), ME, 0, 0);
+        view.asked(
+            &Op::Add {
+                url: "u".into(),
+                title: "t".into(),
+            },
+            1_000,
+        );
+        assert_eq!(view.pending.map(|p| p.asked), Some(Asked::Start));
+        view.state(&controlled_state(ME, &[ME]), Some("12"), ME, 1_200, 0);
+        assert_eq!(lines(&view), [Control::Started]);
+        assert_eq!(view.control[0].channel, "12");
+        assert_eq!(view.pending, None);
+        // The same when that is the first state heard in the channel.
+        let mut view = View::default();
+        view.asked(
+            &Op::Add {
+                url: "u".into(),
+                title: "t".into(),
+            },
+            1_000,
+        );
+        view.state(&controlled_state(ME, &[ME]), Some("12"), ME, 1_200, 0);
+        assert_eq!(lines(&view), [Control::Started]);
+        // Someone else's session starting is not yours.
+        assert_eq!(
+            control_message(None, Some(&controlled(BEN, &[BEN, ME])), ME, None),
+            None
+        );
+    }
+
+    #[test]
+    fn an_add_into_a_session_only_queues() {
+        let mut view = hearing(BEN, &[BEN, ME]);
+        view.asked(
+            &Op::Add {
+                url: "u".into(),
+                title: "t".into(),
+            },
+            0,
+        );
+        assert_eq!(view.pending, None);
+        view.asked(&Op::Pause(5), 0);
+        assert_eq!(view.pending, None);
+    }
+
+    #[test]
+    fn you_took_control() {
+        let next = controlled(ME, &[BEN, ME]);
+        let took = Control::Took { from: BEN };
+        assert_eq!(
+            change(&controlled(BEN, &[BEN, ME]), &next, Some(Asked::Take)),
+            Some(took)
+        );
+        // Taking control joins the viewers too.
+        assert_eq!(
+            change(&controlled(BEN, &[BEN]), &next, Some(Asked::Take)),
+            Some(took)
+        );
+        assert!(took.yours());
+        assert_eq!(
+            took.text(name),
+            "You're in control. You took over from ben, so you can pause, skip and seek \
+             for everyone."
+        );
+        let mut view = hearing(BEN, &[BEN]);
+        view.asked(&Op::Take, 0);
+        view.state(&controlled_state(ME, &[BEN, ME]), Some("12"), ME, 500, 0);
+        assert_eq!(lines(&view), [Control::Took { from: BEN }]);
+        assert_eq!(view.pending, None);
+    }
+
+    #[test]
+    fn it_was_handed_to_you() {
+        let control = change(
+            &controlled(BEN, &[BEN, ME]),
+            &controlled(ME, &[BEN, ME]),
+            None,
+        );
+        assert_eq!(control, Some(Control::Handed { by: BEN }));
+        assert!(control.unwrap().yours());
+        assert_eq!(
+            control.unwrap().text(name),
+            "You're in control. ben handed over to you, so you can pause, skip and seek \
+             for everyone."
+        );
+    }
+
+    #[test]
+    fn the_host_left() {
+        let control = change(&controlled(BEN, &[BEN, ME]), &controlled(ME, &[ME]), None);
+        assert_eq!(control, Some(Control::HostLeft { who: BEN }));
+        assert!(control.unwrap().yours());
+        assert_eq!(
+            control.unwrap().text(name),
+            "You're in control. ben left, so you can pause, skip and seek for everyone."
+        );
+    }
+
+    #[test]
+    fn you_handed_it_over() {
+        let control = change(
+            &controlled(ME, &[ME, BEN]),
+            &controlled(BEN, &[ME, BEN]),
+            Some(Asked::HandOver(BEN)),
+        );
+        assert_eq!(control, Some(Control::HandedTo { to: BEN }));
+        assert!(!control.unwrap().yours());
+        assert_eq!(control.unwrap().text(name), "You handed control to ben.");
+        let mut view = hearing(ME, &[ME, BEN]);
+        view.asked(&Op::HandOver(BEN), 0);
+        view.state(&controlled_state(BEN, &[ME, BEN]), Some("12"), ME, 500, 0);
+        assert_eq!(lines(&view), [Control::HandedTo { to: BEN }]);
+        assert_eq!(view.pending, None);
+    }
+
+    #[test]
+    fn someone_took_it_from_you() {
+        let control = change(
+            &controlled(ME, &[ME, CARA]),
+            &controlled(CARA, &[ME, CARA]),
+            None,
+        );
+        assert_eq!(control, Some(Control::TakenBy { who: CARA }));
+        assert!(!control.unwrap().yours());
+        assert_eq!(control.unwrap().text(name), "cara took control.");
+        // Handing over to one person while another takes control.
+        assert_eq!(
+            change(
+                &controlled(ME, &[ME, BEN, CARA]),
+                &controlled(CARA, &[ME, BEN, CARA]),
+                Some(Asked::HandOver(BEN)),
+            ),
+            Some(Control::TakenBy { who: CARA })
+        );
+    }
+
+    #[test]
+    fn it_moved_between_others() {
+        let control = change(
+            &controlled(BEN, &[BEN, CARA, ME]),
+            &controlled(CARA, &[CARA, ME]),
+            None,
+        );
+        assert_eq!(control, Some(Control::Moved { to: CARA }));
+        assert!(!control.unwrap().yours());
+        assert_eq!(control.unwrap().text(name), "cara is in control now.");
+    }
+
+    #[test]
+    fn nothing_is_said_when_you_join() {
+        // Ben leaves as this device joins: cara is in control.
+        assert_eq!(
+            change(
+                &controlled(BEN, &[BEN, CARA]),
+                &controlled(CARA, &[CARA, ME]),
+                None
+            ),
+            None
+        );
+        let mut view = hearing(BEN, &[BEN, CARA]);
+        view.state(&controlled_state(CARA, &[CARA, ME]), Some("12"), ME, 0, 0);
+        assert!(view.control.is_empty());
+    }
+
+    #[test]
+    fn nothing_is_said_on_the_first_state_after_connecting() {
+        // Connecting, or reconnecting (a new view), into a change.
+        let mut view = View::default();
+        view.asked(&Op::Take, 0);
+        view.state(&controlled_state(ME, &[BEN, ME]), Some("12"), ME, 0, 0);
+        assert!(view.control.is_empty());
+        assert!(view.heard);
+        // After leaving the voice channel.
+        let mut view = hearing(BEN, &[BEN, ME]);
+        view.left();
+        assert!(!view.heard);
+        view.state(&controlled_state(ME, &[BEN, ME]), Some("12"), ME, 0, 0);
+        assert!(view.control.is_empty());
+        // Another channel's session, heard before the join's answer.
+        let mut view = hearing(BEN, &[BEN, ME]);
+        view.state(
+            &json!({"event":"watch.state","channelId":"13","session":{
+                "controllerId":ME,"viewers":[BEN, ME]}}),
+            Some("13"),
+            ME,
+            0,
+            0,
+        );
+        assert!(view.control.is_empty());
+    }
+
+    #[test]
+    fn a_refused_hand_over_is_not_credited_later() {
+        let mut view = hearing(ME, &[ME, BEN]);
+        let op = Op::HandOver(BEN);
+        view.asked(&op, 0);
+        // Another request's refusal leaves it waiting.
+        view.unasked(&Op::Take);
+        view.unasked(&Op::HandOver(CARA));
+        assert!(view.pending.is_some());
+        view.unasked(&op);
+        assert_eq!(view.pending, None);
+        // Ben then takes control himself.
+        view.state(&controlled_state(BEN, &[ME, BEN]), Some("12"), ME, 1_000, 0);
+        assert_eq!(lines(&view), [Control::TakenBy { who: BEN }]);
+        assert_eq!(view.control[0].control.text(name), "ben took control.");
+    }
+
+    #[test]
+    fn a_refused_take_or_start_is_not_credited_later() {
+        let mut view = hearing(BEN, &[BEN, ME]);
+        view.asked(&Op::Take, 0);
+        view.unasked(&Op::Take);
+        view.state(&controlled_state(ME, &[BEN, ME]), Some("12"), ME, 1_000, 0);
+        assert_eq!(lines(&view), [Control::Handed { by: BEN }]);
+        let mut view = View::default();
+        view.state(&ended(), Some("12"), ME, 0, 0);
+        let add = Op::Add {
+            url: "u".into(),
+            title: "t".into(),
+        };
+        view.asked(&add, 0);
+        view.unasked(&add);
+        assert_eq!(view.pending, None);
+    }
+
+    #[test]
+    fn nothing_is_said_when_the_controller_stays() {
+        assert_eq!(
+            change(
+                &controlled(BEN, &[BEN, ME]),
+                &controlled(BEN, &[BEN, ME, CARA]),
+                None
+            ),
+            None
+        );
+        let mut view = hearing(ME, &[ME, BEN]);
+        view.asked(&Op::HandOver(BEN), 0);
+        view.state(&controlled_state(ME, &[ME, BEN]), Some("12"), ME, 500, 0);
+        assert!(view.control.is_empty());
+        // Still waiting: the change may come in a later state.
+        assert!(view.pending.is_some());
+    }
+
+    #[test]
+    fn nothing_is_said_when_you_arent_watching() {
+        // Not a viewer before or after.
+        assert_eq!(
+            change(
+                &controlled(BEN, &[BEN, CARA]),
+                &controlled(CARA, &[CARA]),
+                None
+            ),
+            None
+        );
+        // Leaving: control passes on without you.
+        assert_eq!(
+            change(&controlled(ME, &[ME, BEN]), &controlled(BEN, &[BEN]), None),
+            None
+        );
+        // The session ended.
+        assert_eq!(
+            control_message(Some(&controlled(BEN, &[BEN, ME])), None, ME, None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_stale_request_is_not_credited() {
+        let mut view = hearing(ME, &[ME, BEN]);
+        view.asked(&Op::HandOver(BEN), 0);
+        // The server took it as a no-op; ben takes control 11 s later.
+        view.state(
+            &controlled_state(BEN, &[ME, BEN]),
+            Some("12"),
+            ME,
+            11_000,
+            0,
+        );
+        assert_eq!(lines(&view), [Control::TakenBy { who: BEN }]);
+        assert_eq!(view.pending, None);
+    }
+
+    #[test]
+    fn your_lines_go_when_you_stop_being_in_control() {
+        let mut view = hearing(BEN, &[BEN, ME, CARA]);
+        view.asked(&Op::Take, 0);
+        view.state(
+            &controlled_state(ME, &[BEN, ME, CARA]),
+            Some("12"),
+            ME,
+            0,
+            0,
+        );
+        view.state(
+            &controlled_state(CARA, &[BEN, ME, CARA]),
+            Some("12"),
+            ME,
+            0,
+            0,
+        );
+        assert_eq!(lines(&view), [Control::TakenBy { who: CARA }]);
+        // Given back, then the session ends.
+        view.state(
+            &controlled_state(ME, &[BEN, ME, CARA]),
+            Some("12"),
+            ME,
+            0,
+            0,
+        );
+        assert_eq!(
+            lines(&view),
+            [Control::TakenBy { who: CARA }, Control::Handed { by: CARA }]
+        );
+        view.state(&ended(), Some("12"), ME, 0, 0);
+        assert_eq!(lines(&view), [Control::TakenBy { who: CARA }]);
+        // And when you leave the voice channel.
+        let mut view = hearing(BEN, &[BEN, ME]);
+        view.state(&controlled_state(ME, &[ME]), Some("12"), ME, 0, 0);
+        assert_eq!(lines(&view), [Control::HostLeft { who: BEN }]);
+        view.left();
+        assert!(view.control.is_empty());
+    }
+
+    #[test]
+    fn control_lines_are_numbered_and_few() {
+        let mut view = hearing(BEN, &[BEN, CARA, ME]);
+        for n in 0..6 {
+            let controller = if n % 2 == 0 { CARA } else { BEN };
+            view.state(
+                &controlled_state(controller, &[BEN, CARA, ME]),
+                Some("12"),
+                ME,
+                0,
+                0,
+            );
+        }
+        assert_eq!(view.control.len(), CONTROL_LINES);
+        assert_eq!(view.controls, 6);
+        assert_eq!(view.control.last().unwrap().serial, 6);
+        assert_eq!(view.control[0].serial, 3);
     }
 
     /// Reads real titles; run with `--ignored` where the network allows.

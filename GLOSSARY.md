@@ -109,7 +109,7 @@ The screen or window a person shares. Picked in the app on Windows, or by the sy
 _Avoid_: Display, monitor, capture target
 
 **Viewers**:
-The people watching a screen share now, in the sharer's **Channel**, each counted once however many **Devices** they watch on. Shown as an eye and a number on the share, with their names on hover, and to the sharer as "3 watching". Needs the `share.viewers` **Feature**.
+The people watching a screen share now, in the sharer's **Channel**, each counted once however many **Devices** they watch on. Shown as "3 watching" on the share, its card and to the sharer, and as an eye and a number in the channel list and picture-in-picture. Hovering the count on the share or in the channel list gives their names. Needs the `share.viewers` **Feature**.
 _Avoid_: Audience, spectators, watchers
 
 **Picture-in-picture**:

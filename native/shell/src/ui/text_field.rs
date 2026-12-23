@@ -312,6 +312,14 @@ impl TextField {
         self
     }
 
+    /// The height a multi-line field grows to, for the room there is now.
+    pub fn set_max_height(&mut self, max_height: gpui::Rems, cx: &mut Context<Self>) {
+        if self.max_height != Some(max_height) {
+            self.max_height = Some(max_height);
+            cx.notify();
+        }
+    }
+
     /// Top and bottom padding for a `FieldChrome::Bare` field, part of the
     /// field so that pointer presses there place the caret or open its menu.
     pub fn bare_padding(mut self, padding: gpui::Rems) -> Self {

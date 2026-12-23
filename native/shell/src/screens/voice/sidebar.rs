@@ -124,6 +124,70 @@ impl Render for Held {
     }
 }
 
+/// Which member row the pointer is on, and which row's LIVE or Watch
+/// together button: the row reads the person's profile ahead only while
+/// the pointer is on the row itself.
+#[derive(Default)]
+pub struct RowHover {
+    row: std::cell::Cell<Option<u64>>,
+    button: std::cell::Cell<Option<u64>>,
+}
+
+impl RowHover {
+    /// The pointer entered or left `id`'s row.
+    fn row(&self, id: u64, name: &str, hovered: bool, cx: &mut App) {
+        if hovered {
+            self.row.set(Some(id));
+            if self.button.get() != Some(id) {
+                crate::ui::profile_card::hover(id, name, true, cx);
+            }
+        } else {
+            if self.row.get() == Some(id) {
+                self.row.set(None);
+            }
+            crate::ui::profile_card::hover(id, name, false, cx);
+        }
+    }
+
+    /// The pointer entered or left a button on `id`'s row.
+    fn button(&self, id: u64, name: &str, hovered: bool, cx: &mut App) {
+        if hovered {
+            self.button.set(Some(id));
+            crate::ui::profile_card::hover(id, name, false, cx);
+        } else {
+            if self.button.get() == Some(id) {
+                self.button.set(None);
+            }
+            // Back on the row itself.
+            if self.row.get() == Some(id) {
+                crate::ui::profile_card::hover(id, name, true, cx);
+            }
+        }
+    }
+}
+
+/// The LIVE badge: 20px high, 11px text.
+fn live_badge() -> gpui::Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(theme::sp(20.))
+        // 5px each side, the border's included.
+        .px(theme::sp(4.))
+        .rounded(theme::RADIUS_CONTROL)
+        .border_1()
+        .border_color(theme::ACCENT)
+        .bg(theme::ACCENT)
+        .child(
+            crate::ui::Spaced::new("LIVE")
+                .size(theme::sp(11.))
+                .weight(FontWeight::BOLD)
+                .tracking(0.1)
+                .color(theme::WHITE),
+        )
+}
+
 /// `.vheld`: the held person's avatar and name in a pill.
 fn held_chip(name: SharedString) -> gpui::Div {
     {
@@ -1394,6 +1458,9 @@ impl VoiceScreen {
         // Watching together in your channel.
         let together = in_mine
             && (view.voice.watch.session.as_ref()).is_some_and(|s| s.viewers.contains(&m.id));
+        // This device watches with them.
+        let joined =
+            (view.voice.watch.session.as_ref()).is_some_and(|s| s.viewers.contains(&ctx.me));
         let mut status = model::member_status(m, elsewhere, timed_out, speaking);
         if together {
             status.push_str(", watching together");
@@ -1444,6 +1511,7 @@ impl VoiceScreen {
         };
         let row = div()
             .id(SharedString::from(format!("vmember-{id}")))
+            .debug_selector(move || format!("vmember-{id}"))
             .keyboard()
             .group("vmember")
             .flex()
@@ -1468,7 +1536,8 @@ impl VoiceScreen {
             .when_some(title, |d, t| d.tooltip(crate::ui::tooltip(t)))
             .on_hover({
                 let name = profile_name.clone();
-                move |hovered, _, cx| crate::ui::profile_card::hover(id, &name, *hovered, cx)
+                let hover = self.row_hover.clone();
+                move |hovered, _, cx| hover.row(id, &name, *hovered, cx)
             })
             .on_click(move |event: &gpui::ClickEvent, window, cx| {
                 crate::ui::profile_card::show(
@@ -1539,25 +1608,27 @@ impl VoiceScreen {
                 )
             })
             .when(live, |d| {
-                d.child(
-                    div()
-                        .id(SharedString::from(format!("vmember-live-{id}")))
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .h(theme::sp(16.))
-                        .px(theme::sp(4.))
-                        .rounded(theme::RADIUS_CONTROL)
-                        .bg(theme::ACCENT)
-                        .tooltip(crate::ui::tooltip("Sharing their screen"))
-                        .child(
-                            crate::ui::Spaced::new("LIVE")
-                                .size(theme::sp(9.))
-                                .weight(FontWeight::BOLD)
-                                .tracking(0.1)
-                                .color(theme::WHITE),
-                        ),
-                )
+                if me {
+                    d.child(
+                        live_badge()
+                            .id(SharedString::from(format!("vmember-live-{id}")))
+                            .debug_selector(move || format!("vmember-badge-{id}"))
+                            .tooltip(crate::ui::tooltip("Sharing their screen")),
+                    )
+                } else {
+                    let group = SharedString::from(format!("vmember-live-{id}"));
+                    d.child(
+                        self.row_button(
+                            id,
+                            &name,
+                            format!("Open {name}'s screen"),
+                            model::Live::Share(id),
+                            cx,
+                        )
+                        .group(group.clone())
+                        .child(live_badge().group_hover(group, |s| s.border_color(theme::TEXT))),
+                    )
+                }
             })
             .when_some(watchers, |d, names| {
                 d.child(super::viewers::badge(
@@ -1567,17 +1638,52 @@ impl VoiceScreen {
                 ))
             })
             .when(together, |d| {
-                d.child(
-                    div()
-                        .id(SharedString::from(format!("vmember-watch-{id}")))
-                        .flex_none()
-                        .tooltip(crate::ui::tooltip("Watching together"))
+                if me {
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("vmember-watch-{id}")))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(theme::CONTROL_SM)
+                            .mr(theme::sp(-4.))
+                            .tooltip(crate::ui::tooltip("Watching together"))
+                            .child(
+                                Icon::new("smart_display")
+                                    .size(theme::sp(18.))
+                                    .color(theme::TEXT_3),
+                            ),
+                    )
+                } else {
+                    // Accent until this device joins.
+                    let colour = if joined {
+                        theme::TEXT_3
+                    } else {
+                        theme::ACCENT_TEXT
+                    };
+                    d.child(
+                        self.row_button(
+                            id,
+                            &name,
+                            "Open Watch together".to_string(),
+                            model::Live::Together,
+                            cx,
+                        )
+                        .size(theme::CONTROL_SM)
+                        // The icon lines up with the row's end; its box
+                        // reaches into the row's padding.
+                        .mr(theme::sp(-4.))
+                        .border_1()
+                        .border_color(gpui::transparent_black())
+                        .hover(|s| s.bg(theme::OVERLAY).border_color(theme::CONTROL_BORDER))
                         .child(
                             Icon::new("smart_display")
-                                .size(theme::sp(14.))
-                                .color(theme::TEXT_3),
+                                .size(theme::sp(18.))
+                                .color(colour),
                         ),
-                )
+                    )
+                }
             })
             .when(timed_out, |d| {
                 d.child(Icon::new("timer").size(theme::sp(14.)).color(theme::WARN))
@@ -1648,6 +1754,49 @@ impl VoiceScreen {
         } else {
             row.into_any_element()
         }
+    }
+
+    /// A button on `member`'s row that opens what `live` is, as its card in
+    /// the chat does: it keeps its press from the row (whose click opens
+    /// the profile card and whose drag moves the person) and its hover from
+    /// the row's reading ahead.
+    fn row_button(
+        &self,
+        member: u64,
+        name: &str,
+        label: String,
+        live: model::Live,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let key = match live {
+            model::Live::Share(_) => "live",
+            model::Live::Together => "watch",
+        };
+        let id = format!("vmember-{key}-{member}");
+        let debug = id.clone();
+        let hover = self.row_hover.clone();
+        let name = name.to_owned();
+        div()
+            .id(SharedString::from(id))
+            .debug_selector(move || debug)
+            .keyboard()
+            .role(gpui::Role::Button)
+            .aria_label(SharedString::from(label.clone()))
+            .tooltip(crate::ui::tooltip(label))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .h(theme::CONTROL_SM)
+            .rounded(theme::RADIUS_CONTROL)
+            .cursor_pointer()
+            .on_hover(move |hovered, _, cx| hover.button(member, &name, *hovered, cx))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                // Already open: it becomes the large one.
+                this.chat.update(cx, |chat, cx| chat.open_live(live, cx));
+            }))
     }
 
     /// A website avatar for a member, from the shared cache.
@@ -1754,5 +1903,66 @@ pub(super) fn member_profile_status(member: &Member) -> String {
         "In voice".into()
     } else {
         "On this server".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+
+    fn screen<'a>(
+        state: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<VoiceScreen>, &'a mut VisualTestContext) {
+        cx.update(crate::ui::init);
+        cx.update(|cx| cx.set_global(super::super::together::NoPlayer));
+        let (screen, cx) = cx.add_window_view(|window, cx| {
+            let session = super::super::fixtures::session(state, cx);
+            VoiceScreen::new(session, window, cx)
+        });
+        for _ in 0..3 {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+        (screen, cx)
+    }
+
+    fn click(at: &str, cx: &mut VisualTestContext) {
+        let bounds = cx
+            .debug_bounds(Box::leak(at.to_owned().into_boxed_str()))
+            .unwrap_or_else(|| panic!("{at} on screen"));
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    fn card_open(cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, cx| crate::ui::context_menu::is_open(window, cx))
+    }
+
+    #[gpui::test]
+    fn the_live_and_watch_together_buttons_open_them_not_the_profile_card(cx: &mut TestAppContext) {
+        use invid_core::watch::Op;
+        // Cara shares; ben and cara watch together; ana (you) neither.
+        let (screen, cx) = screen("share-and-watch-cards", cx);
+        click("vmember-live-3", cx);
+        assert!(!card_open(cx));
+        let shown = screen.read_with(cx, |s, cx| s.session.read(cx).shown_asked.borrow().clone());
+        assert_eq!(shown, [(Some(3), false, true)]);
+        click("vmember-watch-2", cx);
+        assert!(!card_open(cx));
+        let asked = screen.read_with(cx, |s, cx| s.session.read(cx).together.borrow().clone());
+        assert_eq!(asked, [Op::Join]);
+        // The row itself still opens the card.
+        click("vmember-3", cx);
+        assert!(card_open(cx));
+    }
+
+    #[gpui::test]
+    fn your_own_row_has_no_buttons(cx: &mut TestAppContext) {
+        let (_screen, cx) = screen("share-sharing-viewers", cx);
+        // Ana shares: her badge is plain.
+        assert!(cx.debug_bounds("vmember-badge-1").is_some());
+        assert!(cx.debug_bounds("vmember-live-1").is_none());
     }
 }
