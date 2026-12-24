@@ -20,7 +20,9 @@ Press **Create link**, then **Copy**, and send it to the people you want to invi
 
 The app gets the link from the Invid website, so making one needs a connection to it. If the website can't be reached, the app says so and gives you the **direct link** instead: a longer one that starts with `invid://`. **Copy direct link** gives you that one at any time. See [Short and direct links](#short-and-direct-links).
 
-The link uses the address you're connected with. If that is an address on your own network, such as 192.168.1.20, the app warns you: people elsewhere can't use it. Connect with the server's public address first.
+The link uses the address you're connected with. If that is an address on your own network, such as 192.168.1.20 or `nas.local`, people elsewhere can't use it, and the app says so. Connect with the server's public address first to invite them.
+
+For such an address the app doesn't ask the website for a short link. It shows the direct link, and the website isn't told about your server. **Get a short link anyway** asks for one: it gives the website the address, the certificate's fingerprint and the invite, and still only works on your network. The app goes by how the address is written, so it can't tell that a public name leads to a private address.
 
 ## Joining with a link
 
@@ -32,9 +34,15 @@ The app then asks the server who it is, shows its name, its address and how many
 
 If you already have the server saved, there is nothing to join: **Open server** (or pasting the link) opens it as its bookmark does. That uses up nothing on the invite, and it doesn't matter whether the invite still works. The app recognises the server by the address in the link and the identity saved with the bookmark. If you saved it under another address, the app has to ask the server who it is first. The link's invite is only used if the server would otherwise ask you for its password.
 
+This opens the server, not the invite's channel, and the app says so before it opens. The server only names the channel to someone who comes in with the invite, and counts that as a use, also for a member. The link does lead to its channel if you joined with this same invite, or if the server needs it to let you in.
+
 If you're signed out, a link you click waits until you sign in. Only the last link you opened is kept.
 
 The server is added to your bookmarks, and stays there until you remove it, whatever happens to the invite. If it has a password, or is given one later, the app keeps the invite and uses it whenever you connect again. Once the invite has expired, been revoked or stopped working, the app says so and asks for the password. A server without a password just lets you in.
+
+The server doesn't say whether an invite it refuses is over or only paused, for example while its maker is banned. So the app keeps it and tries it again at most once a day, or as soon as you open its link again. If the server takes it, you no longer need the password. The app forgets an invite that is still refused 30 days after the first time, and when you remove the server. Entering the password doesn't change this.
+
+If you open a new link while the app still has an older invite for that server that no longer works, the app may ask you to open the new link once more. It sends no second invite after a refused one, because the server counts each as a wrong password.
 
 The app checks that it has reached the right server by the certificate named in the link. A certificate from a public authority, such as Let's Encrypt, is replaced every few weeks, so the app also accepts a newer one if a public authority confirms it for the address in the link. Links to such a server keep working.
 
@@ -46,7 +54,7 @@ The same dialog lists the invites with who made them, how often they were used a
 
 A link keeps working after the person who made it leaves the server, until it expires or is revoked. It stops working while they are banned or may no longer create invites. Then the list says **Not working** with the reason, and there is no link to copy. It works again once that changes, so revoke it if it shouldn't.
 
-Each working invite has two buttons, for copying its invite link and its direct link. An invite has one short link for each address, however often you copy it.
+Each working invite has two buttons, for copying its invite link and its direct link. On your own network the first copies the direct link, and the second is **Get a short link anyway**. An invite has one short link for each address, however often you copy it.
 
 **Revoke** stops a link at once. The app also takes the short link off the website if it made that link. People who joined with it stay on the server, but if it has a password they need it to connect again.
 

@@ -4,8 +4,11 @@
 //! kept, and is asked for the password once the invite is revoked. A third
 //! person finds the link used up, and a link naming another certificate is
 //! refused before anything is sent. With their server saved, a dead link
-//! stops nobody it let in and a live one stands in for the password. Then the
-//! admin leaves, and their other link still lets someone new in.
+//! stops nobody it let in and a live one stands in for the password; one
+//! they don't need spends no use, and leads to its channel only for who came
+//! in with it. An invite whose maker may not invite for a while is refused,
+//! not sent again by itself, and works again when its link is opened after
+//! that. Then the admin leaves, and their other link still lets someone new in.
 //! With `short`, the first link is a short one, made on the website and read
 //! back from it, and is gone from there once the invite is revoked.
 //! The fixture is the first line of stdin. Never print a ticket, pass or
@@ -249,6 +252,32 @@ async fn shortened(app: &App, link: Link, invite: &Invite, file: &std::path::Pat
     read.unwrap()
 }
 
+/// Makes an invite with no end, and gives its link and token. Waits for the
+/// list with it too, which the application asks for by itself.
+async fn invite(
+    peer: &mut Peer,
+    channel: Option<&String>,
+    max_uses: Option<u32>,
+) -> Result<(Link, String), Error> {
+    let made = |v: &View| v.community.made_invite.as_ref().map(|i| i.token.clone());
+    let before = made(&peer.view);
+    peer.feed.voice(Command::Community(Request::CreateInvite {
+        channel: channel.cloned(),
+        hours: None,
+        max_uses,
+    }));
+    peer.until("an invite", 20, |v| {
+        let token = made(v).filter(|token| Some(token) != before.as_ref());
+        let mut listed = v.community.invites.iter().flatten();
+        token.is_some_and(|token| listed.any(|i| i.token == token))
+    })
+    .await?;
+    let token = made(&peer.view).unwrap();
+    let reached = peer.view.community.reached.as_ref();
+    let link = reached.and_then(|reached| reached.link(&token));
+    Ok((link.expect("a link"), token))
+}
+
 async fn run(fixture: Fixture) -> Result<(), Error> {
     let member_id = fixture.clients[1].account;
     let admin_app = seeded(&fixture, 0)?;
@@ -356,8 +385,8 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     let here = |v: &View| v.members.iter().any(|m| m.id == member_id);
     admin.until("the member still here", 20, here).await?;
     joined.feed.disconnect().await?;
-    // The invite is forgotten and the password asked for: the first time
-    // saying why, and later without sending it again.
+    // The password is asked for: the first time saying why, and later
+    // without sending the invite again.
     let bookmark = member.profile.server_names();
     assert_eq!(bookmark.len(), 1);
     for expected in [Error::InviteOver, Error::PasswordRequired] {
@@ -374,19 +403,7 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     // stands in for it from then on. The bookmark stays the one it was.
     let over = member.connect(By::Opened(link.clone())).await.err();
     assert_eq!(over, Some(Error::InviteOver));
-    let made = admin
-        .ask(Request::CreateInvite {
-            channel: None,
-            hours: None,
-            max_uses: None,
-        })
-        .await?;
-    assert!(made.ok, "{}", made.message);
-    let community = &admin.view.community;
-    let token = community.made_invite.as_ref().unwrap().token.clone();
-    let open = (community.reached.as_ref())
-        .and_then(|reached| reached.link(&token))
-        .expect("a link");
+    let (open, _) = invite(&mut admin, None, None).await?;
     for by in [By::Opened(open.clone()), By::Saved] {
         joined = member.connect(by).await?;
         joined.feed.disconnect().await?;
@@ -397,6 +414,55 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     joined.feed.disconnect().await?;
     assert_eq!(member.profile.server_names(), bookmark);
     println!("Saved");
+
+    // One they don't need spends no use, so the server names no channel. The
+    // one that lets them in leads to its channel when it is opened again.
+    let spare = invite(&mut admin, Some(&channel), Some(5)).await?;
+    joined = member.connect(By::Opened(spare.0.clone())).await?;
+    assert_eq!(joined.view.community.invite_channel, None);
+    let listed = admin.ask(Request::ListInvites).await?;
+    assert!(listed.ok, "{}", listed.message);
+    let uses = |v: &View| {
+        let mut all = v.community.invites.iter().flatten();
+        all.find(|i| i.token == spare.1).map(|i| i.uses)
+    };
+    assert_eq!(uses(&admin.view), Some(0));
+    println!("Unspent");
+
+    // The member may make invites for a while, and lets the late one in.
+    let admit = |on| Request::MemberAdmin(member_id, on);
+    let done = admin.ask(admit(true)).await?;
+    assert!(done.ok, "{}", done.message);
+    let may = |v: &View| v.board.standing.permissions.iter().any(|p| p == "*");
+    joined.until("the Admin role", 20, may).await?;
+    let (theirs, _) = invite(&mut joined, Some(&channel), Some(1)).await?;
+    let preview = late.profile.preview(theirs.clone()).await;
+    let preview = Arc::new(preview.expect("the server answers"));
+    let leads = |peer: &Peer| peer.view.community.invite_channel.clone();
+    let mut guest = late.connect(By::Link(preview)).await?;
+    guest.feed.disconnect().await?;
+    guest = late.connect(By::Opened(theirs.clone())).await?;
+    assert_eq!(leads(&guest).as_deref(), Some(channel.as_str()));
+    guest.feed.disconnect().await?;
+    let done = admin.ask(admit(false)).await?;
+    assert!(done.ok, "{}", done.message);
+    for expected in [Error::InviteOver, Error::PasswordRequired] {
+        assert_eq!(late.connect(By::Saved).await.err(), Some(expected));
+    }
+    guest = late.connect(By::Password(fixture.password.clone())).await?;
+    guest.feed.disconnect().await?;
+    // Back in force, it waits for its day or for the person to open it.
+    let done = admin.ask(admit(true)).await?;
+    assert!(done.ok, "{}", done.message);
+    let held = late.connect(By::Saved).await.err();
+    assert_eq!(held, Some(Error::PasswordRequired));
+    guest = late.connect(By::Opened(theirs)).await?;
+    assert_eq!(leads(&guest).as_deref(), Some(channel.as_str()));
+    guest.feed.disconnect().await?;
+    guest = late.connect(By::Saved).await?;
+    guest.feed.disconnect().await?;
+    joined.feed.disconnect().await?;
+    println!("Paused");
 
     // Its maker leaves, and it lets in someone new.
     admin.feed.voice(Command::Community(Request::Leave));

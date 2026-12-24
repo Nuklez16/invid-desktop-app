@@ -240,6 +240,9 @@ pub struct VoiceSession {
     /// The saved servers opened for an invite link.
     #[cfg(test)]
     pub opens: std::cell::RefCell<Vec<String>>,
+    /// The servers whose invites the website was asked for a short link for.
+    #[cfg(test)]
+    pub shortened: std::cell::RefCell<Vec<String>>,
     /// The whisper lists whose keys are held, each time that changed.
     #[cfg(test)]
     pub whispers: std::cell::RefCell<Vec<Vec<String>>>,
@@ -347,6 +350,8 @@ impl VoiceSession {
             lookups: Default::default(),
             #[cfg(test)]
             opens: Default::default(),
+            #[cfg(test)]
+            shortened: Default::default(),
             #[cfg(test)]
             whispers: Default::default(),
             #[cfg(test)]
@@ -1183,7 +1188,10 @@ impl VoiceSession {
         if live.launch && !opened {
             if matches!(
                 error,
-                Error::PasswordRequired | Error::WrongPassword | Error::InviteOver
+                Error::PasswordRequired
+                    | Error::WrongPassword
+                    | Error::InviteOver
+                    | Error::InviteUnsent
             ) {
                 cx.notify();
                 return;
@@ -1229,10 +1237,10 @@ impl VoiceSession {
                     flow.needs_password = true;
                     flow.error = None;
                 }
-                Error::InviteOver => {
+                Error::InviteOver | Error::InviteUnsent => {
                     flow.step = Step::Address;
                     flow.needs_password = true;
-                    flow.error = Some(voice_error(cx, model::INVITE_OVER, &Error::InviteOver));
+                    flow.error = Some(voice_error(cx, error_words(&error), &error));
                 }
                 Error::WrongPassword => {
                     flow.step = Step::Address;
@@ -1259,6 +1267,7 @@ impl VoiceSession {
             Error::Discovery(Failure::Changed(f) | Failure::Untrusted(f)) => Ended::Certificate(f),
             Error::PasswordRequired => Ended::Password(model::Asked::Changed),
             Error::InviteOver => Ended::Password(model::Asked::InviteOver),
+            Error::InviteUnsent => Ended::Password(model::Asked::InviteUnsent),
             Error::WrongPassword => Ended::Password(model::Asked::Wrong),
             Error::Credential => Ended::DeviceKeys(voice_error(
                 cx,
@@ -2071,6 +2080,7 @@ pub fn error_words(error: &Error) -> String {
         Error::PasswordRequired => "This server needs a password.",
         Error::WrongPassword => "That password is wrong.",
         Error::InviteOver => model::INVITE_OVER,
+        Error::InviteUnsent => model::INVITE_UNSENT,
         Error::Discovery(Failure::Identity(_)) | Error::Identity => {
             "This server's identity doesn't match the one saved."
         }

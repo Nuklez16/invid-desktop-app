@@ -172,6 +172,12 @@ impl Link {
         &self.token
     }
 
+    /// Whether the address only works on this computer or its network, so
+    /// the link is no use to anyone elsewhere.
+    pub fn is_local(&self) -> bool {
+        is_local(&self.host)
+    }
+
     /// Whether it leads to the server of the bookmark at its address: one
     /// known by its identity, with nothing in the link against what the
     /// bookmark trusts. Told without asking any server.
@@ -292,16 +298,40 @@ impl Reached {
         Link::new(&self.host, self.port, self.fingerprint, token)
     }
 
-    /// Whether the address only works on this computer or its network, so a
-    /// link with it is no use to anyone elsewhere.
+    /// As `Link::is_local`.
     pub fn is_local(&self) -> bool {
-        use std::net::IpAddr;
-        match self.host.parse::<IpAddr>() {
-            Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
-            Ok(IpAddr::V6(ip)) => {
-                ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
-            }
-            Err(_) => !self.host.contains('.') || self.host.ends_with(".local"),
+        is_local(&self.host)
+    }
+}
+
+/// Endings of names that only a home or office network answers for.
+const LOCAL_NAMES: [&str; 5] = [".local", ".localhost", ".lan", ".internal", ".home.arpa"];
+
+/// Whether a host can't be reached from the internet, by how it is written:
+/// a public name for a private address isn't told from any other.
+fn is_local(host: &str) -> bool {
+    use std::net::IpAddr;
+    // An IPv4 address may be written as an IPv6 one.
+    match host.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
+        Ok(IpAddr::V4(ip)) => {
+            // The last is what providers and VPNs share out behind their own
+            // address (100.64.0.0/10).
+            let [a, b, ..] = ip.octets();
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || (a == 100 && b & 0xc0 == 64)
+        }
+        Ok(IpAddr::V6(ip)) => {
+            ip.is_loopback()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+                || ip.is_unspecified()
+        }
+        Err(_) => {
+            let name = host.trim_end_matches('.').to_ascii_lowercase();
+            !name.contains('.') || LOCAL_NAMES.iter().any(|end| name.ends_with(end))
         }
     }
 }
@@ -469,8 +499,66 @@ fn slot(server: &str, user: u64) -> String {
     format!("{server}\0{user}")
 }
 
-/// Also holds the secrets of short links made here (invite_link.rs).
+/// Also holds the secrets of short links made here (invite_link.rs), and
+/// beside a token the server refused, under its key with `REFUSED` added,
+/// when that was: `<first> <last>`, in ms.
 type Kept = HashMap<String, String>;
+const REFUSED: &str = "\0refused";
+
+/// A refused invite is sent again after this long (ms). A refusal counts as a
+/// wrong password, and eight of those in ten minutes lock an address out.
+const RETRY: u64 = 24 * 3_600_000;
+/// It is forgotten once it is refused this long after the first time (ms).
+const GIVE_UP: u64 = 30 * 24 * 3_600_000;
+
+/// When a server refused an invite, since it last took it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Refusals {
+    first: u64,
+    last: u64,
+}
+
+impl Refusals {
+    fn read(text: &str) -> Option<Self> {
+        let (first, last) = text.split_once(' ')?;
+        Some(Self {
+            first: first.parse().ok()?,
+            last: last.parse().ok()?,
+        })
+    }
+}
+
+/// The invite kept for a server. The server doesn't say whether one it
+/// refuses is over for good or only paused, as while its maker is banned, so
+/// a refused one is kept too, and sent only now and then.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KeptInvite {
+    pub(crate) token: Zeroizing<String>,
+    pub(crate) refused: Option<Refusals>,
+}
+
+/// Which of the invites a sign-in sends: the kept one and the one of a link
+/// just opened. The kept one is not sent twice. Once it was refused it waits a
+/// day, but opening its own link sends it at once, and another link's goes
+/// before it.
+pub(crate) fn sent<'a>(
+    kept: Option<&'a KeptInvite>,
+    opened: Option<&'a str>,
+    now: u64,
+) -> (Option<&'a str>, Option<&'a str>) {
+    let Some(kept) = kept else {
+        return (None, opened);
+    };
+    let token = kept.token.as_str();
+    let other = opened.filter(|t| *t != token);
+    let send = match kept.refused {
+        None => true,
+        Some(_) if opened.is_some() => other.is_none(),
+        // A clock set back since then must not hold it for longer.
+        Some(at) => now.checked_sub(at.last).is_none_or(|ago| ago >= RETRY),
+    };
+    (send.then_some(token), other)
+}
 
 impl NativeProfile {
     pub(crate) fn kept_invites(&self) -> io::Result<Kept> {
@@ -499,14 +587,17 @@ impl NativeProfile {
         crate::migration::write_sealed(&self.root, FILE, &sealed)
     }
 
-    /// The invite `user` joined a server with, if it is still worth sending.
-    pub(crate) fn invite(&self, server: &str, user: u64) -> Option<Zeroizing<String>> {
-        let refused = self.invites.lock().unwrap_or_else(|p| p.into_inner());
-        self.kept_invites()
-            .ok()?
-            .remove(&slot(server, user))
-            .filter(|t| is_token(t) && !refused.contains(t))
-            .map(Zeroizing::new)
+    /// The invite `user` joined a server with, refused since or not.
+    pub(crate) fn invite(&self, server: &str, user: u64) -> Option<KeptInvite> {
+        let unsaved = self.invites.lock().unwrap_or_else(|p| p.into_inner());
+        let mut kept = self.kept_invites().ok()?;
+        let slot = slot(server, user);
+        let token = kept.remove(&slot).filter(|t| is_token(t))?;
+        let saved = kept.get(&format!("{slot}{REFUSED}"));
+        Some(KeptInvite {
+            refused: (unsaved.get(&slot).copied()).or_else(|| Refusals::read(saved?)),
+            token: Zeroizing::new(token),
+        })
     }
 
     /// Keeps the invite `user` joined with, for later connections. Those of
@@ -514,26 +605,39 @@ impl NativeProfile {
     pub(crate) fn keep_invite(&self, server: &str, user: u64, token: &str) -> io::Result<()> {
         let servers = self.servers();
         let saved = |key: &str| {
+            let key = key.strip_suffix(REFUSED).unwrap_or(key);
             let id = key.rsplit_once('\0').map(|(id, _)| id);
             (servers.bookmarks().iter()).any(|b| b.server_id.as_deref() == id && id.is_some())
         };
-        // One that was over may have been given a later end.
-        (self.invites.lock().unwrap_or_else(|p| p.into_inner())).remove(token);
+        // One that was refused works again.
+        (self.invites.lock().unwrap_or_else(|p| p.into_inner())).remove(&slot(server, user));
         self.change_invites(|kept| {
             kept.retain(|key, _| saved(key) || crate::invite_link::is_kept(key));
-            kept.insert(slot(server, user), token.to_owned());
+            let slot = slot(server, user);
+            kept.remove(&format!("{slot}{REFUSED}"));
+            kept.insert(slot, token.to_owned());
         })
     }
 
-    /// Forgets the invite `user` joined a server with, once it is refused.
-    /// It is not sent again even where that can't be saved.
-    pub(crate) fn forget_invite(&self, server: &str, user: u64) -> io::Result<()> {
-        if let Some(token) = self.invite(server, user) {
-            let mut refused = self.invites.lock().unwrap_or_else(|p| p.into_inner());
-            refused.insert(token.to_string());
-        }
+    /// Notes at `now` (ms) that the server refused the invite `user` joined it
+    /// with. It waits even where that can't be saved. One refused for
+    /// `GIVE_UP` is forgotten.
+    pub(crate) fn refuse_invite(&self, server: &str, user: u64, now: u64) -> io::Result<()> {
+        let Some(invite) = self.invite(server, user) else {
+            return Ok(());
+        };
+        let first = invite.refused.map_or(now, |at| at.first.min(now));
+        let at = Refusals { first, last: now };
+        (self.invites.lock().unwrap_or_else(|p| p.into_inner())).insert(slot(server, user), at);
         self.change_invites(|kept| {
-            kept.remove(&slot(server, user));
+            let slot = slot(server, user);
+            let mark = format!("{slot}{REFUSED}");
+            if now - first >= GIVE_UP {
+                kept.remove(&slot);
+                kept.remove(&mark);
+            } else {
+                kept.insert(mark, format!("{first} {now}"));
+            }
         })
     }
 
@@ -558,9 +662,10 @@ pub(crate) enum Stand {
 /// without it once the server no longer takes it; and only when the server
 /// then wants its password, with the invite of a link just opened. So someone
 /// the server lets in anyway spends no use of a link, and one that is over
-/// stops nobody. Each invite is sent at most once, because a refused one
-/// counts as a wrong password. Where one was refused and the password is
-/// still wanted, that is `InviteOver`. Also answers what let them in.
+/// stops nobody. No other is sent after one was refused, because that counts
+/// as a wrong password. Where one was refused and the password is still
+/// wanted, that is `InviteOver`, or `InviteUnsent` if the opened link's was
+/// left for another try. Also answers what let them in.
 pub(crate) async fn with_invites<T, F>(
     kept: bool,
     opened: bool,
@@ -578,6 +683,9 @@ where
     ] {
         if !given {
             continue;
+        }
+        if over && stand == Stand::Opened {
+            return Err(Error::InviteUnsent);
         }
         match (stand, attempt(stand).await) {
             (Stand::Nothing, Err(Error::PasswordRequired)) => {}
@@ -915,6 +1023,25 @@ pub(crate) mod tests {
             ("fd00::1", true),
             ("localhost", true),
             ("nas.local", true),
+            ("10.1.2.3", true),
+            ("172.31.0.1", true),
+            ("172.32.0.1", false),
+            ("169.254.10.1", true),
+            ("100.64.0.1", true),
+            ("100.127.0.1", true),
+            ("100.128.0.1", false),
+            ("fe80::1", true),
+            ("::ffff:192.168.1.4", true),
+            ("::ffff:203.0.113.10", false),
+            ("NAS.Local", true),
+            ("nas.local.", true),
+            ("nas", true),
+            ("voice.lan", true),
+            ("voice.home.arpa", true),
+            ("voice.internal", true),
+            ("local.example.com", false),
+            ("notlocal", true),
+            ("my.notlocal", false),
         ] {
             let reached = Reached {
                 host: host.into(),
@@ -922,7 +1049,7 @@ pub(crate) mod tests {
                 fingerprint: FP,
             };
             assert_eq!(reached.is_local(), local, "{host}");
-            assert!(reached.link(TOKEN).is_some());
+            assert_eq!(reached.link(TOKEN).unwrap().is_local(), local, "{host}");
             assert!(reached.link("no").is_none());
         }
     }
@@ -1052,20 +1179,20 @@ pub(crate) mod tests {
         let sealed = std::fs::read(dir.path().join(FILE)).unwrap();
         assert!(!sealed.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()));
         let profile = NativeProfile::open(dir.path()).unwrap();
-        assert_eq!(profile.invite("srv", 7).unwrap().as_str(), TOKEN);
-        // One that was refused is not sent again, saved or not, until it lets
-        // the person in once more.
+        assert_eq!(profile.invite("srv", 7), Some(kept(None)));
+        // One that was refused waits, saved or not, until it lets the person
+        // in once more.
         let sealed = std::fs::read(dir.path().join(FILE)).unwrap();
-        profile.forget_invite("srv", 7).unwrap();
+        profile.refuse_invite("srv", 7, 5).unwrap();
         std::fs::write(dir.path().join(FILE), sealed).unwrap();
-        assert!(profile.invite("srv", 7).is_none());
+        assert_eq!(profile.invite("srv", 7), Some(kept(Some((5, 5)))));
         profile.keep_invite("srv", 7, TOKEN).unwrap();
-        assert_eq!(profile.invite("srv", 7).unwrap().as_str(), TOKEN);
+        assert_eq!(profile.invite("srv", 7), Some(kept(None)));
         // Another account on this computer, or another server, has none.
         assert!(profile.invite("srv", 8).is_none());
         assert!(profile.invite("else", 7).is_none());
-        profile.forget_invite("srv", 7).unwrap();
-        assert!(profile.invite("srv", 7).is_none());
+        profile.refuse_invite("else", 7, 5).unwrap();
+        assert_eq!(profile.kept_invites().unwrap().len(), 2);
         // Those of servers no longer saved go with the next one kept.
         profile
             .replace_servers(servers(vec![saved("home", Some(FP), Some("srv"))]))
@@ -1079,6 +1206,83 @@ pub(crate) mod tests {
         assert!(profile.invite("srv", 7).is_none());
         profile.keep_invite("srv", 7, TOKEN).unwrap();
         assert!(profile.invite("srv", 7).is_some());
+    }
+
+    fn kept(refused: Option<(u64, u64)>) -> KeptInvite {
+        KeptInvite {
+            token: Zeroizing::new(TOKEN.into()),
+            refused: refused.map(|(first, last)| Refusals { first, last }),
+        }
+    }
+
+    #[test]
+    #[ignore = "requires disposable OS keyring"]
+    fn a_refused_invite_is_kept_for_a_month() {
+        const START: u64 = 1_800_000_000_000;
+        const DAY: u64 = 24 * 3_600_000;
+        let dir = tempfile::tempdir().unwrap();
+        let mut profile = profile(dir.path());
+        let list = || servers(vec![saved("home", Some(FP), Some("srv"))]);
+        profile.replace_servers(list()).unwrap();
+        profile.keep_invite("srv", 7, TOKEN).unwrap();
+        // Refused each day it is sent, over restarts of the app.
+        for day in 0..30 {
+            let now = START + day * DAY;
+            let invite = profile.invite("srv", 7).unwrap();
+            assert_eq!(sent(Some(&invite), None, now), (Some(TOKEN), None));
+            profile.refuse_invite("srv", 7, now).unwrap();
+            drop(profile);
+            profile = NativeProfile::open(dir.path()).unwrap();
+            let invite = profile.invite("srv", 7).unwrap();
+            assert_eq!(invite, kept(Some((START, now))));
+            assert_eq!(sent(Some(&invite), None, now + DAY - 1), (None, None));
+        }
+        // It works again: the month starts anew.
+        profile.keep_invite("srv", 7, TOKEN).unwrap();
+        assert_eq!(profile.invite("srv", 7), Some(kept(None)));
+        assert_eq!(profile.kept_invites().unwrap().len(), 1);
+        profile.refuse_invite("srv", 7, START).unwrap();
+        // Another account's leaves the mark alone.
+        profile.keep_invite("srv", 8, TOKEN).unwrap();
+        profile.refuse_invite("srv", 8, START).unwrap();
+        assert_eq!(profile.kept_invites().unwrap().len(), 4);
+        assert_eq!(profile.invite("srv", 7), Some(kept(Some((START, START)))));
+        // Refused a month after the first time, it is gone for good.
+        (profile.refuse_invite("srv", 7, START + 30 * DAY)).unwrap();
+        assert_eq!(profile.invite("srv", 7), None);
+        assert_eq!(profile.kept_invites().unwrap().len(), 2);
+        // Removing the server leaves nothing of either.
+        profile.forget_invites("srv").unwrap();
+        assert!(profile.kept_invites().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_refused_invite_waits_a_day_unless_its_link_is_opened() {
+        const DAY: u64 = 24 * 3_600_000;
+        let now = 100 * DAY;
+        let other = "BbCdEfGhIjKlMnOpQrSt_-";
+        let works = kept(None);
+        let refused = |ago: u64| kept(Some((DAY, now - ago)));
+        for (invite, opened, expected) in [
+            (None, None, (None, None)),
+            (None, Some(other), (None, Some(other))),
+            (Some(&works), None, (Some(TOKEN), None)),
+            // Its own link is not sent a second time.
+            (Some(&works), Some(TOKEN), (Some(TOKEN), None)),
+            (Some(&works), Some(other), (Some(TOKEN), Some(other))),
+            (Some(&refused(0)), None, (None, None)),
+            (Some(&refused(DAY - 1)), None, (None, None)),
+            (Some(&refused(DAY)), None, (Some(TOKEN), None)),
+            // The person opened its link again.
+            (Some(&refused(0)), Some(TOKEN), (Some(TOKEN), None)),
+            // Another link's is the one worth trying.
+            (Some(&refused(0)), Some(other), (None, Some(other))),
+            (Some(&refused(DAY)), Some(other), (None, Some(other))),
+            // The clock was ahead when it was refused.
+            (Some(&kept(Some((1, now + DAY)))), None, (Some(TOKEN), None)),
+        ] {
+            assert_eq!(sent(invite, opened, now), expected, "{invite:?} {opened:?}");
+        }
     }
 
     #[tokio::test]
@@ -1118,12 +1322,15 @@ pub(crate) mod tests {
                 Err(Error::InviteOver),
                 vec![Nothing, Opened],
             ),
+            (true, true, vec![dead(), Ok(5)], Ok(5), vec![Kept, Nothing]),
+            // One refusal is all a sign-in may cost: the link's own invite
+            // is left for the next time it is opened.
             (
                 true,
                 true,
-                vec![dead(), asks(), dead()],
-                Err(Error::InviteOver),
-                vec![Kept, Nothing, Opened],
+                vec![dead(), asks()],
+                Err(Error::InviteUnsent),
+                vec![Kept, Nothing],
             ),
             // Any other refusal ends it there.
             (
@@ -1141,6 +1348,8 @@ pub(crate) mod tests {
                 vec![Nothing],
             ),
         ] {
+            let refused = |a: &&Result<i32, Error>| matches!(a, Err(Error::InviteInvalid(_)));
+            assert!(answers.iter().filter(refused).count() <= 1);
             let mut answers = answers.into_iter();
             let mut seen = Vec::new();
             let got = with_invites(kept, opened, |stand| {

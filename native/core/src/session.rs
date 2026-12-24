@@ -45,6 +45,9 @@ pub enum Error {
     /// The server wants its password now: the invite that stood in for it
     /// no longer works.
     InviteOver,
+    /// As `InviteOver`, where another invite's link was opened that was not
+    /// sent after that refusal: opening it again sends it.
+    InviteUnsent,
 }
 
 #[derive(Serialize)]

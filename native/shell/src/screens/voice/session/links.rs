@@ -162,13 +162,15 @@ impl VoiceSession {
     }
 
     /// The short link for one of the connected server's invites, from the
-    /// website.
+    /// website, which is given the server's address and the invite for it.
     pub fn short_link(
         &self,
         link: Link,
         ends: Option<u64>,
         cx: &App,
     ) -> Task<Result<String, LinkError>> {
+        #[cfg(test)]
+        self.shortened.borrow_mut().push(link.address());
         match &self.backend {
             Some(backend) => {
                 let job = backend.discovery.short_link(link, ends);
@@ -928,17 +930,22 @@ mod tests {
 
     #[gpui::test]
     fn a_password_wanted_once_the_invite_is_over_keeps_the_bookmark(cx: &mut TestAppContext) {
-        let session = session(true, cx);
-        session.update(cx, |s, cx| {
-            let before = s.saved.len();
-            let index = s.live.as_ref().unwrap().index;
-            s.live.as_mut().unwrap().opened = false;
-            s.ended(Error::InviteOver, cx);
-            assert_eq!(s.saved.len(), before);
-            let ended = s.ended.as_ref().unwrap();
-            assert_eq!(ended.index, index);
-            assert_eq!(ended.why, model::Ended::Password(model::Asked::InviteOver));
-        });
+        for (error, asked) in [
+            (Error::InviteOver, model::Asked::InviteOver),
+            (Error::InviteUnsent, model::Asked::InviteUnsent),
+        ] {
+            let session = session(true, cx);
+            session.update(cx, |s, cx| {
+                let before = s.saved.len();
+                let index = s.live.as_ref().unwrap().index;
+                s.live.as_mut().unwrap().opened = false;
+                s.ended(error, cx);
+                assert_eq!(s.saved.len(), before);
+                let ended = s.ended.as_ref().unwrap();
+                assert_eq!(ended.index, index);
+                assert_eq!(ended.why, model::Ended::Password(asked));
+            });
+        }
     }
 
     #[gpui::test]
