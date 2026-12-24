@@ -322,6 +322,7 @@ impl Chat {
                     .unwrap_or(false)
             });
         });
+        crate::spelling::attach(&composer, cx);
         forget_old_pastes();
         let search = cx.new(|cx| {
             TextField::new(cx)
@@ -6403,6 +6404,35 @@ mod tests {
         cx.simulate_input(":sm");
         cx.simulate_keystrokes("escape enter");
         assert_eq!(sent(&chat, cx).len(), 1);
+    }
+
+    #[gpui::test]
+    fn the_box_checks_spelling_in_new_and_edited_messages(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        let marked = |chat: &Entity<Chat>, cx: &mut VisualTestContext| -> Vec<String> {
+            chat.read_with(cx, |c, cx| {
+                let field = c.composer.read(cx);
+                let words = field.underlines().iter();
+                words.map(|r| field.value()[r.clone()].to_owned()).collect()
+            })
+        };
+        cx.simulate_input("teh <@2> :partyparrott: `wrld` **plann** ");
+        cx.run_until_parked();
+        assert_eq!(marked(&chat, cx), ["teh", "plann"]);
+        chat.update(cx, |c, cx| c.composer.update(cx, |f, cx| f.clear(cx)));
+        chat.update(cx, |c, cx| {
+            let messages = Arc::make_mut(&mut c.messages);
+            let mine = messages.iter_mut().rev().find(|m| m.mine).unwrap();
+            mine.content = Content::Text {
+                body: "in fiev".into(),
+                verified: true,
+                attachments: 0,
+            };
+            cx.notify();
+        });
+        cx.simulate_keystrokes("up");
+        assert_eq!(text(&chat, cx), "in fiev");
+        assert_eq!(marked(&chat, cx), ["fiev"]);
     }
 
     #[gpui::test]

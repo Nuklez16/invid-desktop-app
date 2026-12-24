@@ -11,7 +11,6 @@ pub mod notifications;
 pub mod outbox;
 pub mod photo;
 pub mod screen;
-pub mod spelling;
 pub mod thread;
 
 use crate::ui::context_menu::Item;

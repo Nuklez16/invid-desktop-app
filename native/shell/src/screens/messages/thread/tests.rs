@@ -118,7 +118,7 @@ fn open(
     });
     let m = messenger.clone();
     let (view, cx) = cx.add_window_view(|window, cx| {
-        let mut view = ThreadView::new(ID.into(), m, Speller::new(None), window, cx);
+        let mut view = ThreadView::new(ID.into(), m, window, cx);
         view.show_fixture(thread(vec![message(1, &person(1, "ana"), "hi")]), None, cx);
         view
     });
@@ -331,7 +331,7 @@ fn leaving_the_conversation_keeps_what_is_on_its_way(cx: &mut TestAppContext) {
     // Opened again: the message is still pending at the end.
     let m = messenger.clone();
     let again = cx.new_window_entity(|window, cx| {
-        let mut view = ThreadView::new(ID.into(), m, Speller::new(None), window, cx);
+        let mut view = ThreadView::new(ID.into(), m, window, cx);
         view.show_fixture(thread(vec![message(1, &person(1, "ana"), "hi")]), None, cx);
         view
     });

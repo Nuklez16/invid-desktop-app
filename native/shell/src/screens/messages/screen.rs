@@ -9,7 +9,6 @@ use super::{
     login::Login,
     model::{Account, AccountEvent, LastInput, Messenger, MessengerEvent, View, fail},
     notifications::Notifications,
-    spelling::Speller,
     thread::ThreadView,
 };
 use crate::theme::sp;
@@ -61,7 +60,6 @@ pub struct MessagesScreen {
     titlebar: Option<Entity<TitleBar>>,
     login: Option<Entity<Login>>,
     signed: Option<Signed>,
-    speller: Speller,
     settings: Option<Entity<Settings>>,
     leave: Option<(String, bool)>,
     voice: Option<Entity<crate::screens::voice::session::VoiceSession>>,
@@ -78,7 +76,6 @@ impl MessagesScreen {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let folder = account.read(cx).profile.folder().to_path_buf();
         cx.subscribe_in(
             &account,
             window,
@@ -113,7 +110,6 @@ impl MessagesScreen {
             titlebar: None,
             login: None,
             signed: None,
-            speller: Speller::new(Some(folder)),
             settings: None,
             leave: None,
             voice: None,
@@ -140,7 +136,6 @@ impl MessagesScreen {
             titlebar: None,
             login: None,
             signed: None,
-            speller: Speller::new(None),
             settings: None,
             leave: None,
             voice: None,
@@ -164,7 +159,6 @@ impl MessagesScreen {
             titlebar: None,
             login: Some(login),
             signed: None,
-            speller: Speller::new(None),
             settings: None,
             leave: None,
             voice: None,
@@ -197,10 +191,6 @@ impl MessagesScreen {
 
     pub fn friends(&self) -> Option<&Entity<Friends>> {
         self.signed.as_ref().map(|s| &s.friends)
-    }
-
-    pub fn speller(&self) -> Speller {
-        self.speller.clone()
     }
 
     /// Gives the title bar the notifications panel once signed in.
@@ -346,7 +336,7 @@ impl MessagesScreen {
         self.signed = None;
         self.settings = None;
         self.leave = None;
-        // The tab stays for the Link previews switch.
+        // The tab stays for the switches voice servers use too.
         crate::link_previews::register_tab(cx);
         self.state.update(cx, |s, cx| {
             s.signed_in = false;
@@ -368,8 +358,7 @@ impl MessagesScreen {
             return;
         }
         let messenger = s.messenger.clone();
-        let speller = self.speller.clone();
-        let thread = cx.new(|cx| ThreadView::new(id, messenger, speller, window, cx));
+        let thread = cx.new(|cx| ThreadView::new(id, messenger, window, cx));
         let focus = thread.read(cx).composer_focus(cx);
         window.focus(&focus, cx);
         s.thread = Some(thread);
@@ -497,14 +486,7 @@ fn register_messages_tab(messenger: Entity<Messenger>, cx: &mut App) {
                     .into_any_element(),
                 ],
             ),
-            settings::group(
-                "Typing",
-                [
-                    Switch::new("pref-spellcheck", prefs.spellcheck, "Check spelling")
-                        .on_change(set(&messenger, |p, on| p.spellcheck = on))
-                        .into_any_element(),
-                ],
-            ),
+            crate::spelling::group(cx),
             crate::link_previews::group(cx),
         ];
         if let Some(auto) = cx.try_global::<Autostart>().cloned() {

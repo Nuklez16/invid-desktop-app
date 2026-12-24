@@ -65,6 +65,7 @@ impl Compose {
             _ => cx.notify(),
         })
         .detach();
+        crate::spelling::attach(&text, cx);
         cx.subscribe_in(&text, window, |c, _, e: &FieldEvent, window, cx| match e {
             FieldEvent::Submit => c.submit(window, cx),
             _ => cx.notify(),
