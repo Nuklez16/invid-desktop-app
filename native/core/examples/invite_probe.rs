@@ -415,11 +415,14 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     assert_eq!(member.profile.server_names(), bookmark);
     println!("Saved");
 
-    // One they don't need spends no use, so the server names no channel. The
-    // one that lets them in leads to its channel when it is opened again.
+    // A member spends no use of one they open, and is led to its channel.
     let spare = invite(&mut admin, Some(&channel), Some(5)).await?;
     joined = member.connect(By::Opened(spare.0.clone())).await?;
-    assert_eq!(joined.view.community.invite_channel, None);
+    assert!(joined.view.community.server.has("invite.member"));
+    assert_eq!(
+        joined.view.community.invite_channel.as_deref(),
+        Some(channel.as_str())
+    );
     let listed = admin.ask(Request::ListInvites).await?;
     assert!(listed.ok, "{}", listed.message);
     let uses = |v: &View| {

@@ -32,9 +32,9 @@ When a page or another program opens a link, the app first asks **Open this invi
 
 The app then asks the server who it is, shows its name, its address and how many people are online, and joins only when you press **Join**. If you're connected to another server, joining leaves it.
 
-If you already have the server saved, there is nothing to join: **Open server** (or pasting the link) opens it as its bookmark does. That uses up nothing on the invite, and it doesn't matter whether the invite still works. The app recognises the server by the address in the link and the identity saved with the bookmark. If you saved it under another address, the app has to ask the server who it is first. The link's invite is only used if the server would otherwise ask you for its password.
+If you already have the server saved, there is nothing to join: **Open server** (or pasting the link) opens it as its bookmark does and takes you to the invite's channel. If you're a member of the server, that uses up nothing on the invite. An invite that no longer works still opens the server, but not the channel. The app recognises the server by the address in the link and the identity saved with the bookmark. If you saved it under another address, the app has to ask the server who it is first. If you're connected to the server already, the link only shows it.
 
-This opens the server, not the invite's channel, and the app says so before it opens. The server only names the channel to someone who comes in with the invite, and counts that as a use, also for a member. The link does lead to its channel if you joined with this same invite, or if the server needs it to let you in.
+A server that counts a use for members too doesn't take you to the channel: there the app uses the invite only if the server would otherwise ask you for its password, or if you joined with this same invite. The app says so before it opens the server if it has asked it already.
 
 If you're signed out, a link you click waits until you sign in. Only the last link you opened is kept.
 
@@ -42,7 +42,7 @@ The server is added to your bookmarks, and stays there until you remove it, what
 
 The server doesn't say whether an invite it refuses is over or only paused, for example while its maker is banned. So the app keeps it and tries it again at most once a day, or as soon as you open its link again. If the server takes it, you no longer need the password. The app forgets an invite that is still refused 30 days after the first time, and when you remove the server. Entering the password doesn't change this.
 
-If you open a new link while the app still has an older invite for that server that no longer works, the app may ask you to open the new link once more. It sends no second invite after a refused one, because the server counts each as a wrong password.
+If you open a new link while the app still has an older invite for that server that no longer works, the new one is used at once and kept in its place. An older invite that still works is the one the app keeps. The app asks for the password only if the server takes neither.
 
 The app checks that it has reached the right server by the certificate named in the link. A certificate from a public authority, such as Let's Encrypt, is replaced every few weeks, so the app also accepts a newer one if a public authority confirms it for the address in the link. Links to such a server keep working.
 

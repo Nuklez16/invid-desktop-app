@@ -14,7 +14,7 @@ An invite was an `invid://join?a=…&fp=…&t=…` link: long, not clickable in 
 
 **The direct link stays.** It can always be copied, and stands in, with a message, when the website gives no short one.
 
-**Taking links down.** The website gives a secret to whoever made a link first, app or web panel. The app keeps it with the invites, sealed on this computer. Once an invite it has such a secret for is revoked, it deletes the link. Otherwise the link stays until its end and leads to an invite the server refuses.
+**Taking links down.** A link belongs to whoever made it first, app or web panel, and a secret takes it down. The app makes the secret and keeps it with the invites, sealed on this computer, before it asks for the link. If the answer is lost, it asks again with the same secret, so no link is left that nobody can take down. Once an invite it has such a secret for is revoked, it deletes the link. Otherwise the link stays until its end and leads to an invite the server refuses.
 
 ## Considered options
 

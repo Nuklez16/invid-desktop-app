@@ -251,9 +251,10 @@ impl NativeProfile {
     }
 
     /// As `connect_saved`, for a link that leads to a server saved here
-    /// already. The bookmark stays as it is, and the link's invite is only
-    /// sent where the server would ask for its password (see
-    /// `with_invites`); it is kept once it let `user` in.
+    /// already. The bookmark stays as it is. The link's invite is sent for its
+    /// channel where that costs a member nothing, and elsewhere only where the
+    /// server would ask for its password (see `with_invites`). Once it let
+    /// `user` in it is kept, unless one that works is.
     pub async fn connect_opened<F, Fut>(
         &self,
         index: usize,
@@ -300,34 +301,43 @@ impl NativeProfile {
             .filter(|l| pin.is_none_or(|pin| pin == l.fingerprint))
             .map(|l| l.token());
         let (kept, opened) = crate::invite::sent(saved.as_ref(), opened, now_ms());
-        let (servers, issue) = (&servers, &issue);
-        let result = crate::invite::with_invites(kept.is_some(), opened.is_some(), |stand| {
-            if stand == Stand::Nothing
-                && kept.is_some()
-                && let Some(id) = &id
-            {
-                // Tried without it only once it was refused.
-                let _ = self.refuse_invite(id, user, now_ms());
-            }
+        // What the server can do is asked before the invite's turn is chosen;
+        // nothing is kept of it with the bookmark.
+        let free = opened.is_some()
+            && (servers.verify(index).await)
+                .map_err(Error::Discovery)?
+                .member_invites;
+        let (servers, issue, id) = (&servers, &issue, &id);
+        let attempt = |stand| async move {
             let invite = match stand {
                 Stand::Kept => kept,
                 Stand::Nothing => None,
                 Stand::Opened => opened,
             };
-            self.connect_with(servers, index, user, None, invite, issue)
-        });
-        let (used, mut peer) = result.await?;
+            let result = self
+                .connect_with(servers, index, user, None, invite, issue)
+                .await;
+            if stand == Stand::Kept
+                && matches!(result, Err(Error::InviteInvalid(_)))
+                && let Some(id) = id
+            {
+                let _ = self.refuse_invite(id, user, now_ms());
+            }
+            result
+        };
+        let (used, mut peer) =
+            crate::invite::with_invites(kept.is_some(), opened.is_some(), free, attempt).await?;
         if used == Stand::Kept
-            && let (Some(id), Some(invite)) = (&id, &saved)
+            && let (Some(id), Some(invite)) = (id, &saved)
             && invite.refused.is_some()
         {
             // It works again.
             let _ = self.keep_invite(id, user, &invite.token);
         }
-        match (used, link, &id) {
+        match (used, link, id) {
             (Stand::Opened, Some(link), Some(id)) => {
                 // Without it the server asks for its password another time.
-                let _ = self.keep_invite(id, user, link.token());
+                let _ = self.keep_opened(id, user, link.token());
             }
             // The link that was opened is the one kept: it leads there again.
             (Stand::Kept, Some(link), _) if kept == Some(link.token()) => {}

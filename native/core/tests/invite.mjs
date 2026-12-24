@@ -49,7 +49,7 @@ try {
   const fixture = { port, server: serverId, password, pin: new X509Certificate(pair.cert).fingerprint256,
     clients: [11, 12, 13, 14].map(id => ({ account: id,
       // One for each sign-in, with some to spare for refused ones.
-      passes: Array.from({ length: 16 }).map(() => issuer.pass(serverId, { id, name: `probe${id}` })) })) };
+      passes: Array.from({ length: 20 }).map(() => issuer.pass(serverId, { id, name: `probe${id}` })) })) };
   // Folders of its own, where the probe installs the application afresh.
   const own = Object.fromEntries(["DATA", "CONFIG", "CACHE"].map(kind => [`XDG_${kind}_HOME`, join(dir, kind)]));
   const run = spawn(probe, [], { stdio: ["pipe", "pipe", "inherit"], env: { ...process.env, ...own } });
@@ -69,7 +69,7 @@ try {
     ["Again", "The member connected again with the invite kept"],
     ["Revoked", "After it was revoked the member was asked for the password, kept the bookmark, and the password let them in"],
     ["Saved", "With the server saved, a dead link stopped nobody it lets in and a live one stood in for the password"],
-    ["Unspent", "A link a member didn't need to get in spent no use and led to no channel"],
+    ["Unspent", "A link a member didn't need to get in led to its channel and spent no use"],
     ["Paused", "An invite that was only paused was kept, not sent again by itself, and led to its channel once opened again"],
     ["Left", "After its maker left, a link still let someone new in"],
   ]) {

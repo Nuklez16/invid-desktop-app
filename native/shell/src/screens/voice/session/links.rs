@@ -290,6 +290,18 @@ impl VoiceSession {
         Some(self.saved[index].label().to_owned())
     }
 
+    /// Whether the open link's server, saved here, takes the person to the
+    /// invite's channel. None before that server was asked anything.
+    pub fn link_lands(&self) -> Option<bool> {
+        let opened = self.links.opened.as_ref()?;
+        if opened.step == Step::Offered {
+            // On the server already, opening it only shows it.
+            let live = self.live.as_ref().filter(|l| l.connected())?;
+            return (self.saved_for(&opened.link) == Some(live.index)).then_some(false);
+        }
+        opened.preview().map(|p| p.member_invites)
+    }
+
     /// Opens the server of a link that is saved here, else asks the one the
     /// link leads to who it is.
     fn follow_link(&mut self, link: Link, cx: &mut Context<Self>) {
@@ -299,8 +311,9 @@ impl VoiceSession {
         }
     }
 
-    /// Opens a saved server a link leads to, as its bookmark does. Whether
-    /// the invite still works matters only if the server wants its password.
+    /// Opens a saved server a link leads to, as its bookmark does, and the
+    /// invite's channel if the server names it. Whether the invite still works
+    /// matters only for that, and if the server wants its password.
     fn open_saved(&mut self, index: usize, link: Link, cx: &mut Context<Self>) {
         self.links.check = None;
         self.links.opened = None;
@@ -916,6 +929,11 @@ mod tests {
             s.link_checked(answer(), cx);
             assert!(matches!(s.opened_link().unwrap().step, Step::Ready(_)));
             assert_eq!(s.link_known().as_deref(), Some("Raiders"));
+            assert_eq!(s.link_lands(), Some(true));
+            let mut older = answer().unwrap();
+            older.member_invites = false;
+            s.link_checked(Ok(older), cx);
+            assert_eq!(s.link_lands(), Some(false));
             assert!(s.opens.borrow().is_empty());
             s.join_link(cx);
             assert_eq!(*s.opens.borrow(), ["lan:9987"]);
@@ -930,22 +948,18 @@ mod tests {
 
     #[gpui::test]
     fn a_password_wanted_once_the_invite_is_over_keeps_the_bookmark(cx: &mut TestAppContext) {
-        for (error, asked) in [
-            (Error::InviteOver, model::Asked::InviteOver),
-            (Error::InviteUnsent, model::Asked::InviteUnsent),
-        ] {
-            let session = session(true, cx);
-            session.update(cx, |s, cx| {
-                let before = s.saved.len();
-                let index = s.live.as_ref().unwrap().index;
-                s.live.as_mut().unwrap().opened = false;
-                s.ended(error, cx);
-                assert_eq!(s.saved.len(), before);
-                let ended = s.ended.as_ref().unwrap();
-                assert_eq!(ended.index, index);
-                assert_eq!(ended.why, model::Ended::Password(asked));
-            });
-        }
+        let session = session(true, cx);
+        session.update(cx, |s, cx| {
+            let before = s.saved.len();
+            let index = s.live.as_ref().unwrap().index;
+            s.live.as_mut().unwrap().opened = false;
+            s.ended(Error::InviteOver, cx);
+            assert_eq!(s.saved.len(), before);
+            let ended = s.ended.as_ref().unwrap();
+            assert_eq!(ended.index, index);
+            let asked = model::Asked::InviteOver;
+            assert_eq!(ended.why, model::Ended::Password(asked));
+        });
     }
 
     #[gpui::test]
@@ -969,7 +983,10 @@ mod tests {
             s.fixture_saved("Raiders", "raid");
             s.offer_link(invite_link("raid"), cx);
             assert_eq!(s.link_leaves().as_deref(), Some("Friday Night Squad"));
+            // What that server can do isn't known yet.
+            assert_eq!(s.link_lands(), None);
             s.live.as_mut().unwrap().index = s.saved.len() - 1;
+            assert_eq!(s.link_lands(), Some(false));
             assert_eq!(s.link_known().as_deref(), Some("Raiders"));
             assert_eq!(s.link_leaves(), None);
         });
