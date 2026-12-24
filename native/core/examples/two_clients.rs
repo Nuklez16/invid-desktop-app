@@ -11,6 +11,7 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use invid_core::{
     migration::NativeProfile,
+    moderation::Keep,
     session::{Error, Feed, Update, View},
     text::Content,
     voice::Command,
@@ -67,9 +68,15 @@ impl Peer {
         let wait = async {
             while !done(&self.view) {
                 match self.feed.next().await {
-                    Some(Update::Ready(view)) => self.view = view,
-                    Some(Update::Synchronising) => {}
-                    Some(Update::Reconnecting(_)) => self.reconnects += 1,
+                    Some(Update::Ready(view)) => {
+                        // Told by the session itself: while the other peer is
+                        // waited for, "reconnecting" may pass unseen.
+                        if view.voice.connection != self.view.voice.connection {
+                            self.reconnects += 1;
+                        }
+                        self.view = view;
+                    }
+                    Some(Update::Synchronising | Update::Reconnecting(_)) => {}
                     Some(Update::Ended(error)) => return Err(error),
                     None => return Err(Error::Transport),
                 }
@@ -179,6 +186,7 @@ async fn launch(
                     std::future::ready(pass.map(Zeroizing::new).ok_or(Error::Identity))
                 })
                 .await
+                .map(|peer| peer.with_profile(profile.clone()))
         }
     };
     let mut feed = match back {
@@ -223,6 +231,11 @@ async fn run(
     // Connect and join.
     let mut a = connect(&fixture, 0, None).await?;
     let mut b = connect(&fixture, 1, None).await?;
+    // Chosen while connected: the lines so far are kept too.
+    (a.profile.set_server_log_keep(Keep::AllTime))
+        .map_err(|_| Error::Credential)?
+        .await
+        .map_err(|_| Error::Credential)?;
     a.feed.voice(Command::Join(voice.clone(), None));
     b.feed.voice(Command::Join(voice.clone(), None));
     a.until("b in the group", 30, together(second)).await?;
@@ -302,8 +315,7 @@ async fn run(
 
     // Quit and launch again. The shell saved the place while connected
     // (VoiceSession::remember); the new launch finds it and goes back to
-    // the same channel. (Mute is kept by the app's own sign-in, which
-    // gives the session the profile; these probe sessions have none.)
+    // the same channel.
     a.profile
         .save_resume(Some((0, Some(&voice), Some("Lounge"))))
         .map_err(|_| Error::Credential)?;
@@ -331,6 +343,36 @@ async fn run(
     a.until("the channel after launching", 30, together(second))
         .await?;
     println!("Back");
+
+    // The Server log kept on this computer: the earlier session's lines are
+    // there, its drop and reconnect among them, apart from this session's.
+    let kept = (a.profile.saved_server_log(&fixture.server, first).await)
+        .map_err(|_| Error::Credential)?;
+    let lines = |current: bool| -> Vec<String> {
+        (kept.iter().filter(|l| l.current == current))
+            .map(|l| l.entry.line(first))
+            .collect()
+    };
+    let (earlier, now) = (lines(false), lines(true));
+    let count =
+        |lines: &[String], start: &str| lines.iter().filter(|l| l.starts_with(start)).count();
+    if count(&earlier, "Connected to ") != 1
+        || count(&earlier, "Reconnecting (attempt ") != 1
+        || count(&earlier, "Reconnected to ") != 1
+        || !earlier.iter().any(|l| l.contains(" joined "))
+        || count(&now, "Connected to ") != 1
+        || count(&now, "Reconnected to ") != 0
+    {
+        eprintln!("the kept log: {earlier:#?} now {now:#?}");
+        return Err(Error::Invalid);
+    }
+    // The other person's app keeps nothing, as nobody asked it to.
+    let theirs = (b.profile.saved_server_log(&fixture.server, second).await)
+        .map_err(|_| Error::Credential)?;
+    if !theirs.is_empty() || b.root.path().join("native-server-logs-v1").exists() {
+        return Err(Error::Invalid);
+    }
+    println!("Kept");
 
     // Launch again while the old connection lingers (the app was killed and
     // the server hasn't noticed): the server lists this person in voice

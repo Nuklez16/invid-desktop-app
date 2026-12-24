@@ -1,5 +1,6 @@
 //! A local history of events already delivered to this connection. Server
-//! log entries stay in memory and are never requested as a separate feed.
+//! log entries are never requested as a separate feed. They stay in memory,
+//! unless the person has them kept on this computer (`kept.rs`).
 use super::Moderation;
 use crate::{
     migration::NativeProfile,
@@ -171,6 +172,7 @@ impl ServerLog {
     }
 
     fn push_about(&mut self, kind: LogKind, icon: &'static str, who: Option<LogWho>, text: String) {
+        debug_assert!(ICONS.contains(&icon), "{icon} must be in ICONS");
         let at = now_ms();
         let entries = Arc::make_mut(&mut self.entries);
         let seq = entries.back().map_or(1, |entry| entry.seq + 1);
@@ -204,9 +206,37 @@ impl ServerLog {
     }
 }
 
-const RECONNECTING: &str = "sync";
+pub(super) const RECONNECTING: &str = "sync";
 
-fn now_ms() -> u64 {
+/// Every icon a line has, for reading saved ones back.
+const ICONS: [&str; 19] = [
+    "block",
+    "devices",
+    "folder",
+    "gavel",
+    "link",
+    "link_off",
+    "logout",
+    "mic",
+    "notifications_active",
+    "person_add",
+    "person_remove",
+    "radio_button_checked",
+    "restart_alt",
+    "schedule",
+    "swap_horiz",
+    RECONNECTING,
+    "update",
+    "volume_off",
+    "wifi_off",
+];
+
+/// The icon by its name; a plain one for a name this app doesn't draw.
+pub(super) fn icon(name: &str) -> &'static str {
+    (ICONS.into_iter().find(|icon| *icon == name)).unwrap_or("history")
+}
+
+pub(super) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |now| now.as_millis() as u64)
@@ -222,6 +252,8 @@ pub(crate) struct Carried {
     /// Who was here when it ended. None after the server closed, when
     /// everyone went with it and the difference says nothing.
     pub(crate) members: Option<Arc<Vec<Member>>>,
+    /// Keeps the log on this computer, where the session had a profile.
+    pub(crate) saver: Option<super::Saver>,
 }
 
 impl Carried {
@@ -231,6 +263,7 @@ impl Carried {
             server: server.to_owned(),
             log: view.board.log.clone(),
             members: (!matches!(error, Some(Error::Closing(_)))).then(|| view.members.clone()),
+            saver: None,
         }
     }
 }

@@ -584,6 +584,7 @@ impl Discovery {
                 .map_err(|_| Failure::Storage)?;
             if let Some(id) = &servers.bookmarks()[index].server_id {
                 let _ = profile.forget_invites(id);
+                profile.forget_server_log(id);
             }
             Ok(())
         });

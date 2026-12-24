@@ -85,6 +85,8 @@ try {
   console.log("After the server restarted both came back to the channel by themselves, still muted");
   assert.equal(await word(), "Back");
   console.log("One quit and launched again, and was back in the channel");
+  assert.equal(await word(), "Kept");
+  console.log("Its Server log still had the lines from before, apart from the new connection's; the other kept none");
   assert.equal(await word(), "Replaced");
   console.log("Launched while its old connection lingered, it was back in the channel too");
   assert.equal(await word(), "Elsewhere");

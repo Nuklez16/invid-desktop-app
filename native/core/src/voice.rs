@@ -588,6 +588,8 @@ struct Session<'a> {
     /// Encrypted text, when this device has a registered identity.
     text: Option<crate::text::Text>,
     moderation: crate::moderation::Moderation,
+    /// Keeps the Server log on this computer, if the person has it kept.
+    saver: Option<crate::moderation::Saver>,
     sharing: Sharing,
     /// The generation of the last roster handed to the engine.
     generation: Option<String>,
@@ -604,6 +606,9 @@ struct Session<'a> {
 
 impl Session<'_> {
     fn publish(&mut self) -> Result<(), Error> {
+        if let Some(saver) = &mut self.saver {
+            saver.follow(&self.view.board.log);
+        }
         if let Some(channel) = &self.view.text.channel {
             let grant_channel = self.view.text.parent.as_ref().unwrap_or(channel);
             let grants = self.hello["channelPermissions"][grant_channel].as_array();
@@ -2963,6 +2968,8 @@ impl Connected {
             }
             _ => (None, None),
         };
+        let saver = (self.profile.as_deref())
+            .map(|profile| crate::moderation::Saver::new(profile, &server, me));
         let mut session = Session {
             reorder: None,
             change: None,
@@ -3031,6 +3038,7 @@ impl Connected {
             settling: None,
             text,
             moderation: Default::default(),
+            saver,
             sharing: Sharing::new(share_events, capture, codec),
             generation: None,
             grant: None,
@@ -3206,11 +3214,18 @@ impl Connected {
         if let Err(error) = &result {
             session.moderation.log_end(&mut session.view, error);
         }
-        self.log = Some(crate::moderation::Carried::from_view(
+        if let Some(saver) = &mut session.saver {
+            saver.follow(&session.view.board.log);
+        }
+        let carried = crate::moderation::Carried::from_view(
             &session.view,
             &session.server,
             result.as_ref().err(),
-        ));
+        );
+        self.log = Some(crate::moderation::Carried {
+            saver: session.saver.take(),
+            ..carried
+        });
         let asked_password = session.asked_password.take();
         self.rejoin_password = match (&session.view.voice.channel, &session.asked) {
             (Some(_), _) => session.password.take().map(|(_, p)| p),
