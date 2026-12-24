@@ -1350,6 +1350,60 @@ pub(crate) async fn oembed(host: &str, path_and_query: &str) -> Result<Value, Er
         .map_err(|_| Error::Network)?
 }
 
+/// One request to the site at `host`, for its public voice invite links
+/// (`crate::invite_link`): the status and the JSON answered, of at most
+/// 16 KB. It carries no cookies and says nothing of who is signed in.
+pub(crate) async fn site_api(
+    host: &str,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<&Value>,
+) -> Result<(u16, Value), Error> {
+    let exchange = async {
+        let tls = tls_to(host).await?;
+        let (mut tx, conn) = hyper::client::conn::http1::Builder::new()
+            .handshake(hyper_util::rt::TokioIo::new(tls))
+            .await
+            .map_err(|_| Error::Network)?;
+        let driver = tokio::spawn(conn);
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("Host", host)
+            .header("Accept", "application/json")
+            .header("User-Agent", "InvidDesktop");
+        if body.is_some() {
+            request = request.header("Content-Type", "application/json");
+        }
+        if let Some(bearer) = bearer {
+            request = request.header("Authorization", format!("Bearer {bearer}"));
+        }
+        let body = body.map(Value::to_string).unwrap_or_default();
+        let request = request
+            .body(Full::new(Bytes::from(body)))
+            .map_err(|_| Error::Invalid)?;
+        let answer = match tx.send_request(request).await {
+            Ok(r) => {
+                let status = r.status().as_u16();
+                (Limited::new(r.into_body(), 16 * 1024).collect().await)
+                    .map(|b| (status, b.to_bytes()))
+                    .map_err(|_| Error::Invalid)
+            }
+            Err(_) => Err(Error::Network),
+        };
+        driver.abort();
+        let (status, bytes) = answer?;
+        Ok((
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        ))
+    };
+    timeout(Duration::from_secs(8), exchange)
+        .await
+        .map_err(|_| Error::Network)?
+}
+
 /// Where the website keeps direct-message files: its download domain and
 /// its Cloudflare R2 storage. Signed links to them come from the website;
 /// nothing else is reached this way.

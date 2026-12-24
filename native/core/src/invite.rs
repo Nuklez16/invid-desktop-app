@@ -141,10 +141,26 @@ impl Link {
         if self.port != DEFAULT_PORT {
             address.push_str(&format!(":{}", self.port));
         }
-        let hex: String = (self.fingerprint.iter())
+        format!(
+            "invid://join?a={address}&fp={}&t={}",
+            self.hex(),
+            self.token()
+        )
+    }
+
+    /// The certificate as links have it.
+    pub(crate) fn hex(&self) -> String {
+        (self.fingerprint.iter())
             .map(|b| format!("{b:02x}"))
-            .collect();
-        format!("invid://join?a={address}&fp={hex}&t={}", self.token())
+            .collect()
+    }
+
+    /// `host:port` with an IPv6 address in brackets, as the website keeps it.
+    pub(crate) fn endpoint(&self) -> String {
+        match self.host.contains(':') {
+            true => format!("[{}]:{}", self.host, self.port),
+            false => self.address(),
+        }
     }
 
     /// `host:port`, as bookmarks are named.
@@ -453,10 +469,11 @@ fn slot(server: &str, user: u64) -> String {
     format!("{server}\0{user}")
 }
 
+/// Also holds the secrets of short links made here (invite_link.rs).
 type Kept = HashMap<String, String>;
 
 impl NativeProfile {
-    fn kept_invites(&self) -> io::Result<Kept> {
+    pub(crate) fn kept_invites(&self) -> io::Result<Kept> {
         let path = self.root.join(FILE);
         if !exists(&path)? {
             return Ok(Kept::new());
@@ -468,7 +485,7 @@ impl NativeProfile {
 
     /// Changes the kept invites; writes only a real change. A file that can't
     /// be read is started again: losing it costs a password prompt.
-    fn change_invites(&self, change: impl FnOnce(&mut Kept)) -> io::Result<()> {
+    pub(crate) fn change_invites(&self, change: impl FnOnce(&mut Kept)) -> io::Result<()> {
         let _guard = self.invites.lock().unwrap_or_else(|p| p.into_inner());
         let before = self.kept_invites();
         let mut kept = before.as_ref().cloned().unwrap_or_default();
@@ -503,7 +520,7 @@ impl NativeProfile {
         // One that was over may have been given a later end.
         (self.invites.lock().unwrap_or_else(|p| p.into_inner())).remove(token);
         self.change_invites(|kept| {
-            kept.retain(|key, _| saved(key));
+            kept.retain(|key, _| saved(key) || crate::invite_link::is_kept(key));
             kept.insert(slot(server, user), token.to_owned());
         })
     }

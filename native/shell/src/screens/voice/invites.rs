@@ -16,13 +16,16 @@ use crate::ui::{
 };
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, Focusable, FontWeight,
-    SharedString, Window, div, prelude::*,
+    SharedString, Task, Window, div, prelude::*,
 };
 use invid_core::{
     community::{Kind, Request},
-    invite::{HOURS, Invite, PANEL, Pause, State},
+    invite::{HOURS, Invite, Link, PANEL, Pause, State},
+    invite_link::LinkError,
     session::View,
 };
+
+use std::collections::HashSet;
 
 /// The permission to make invites, and the server feature that has them.
 const PERMISSION: &str = "invite.create";
@@ -33,12 +36,31 @@ pub fn may_invite(view: &View) -> bool {
 }
 
 /// Copies a link, saying so.
-fn copy(url: String, cx: &mut App) {
+fn copy(url: String, words: &str, cx: &mut App) {
     cx.write_to_clipboard(ClipboardItem::new_string(url));
-    toast::show(
-        Toast::done("Copied", "Invite link copied to the clipboard"),
-        cx,
-    );
+    toast::show(Toast::done("Copied", words.to_owned()), cx);
+}
+
+const COPIED: &str = "Invite link copied to the clipboard";
+const COPIED_DIRECT: &str = "Direct link copied to the clipboard";
+
+/// Why a link is the direct one after all.
+fn no_short(why: LinkError) -> &'static str {
+    match why {
+        LinkError::Busy => {
+            "Invid.au takes no more short links from this network for now, so this is the direct link."
+        }
+        _ => "Invid.au couldn't make a short link, so this is the direct link.",
+    }
+}
+
+/// The short link of an invite just made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Shared {
+    Making,
+    Short(String),
+    /// There is none: the direct one is given out.
+    Direct(LinkError),
 }
 
 /// "3 hours", for how long an invite still has; a minute at least.
@@ -105,6 +127,12 @@ pub(super) fn join_dialog(
     cx: &mut Context<VoiceScreen>,
 ) -> Option<AnyElement> {
     let session = screen.session.read(cx);
+    if let Some(finding) = session.finding_link() {
+        let error = finding.words();
+        // Only the site being unreachable is worth another try.
+        let again = error.is_some() && finding.error != Some(LinkError::Gone);
+        return Some(finding_dialog(error, again, cx));
+    }
     let opened = session.opened_link()?.clone();
     let leaves = session.link_leaves();
     let known = session.link_known();
@@ -296,6 +324,51 @@ pub(super) fn join_dialog(
     Some(dialog.into_any_element())
 }
 
+/// While the website is asked what a short link stands for, and when it has
+/// nothing to say.
+fn finding_dialog(
+    error: Option<&'static str>,
+    again: bool,
+    cx: &mut Context<VoiceScreen>,
+) -> AnyElement {
+    let close = |this: &mut VoiceScreen, cx: &mut Context<VoiceScreen>| {
+        this.session.update(cx, |s, cx| s.close_link(cx));
+    };
+    let screen = cx.entity();
+    Dialog::new(
+        "vjoin",
+        "Join a voice server?",
+        move |_: &mut Window, cx: &mut App| screen.update(cx, close),
+    )
+    .child(match error {
+        None => div()
+            .text_color(theme::TEXT_2)
+            .child("Looking up the invite link…")
+            .into_any_element(),
+        Some(words) => Alert::new("error", words)
+            .kind(AlertKind::Danger)
+            .into_any_element(),
+    })
+    .footer(
+        Button::new(
+            "vjoin-cancel",
+            if error.is_some() { "Close" } else { "Cancel" },
+        )
+        .ghost()
+        .on_click(cx.listener(move |this, _, _, cx| close(this, cx))),
+    )
+    .when(again, |d| {
+        d.footer(
+            Button::new("vjoin-go", "Try again")
+                .primary()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.session.update(cx, |s, cx| s.join_link(cx));
+                })),
+        )
+    })
+    .into_any_element()
+}
+
 // ---- Making and managing invites ------------------------------------------------
 
 /// "Expires after", in the order offered; None never ends.
@@ -329,6 +402,11 @@ pub struct InviteEditor {
     /// Creating: the connection, and the last result before it was asked.
     waiting: Option<(u64, u64)>,
     made: Option<Invite>,
+    shared: Shared,
+    /// Asks the website for its short link.
+    shorten: Option<Task<()>>,
+    /// Revoked invites whose short links were seen to, by token.
+    dropped: HashSet<String>,
     /// The made link, to select and copy.
     link: Entity<TextField>,
     focus: FocusHandle,
@@ -365,6 +443,9 @@ impl InviteEditor {
             listed: None,
             waiting: None,
             made: None,
+            shared: Shared::Making,
+            shorten: None,
+            dropped: HashSet::new(),
             link,
             focus: cx.focus_handle(),
         };
@@ -383,6 +464,15 @@ impl InviteEditor {
         if self.listed != Some(connection) {
             self.listed = Some(connection);
             session.request(Request::ListInvites);
+        }
+        // Whoever revoked them, in the app or the panel.
+        let over: Vec<String> = (view.community.invites.iter().flatten())
+            .filter(|i| i.revoked && !self.dropped.contains(&i.token))
+            .map(|i| i.token.clone())
+            .collect();
+        if !over.is_empty() {
+            session.drop_short_links(over.clone());
+            self.dropped.extend(over);
         }
         let Some((asked_on, before)) = self.waiting else {
             return;
@@ -407,14 +497,46 @@ impl InviteEditor {
 
     /// Shows a link that was just made, in place of the form.
     pub(super) fn show_made(&mut self, invite: Invite, cx: &mut Context<Self>) {
-        let view = self.session.read(cx).connected_view();
-        let url = view.and_then(|v| url(v, &invite)).unwrap_or_default();
+        let session = self.session.read(cx);
+        let direct = session.connected_view().and_then(|v| direct(v, &invite));
+        let job = direct.map(|link| session.short_link(link, invite.expires_at, cx));
+        self.made = Some(invite);
+        self.share(Shared::Making, cx);
+        self.shorten = job.map(|job| {
+            cx.spawn(async move |this, cx| {
+                let made = job.await;
+                let _ = this.update(cx, |e, cx| {
+                    e.share(made.map_or_else(Shared::Direct, Shared::Short), cx)
+                });
+            })
+        });
+    }
+
+    /// Shows the link to share, once it is known.
+    fn share(&mut self, shared: Shared, cx: &mut Context<Self>) {
+        self.shared = shared;
+        let text = match &self.shared {
+            Shared::Making => "Making the link…".into(),
+            Shared::Short(url) => url.clone(),
+            Shared::Direct(_) => self.direct_url(cx).unwrap_or_default(),
+        };
         self.link.update(cx, |f, cx| {
-            f.set_value(&url, cx);
+            f.set_value(&text, cx);
             f.show_start(cx);
         });
-        self.made = Some(invite);
         cx.notify();
+    }
+
+    fn direct_url(&self, cx: &App) -> Option<String> {
+        let view = self.session.read(cx).connected_view()?;
+        Some(direct(view, self.made.as_ref()?)?.url())
+    }
+
+    /// Without a short link, for previews and tests.
+    #[cfg(any(test, feature = "preview"))]
+    pub(super) fn fixture_direct(&mut self, cx: &mut Context<Self>) {
+        self.shorten = None;
+        self.share(Shared::Direct(LinkError::Unavailable), cx);
     }
 
     fn create(&mut self, cx: &mut Context<Self>) {
@@ -513,7 +635,12 @@ impl InviteEditor {
     }
 
     fn made(&self, view: &View, invite: &Invite, cx: &mut Context<Self>) -> AnyElement {
-        let link = url(view, invite);
+        let direct = direct(view, invite).map(|l| l.url());
+        let (link, words, failed) = match &self.shared {
+            Shared::Making => (None, COPIED, None),
+            Shared::Short(url) => (Some(url.clone()), COPIED, None),
+            Shared::Direct(why) => (direct.clone(), COPIED_DIRECT, Some(*why)),
+        };
         let local = view.community.reached.as_ref().filter(|r| r.is_local());
         div()
             .flex()
@@ -539,7 +666,7 @@ impl InviteEditor {
                                     .disabled(link.is_none())
                                     .on_click(move |_, _, cx| {
                                         if let Some(link) = link.clone() {
-                                            copy(link, cx);
+                                            copy(link, words, cx);
                                         }
                                     }),
                             ),
@@ -551,6 +678,18 @@ impl InviteEditor {
                     .text_color(theme::TEXT_3)
                     .child(promise(invite, now_ms())),
             )
+            .when_some(failed, |d, why| {
+                d.child(
+                    Alert::new(
+                        "info",
+                        format!(
+                            "{} It works too, for people who have Invid Desktop.",
+                            no_short(why)
+                        ),
+                    )
+                    .kind(AlertKind::Info),
+                )
+            })
             .when_some(local, |d, at| {
                 d.child(
                     Alert::new(
@@ -564,14 +703,26 @@ impl InviteEditor {
                 )
             })
             .child(
-                div().flex().child(
-                    Button::new("vinvite-another", "Make another link")
-                        .small()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.made = None;
-                            cx.notify();
-                        })),
-                ),
+                div()
+                    .flex()
+                    .gap(theme::sp(8.))
+                    .child(
+                        Button::new("vinvite-another", "Make another link")
+                            .small()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.made = None;
+                                this.shorten = None;
+                                cx.notify();
+                            })),
+                    )
+                    .when_some(direct.filter(|_| failed.is_none()), |d, direct| {
+                        d.child(
+                            Button::new("vinvite-direct", "Copy direct link")
+                                .small()
+                                .ghost()
+                                .on_click(move |_, _, cx| copy(direct.clone(), COPIED_DIRECT, cx)),
+                        )
+                    }),
             )
             .into_any_element()
     }
@@ -586,9 +737,9 @@ fn channel_name(c: &model::Channel<'_>) -> String {
     }
 }
 
-/// The link for one of the connected server's invites.
-fn url(view: &View, invite: &Invite) -> Option<String> {
-    Some(view.community.reached.as_ref()?.link(&invite.token)?.url())
+/// The `invid://` link for one of the connected server's invites.
+fn direct(view: &View, invite: &Invite) -> Option<Link> {
+    view.community.reached.as_ref()?.link(&invite.token)
 }
 
 impl Render for InviteEditor {
@@ -661,7 +812,10 @@ fn row(
     }
     parts.push(used(invite));
     parts.push(ends(invite, now));
-    let link = (state == State::Live).then(|| url(view, invite)).flatten();
+    let link = (state == State::Live)
+        .then(|| direct(view, invite))
+        .flatten();
+    let ends_at = invite.expires_at;
     // One used up still lets back in those who came with it, and a paused
     // one works again once its maker could make it.
     let revocable = matches!(state, State::Live | State::UsedUp | State::Paused(_));
@@ -701,14 +855,26 @@ fn row(
                 ),
         )
         .when_some(link, |d, link| {
+            let direct = link.url();
             d.child(
+                IconButton::new(
+                    SharedString::from(format!("vinvite-direct-{i}")),
+                    "link",
+                    "Copy direct link",
+                )
+                .medium()
+                .on_click(move |_, _, cx| copy(direct.clone(), COPIED_DIRECT, cx)),
+            )
+            .child(
                 IconButton::new(
                     SharedString::from(format!("vinvite-copy-{i}")),
                     "content_copy",
-                    "Copy the link",
+                    "Copy invite link",
                 )
                 .medium()
-                .on_click(move |_, _, cx| copy(link.clone(), cx)),
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.copy_invite(link.clone(), ends_at, cx)),
+                ),
             )
         })
         .when(revocable, |d| {
@@ -724,6 +890,21 @@ fn row(
 }
 
 impl VoiceScreen {
+    /// Copies an invite's short link once the website has given it, or the
+    /// direct one, saying so.
+    fn copy_invite(&mut self, link: Link, ends: Option<u64>, cx: &mut Context<Self>) {
+        let direct = link.url();
+        let job = self.session.read(cx).short_link(link, ends, cx);
+        cx.spawn(async move |_, cx| {
+            let made = job.await;
+            cx.update(|cx| match made {
+                Ok(url) => copy(url, COPIED, cx),
+                Err(why) => copy(direct, no_short(why), cx),
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn ask_revoke(&mut self, whose: &str, token: String, cx: &mut Context<Self>) {
         self.open_confirm(
             Confirm {
@@ -907,11 +1088,20 @@ mod tests {
         answer(cx, true, false);
         editor.update(cx, |e, cx| {
             assert!(e.made.is_some());
-            let link = invid_core::invite::Link::parse(e.link.read(cx).value()).unwrap();
+            assert_eq!(
+                e.link.read(cx).value(),
+                "https://voice.invid.au/invite/hT7kQm4x"
+            );
+            // Where the website can't make one, the direct link stands in.
+            e.fixture_direct(cx);
+            let link = Link::parse(e.link.read(cx).value()).unwrap();
             assert_eq!(link.address(), "voice.example.com:9987");
         });
         // Revoked in the list below: the form is back.
         answer(cx, true, true);
-        editor.read_with(cx, |e, _| assert_eq!(e.made, None));
+        editor.read_with(cx, |e, _| {
+            assert_eq!(e.made, None);
+            assert!(e.dropped.contains("Vq3xJ0aWm-7tYbLr_2KdNg"));
+        });
     }
 }

@@ -13,6 +13,7 @@ mod e2ee;
 pub mod file_list;
 pub mod inbox;
 pub mod invite;
+pub mod invite_link;
 pub mod link_preview;
 pub mod local_time;
 mod mentions;

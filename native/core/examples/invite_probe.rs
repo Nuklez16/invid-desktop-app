@@ -6,12 +6,15 @@
 //! refused before anything is sent. With their server saved, a dead link
 //! stops nobody it let in and a live one stands in for the password. Then the
 //! admin leaves, and their other link still lets someone new in.
+//! With `short`, the first link is a short one, made on the website and read
+//! back from it, and is gone from there once the invite is revoked.
 //! The fixture is the first line of stdin. Never print a ticket, pass or
 //! invite.
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use invid_core::{
     community::{Outcome, Request},
-    invite::{JoinError, Link, Preview, State},
+    invite::{Invite, JoinError, Link, Preview, State},
+    invite_link::{self, LinkError, Short},
     migration::NativeProfile,
     session::{Error, Feed, Update, View},
     voice::Command,
@@ -20,7 +23,7 @@ use invid_engine::{handoff, identity};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    io::{self, BufRead},
+    io,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -32,6 +35,10 @@ struct Fixture {
     pin: String,
     server: String,
     password: String,
+    /// With a website to make short links on (short_link.mjs): the file
+    /// that the first one is written to.
+    #[serde(default)]
+    short: Option<std::path::PathBuf>,
     /// The admin, the member, the one who comes too late, and the one who
     /// comes after the admin left.
     clients: Vec<Client>,
@@ -225,9 +232,27 @@ fn seeded(fixture: &Fixture, index: usize) -> Result<App, Error> {
     App::open(fixture, index, saved, records)
 }
 
+/// The link as someone reads it from the short one they were sent. Asking
+/// twice gives the same one. Waits for a line, so that short_link.mjs can
+/// look at it in the panel and a browser meanwhile.
+async fn shortened(app: &App, link: Link, invite: &Invite, file: &std::path::Path) -> Link {
+    let url = app.profile.short_link(&link, invite.expires_at).await;
+    let url = url.expect("the website makes a link");
+    let again = app.profile.short_link(&link, invite.expires_at).await;
+    assert!(again.as_ref() == Ok(&url), "the same link again");
+    std::fs::write(file, &url).unwrap();
+    println!("Shortened");
+    let _ = io::stdin().lines().next();
+    let pasted = Short::parse(&url).expect("the app reads its own link");
+    let read = invite_link::resolve(&pasted).await;
+    assert!(read == Ok(link), "it stands for the invite's link");
+    read.unwrap()
+}
+
 async fn run(fixture: Fixture) -> Result<(), Error> {
     let member_id = fixture.clients[1].account;
-    let mut admin = seeded(&fixture, 0)?
+    let admin_app = seeded(&fixture, 0)?;
+    let mut admin = admin_app
         .connect(By::Password(fixture.password.clone()))
         .await?;
     assert!(admin.view.community.server.has("invite"));
@@ -254,13 +279,18 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
         })
         .await?;
     let community = &admin.view.community;
-    let token = community.made_invite.as_ref().unwrap().token.clone();
+    let made_invite = community.made_invite.clone().unwrap();
+    let token = made_invite.token.clone();
     let link = (community.reached.as_ref())
         .and_then(|reached| reached.link(&token))
         .expect("a link");
     // What is sent to someone, read again as the application does.
     let link = Link::parse(&link.url()).expect("the link is read back");
     println!("Made");
+    let link = match &fixture.short {
+        Some(file) => shortened(&admin_app, link, &made_invite, file).await,
+        None => link,
+    };
 
     // Another certificate: refused, and never offered to be trusted.
     let member = App::installed(&fixture, 1)?;
@@ -307,7 +337,7 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     println!("Again");
 
     let revoked = admin
-        .ask(Request::RevokeInvite(Zeroizing::new(token)))
+        .ask(Request::RevokeInvite(Zeroizing::new(token.clone())))
         .await?;
     assert!(revoked.ok, "{}", revoked.message);
     admin
@@ -315,6 +345,13 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
             (v.community.invites.iter().flatten()).any(|i| i.state(0) == State::Revoked)
         })
         .await?;
+    if let Some(file) = &fixture.short {
+        admin_app.profile.drop_short_links(&[token]).await;
+        let short = Short::parse(&std::fs::read_to_string(file).unwrap()).unwrap();
+        let gone = invite_link::resolve(&short).await;
+        assert_eq!(gone.err(), Some(LinkError::Gone));
+        println!("Taken down");
+    }
     // It lets nobody in again, but puts nobody out.
     let here = |v: &View| v.members.iter().any(|m| m.id == member_id);
     admin.until("the member still here", 20, here).await?;
@@ -378,8 +415,14 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
-    let mut lines = io::stdin().lock().lines();
-    let fixture = Zeroizing::new(lines.next().expect("a fixture").expect("stdin"));
+    // The lock goes with this statement: `shortened` reads stdin too.
+    let fixture = Zeroizing::new(
+        io::stdin()
+            .lines()
+            .next()
+            .expect("a fixture")
+            .expect("stdin"),
+    );
     let fixture: Fixture = serde_json::from_str(&fixture).expect("invalid fixture");
     match run(fixture).await {
         Ok(()) => println!("Done"),

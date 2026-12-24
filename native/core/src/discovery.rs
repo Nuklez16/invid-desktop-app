@@ -357,6 +357,43 @@ impl Discovery {
         }
     }
 
+    /// The link a short one stands for, asked of the website.
+    pub fn resolve_link(
+        &self,
+        short: crate::invite_link::Short,
+    ) -> impl Future<Output = Result<crate::invite::Link, crate::invite_link::LinkError>> + use<>
+    {
+        let job = (self.runtime).spawn(async move { crate::invite_link::resolve(&short).await });
+        let cancel = Cancel(job.abort_handle());
+        async move {
+            let _cancel = cancel;
+            job.await
+                .unwrap_or(Err(crate::invite_link::LinkError::Unavailable))
+        }
+    }
+
+    /// The short link for one of a server's invites, made by the website.
+    /// `ends` is when the invite does (ms).
+    pub fn short_link(
+        &self,
+        link: crate::invite::Link,
+        ends: Option<u64>,
+    ) -> impl Future<Output = Result<String, crate::invite_link::LinkError>> + use<> {
+        let profile = self.profile.clone();
+        // Not cancelled with the dialog: the secret that comes back is kept.
+        let job = (self.runtime).spawn(async move { profile.short_link(&link, ends).await });
+        async move {
+            job.await
+                .unwrap_or(Err(crate::invite_link::LinkError::Unavailable))
+        }
+    }
+
+    /// Takes down the short links made here for these invites (by token).
+    pub fn drop_short_links(&self, tokens: Vec<String>) {
+        let profile = self.profile.clone();
+        (self.runtime).spawn(async move { profile.drop_short_links(&tokens).await });
+    }
+
     /// Joins the server a link leads to, once the person agreed. The invite
     /// is sent once; a session lost later is reopened as any other is.
     pub fn join(&self, preview: crate::invite::Preview) -> crate::session::Feed {

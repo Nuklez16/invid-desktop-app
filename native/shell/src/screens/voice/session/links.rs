@@ -6,16 +6,19 @@
 use super::{Saved, SessionEvent, VoiceSession, discovery_error, error_words, voice_error};
 use crate::screens::voice::model;
 use crate::ui::{Toast, toast};
-use gpui::{App, Context, Task};
+use gpui::{App, AppContext, Context, Task};
 use invid_core::{
     community::Service,
     discovery::Failure,
     invite::{JoinError, Link, Preview, is_link},
+    invite_link::{LinkError, Short, is_short},
     session::Error,
 };
 
 /// What to say about a link that can't be read.
 pub const BROKEN: &str = "This invite link isn't complete. Copy it again, or ask for a new one.";
+
+const SIGNED_OUT: &str = "Sign in to Invid to connect to voice servers.";
 
 /// Why a link didn't work, in words.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,8 +73,41 @@ struct Waiting {
     pasted: bool,
 }
 
+/// What to say when the website gives no link for a pasted short one.
+fn not_found(why: LinkError) -> &'static str {
+    match why {
+        LinkError::Gone => {
+            "This invite link doesn't work. It may have ended or been revoked, or part of it is missing. Ask for a new one."
+        }
+        LinkError::Busy => {
+            "Too many invite links were opened from this network. Try again in a while."
+        }
+        LinkError::Unavailable => {
+            "Unable to reach Invid.au to look up this link. Try again, or ask for a direct link."
+        }
+    }
+}
+
+/// A pasted short link: the website is asked what it stands for, and no
+/// voice server anything yet.
+pub struct Finding {
+    short: Short,
+    /// Why there is nothing to open.
+    pub error: Option<LinkError>,
+}
+
+impl Finding {
+    pub fn words(&self) -> Option<&'static str> {
+        self.error.map(not_found)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Links {
+    /// Takes the place of the dialog while it is there.
+    finding: Option<Finding>,
+    /// Looks it up; dropping it stops that.
+    find: Option<Task<()>>,
     /// Opened while signed out or while joining another one.
     waiting: Option<Waiting>,
     opened: Option<Opened>,
@@ -85,6 +121,73 @@ impl VoiceSession {
         self.links.opened.as_ref()
     }
 
+    /// The short link being looked up, if one is.
+    pub fn finding_link(&self) -> Option<&Finding> {
+        self.links.finding.as_ref()
+    }
+
+    /// Asks the website what a pasted short link stands for. From there it
+    /// is a pasted `invid://` link.
+    fn find_link(&mut self, short: Short, cx: &mut Context<Self>) {
+        // The newest link is the one that counts.
+        self.links.waiting = None;
+        if self.links.opened.as_ref().is_some_and(|o| !o.joining()) {
+            self.links.opened = None;
+            self.links.check = None;
+        }
+        let job = (self.backend.as_ref()).map(|b| b.discovery.resolve_link(short.clone()));
+        self.links.finding = Some(Finding { short, error: None });
+        self.links.find = job.map(|job| {
+            cx.spawn(async move |this, cx| {
+                let found = job.await;
+                let _ = this.update(cx, |session, cx| session.link_found(found, cx));
+            })
+        });
+        cx.emit(SessionEvent::LinkOpened);
+        cx.notify();
+    }
+
+    pub(super) fn link_found(&mut self, found: Result<Link, LinkError>, cx: &mut Context<Self>) {
+        match (found, &mut self.links.finding) {
+            (Ok(link), Some(_)) => self.take_link(link, true, cx),
+            (Err(why), Some(finding)) => finding.error = Some(why),
+            (_, None) => {}
+        }
+        cx.notify();
+    }
+
+    fn stop_finding(&mut self) {
+        self.links.finding = None;
+        self.links.find = None;
+    }
+
+    /// The short link for one of the connected server's invites, from the
+    /// website.
+    pub fn short_link(
+        &self,
+        link: Link,
+        ends: Option<u64>,
+        cx: &App,
+    ) -> Task<Result<String, LinkError>> {
+        match &self.backend {
+            Some(backend) => {
+                let job = backend.discovery.short_link(link, ends);
+                cx.background_spawn(job)
+            }
+            #[cfg(any(test, feature = "preview"))]
+            None => Task::ready(Ok("https://voice.invid.au/invite/hT7kQm4x".into())),
+            #[cfg(not(any(test, feature = "preview")))]
+            None => Task::ready(Err(LinkError::Unavailable)),
+        }
+    }
+
+    /// Takes down the short links this app made for invites that are over.
+    pub fn drop_short_links(&self, tokens: Vec<String>) {
+        if let Some(backend) = &self.backend {
+            backend.discovery.drop_short_links(tokens);
+        }
+    }
+
     /// Offers a link from outside the app, once the person is signed in: its
     /// server is asked only when they say so. Only the newest link is kept.
     pub fn offer_link(&mut self, link: Link, cx: &mut Context<Self>) {
@@ -92,6 +195,7 @@ impl VoiceSession {
     }
 
     fn take_link(&mut self, link: Link, pasted: bool, cx: &mut Context<Self>) {
+        self.stop_finding();
         self.links.waiting = Some(Waiting { link, pasted });
         self.next_link(cx);
     }
@@ -99,14 +203,22 @@ impl VoiceSession {
     /// Reads text pasted where an address goes: None when it isn't a link at
     /// all, else whether it was taken, or what to say about it.
     pub fn paste_link(&mut self, text: &str, cx: &mut Context<Self>) -> Option<Result<(), String>> {
+        if is_short(text) {
+            return Some(match Short::parse(text) {
+                None => Err(BROKEN.into()),
+                Some(_) if !self.bookmarks.signed_in => Err(SIGNED_OUT.into()),
+                Some(short) => {
+                    self.find_link(short, cx);
+                    Ok(())
+                }
+            });
+        }
         if !is_link(text) {
             return None;
         }
         Some(match Link::parse(text.trim()) {
             None => Err(BROKEN.into()),
-            Some(_) if !self.bookmarks.signed_in => {
-                Err("Sign in to Invid to connect to voice servers.".into())
-            }
+            Some(_) if !self.bookmarks.signed_in => Err(SIGNED_OUT.into()),
             Some(link) => {
                 self.take_link(link, true, cx);
                 Ok(())
@@ -138,6 +250,7 @@ impl VoiceSession {
     /// Signed out: an open link that isn't being joined waits again. Whoever
     /// signs in next is asked about it from the start.
     pub(super) fn links_signed_out(&mut self) {
+        self.stop_finding();
         if self.links.opened.as_ref().is_some_and(|o| !o.joining()) {
             let opened = self.links.opened.take();
             self.links.check = None;
@@ -325,6 +438,10 @@ impl VoiceSession {
 
     /// The join dialog's Continue, Join or Try again.
     pub fn join_link(&mut self, cx: &mut Context<Self>) {
+        if let Some(Finding { short, .. }) = &self.links.finding {
+            self.find_link(short.clone(), cx);
+            return;
+        }
         let Some(opened) = self.links.opened.clone() else {
             return;
         };
@@ -374,6 +491,11 @@ impl VoiceSession {
 
     /// The join dialog's Cancel. While joining it stops that.
     pub fn close_link(&mut self, cx: &mut Context<Self>) {
+        if self.links.finding.is_some() {
+            self.stop_finding();
+            cx.notify();
+            return;
+        }
         self.links.check = None;
         if let Some(opened) = self.links.opened.take()
             && opened.joining()
@@ -485,6 +607,14 @@ impl VoiceSession {
     pub fn fixture_link(&mut self, link: Link, step: Step) {
         self.bookmarks.signed_in = true;
         self.links.opened = Some(Opened { link, step });
+    }
+
+    /// As `fixture_link`, for a short link the website is asked about.
+    #[cfg(any(test, feature = "preview"))]
+    pub fn fixture_finding(&mut self, error: Option<LinkError>) {
+        self.bookmarks.signed_in = true;
+        let short = Short::parse("voice.invid.au/invite/hT7kQm4x").expect("a short link");
+        self.links.finding = Some(Finding { short, error });
     }
 }
 
@@ -652,6 +782,46 @@ mod tests {
             s.bookmarks.signed_in = false;
             let taken = s.paste_link(&invite_link("raid").url(), cx);
             assert!(taken.unwrap().is_err());
+        });
+    }
+
+    #[gpui::test]
+    fn a_pasted_short_link_is_looked_up_and_then_that_invite(cx: &mut TestAppContext) {
+        let session = session(true, cx);
+        const SHORT: &str = " voice.invid.au/invite/hT7kQm4x ";
+        session.update(cx, |s, cx| {
+            s.open_connect(None, cx);
+            // The main site has no invite pages: that is no link.
+            assert_eq!(s.paste_link("https://invid.au/invite/hT7kQm4x", cx), None);
+            s.submit_connect("https://voice.invid.au/invite/a b".into(), None, cx);
+            assert_eq!(s.flow.as_ref().unwrap().error.as_deref(), Some(BROKEN));
+            s.submit_connect(SHORT.into(), None, cx);
+            assert!(s.flow.is_none() && s.finding_link().is_some());
+            // The voice server is asked only once the site has answered.
+            assert!(s.lookups.borrow().is_empty());
+            s.link_found(Err(LinkError::Gone), cx);
+            let words = s.finding_link().and_then(Finding::words);
+            assert!(words.unwrap().starts_with("This invite link doesn't work."));
+            // Try again, and then it is a pasted link like any other.
+            s.join_link(cx);
+            assert_eq!(s.finding_link().unwrap().error, None);
+            s.link_found(Ok(invite_link("raid")), cx);
+            assert!(s.finding_link().is_none());
+            assert_eq!(opened(s).as_deref(), Some("raid"));
+            assert_eq!(*s.lookups.borrow(), ["raid:9987"]);
+            // Closed, an answer that still comes opens nothing.
+            s.paste_link(SHORT, cx).unwrap().unwrap();
+            assert_eq!(opened(s), None);
+            s.close_link(cx);
+            s.link_found(Ok(invite_link("late")), cx);
+            assert_eq!(opened(s), None);
+            // So does one another link took the place of.
+            s.paste_link(SHORT, cx).unwrap().unwrap();
+            s.offer_link(invite_link("newer"), cx);
+            s.link_found(Ok(invite_link("late")), cx);
+            assert_eq!(opened(s).as_deref(), Some("newer"));
+            s.bookmarks.signed_in = false;
+            assert!(s.paste_link(SHORT, cx).unwrap().is_err());
         });
     }
 
