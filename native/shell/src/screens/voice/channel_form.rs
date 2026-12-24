@@ -251,6 +251,8 @@ impl ChannelForm {
                 .label("Description")
                 .multiline(theme::sp(112.))
         });
+        crate::spelling::attach(&topic, cx);
+        crate::spelling::attach(&description, cx);
         let limit = cx.new(|cx| {
             TextField::new(cx)
                 .chrome(FieldChrome::Large)

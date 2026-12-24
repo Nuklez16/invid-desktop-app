@@ -515,7 +515,9 @@ impl VoiceScreen {
                     self.submit_password(cx);
                 }
             }
-            FieldEvent::Changed | FieldEvent::Focused | FieldEvent::Blurred => cx.notify(),
+            FieldEvent::Changed | FieldEvent::Focused | FieldEvent::Blurred | FieldEvent::Moved => {
+                cx.notify()
+            }
         }
     }
 

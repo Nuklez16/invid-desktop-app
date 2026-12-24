@@ -335,6 +335,12 @@ impl Chat {
         )
     }
 
+    /// Text put in the message box, not being typed.
+    #[cfg(feature = "preview")]
+    pub fn fixture_draft(&mut self, body: &str, cx: &mut Context<Self>) {
+        self.composer.update(cx, |f, cx| f.set_value(body, cx));
+    }
+
     /// The preview's state with a link typed and its card made.
     #[cfg(any(test, feature = "preview"))]
     pub fn fixture_composer_card(

@@ -858,6 +858,11 @@ impl Feed {
                 *waits.next.lock().unwrap_or_else(|p| p.into_inner()) = None;
                 attempt = waiting.begin(Instant::now(), true);
             };
+            if let Some((log, saver)) = (carried.as_ref())
+                .and_then(|c: &crate::moderation::Carried| Some((&c.log, c.saver.as_ref()?)))
+            {
+                saver.end(log);
+            }
             let _ = tx.send(Some(Update::Ended(error)));
         });
         Self(rx, job, commands, keys, retries)

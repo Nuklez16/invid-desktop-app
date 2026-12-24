@@ -518,6 +518,7 @@ impl Messenger {
         cx.observe(&this.state, |m, _, cx| m.update_reading(cx))
             .detach();
         this.prefs = prefs;
+        crate::spelling::set_enabled(prefs.spellcheck, cx);
         this.details_open = details_open;
         this.watch_list(cx);
         this.watch_people(cx);
@@ -1238,6 +1239,7 @@ impl Messenger {
             return;
         }
         self.prefs = prefs;
+        crate::spelling::set_enabled(prefs.spellcheck, cx);
         if let Some(hook) = cx.try_global::<PrefsHook>().map(|h| h.0.clone()) {
             hook(prefs, cx);
         }

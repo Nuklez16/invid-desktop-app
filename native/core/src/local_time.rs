@@ -50,6 +50,25 @@ pub fn day_label(at: i64) -> String {
     day_label_at(at, now(), &system_zone())
 }
 
+/// As [`day_label`], with the year when it isn't this one: for lists that
+/// may go back years.
+pub fn day_label_year(at: i64) -> String {
+    day_label_year_at(at, now(), &system_zone())
+}
+
+/// For times in order, whether each is on another local day than the one
+/// before it; the first always is. Finds the time zone once for them all.
+pub fn new_days(times: impl IntoIterator<Item = i64>) -> Vec<bool> {
+    let tz = system_zone();
+    let mut last = None;
+    (times.into_iter())
+        .map(|at| {
+            let day = zoned(at, &tz).map(|z| z.date());
+            last.replace(day) != Some(day)
+        })
+        .collect()
+}
+
 /// The time of day, such as "3:05 PM".
 pub fn clock_time(at: i64) -> String {
     zoned(at, &system_zone()).map_or_else(String::new, |z| clock(&z))
@@ -116,6 +135,21 @@ pub(crate) fn day_label_at(at: i64, now: Timestamp, tz: &TimeZone) -> String {
     }
 }
 
+pub(crate) fn day_label_year_at(at: i64, now: Timestamp, tz: &TimeZone) -> String {
+    let label = day_label_at(at, now, tz);
+    match zoned(at, tz) {
+        Some(date) if days_ago(&date, &now.to_zoned(tz.clone())) > 1 => {
+            let year = date.year();
+            if year == now.to_zoned(tz.clone()).year() {
+                label
+            } else {
+                format!("{label}, {year}")
+            }
+        }
+        _ => label,
+    }
+}
+
 pub(crate) fn message_time_at(at: i64, now: Timestamp, tz: &TimeZone) -> String {
     let Some(date) = zoned(at, tz) else {
         return String::new();
@@ -172,6 +206,26 @@ mod tests {
             zones.push(sydney);
         }
         zones
+    }
+
+    #[test]
+    fn days_of_a_long_list_carry_their_year() {
+        let tz = TimeZone::UTC;
+        let now: Timestamp = "2027-01-01T09:00:00Z".parse().unwrap();
+        let at = |t: &str| t.parse::<Timestamp>().unwrap().as_second();
+        let label = |t: &str| day_label_year_at(at(t), now, &tz);
+        assert_eq!(label("2027-01-01T01:00:00Z"), "Today");
+        assert_eq!(label("2026-12-31T23:00:00Z"), "Yesterday");
+        assert_eq!(label("2026-12-24T23:00:00Z"), "Thursday, December 24, 2026");
+        let days = new_days(
+            [
+                "2026-06-01T12:00:00Z",
+                "2026-06-01T12:01:00Z",
+                "2026-06-09T12:00:00Z",
+            ]
+            .map(at),
+        );
+        assert_eq!(days, [true, false, true]);
     }
 
     #[test]

@@ -620,6 +620,70 @@ pub fn settings_notifications(
     settings_voice("notifications", state, window, cx)
 }
 
+/// Notifications scrolled to Server Log Settings, `presses` made in turn.
+fn server_log_settings(
+    presses: &'static [(f32, f32)],
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    use invid_core::moderation::Keep;
+    let mut built = settings_over_voice_with(
+        "voice-settings-capture",
+        "notifications",
+        |s| s.keeps_log(Keep::Days7),
+        Some(2000.),
+        state,
+        window,
+        cx,
+    );
+    let scrolled = built.after.take();
+    built.after = Some(Box::new(move |window: &mut Window, cx: &mut App| {
+        if let Some(scrolled) = scrolled {
+            scrolled(window, cx);
+        }
+        press_each(presses, window);
+    }));
+    built
+}
+
+fn press_each(presses: &'static [(f32, f32)], window: &mut Window) {
+    let Some(((x, y), rest)) = presses.split_first() else {
+        return;
+    };
+    let at = gpui::point(gpui::px(*x), gpui::px(*y));
+    invid_shell::screens::voice::scenes::press_soon(at, gpui::MouseButton::Left, window);
+    // After the press has been made and drawn.
+    window.on_next_frame(move |window, _| {
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |window, _| {
+                window.refresh();
+                press_each(rest, window)
+            });
+        });
+    });
+}
+
+pub fn settings_server_log(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    server_log_settings(&[], state, window, cx)
+}
+
+pub fn settings_server_log_open(
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    server_log_settings(&[(800., 648.)], state, window, cx)
+}
+
+pub fn settings_server_log_stop(
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    server_log_settings(&[(800., 648.), (620., 730.)], state, window, cx)
+}
+
 pub fn settings_security(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
     settings_voice("security", state, window, cx)
 }

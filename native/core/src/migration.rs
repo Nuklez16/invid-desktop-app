@@ -85,6 +85,9 @@ pub struct NativeProfile {
     pub(crate) invites: std::sync::Mutex<std::collections::HashSet<String>>,
     mute: std::sync::Mutex<Option<(bool, bool)>>,
     pub(crate) settings: std::sync::Mutex<crate::settings::Cached>,
+    /// The Server logs kept here. Before the lock, which it needs held to
+    /// finish writing.
+    pub(crate) server_logs: crate::moderation::HeldLogs,
     _lock: File,
 }
 
@@ -109,6 +112,7 @@ impl NativeProfile {
                 invites: Default::default(),
                 mute: Default::default(),
                 settings: Default::default(),
+                server_logs: Default::default(),
                 _lock: lock,
             });
         }
@@ -126,6 +130,7 @@ impl NativeProfile {
             invites: Default::default(),
             mute: Default::default(),
             settings: Default::default(),
+            server_logs: Default::default(),
             _lock: lock,
         })
     }
@@ -370,6 +375,7 @@ impl NativeProfile {
     /// update, once this one has stopped its sessions and saves nothing
     /// more. The lock file stays; the next owner locks the same file.
     pub fn release(&self) -> io::Result<()> {
+        self.server_logs.stop();
         self._lock.unlock()
     }
 

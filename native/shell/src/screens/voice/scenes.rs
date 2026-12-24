@@ -36,6 +36,14 @@ pub const SCENES: &[&str] = &[
     "voice-channel-full",
     "voice-log",
     "voice-log-server",
+    // Desktop 1.10: lines saved before under their days, the ⋯ menu with
+    // Clear saved log, and its question.
+    "voice-log-kept",
+    "voice-log-kept-menu",
+    "voice-log-kept-clear",
+    // Desktop 1.10: spelling in the message box, and its right-click menu.
+    "voice-spelling",
+    "voice-spelling-menu",
     "voice-files-uploading",
     "voice-files-finishing",
     "voice-files-queued",
@@ -1518,6 +1526,11 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         | "voice-channel-full"
         | "voice-log"
         | "voice-log-server"
+        | "voice-log-kept"
+        | "voice-log-kept-menu"
+        | "voice-log-kept-clear"
+        | "voice-spelling"
+        | "voice-spelling-menu"
         | "voice-files-uploading"
         | "voice-files-finishing"
         | "voice-files-queued"
@@ -1538,7 +1551,13 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                 "voice-channel-info" => (ANA, 94),
                 "voice-channel-description" => (BEN, 94),
                 "voice-channel-full" => (CARA, 96),
-                "voice-log" | "voice-log-server" => (ANA, 96),
+                "voice-log"
+                | "voice-log-server"
+                | "voice-log-kept"
+                | "voice-log-kept-menu"
+                | "voice-log-kept-clear"
+                | "voice-spelling"
+                | "voice-spelling-menu" => (ANA, 96),
                 "voice-files-uploading"
                 | "voice-files-finishing"
                 | "voice-files-queued"
@@ -1590,7 +1609,12 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                     view.voice.channel = Some("lobby".into());
                     log_badge(&mut view, 3);
                 }
-                "voice-log-server" => {
+                "voice-log-server"
+                | "voice-log-kept"
+                | "voice-log-kept-menu"
+                | "voice-log-kept-clear"
+                | "voice-spelling"
+                | "voice-spelling-menu" => {
                     people(
                         &mut view,
                         &[(ANA, "ana", lobby), (BEN, "ben", None)],
@@ -1754,6 +1778,11 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                     | "voice-channel-info"
                     | "voice-log"
                     | "voice-log-server"
+                    | "voice-log-kept"
+                    | "voice-log-kept-menu"
+                    | "voice-log-kept-clear"
+                    | "voice-spelling"
+                    | "voice-spelling-menu"
                     | "voice-share-ended"
                     | "voice-old-server"
                     | "voice-channel-drag"
@@ -2114,6 +2143,35 @@ fn click_at(x: f32, y: f32) -> gpui::ClickEvent {
     })
 }
 
+/// Presses and lets go of a mouse button once the scene has been drawn, for
+/// what opens only by that.
+#[cfg(feature = "preview")]
+pub fn press_soon(
+    position: gpui::Point<gpui::Pixels>,
+    button: gpui::MouseButton,
+    window: &mut Window,
+) {
+    window.on_next_frame(move |window, _| {
+        window.refresh();
+        window.on_next_frame(move |window, cx| {
+            let down = gpui::MouseDownEvent {
+                button,
+                position,
+                click_count: 1,
+                ..Default::default()
+            };
+            let up = gpui::MouseUpEvent {
+                button,
+                position,
+                click_count: 1,
+                ..Default::default()
+            };
+            window.dispatch_event(gpui::PlatformInput::MouseDown(down), cx);
+            window.dispatch_event(gpui::PlatformInput::MouseUp(up), cx);
+        });
+    });
+}
+
 /// Opens what a scene shows over the screen: a dialog, panel or menu.
 pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, cx: &mut App) {
     use crate::ui::toast::{self, Toast};
@@ -2459,6 +2517,26 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             c.log_prefs.hidden.clear();
             c.open_panel(Panel::Log, cx);
         }),
+        "voice-log-kept" | "voice-log-kept-menu" | "voice-log-kept-clear" => {
+            s.chat().update(cx, |c, cx| {
+                c.log_prefs.hidden.clear();
+                c.open_panel(Panel::Log, cx);
+                c.fixture_kept_log(super::fixtures::kept_log(), cx);
+                c.log_menu = state == "voice-log-kept-menu";
+                if state == "voice-log-kept-clear" {
+                    c.ask_to_clear_kept_log(cx);
+                }
+            })
+        }
+        #[cfg(feature = "preview")]
+        "voice-spelling" | "voice-spelling-menu" => {
+            crate::spelling::load_now(cx);
+            let text = "@ana has anyone recieved the update? See https://exmple.test/a :thumbsup:";
+            s.chat().update(cx, |c, cx| c.fixture_draft(text, cx));
+            if state == "voice-spelling-menu" {
+                press_soon(point(px(518.), px(862.)), gpui::MouseButton::Right, window);
+            }
+        }
         "voice-log" => s.chat().update(cx, |c, cx| {
             use invid_core::moderation::LogKind;
             c.open_panel(Panel::Log, cx);

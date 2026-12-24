@@ -2,7 +2,10 @@
 //! (the server's permission and rank rules, as `permissions.ts` of the 1.0.0
 //! client reads them), the requests that do it, and their answers in words.
 //! The server decides; this only hides what it would refuse.
+mod kept;
 mod log;
+pub(crate) use kept::{Held as HeldLogs, Saver};
+pub use kept::{Keep, MAX_LINES, SavedLine};
 pub(crate) use log::Carried;
 pub use log::{Happened, LogEntry, LogKind, LogPreferences, LogWho, ServerLog};
 

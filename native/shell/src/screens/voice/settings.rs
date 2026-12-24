@@ -28,6 +28,7 @@ use invid_core::{
     away,
     community::Request,
     migration::NativeProfile,
+    moderation::{Keep, MAX_LINES},
     sounds,
     voice::Command,
     voice_settings::{
@@ -35,7 +36,7 @@ use invid_core::{
         VoiceSettings,
     },
 };
-use std::{path::Path, rc::Rc, sync::Arc};
+use std::{io, path::Path, rc::Rc, sync::Arc};
 
 mod whispers;
 
@@ -115,7 +116,18 @@ pub trait Store {
     fn save_away(&self, prefs: away::Preferences);
     /// A server's notification settings (changes go through its session).
     fn notify(&self, server: &str) -> ServerNotify;
+    /// How long the Server log is kept on this computer.
+    fn log_keep(&self) -> Keep {
+        Keep::default()
+    }
+    /// Saves the choice. The answer comes once the lines it no longer keeps
+    /// are deleted.
+    fn set_log_keep(&self, _: Keep) -> io::Result<LogDeleted> {
+        Ok(Box::pin(std::future::ready(Ok(()))))
+    }
 }
+
+pub type LogDeleted = std::pin::Pin<Box<dyn Future<Output = Result<(), io::ErrorKind>>>>;
 
 /// The signed-in profile.
 struct ProfileStore(Arc<NativeProfile>);
@@ -159,6 +171,12 @@ impl Store for ProfileStore {
     }
     fn notify(&self, server: &str) -> ServerNotify {
         self.0.server_notify(server)
+    }
+    fn log_keep(&self) -> Keep {
+        self.0.server_log_keep()
+    }
+    fn set_log_keep(&self, keep: Keep) -> io::Result<LogDeleted> {
+        Ok(Box::pin(self.0.set_server_log_keep(keep)?))
     }
 }
 
@@ -299,6 +317,8 @@ enum Ask {
     ResetKeys(String),
     /// Removes a whisper list, by server and id.
     RemoveWhispers(String, String),
+    /// Stops saving the Server log, which deletes what was saved.
+    StopKeepingLog,
 }
 
 /// `.vsettings__group`: a legend, then its rows 12px apart.
@@ -2294,10 +2314,11 @@ impl VoicePrefs {
         let store = self.store(cx);
         let session = self.session.read(cx);
         let (Some(view), Some(store)) = (session.connected_view(), store) else {
-            return paragraphs([
+            let items = [
                 small("Connect to a server to change its notifications."),
                 after,
-            ]);
+            ];
+            return paragraphs(items.into_iter().chain(self.server_log(cx)));
         };
         let server = view.community.server.id.clone();
         let name = view.community.server.name.clone();
@@ -2340,7 +2361,7 @@ impl VoicePrefs {
                     .on_change(move |on: bool, _, cx| send(&|p| f(p, on), &p, cx))
                     .into_any_element()
             };
-        paragraphs([
+        let items = [
             group(
                 name.clone(),
                 [
@@ -2366,7 +2387,80 @@ impl VoicePrefs {
                 ],
             ),
             after,
-        ])
+        ];
+        paragraphs(items.into_iter().chain(self.server_log(cx)))
+    }
+
+    /// Server Log Settings: how long the Server log is kept here.
+    fn server_log(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let keep = self.store(cx)?.log_keep();
+        let this = cx.weak_entity();
+        let choices = Select::new(
+            "vs-server-log",
+            Keep::ALL.map(Keep::label),
+            Keep::ALL.iter().position(|k| *k == keep).unwrap_or(1),
+        )
+        .label("Server Log Settings")
+        .on_change(move |at, _, cx| {
+            let _ = this.update(cx, |v, cx| {
+                let next = Keep::ALL[at];
+                if keep.saves() && !next.saves() {
+                    v.ask = Some(Ask::StopKeepingLog);
+                    cx.notify();
+                } else if next != keep {
+                    v.keep_log(next, cx);
+                }
+            });
+        });
+        let about = if keep.saves() {
+            format!(
+                "Saved on this computer only, for each server, and encrypted. Choosing a shorter time deletes older lines at once. At most the newest {},{:03} lines are kept for each server; past that the oldest go.",
+                MAX_LINES / 1000,
+                MAX_LINES % 1000
+            )
+        } else {
+            "The Server log lasts while you're connected, and nothing is saved. The other choices save it on this computer, for each server, and show it again next time.".to_owned()
+        };
+        Some(group(
+            "Server log",
+            [select_field("Server Log Settings", choices), small(about)],
+        ))
+    }
+
+    fn keep_log(&mut self, keep: Keep, cx: &mut Context<Self>) {
+        let Some(store) = self.store(cx) else {
+            return;
+        };
+        let failed = |title: &'static str, plain: &'static str, error: io::Error, cx: &mut App| {
+            let why =
+                crate::debug::io_error(cx, plain, "NativeProfile::set_server_log_keep", &error);
+            toast::show(Toast::danger(title, why), cx);
+        };
+        match store.set_log_keep(keep) {
+            Ok(deleted) => cx
+                .spawn(async move |_, cx| {
+                    if let Err(kind) = deleted.await {
+                        cx.update(|cx| {
+                            failed(
+                                "Couldn't delete all of the saved log",
+                                "Invid Desktop tries again within the hour.",
+                                kind.into(),
+                                cx,
+                            )
+                        });
+                    }
+                })
+                .detach(),
+            Err(error) => failed(
+                "Couldn't save the setting",
+                "Unlock your keyring and try again.",
+                error,
+                cx,
+            ),
+        }
+        // An open Server log follows the choice.
+        self.session.update(cx, |_, cx| cx.notify());
+        cx.notify();
     }
 
     /// `Security`: your devices on the connected server,
@@ -2501,6 +2595,11 @@ impl VoicePrefs {
             }
             Ask::ResetKeys(_) => super::screen::reset_confirm(&self.session.read(cx).viewed_name()),
             Ask::RemoveWhispers(server, list) => self.remove_whispers(server, list, cx)?,
+            Ask::StopKeepingLog => Confirm {
+                title: "Stop saving the Server log?".into(),
+                body: "This deletes the saved logs of all your servers from this computer. You can't undo this.".into(),
+                label: "Delete saved logs".into(),
+            },
         };
         let this = cx.entity().downgrade();
         let close = this.clone();
@@ -2531,6 +2630,7 @@ impl VoicePrefs {
                                 },
                                 cx,
                             ),
+                            Some(Ask::StopKeepingLog) => v.keep_log(Keep::OnConnection, cx),
                             None => {}
                         }
                         cx.notify();

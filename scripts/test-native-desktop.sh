@@ -58,6 +58,8 @@ check_keyring() {
 gdbus wait --session --timeout 10 org.freedesktop.secrets
 check_keyring
 cargo test -p invid-core --locked -- --ignored --test-threads=1
+# The Server log panel over a real profile.
+cargo test -p invid-shell --locked --lib kept_log -- --ignored
 probes="$desktop/native/target/debug/examples"
 control="$server/native/target/debug/invid-control"
 peer="$server/native/target/debug/examples/peer"

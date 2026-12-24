@@ -111,6 +111,7 @@ impl PollForm {
                 .label("Question")
                 .placeholder("What question do you want to ask?")
         });
+        crate::spelling::attach(&question, cx);
         let answers = vec![Self::answer(cx), Self::answer(cx)];
         let mut form = Self {
             question,

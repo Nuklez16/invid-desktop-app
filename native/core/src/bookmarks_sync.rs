@@ -523,7 +523,17 @@ impl NativeProfile {
         let replace = next.to_json() != servers.to_json();
         tokio::task::spawn_blocking(move || {
             if replace {
+                // Those removed on another device go with their saved logs.
+                let gone: Vec<String> = (servers.bookmarks().iter())
+                    .filter_map(|b| b.server_id.clone())
+                    .filter(|id| {
+                        !(next.bookmarks().iter()).any(|b| b.server_id.as_ref() == Some(id))
+                    })
+                    .collect();
                 profile.replace_servers(next)?;
+                for id in &gone {
+                    profile.forget_server_log(id);
+                }
             }
             save(&profile.root, &stored)
         })
