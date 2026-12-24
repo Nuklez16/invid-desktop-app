@@ -54,6 +54,14 @@ struct Info {
     features: Vec<String>,
 }
 
+impl Info {
+    /// Whether a member spends no use of an invite they send, so that one can
+    /// be sent only to learn its channel.
+    fn member_invites(&self) -> bool {
+        self.features.iter().any(|f| f == "invite.member")
+    }
+}
+
 /// Only show values from a verified endpoint. A successful check does not
 /// imply that a voice session was established.
 #[derive(Debug, PartialEq, Eq)]
@@ -76,6 +84,8 @@ pub struct Verified<'a> {
     pub(crate) fingerprint: [u8; 32],
     pub(crate) id: String,
     pub(crate) name: String,
+    /// See `Info::member_invites`.
+    pub(crate) member_invites: bool,
     pub status: Status,
 }
 
@@ -121,6 +131,7 @@ impl Servers {
         Ok(Verified {
             bookmark,
             fingerprint,
+            member_invites: info.member_invites(),
             id: info.server_id,
             name: info.name.trim().chars().take(100).collect(),
             status: Status {
@@ -204,6 +215,7 @@ impl crate::migration::NativeProfile {
         Ok(crate::invite::Preview {
             name,
             online: info.online,
+            member_invites: info.member_invites(),
             saved: (servers.bookmarks().get(invited.index))
                 .map(|b| format!("{}:{}", b.host, b.port)),
             id: info.server_id,

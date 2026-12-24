@@ -126,11 +126,16 @@ fn promise(invite: &Invite, now: u64) -> String {
 
 // ---- Joining with a link ---------------------------------------------------------
 
-/// Said of a saved server. The server counts a use for each account that
-/// sends an invite, members too, so the app only sends one that is needed,
-/// and learns its channel only then (`with_invites` in the core).
+/// Said of a saved server without `invite.member`. It counts a use for each
+/// account that sends an invite, members too, so the app only sends one that
+/// is needed, and learns its channel only then (`with_invites` in the core).
 const NO_CHANNEL: &str =
     "This opens the server, not the invite's channel, unless this invite is what lets you in.";
+/// Said of one that hasn't been asked yet, so may be either.
+const MAYBE_CHANNEL: &str =
+    "This opens the server, and the invite's channel if the server tells the app which one it is.";
+/// Said of the one that is open now.
+const HERE: &str = "You're connected to this server now, so this only shows it.";
 
 /// The dialog for the link that was opened, if one is.
 pub(super) fn join_dialog(
@@ -147,6 +152,7 @@ pub(super) fn join_dialog(
     let opened = session.opened_link()?.clone();
     let leaves = session.link_leaves();
     let known = session.link_known();
+    let lands = session.link_lands();
     let address = match (&opened.step, opened.preview()) {
         // The port is told from an IPv6 address.
         (Step::Offered, _) if opened.link.host.contains(':') => {
@@ -228,7 +234,9 @@ pub(super) fn join_dialog(
     let dialog = match opened.step {
         Step::Offered if let Some(saved) = known => {
             let mut rows = vec![server(&saved, format!("Saved here as {saved}."))];
-            rows.push(quiet(NO_CHANNEL.into()));
+            rows.push(quiet(
+                if lands.is_some() { HERE } else { MAYBE_CHANNEL }.into(),
+            ));
             if let Some(other) = leaves {
                 rows.push(quiet(format!(
                     "You can be on one server at a time. Opening this one leaves {other}."
@@ -263,9 +271,11 @@ pub(super) fn join_dialog(
                 )));
             }
             if let Some(saved) = known {
-                rows.push(quiet(format!(
-                    "You have this server saved as {saved}. {NO_CHANNEL}"
-                )));
+                let saved = format!("You have this server saved as {saved}.");
+                rows.push(quiet(match lands {
+                    Some(true) => saved,
+                    _ => format!("{saved} {NO_CHANNEL}"),
+                }));
                 return Some(
                     dialog(format!("Open {}?", p.name))
                         .child(body(rows))

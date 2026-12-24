@@ -380,6 +380,8 @@ pub struct Preview {
     /// The server's own name.
     pub name: String,
     pub online: u32,
+    /// The server takes a member to an invite's channel and counts no use.
+    pub member_invites: bool,
     /// The bookmark this server already has, by address.
     pub saved: Option<String>,
     pub(crate) id: String,
@@ -402,6 +404,7 @@ impl Preview {
             link,
             name: name.into(),
             online,
+            member_invites: true,
             saved: None,
             id: "preview".into(),
             certificate: Certificate::Private,
@@ -619,6 +622,16 @@ impl NativeProfile {
         })
     }
 
+    /// Keeps the invite of an opened link that let `user` in, in place of none
+    /// or of one that was refused. One that works stays: it may well last
+    /// longer than the link's.
+    pub(crate) fn keep_opened(&self, server: &str, user: u64, token: &str) -> io::Result<()> {
+        match self.invite(server, user) {
+            Some(kept) if kept.refused.is_none() => Ok(()),
+            _ => self.keep_invite(server, user, token),
+        }
+    }
+
     /// Notes at `now` (ms) that the server refused the invite `user` joined it
     /// with. It waits even where that can't be saved. One refused for
     /// `GIVE_UP` is forgotten.
@@ -662,30 +675,33 @@ pub(crate) enum Stand {
 /// without it once the server no longer takes it; and only when the server
 /// then wants its password, with the invite of a link just opened. So someone
 /// the server lets in anyway spends no use of a link, and one that is over
-/// stops nobody. No other is sent after one was refused, because that counts
-/// as a wrong password. Where one was refused and the password is still
-/// wanted, that is `InviteOver`, or `InviteUnsent` if the opened link's was
-/// left for another try. Also answers what let them in.
+/// stops nobody. Where members spend none (`free`), the opened link's goes
+/// first, because the server then names its channel, and the kept one last.
+/// Each is sent once, so at most two are refused, which the server counts as
+/// wrong passwords. Where one was refused and the password is still wanted,
+/// that is `InviteOver`. Also answers what let them in.
 pub(crate) async fn with_invites<T, F>(
     kept: bool,
     opened: bool,
+    free: bool,
     mut attempt: impl FnMut(Stand) -> F,
 ) -> Result<(Stand, T), crate::session::Error>
 where
     F: Future<Output = Result<T, crate::session::Error>>,
 {
     use crate::session::Error;
-    let mut over = false;
-    for (stand, given) in [
+    let mut order = [
         (Stand::Kept, kept),
         (Stand::Nothing, true),
         (Stand::Opened, opened),
-    ] {
+    ];
+    if free && opened {
+        order.reverse();
+    }
+    let mut over = false;
+    for (stand, given) in order {
         if !given {
             continue;
-        }
-        if over && stand == Stand::Opened {
-            return Err(Error::InviteUnsent);
         }
         match (stand, attempt(stand).await) {
             (Stand::Nothing, Err(Error::PasswordRequired)) => {}
@@ -1096,7 +1112,7 @@ pub(crate) mod tests {
                 assert!(head.starts_with("GET /api/info ") && !head.contains(TOKEN));
                 let body = json!({"protocol":2,"serverId":"srv","passwordRequired":true,
                     "online":3,"maxUsers":64,"version":"1.7.0","name":"Night\u{202e} Owls",
-                    "features":["invite"]})
+                    "features":["invite","invite.member"]})
                 .to_string();
                 let reply = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1127,6 +1143,7 @@ pub(crate) mod tests {
         let link = |fp| Link::new("127.0.0.1", port, fp, TOKEN).unwrap();
         let found = profile.preview(link(fingerprint)).await.unwrap();
         assert_eq!((found.name.as_str(), found.online), ("Night Owls", 3));
+        assert!(found.member_invites);
         assert_eq!((found.saved.as_deref(), found.server_id()), (None, "srv"));
         // Another certificate is refused, never offered to trust.
         assert_eq!(profile.preview(link(FP)).await, Err(JoinError::Changed));
@@ -1188,6 +1205,15 @@ pub(crate) mod tests {
         assert_eq!(profile.invite("srv", 7), Some(kept(Some((5, 5)))));
         profile.keep_invite("srv", 7, TOKEN).unwrap();
         assert_eq!(profile.invite("srv", 7), Some(kept(None)));
+        // Another link's takes its place only once it was refused.
+        let other = TOKEN.replace('A', "C");
+        profile.keep_opened("srv", 7, &other).unwrap();
+        assert_eq!(profile.invite("srv", 7), Some(kept(None)));
+        profile.refuse_invite("srv", 7, 5).unwrap();
+        profile.keep_opened("srv", 7, &other).unwrap();
+        let now = profile.invite("srv", 7).unwrap();
+        assert_eq!((now.token.as_str(), now.refused), (other.as_str(), None));
+        profile.keep_invite("srv", 7, TOKEN).unwrap();
         // Another account on this computer, or another server, has none.
         assert!(profile.invite("srv", 8).is_none());
         assert!(profile.invite("else", 7).is_none());
@@ -1323,14 +1349,21 @@ pub(crate) mod tests {
                 vec![Nothing, Opened],
             ),
             (true, true, vec![dead(), Ok(5)], Ok(5), vec![Kept, Nothing]),
-            // One refusal is all a sign-in may cost: the link's own invite
-            // is left for the next time it is opened.
+            // A new link works at once where the kept one no longer does.
             (
                 true,
                 true,
-                vec![dead(), asks()],
-                Err(Error::InviteUnsent),
-                vec![Kept, Nothing],
+                vec![dead(), asks(), Ok(6)],
+                Ok(6),
+                vec![Kept, Nothing, Opened],
+            ),
+            // Two refusals are the most a sign-in costs.
+            (
+                true,
+                true,
+                vec![dead(), asks(), dead()],
+                Err(Error::InviteOver),
+                vec![Kept, Nothing, Opened],
             ),
             // Any other refusal ends it there.
             (
@@ -1349,10 +1382,71 @@ pub(crate) mod tests {
             ),
         ] {
             let refused = |a: &&Result<i32, Error>| matches!(a, Err(Error::InviteInvalid(_)));
-            assert!(answers.iter().filter(refused).count() <= 1);
+            assert!(answers.iter().filter(refused).count() <= 2);
             let mut answers = answers.into_iter();
             let mut seen = Vec::new();
-            let got = with_invites(kept, opened, |stand| {
+            let got = with_invites(kept, opened, false, |stand| {
+                seen.push(stand);
+                std::future::ready(answers.next().unwrap())
+            })
+            .await;
+            assert_eq!(got, result.map(|n| (*sent.last().unwrap(), n)));
+            assert_eq!(seen, sent);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_opened_link_goes_first_where_members_spend_no_use() {
+        use Stand::{Kept, Nothing, Opened};
+        let dead = || Err(Error::InviteInvalid("gone".into()));
+        let asks = || Err(Error::PasswordRequired);
+        for (kept, opened, answers, result, sent) in [
+            // Its channel is known from this one's answer.
+            (true, true, vec![Ok(1)], Ok(1), vec![Opened]),
+            (false, true, vec![Ok(1)], Ok(1), vec![Opened]),
+            // One that is over costs a refusal, and stops nobody.
+            (
+                true,
+                true,
+                vec![dead(), Ok(2)],
+                Ok(2),
+                vec![Opened, Nothing],
+            ),
+            (
+                true,
+                true,
+                vec![dead(), asks(), Ok(3)],
+                Ok(3),
+                vec![Opened, Nothing, Kept],
+            ),
+            (
+                true,
+                true,
+                vec![dead(), asks(), dead()],
+                Err(Error::InviteOver),
+                vec![Opened, Nothing, Kept],
+            ),
+            (
+                false,
+                true,
+                vec![dead(), asks()],
+                Err(Error::InviteOver),
+                vec![Opened, Nothing],
+            ),
+            (
+                false,
+                true,
+                vec![Err(Error::SlowDown)],
+                Err(Error::SlowDown),
+                vec![Opened],
+            ),
+            // The link of the kept invite, or none: as ever.
+            (true, false, vec![Ok(4)], Ok(4), vec![Kept]),
+            (true, false, vec![dead(), Ok(5)], Ok(5), vec![Kept, Nothing]),
+        ] {
+            let mut answers = answers.into_iter();
+            let mut seen = Vec::new();
+            let got = with_invites(kept, opened, true, |stand| {
                 seen.push(stand);
                 std::future::ready(answers.next().unwrap())
             })
