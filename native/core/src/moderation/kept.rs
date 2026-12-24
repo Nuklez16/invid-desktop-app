@@ -439,12 +439,21 @@ impl Store {
             oldest: meta.oldest.min(added.oldest),
         };
         self.files.insert(slot.clone(), meta);
+        // Windows doesn't replace a file that is still open.
+        drop(file);
         if meta.lines > MAX_LINES + SLACK {
-            let mut all = self.read(slot)?;
-            all.drain(..all.len().saturating_sub(MAX_LINES));
-            self.rewrite(slot, &all)?;
+            // The new lines are saved whether or not this works: failing here
+            // would save them again. It is tried again with the next ones.
+            let _ = self.trim(slot);
         }
         Ok(())
+    }
+
+    /// Drops the oldest lines past the most kept.
+    fn trim(&mut self, slot: &Slot) -> io::Result<()> {
+        let mut all = self.read(slot)?;
+        all.drain(..all.len().saturating_sub(MAX_LINES));
+        self.rewrite(slot, &all)
     }
 
     /// The log as it stands: what is new in it is saved.
