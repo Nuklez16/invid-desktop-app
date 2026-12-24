@@ -1109,7 +1109,7 @@ pub(crate) mod tests {
         (port, fingerprint)
     }
 
-    fn profile(root: &std::path::Path) -> NativeProfile {
+    pub(crate) fn profile(root: &std::path::Path) -> NativeProfile {
         use invid_engine::handoff;
         let mut raw = serde_json::to_vec(&json!({"schema":1,"source":"1.0.0","preferences":{},
             "records":[],"packs":[]}))
