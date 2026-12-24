@@ -5,6 +5,7 @@
 use crate::{
     migration::NativeProfile,
     session::{Connected, Error},
+    text::now_ms,
 };
 use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -233,8 +234,8 @@ impl NativeProfile {
     }
 
     /// As `connect_imported`, with the invite kept from joining by a link
-    /// when no password is given. One the server refuses is forgotten, and
-    /// the connection tried once more without it.
+    /// when no password is given. Where the server refuses it, the connection
+    /// is tried once more without it, and it is not sent again for a day.
     pub async fn connect_saved<F, Fut>(
         &self,
         index: usize,
@@ -292,14 +293,13 @@ impl NativeProfile {
         let bookmark = servers.bookmarks().get(index);
         let id = bookmark.and_then(|b| b.server_id.clone());
         let pin = bookmark.and_then(|b| b.pin);
-        let kept = id.as_deref().and_then(|id| self.invite(id, user));
-        let kept = kept.as_ref().map(|t| t.as_str());
+        let saved = id.as_deref().and_then(|id| self.invite(id, user));
         // One for another certificate than the bookmark's is not this
-        // server's, and the kept one is not sent twice.
+        // server's.
         let opened = link
             .filter(|l| pin.is_none_or(|pin| pin == l.fingerprint))
-            .map(|l| l.token())
-            .filter(|t| kept != Some(*t));
+            .map(|l| l.token());
+        let (kept, opened) = crate::invite::sent(saved.as_ref(), opened, now_ms());
         let (servers, issue) = (&servers, &issue);
         let result = crate::invite::with_invites(kept.is_some(), opened.is_some(), |stand| {
             if stand == Stand::Nothing
@@ -307,7 +307,7 @@ impl NativeProfile {
                 && let Some(id) = &id
             {
                 // Tried without it only once it was refused.
-                let _ = self.forget_invite(id, user);
+                let _ = self.refuse_invite(id, user, now_ms());
             }
             let invite = match stand {
                 Stand::Kept => kept,
@@ -317,6 +317,13 @@ impl NativeProfile {
             self.connect_with(servers, index, user, None, invite, issue)
         });
         let (used, mut peer) = result.await?;
+        if used == Stand::Kept
+            && let (Some(id), Some(invite)) = (&id, &saved)
+            && invite.refused.is_some()
+        {
+            // It works again.
+            let _ = self.keep_invite(id, user, &invite.token);
+        }
         match (used, link, &id) {
             (Stand::Opened, Some(link), Some(id)) => {
                 // Without it the server asks for its password another time.

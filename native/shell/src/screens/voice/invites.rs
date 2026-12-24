@@ -121,6 +121,12 @@ fn promise(invite: &Invite, now: u64) -> String {
 
 // ---- Joining with a link ---------------------------------------------------------
 
+/// Said of a saved server. The server counts a use for each account that
+/// sends an invite, members too, so the app only sends one that is needed,
+/// and learns its channel only then (`with_invites` in the core).
+const NO_CHANNEL: &str =
+    "This opens the server, not the invite's channel, unless this invite is what lets you in.";
+
 /// The dialog for the link that was opened, if one is.
 pub(super) fn join_dialog(
     screen: &VoiceScreen,
@@ -217,6 +223,7 @@ pub(super) fn join_dialog(
     let dialog = match opened.step {
         Step::Offered if let Some(saved) = known => {
             let mut rows = vec![server(&saved, format!("Saved here as {saved}."))];
+            rows.push(quiet(NO_CHANNEL.into()));
             if let Some(other) = leaves {
                 rows.push(quiet(format!(
                     "You can be on one server at a time. Opening this one leaves {other}."
@@ -251,7 +258,9 @@ pub(super) fn join_dialog(
                 )));
             }
             if let Some(saved) = known {
-                rows.push(quiet(format!("You have this server saved as {saved}.")));
+                rows.push(quiet(format!(
+                    "You have this server saved as {saved}. {NO_CHANNEL}"
+                )));
                 return Some(
                     dialog(format!("Open {}?", p.name))
                         .child(body(rows))

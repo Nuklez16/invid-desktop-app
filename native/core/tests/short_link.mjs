@@ -115,7 +115,7 @@ try {
   assert.equal(await status(url), 404);
   assert(!page(url, "gone.png")?.includes("invid://"));
   console.log("Revoked in the app, the link was gone from the website");
-  for (const step of ["Revoked", "Saved", "Left", "Done"]) await word(step);
+  for (const step of ["Revoked", "Saved", "Unspent", "Paused", "Left", "Done"]) await word(step);
 
   // Made and revoked in the panel, which holds this one's secret.
   const { invite: made } = await api("POST", "/invites", { hours: 1 });

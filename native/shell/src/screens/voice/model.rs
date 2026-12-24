@@ -125,12 +125,16 @@ pub enum Ended {
 /// Said where a server wants its password from someone an invite let in.
 pub const INVITE_OVER: &str = "Your invite to this server no longer works. Enter the server's password, or ask for a new invite.";
 
+/// The same, where another invite's link was just opened.
+pub const INVITE_UNSENT: &str = "Your earlier invite to this server no longer works. Open the new invite link again to use it, or enter the server's password.";
+
 /// Why a server's password is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Asked {
     Changed,
     Wrong,
     InviteOver,
+    InviteUnsent,
 }
 
 /// A connection being made or won back.
@@ -263,7 +267,7 @@ pub fn connection_view(
             Ended::Password(asked) => gone(
                 Tone::Warn,
                 match asked {
-                    Asked::InviteOver => "Password needed",
+                    Asked::InviteOver | Asked::InviteUnsent => "Password needed",
                     Asked::Changed | Asked::Wrong => "Password changed",
                 },
                 "password",
@@ -271,7 +275,9 @@ pub fn connection_view(
                 match asked {
                     Asked::Wrong => format!("{name} didn't accept that password"),
                     Asked::Changed => format!("{name} needs its new password"),
-                    Asked::InviteOver => format!("{name} needs its password"),
+                    Asked::InviteOver | Asked::InviteUnsent => {
+                        format!("{name} needs its password")
+                    }
                 },
                 "Disconnected",
                 "Enter the password to connect again.",
@@ -494,6 +500,7 @@ pub fn pane_text(phase: Option<&Phase>, ended: Option<&Ended>, name: &str) -> Pa
                         "The password was changed while you were connected. Ask the server's owner for the new one."
                     }
                     Asked::InviteOver => INVITE_OVER,
+                    Asked::InviteUnsent => INVITE_UNSENT,
                 }
                 .into();
                 t.primary = Some(PaneAction::Connect);
@@ -2129,14 +2136,19 @@ mod tests {
         assert_eq!(v.status, "You were banned from Squad");
         let v = connection_view(None, Some(&Ended::Password(Asked::Wrong)), "Squad", "a").unwrap();
         assert_eq!(v.status, "Squad didn't accept that password");
-        let over = Ended::Password(Asked::InviteOver);
-        let v = connection_view(None, Some(&over), "Squad", "a").unwrap();
-        assert_eq!(v.status, "Squad needs its password");
-        let t = pane_text(None, Some(&over), "Squad");
-        assert_eq!(
-            (t.note.as_str(), t.primary),
-            (INVITE_OVER, Some(PaneAction::Connect))
-        );
+        for (asked, note) in [
+            (Asked::InviteOver, INVITE_OVER),
+            (Asked::InviteUnsent, INVITE_UNSENT),
+        ] {
+            let over = Ended::Password(asked);
+            let v = connection_view(None, Some(&over), "Squad", "a").unwrap();
+            assert_eq!(v.status, "Squad needs its password");
+            let t = pane_text(None, Some(&over), "Squad");
+            assert_eq!(
+                (t.note.as_str(), t.primary),
+                (note, Some(PaneAction::Connect))
+            );
+        }
     }
 
     #[test]

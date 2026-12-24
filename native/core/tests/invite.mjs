@@ -69,6 +69,8 @@ try {
     ["Again", "The member connected again with the invite kept"],
     ["Revoked", "After it was revoked the member was asked for the password, kept the bookmark, and the password let them in"],
     ["Saved", "With the server saved, a dead link stopped nobody it lets in and a live one stood in for the password"],
+    ["Unspent", "A link a member didn't need to get in spent no use and led to no channel"],
+    ["Paused", "An invite that was only paused was kept, not sent again by itself, and led to its channel once opened again"],
     ["Left", "After its maker left, a link still let someone new in"],
   ]) {
     assert.equal(await word(), step);
