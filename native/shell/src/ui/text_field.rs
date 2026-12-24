@@ -807,6 +807,9 @@ impl TextField {
             .disabled(self.buffer.is_empty()),
         ]);
         context_menu::open(event.position, items, window, cx);
+        // The menu has the keyboard now: without this the press would give
+        // it back to the field, and Enter would send instead of choosing.
+        window.prevent_default();
     }
 
     fn font_size(&self, window: &Window) -> Pixels {
