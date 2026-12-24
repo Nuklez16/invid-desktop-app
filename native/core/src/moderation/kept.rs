@@ -22,7 +22,7 @@ use invid_devices::protection::protect;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{self, ErrorKind, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
@@ -428,7 +428,7 @@ impl Store {
         file.sync_data()?;
         #[cfg(unix)]
         if new {
-            File::open(&self.folder)?.sync_all()?;
+            fs::File::open(&self.folder)?.sync_all()?;
         }
         #[cfg(not(unix))]
         let _ = new;

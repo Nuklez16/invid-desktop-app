@@ -410,11 +410,12 @@ mod tests {
             )
         });
         let at = super::super::super::session::now_ms();
-        let mut before = ServerLog::default();
-        before.source = 77;
-        before.entries = std::sync::Arc::new(
-            [line(1, at - 10 * DAY, "old"), line(2, at - DAY, "lately")].into(),
-        );
+        let before = ServerLog {
+            source: 77,
+            entries: std::sync::Arc::new(
+                [line(1, at - 10 * DAY, "old"), line(2, at - DAY, "lately")].into(),
+            ),
+        };
         let folder = tempfile::tempdir().unwrap();
         let profile = NativeProfile::fixture_with_server_log(
             folder.path(),

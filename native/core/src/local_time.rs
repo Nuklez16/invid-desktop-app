@@ -64,7 +64,7 @@ pub fn new_days(times: impl IntoIterator<Item = i64>) -> Vec<bool> {
     (times.into_iter())
         .map(|at| {
             let day = zoned(at, &tz).map(|z| z.date());
-            std::mem::replace(&mut last, Some(day)) != Some(day)
+            last.replace(day) != Some(day)
         })
         .collect()
 }
