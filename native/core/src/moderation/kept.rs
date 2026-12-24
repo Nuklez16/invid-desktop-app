@@ -852,7 +852,11 @@ impl NativeProfile {
         let profile = Self::open(root)?;
         drop(profile.set_server_log_keep(keep)?);
         Saver::new(&profile, server, account).end(log);
-        // Dropping the profile waits for the lines to be written.
+        // Dropping the profile waits only so long for the lines to be
+        // written: a busy disk may take longer.
+        let (done, stopped) = mpsc::channel();
+        let _ = profile.server_logs().jobs.send(Job::Stop(done));
+        let _ = stopped.recv();
         drop(profile);
         Self::open(root)
     }
