@@ -64,7 +64,8 @@ Call `ui::init(cx)` once, after `Application::with_assets(Assets)`.
 | `Button::new(id, label)` | `.primary()`, `.ghost()`, `.danger(true)`, `.small()`, `.large()`, `.icon(name)`, `.square()`, `.block()`, `.disabled(b)`, `.title(tooltip)`, `.on_click` |
 | `IconButton::new(id, icon, label)` | 28px; `.medium()` for 36px, `.active(b)`, `.outlined()`, `.fill(b)`, `.expanded(b)`, `.child(badge)` |
 | `Icon::new(name)` | `.size`, `.fill(true)`, `.color`, `.hover_color(group, c)`. Names are Material Symbols; `assets::has_icon` checks one |
-| `TextField` (entity) | `cx.new(\|cx\| TextField::new(cx).placeholder(..))`; `.secret()`, `.multiline(max_h)`, `.chrome(FieldChrome::Large/Bare)`, `.leading_icon`, `.on_key(\|FieldKey, w, cx\| handled)` for Enter, Up, Escape; `.on_context_menu` for spelling items; `set_underlines(ranges)`; subscribe to `FieldEvent` |
+| `TextField` (entity) | `cx.new(\|cx\| TextField::new(cx).placeholder(..))`; `.secret()`, `.multiline(max_h)`, `.chrome(FieldChrome::Large/Bare)`, `.leading_icon`, `.on_key(\|FieldKey, w, cx\| handled)` for Enter, Up, Escape; `.on_context_menu` for extra right-click items; `set_underlines(ranges)`; subscribe to `FieldEvent` (`Moved` when only the caret did) |
+| `spelling::attach(&field, cx)` | checks the spelling in a `TextField` of prose: underlines, suggestions, Add to dictionary and Ignore, following the one Check spelling switch. Every box shares one speller, loaded once off the UI thread. Never attach it to names, passwords, searches or addresses |
 | `Switch`, `Checkbox` | `::new(id, checked, label).on_change(\|bool, w, cx\|)` |
 | `Slider::new(id, value, min, max)` | `.step`, `.label`, `.on_change(\|f32, ..\|)`; drag, click and keys |
 | `Select::new(id, options, selected)` | a dropdown list in a popover |
@@ -199,6 +200,11 @@ Whispers: `whisper-lists`, `whisper-lists-end`, `whisper-editor` and
 `whisper-editor-role` are the lists in Settings; `whisper-own`,
 `whisper-other`, `whisper-both` and `whisper-refused` the voice screen; and
 `whisper-overlay` the overlay with someone who whispers from another channel.
+
+Spelling: `voice-spelling` and `voice-spelling-menu`. The saved Server log:
+`voice-log-kept`, `voice-log-kept-menu` and `voice-log-kept-clear` are the
+panel; `settings-server-log`, `settings-server-log-open` and
+`settings-server-log-stop` its setting.
 
 ## Known differences from 1.0.0
 

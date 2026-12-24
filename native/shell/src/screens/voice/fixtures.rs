@@ -869,6 +869,56 @@ pub fn server_log() -> VecDeque<LogEntry> {
         .collect()
 }
 
+/// The Server log of two earlier connections, days apart.
+pub fn kept_log() -> Vec<invid_core::moderation::SavedLine> {
+    const HOUR: u64 = 3_600_000;
+    let line = |hours_ago: u64, kind, icon, who, text| {
+        let mut entry = log_entry(1, kind, icon, who, text);
+        entry.at -= hours_ago * HOUR;
+        invid_core::moderation::SavedLine {
+            entry,
+            current: false,
+        }
+    };
+    vec![
+        line(
+            170,
+            LogKind::Server,
+            "link",
+            None,
+            "Connected to Modes Server",
+        ),
+        line(
+            169,
+            LogKind::People,
+            "person_add",
+            Some((BEN, "ben")),
+            "connected",
+        ),
+        line(
+            168,
+            LogKind::Moves,
+            "swap_horiz",
+            Some((BEN, "ben")),
+            "joined Lobby",
+        ),
+        line(
+            26,
+            LogKind::Server,
+            "link",
+            None,
+            "Connected to Modes Server",
+        ),
+        line(
+            25,
+            LogKind::People,
+            "person_remove",
+            Some((7, "dee")),
+            "disconnected",
+        ),
+    ]
+}
+
 pub fn log_entry(
     seq: u64,
     kind: LogKind,

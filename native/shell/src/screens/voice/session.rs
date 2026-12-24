@@ -399,6 +399,13 @@ impl VoiceSession {
         this
     }
 
+    /// A profile for a fixture session, which has none.
+    #[cfg(test)]
+    pub fn set_profile_for_test(&mut self, profile: Arc<NativeProfile>) {
+        let discovery = Arc::new(profile.discovery().unwrap());
+        self.backend = Some(Backend { profile, discovery });
+    }
+
     pub fn profile(&self) -> Option<&Arc<NativeProfile>> {
         self.backend.as_ref().map(|b| &b.profile)
     }

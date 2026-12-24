@@ -160,6 +160,21 @@ const STATES: &[(&str, &str, Build)] = &[
         screens::settings_notifications,
     ),
     (
+        "settings-server-log",
+        "no 1.0.0 picture: how long the Server log is kept",
+        screens::settings_server_log,
+    ),
+    (
+        "settings-server-log-open",
+        "The same with its list open",
+        screens::settings_server_log_open,
+    ),
+    (
+        "settings-server-log-stop",
+        "On Connection chosen while lines are saved",
+        screens::settings_server_log_stop,
+    ),
+    (
         "settings-security",
         "extra-settings-security.png (at 1440x900)",
         screens::settings_security,

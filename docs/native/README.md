@@ -188,7 +188,7 @@ Xvfb covered a second launch activating the existing instance and changing the s
 
 The authenticated photo gallery and existing conversation composer support JPEG, PNG, WebP and GIF. Select or drop up to four images of 10 MiB each. Saving refuses overwrite. Thirty targeted inbox tests passed. Check signed-in uploads, animation, file dialogs and downloads on both desktops.
 
-Spelling uses the legacy Australian dictionary offline with Spellbook. Right-click for suggestions. Only explicitly added words and the enabled preference persist locally. Legacy personal words are not imported yet. Four spelling tests passed. Verify underline placement and corrections on a display.
+Spelling uses the legacy Australian dictionary offline with Spellbook. Right-click for suggestions. Direct messages and voice channel chat share one speller (`shell/src/spelling.rs`), which also checks poll questions and channel topics and descriptions. Only explicitly added words and the enabled preference persist locally. Legacy personal words are not imported yet. Four spelling tests passed. Verify underline placement and corrections on a display.
 
 ### Account, tray and Settings
 
@@ -199,6 +199,8 @@ A launch with `--hidden` (at sign-in) runs the account, inbox, notifications and
 A private Linux StatusNotifier watcher exercised Open, Mute, Unmute and Quit, including late watcher registration and a hidden launch with no window yet. Check tray minimize and restore on real desktops. Tab and Shift+Tab move among Audio, Appearance, Sound, Shortcuts, Security, Away and Diagnostics. Clipboard diagnostics use an explicit list of fields without addresses, account names, device IDs or message contents.
 
 The Server log keeps the latest 200 entries per connection, and an automatic reconnect to the same server carries them on with the drop, the attempts and the reconnect in between. On a server that lists `member.gone` it says how people went (disconnected, lost connection, left the server, kicked or banned and by whom) and who moved them. The protected three-client moderation fixture covered connections, signed pokes, mute and disconnect. Check filters, unread count, clear and mute controls on a display.
+
+Server Log Settings (Settings › Notifications) saves it on this computer as well: `core/src/moderation/kept.rs` appends each line, encrypted, to `native-server-logs-v1/`, one file for each server and account, on a thread of its own. The file key is sealed like the profile's other private files. A line cut short by a crash is dropped and the ones before it stay. Lines past the chosen age go at start, when the choice changes and hourly; each file keeps its newest 20,000. On Connection, the default, saves nothing and deletes the folder. Desktop 1.9.0 ignores both the folder and the setting and keeps them, so nothing is lost or deleted while it is used.
 
 ### Startup recovery
 

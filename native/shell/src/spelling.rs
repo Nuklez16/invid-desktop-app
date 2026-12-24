@@ -219,6 +219,13 @@ pub fn install(profile: Arc<NativeProfile>, cx: &mut App) {
     });
 }
 
+/// Loads the dictionary before the first picture is drawn.
+#[cfg(feature = "preview")]
+pub fn load_now(cx: &mut App) {
+    let speller = cx.default_global::<Spelling>().speller.clone();
+    speller.0.borrow_mut().dictionary = Loaded::Ready(dictionary::parse().map(Arc::new));
+}
+
 /// Whether spelling is checked.
 pub fn enabled(cx: &App) -> bool {
     cx.try_global::<Spelling>().is_none_or(|s| s.on)

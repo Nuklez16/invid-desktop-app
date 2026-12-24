@@ -830,6 +830,34 @@ impl NativeProfile {
     }
 }
 
+/// For the desktop's own test of its Server log panel, which can't write
+/// lines itself. Not in release builds.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+impl NativeProfile {
+    /// Makes a profile in an empty folder, and leaves in it the log an
+    /// earlier run saved.
+    pub fn fixture_with_server_log(
+        root: &std::path::Path,
+        keep: Keep,
+        server: &str,
+        account: u64,
+        log: &ServerLog,
+    ) -> io::Result<Self> {
+        use invid_engine::handoff;
+        let mut archive = serde_json::to_vec(&serde_json::json!({
+            "schema": 1, "source": "1.0.0", "preferences": {}, "records": [], "packs": [],
+        }))?;
+        std::fs::write(root.join(handoff::FILE), handoff::seal(&mut archive)?)?;
+        let profile = Self::open(root)?;
+        drop(profile.set_server_log_keep(keep)?);
+        Saver::new(&profile, server, account).end(log);
+        // Dropping the profile waits for the lines to be written.
+        drop(profile);
+        Self::open(root)
+    }
+}
+
 async fn reply<T>(answered: oneshot::Receiver<Reply<T>>) -> Reply<T> {
     answered.await.unwrap_or(Err(ErrorKind::BrokenPipe))
 }

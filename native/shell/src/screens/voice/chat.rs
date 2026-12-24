@@ -152,6 +152,7 @@ impl Pick {
     }
 }
 
+pub(super) mod kept_log;
 mod pending;
 mod poll;
 pub mod preview;
@@ -282,6 +283,8 @@ pub struct Chat {
     pub(super) log_menu: bool,
     /// Entries up to this one were cleared from the panel.
     pub(super) log_cleared: u64,
+    /// Its lines saved on this computer, and its rows.
+    pub(super) kept_log: kept_log::KeptLog,
     /// The Server log `log_seen` and `log_cleared` are about. A reconnect
     /// that carries the log on keeps them.
     log_source: u64,
@@ -438,6 +441,7 @@ impl Chat {
             log_prefs: Default::default(),
             log_menu: false,
             log_cleared: 0,
+            kept_log: Default::default(),
             log_source: 0,
             _subscriptions: subscriptions,
         };
@@ -481,11 +485,17 @@ impl Chat {
             self.log_source = view.board.log.source;
             self.log_seen = 0;
             self.log_cleared = 0;
+            self.kept_log.hidden = false;
         }
         // The log open counts nothing: what it lists is seen.
         if self.panel == Some(Panel::Log) {
             self.log_seen = view.board.log.entries.back().map_or(0, |e| e.seq as usize);
+            self.read_kept_log(cx);
         }
+        let session = self.session.read(cx);
+        let Some(view) = session.connected_view() else {
+            return;
+        };
         let server = session.live_address();
         let text = &view.text;
         let open = text.channel.clone();
@@ -2240,6 +2250,7 @@ impl Chat {
     /// Clears the Server log as shown here.
     pub(super) fn clear_log(&mut self, cx: &mut Context<Self>) {
         self.log_cleared = self.last_log(cx);
+        self.kept_log.hidden = true;
         self.log_menu = false;
         cx.notify();
     }
@@ -2286,6 +2297,11 @@ impl Chat {
                 .connected_view()
                 .and_then(|v| v.board.log.entries.back())
                 .map_or(0, |e| e.seq as usize);
+            // Opened at the newest line.
+            let list = &self.kept_log.list;
+            list.set_follow_mode(gpui::FollowMode::Tail);
+            list.scroll_to_end();
+            self.read_kept_log(cx);
         }
         self.panel = Some(panel);
         self.save_panels(cx);
@@ -4650,6 +4666,7 @@ impl Render for Chat {
             )
             .children(lightbox)
             .children(poll_dialog)
+            .children(self.kept_log_dialog(cx))
             .into_any_element()
     }
 }
@@ -5792,7 +5809,7 @@ mod tests {
     }
 
     /// The channel on screen, with the keyboard in its message box.
-    fn open(cx: &mut TestAppContext) -> (Entity<Chat>, &mut VisualTestContext) {
+    pub(super) fn open(cx: &mut TestAppContext) -> (Entity<Chat>, &mut VisualTestContext) {
         open_in("voice-server", cx)
     }
 
