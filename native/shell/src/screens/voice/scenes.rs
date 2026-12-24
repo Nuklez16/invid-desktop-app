@@ -192,6 +192,10 @@ pub const SCENES: &[&str] = &[
     "invite-new",
     "invite-made",
     "invite-made-local",
+    "invite-made-direct",
+    "invite-finding",
+    "invite-gone",
+    "invite-site-down",
     "invite-list",
     "invite-revoke",
     "invite-menu",
@@ -2082,6 +2086,16 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
             s.fixture_link(invite_link(host), step);
         });
     }
+    use invid_core::invite_link::LinkError;
+    let finding = match state {
+        "invite-finding" => Some(None),
+        "invite-gone" => Some(Some(LinkError::Gone)),
+        "invite-site-down" => Some(Some(LinkError::Unavailable)),
+        _ => None,
+    };
+    if let Some(error) = finding {
+        entity.update(cx, |s, _| s.fixture_finding(error));
+    }
     Some(entity)
 }
 
@@ -2517,12 +2531,17 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         }
         "voice-saved-servers" | "invite-menu" => s.switcher = true,
         "invite-new" | "invite-list" => s.open_ask(Ask::Invite(None), window, cx),
-        "invite-made" | "invite-made-local" => {
+        "invite-made" | "invite-made-local" | "invite-made-direct" => {
             s.open_ask(Ask::Invite(Some("lobby".into())), window, cx);
             if let (Some(editor), Some(invite)) =
                 (s.invite.clone(), invites_made().into_iter().next())
             {
-                editor.update(cx, |e, cx| e.show_made(invite, cx));
+                editor.update(cx, |e, cx| {
+                    e.show_made(invite, cx);
+                    if state == "invite-made-direct" {
+                        e.fixture_direct(cx);
+                    }
+                });
             }
         }
         "invite-revoke" => {

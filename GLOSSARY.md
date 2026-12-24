@@ -153,8 +153,8 @@ The short identity of a **Voice server** whose certificate no public authority v
 _Avoid_: Certificate, key, hash
 
 **Invite link**:
-An `invid://` link that lets people join a **Voice server** without typing its address, checking its **Fingerprint** or knowing its password. It may lead to one **Channel**, and works until it expires, reaches its maximum uses or is revoked. Making one needs a permission and the `invite` **Feature**; what the server keeps behind the link is the invite.
-_Avoid_: Join link, server link, invite code
+A link that lets people join a **Voice server** without typing its address, checking its **Fingerprint** or knowing its password. The one people share is short, `https://voice.invid.au/invite/<code>`, and stands for a direct link (`invid://`) that the Invid website keeps. It may lead to one **Channel**, and works until it expires, reaches its maximum uses or is revoked. Making one needs a permission and the `invite` **Feature**; what the server keeps behind the link is the invite.
+_Avoid_: Join link, server link, invite code; short link, unless set against the direct one
 
 **Bookmark**:
 A **Voice server** the person keeps so they can return in one click, with its name and address. Up to 20; the name and address sync between one account's devices. Bookmarks sit in **Bookmark folders** or loose below them, and one may connect on startup.

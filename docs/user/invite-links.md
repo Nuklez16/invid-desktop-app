@@ -1,6 +1,6 @@
 # Invite links
 
-An invite link lets someone join your voice server by clicking it. They don't need to type the address, compare the fingerprint or know the server's password. The voice server needs a version that has invites; on an older one the app doesn't offer them.
+An invite link, such as `https://voice.invid.au/invite/hT7kQm4x`, lets someone join your voice server by clicking it. They don't need to type the address, compare the fingerprint or know the server's password. The voice server needs a version that has invites; on an older one the app doesn't offer them.
 
 ## Making a link
 
@@ -18,13 +18,15 @@ Then set:
 
 Press **Create link**, then **Copy**, and send it to the people you want to invite.
 
+The app gets the link from the Invid website, so making one needs a connection to it. If the website can't be reached, the app says so and gives you the **direct link** instead: a longer one that starts with `invid://`. **Copy direct link** gives you that one at any time. See [Short and direct links](#short-and-direct-links).
+
 The link uses the address you're connected with. If that is an address on your own network, such as 192.168.1.20, the app warns you: people elsewhere can't use it. Connect with the server's public address first.
 
 ## Joining with a link
 
-Click the link, or paste it where you would type a server's address.
+The link opens a page in the browser that shows the server's address, with an **Open in Invid** button. Press it, or paste the link in the app where you would type a server's address. A direct link opens the app without the page.
 
-When you click a link, or another program opens one, the app first asks **Open this invite?** and shows the address and port the link leads to. It connects to nothing until you press **Continue**; **Cancel** drops the link. A link you paste yourself skips this step.
+When a page or another program opens a link, the app first asks **Open this invite?** and shows the address and port the link leads to. It connects to nothing until you press **Continue**; **Cancel** drops the link. A link you paste yourself skips this step: for a short link the app asks the Invid website which server it leads to, and then goes on as below.
 
 The app then asks the server who it is, shows its name, its address and how many people are online, and joins only when you press **Join**. If you're connected to another server, joining leaves it.
 
@@ -44,9 +46,22 @@ The same dialog lists the invites with who made them, how often they were used a
 
 A link keeps working after the person who made it leaves the server, until it expires or is revoked. It stops working while they are banned or may no longer create invites. Then the list says **Not working** with the reason, and there is no link to copy. It works again once that changes, so revoke it if it shouldn't.
 
-**Revoke** stops a link at once. People who joined with it stay on the server, but if it has a password they need it to connect again.
+Each working invite has two buttons, for copying its invite link and its direct link. An invite has one short link for each address, however often you copy it.
 
-## What a link contains
+**Revoke** stops a link at once. The app also takes the short link off the website if it made that link. People who joined with it stay on the server, but if it has a password they need it to connect again.
+
+## Short and direct links
+
+The short link is an address on the Invid website, which keeps what the direct link contains: the server's address, its certificate's fingerprint and the invite. The website forgets it when the invite expires, or, for one that never expires, 90 days after the link was last opened or copied. So:
+
+- the website knows the address of each server that short links were made for, and who asks for a link can be told only by network address
+- someone who broke into the website could join those servers with invites that still work, as anyone with the link can
+
+A direct link leaves the website out. Use it if you'd rather not have that, or for a server that isn't connected to the internet.
+
+Only links that start with `https://voice.invid.au/invite/` are invite links. The app never looks one up anywhere else.
+
+## What a direct link contains
 
 - the server's address
 - the fingerprint of its certificate, so the app knows it has reached the right server
@@ -58,4 +73,4 @@ Anyone who has the link can join until it expires, runs out of uses, is revoked 
 
 - On Windows, and on Linux with the .deb or .rpm package, links open in Invid by themselves.
 - An AppImage only opens links once it is integrated into your desktop, for example with AppImageLauncher. Until then, copy the link and paste it as the server's address.
-- Some apps don't make `invid://` links clickable. Copy and paste works there too.
+- Some apps don't make direct links clickable. Use the short one there, or copy and paste.
