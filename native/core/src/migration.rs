@@ -38,7 +38,7 @@ pub struct StartupTarget {
     pub channel_name: Option<String>,
 }
 
-fn write_sealed(root: &Path, name: &str, sealed: &[u8]) -> io::Result<()> {
+pub(crate) fn write_sealed(root: &Path, name: &str, sealed: &[u8]) -> io::Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(root)?;
     temp.write_all(sealed)?;
     temp.as_file().sync_all()?;
@@ -80,8 +80,15 @@ pub struct NativeProfile {
     /// Held while a device is looked up and, if there is none, made and saved.
     pub(crate) devices: std::sync::Mutex<()>,
     epochs: std::sync::Mutex<()>,
+    /// When servers refused the invites kept for them, while this runs, by
+    /// their keys. Held while the kept ones are read or changed.
+    pub(crate) invites:
+        std::sync::Mutex<std::collections::HashMap<String, crate::invite::Refusals>>,
     mute: std::sync::Mutex<Option<(bool, bool)>>,
     pub(crate) settings: std::sync::Mutex<crate::settings::Cached>,
+    /// The Server logs kept here. Before the lock, which it needs held to
+    /// finish writing.
+    pub(crate) server_logs: crate::moderation::HeldLogs,
     _lock: File,
 }
 
@@ -103,8 +110,10 @@ impl NativeProfile {
                 pins: Default::default(),
                 devices: Default::default(),
                 epochs: Default::default(),
+                invites: Default::default(),
                 mute: Default::default(),
                 settings: Default::default(),
+                server_logs: Default::default(),
                 _lock: lock,
             });
         }
@@ -119,8 +128,10 @@ impl NativeProfile {
             pins: Default::default(),
             devices: Default::default(),
             epochs: Default::default(),
+            invites: Default::default(),
             mute: Default::default(),
             settings: Default::default(),
+            server_logs: Default::default(),
             _lock: lock,
         })
     }
@@ -365,6 +376,7 @@ impl NativeProfile {
     /// update, once this one has stopped its sessions and saves nothing
     /// more. The lock file stays; the next owner locks the same file.
     pub fn release(&self) -> io::Result<()> {
+        self.server_logs.stop();
         self._lock.unlock()
     }
 

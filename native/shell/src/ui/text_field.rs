@@ -122,6 +122,8 @@ pub enum FieldEvent {
     Submit,
     Focused,
     Blurred,
+    /// The caret or the selection moved and the value stayed the same.
+    Moved,
 }
 
 /// Which box the field draws around its text.
@@ -166,6 +168,9 @@ pub struct TextField {
     max_height: Option<gpui::Rems>,
     text_size: Option<gpui::Rems>,
     underlines: Vec<Range<usize>>,
+    /// The last thing that happened here was a change to the text, not the
+    /// caret moving or a whole value being set.
+    typing: bool,
     label: SharedString,
     on_key: Option<KeyHook>,
     on_menu: Option<MenuHook>,
@@ -260,6 +265,7 @@ impl TextField {
             max_height: None,
             text_size: None,
             underlines: Vec::new(),
+            typing: false,
             label: SharedString::default(),
             on_key: None,
             on_menu: None,
@@ -456,7 +462,14 @@ impl TextField {
     pub fn set_value(&mut self, text: &str, cx: &mut Context<Self>) {
         self.buffer.set(text);
         self.buffer.move_to(self.buffer.len(), false);
+        self.typing = false;
         cx.emit(FieldEvent::Changed);
+        cx.notify();
+    }
+
+    /// Shows the start of a value too long for the field, rather than its end.
+    pub fn show_start(&mut self, cx: &mut Context<Self>) {
+        self.buffer.move_to(0, false);
         cx.notify();
     }
 
@@ -494,15 +507,25 @@ impl TextField {
         }
     }
 
+    /// Where a word may still be being typed: the caret, until it moves
+    /// away or the whole value is set. A byte offset into the value.
+    pub fn typing_at(&self) -> Option<usize> {
+        (self.typing)
+            .then(|| crate::prompt::byte(&self.buffer.value, self.buffer.caret()))
+            .flatten()
+    }
+
     pub fn is_focused(&self, window: &Window) -> bool {
         self.focus.is_focused(window)
     }
 
     fn changed(&mut self, before: &Rc<()>, window: &mut Window, cx: &mut Context<Self>) {
-        if !Rc::ptr_eq(before, &self.buffer.revision) {
+        self.typing = !Rc::ptr_eq(before, &self.buffer.revision);
+        if self.typing {
             cx.emit(FieldEvent::Changed);
             window.notify_text_input_changed(&self.focus);
         } else {
+            cx.emit(FieldEvent::Moved);
             window.notify_text_selection_changed(&self.focus);
         }
         self.restart_blink(cx);
@@ -784,6 +807,9 @@ impl TextField {
             .disabled(self.buffer.is_empty()),
         ]);
         context_menu::open(event.position, items, window, cx);
+        // The menu has the keyboard now: without this the press would give
+        // it back to the field, and Enter would send instead of choosing.
+        window.prevent_default();
     }
 
     fn font_size(&self, window: &Window) -> Pixels {

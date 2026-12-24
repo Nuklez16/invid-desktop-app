@@ -272,6 +272,11 @@ impl Pins {
 
     /// The devices encrypted text may be shared with and accepted from, as of
     /// the last device list.
+    /// A listed device's pinned bundle: who keys go to and come from.
+    pub(crate) fn device(&self, id: &str) -> Option<&Bundle> {
+        self.devices.get(id)
+    }
+
     pub(crate) fn trust(&self) -> Trust {
         let mut pinned: HashMap<String, Bundle> = (self.pinned.values().flatten())
             .map(|b| (b.device_id.clone(), b.clone()))

@@ -159,6 +159,20 @@ pub(crate) fn derive_key(secret: &[u8; 32], purpose: &str, channel: &str, epoch:
     )
 }
 
+/// What a commit is for: a text channel's epoch, or a whisper's key.
+pub(crate) const TEXT: &str = "text";
+pub(crate) const WHISPER: &str = "whisper";
+
+/// The key whispered audio is sealed with, from the secret of its commit
+/// (the voice server's docs/e2ee.md, "Whispers"). `sender` is the
+/// whisperer's media sender number.
+pub(crate) fn whisper_key(secret: &[u8; 32], sender: u64, media_epoch: u32) -> Secret {
+    let mut info = b"invid/2/whisper/media\0".to_vec();
+    info.extend(sender.to_be_bytes());
+    info.extend(media_epoch.to_be_bytes());
+    hkdf384(secret, &info)
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Wrap {
     pub(crate) device: String,
@@ -280,9 +294,11 @@ fn commit_input(c: &Commit, pairs: &[(String, String)]) -> Vec<u8> {
 }
 
 impl Commit {
-    /// Wrap `secret` for every recipient (once each, in device order) and sign.
+    /// Wrap `secret` for every recipient (once each, in device order) and
+    /// sign. `scope` is what it is for: `TEXT`, or `WHISPER`.
     pub(crate) fn create(
         keys: &dyn DeviceKeys,
+        scope: &str,
         channel: &str,
         epoch: u64,
         secret: &[u8; 32],
@@ -299,7 +315,7 @@ impl Commit {
             return Err(Invalid);
         }
         let ctx = Context {
-            scope: "text",
+            scope,
             channel,
             epoch,
             sender: keys.device(),
@@ -308,7 +324,7 @@ impl Commit {
             .map(|r| wrap(secret, r, &ctx))
             .collect::<Result<Vec<_>>>()?;
         let mut commit = Self {
-            scope: "text".into(),
+            scope: scope.into(),
             channel_id: channel.into(),
             epoch,
             sender: keys.device().into(),
@@ -324,12 +340,13 @@ impl Commit {
     /// The signature of `signer`, which must be the sender's verified, pinned
     /// bundle (or the server's history device). Wraps present must be ones
     /// that were signed; a delivered commit carries only the recipient's.
-    pub(crate) fn verify(&self, signer: &Bundle) -> bool {
+    /// One for another scope is refused.
+    pub(crate) fn verify(&self, scope: &str, signer: &Bundle) -> bool {
         let Ok(computed) = pairs(&self.wraps) else {
             return false;
         };
         let sorted = self.pairs.windows(2).all(|w| w[0].0 < w[1].0);
-        self.scope == "text"
+        self.scope == scope
             && !self.channel_id.is_empty()
             && (1..=SAFE).contains(&self.epoch)
             && self.created_at <= SAFE
@@ -1075,24 +1092,24 @@ pub(crate) mod tests {
         let (recipient, recipient_bundle) = Raw::from_fixture(&v["recipient"]);
         assert!(sender.valid() && recipient_bundle.valid());
         let commit: Commit = serde_json::from_value(v["commit"].clone()).unwrap();
-        assert!(commit.verify(&sender));
-        assert!(!commit.verify(&recipient_bundle));
+        assert!(commit.verify(TEXT, &sender));
+        assert!(!commit.verify(TEXT, &recipient_bundle));
         assert_eq!(*commit.open(&recipient).unwrap(), secret);
         // As the server delivers it: only this device's wrap, every pair kept.
         let mut delivered = commit.clone();
         delivered.wraps.retain(|w| w.device == recipient.device);
-        assert!(delivered.verify(&sender));
+        assert!(delivered.verify(TEXT, &sender));
         assert_eq!(*delivered.open(&recipient).unwrap(), secret);
         // Any change to what was signed, or a wrap that was not signed, fails.
         let mut later = delivered.clone();
         later.created_at += 1;
-        assert!(!later.verify(&sender));
+        assert!(!later.verify(TEXT, &sender));
         let mut swapped = delivered.clone();
         swapped.wraps[0].ct = commit.wraps[1].ct.clone();
-        assert!(!swapped.verify(&sender));
+        assert!(!swapped.verify(TEXT, &sender));
         let mut unsorted = delivered.clone();
         unsorted.pairs.reverse();
-        assert!(!unsorted.verify(&sender));
+        assert!(!unsorted.verify(TEXT, &sender));
         // Another device cannot open it, nor this one under another context.
         let mut moved = delivered.clone();
         moved.epoch = 4;
@@ -1125,12 +1142,49 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_whispers_key_is_the_servers() {
+        // From node:crypto, as native/control/tests/whisper.mjs of the voice
+        // server derives it: hkdfSync("sha384", secret, "", info, 32).
+        let secret: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let key = whisper_key(&secret, 0x0102_0304_0506, 0x8000_0007);
+        assert_eq!(
+            B64.encode(*key),
+            "us1w5IwycqEl8jVZTXWtLbHo8REL3nVXtQTiq1eDC4o"
+        );
+        for other in [
+            whisper_key(&secret, 0x0102_0304_0507, 0x8000_0007),
+            whisper_key(&secret, 0x0102_0304_0506, 0x8000_0008),
+        ] {
+            assert_ne!(*other, *key);
+        }
+    }
+
+    #[test]
+    fn a_text_commit_is_no_whisper_and_a_whisper_no_text() {
+        let (alice, alice_bundle) = Raw::generate(1, 1);
+        let (bob, bob_bundle) = Raw::generate(2, 2);
+        let secret = random::<32>().unwrap();
+        for (scope, other) in [(TEXT, WHISPER), (WHISPER, TEXT)] {
+            let commit =
+                Commit::create(&alice, scope, "whisper:9", 1, &secret, &[&bob_bundle], 1).unwrap();
+            assert!(commit.verify(scope, &alice_bundle));
+            assert!(!commit.verify(other, &alice_bundle));
+            assert_eq!(*commit.open(&bob).unwrap(), secret);
+            // Said to be the other, it is neither signed nor opens.
+            let mut turned = commit.clone();
+            turned.scope = other.into();
+            assert!(!turned.verify(other, &alice_bundle) && turned.open(&bob).is_err());
+        }
+    }
+
+    #[test]
     fn native_commits_and_messages_round_trip() {
         let (alice, alice_bundle) = Raw::generate(1, 1);
         let (bob, bob_bundle) = Raw::generate(2, 2);
         let secret = random::<32>().unwrap();
         let commit = Commit::create(
             &alice,
+            TEXT,
             "ch_1",
             1,
             &secret,
@@ -1140,7 +1194,7 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(commit.wraps.len(), 2);
         assert!(commit.wraps[0].device < commit.wraps[1].device);
-        assert!(commit.verify(&alice_bundle) && !commit.verify(&bob_bundle));
+        assert!(commit.verify(TEXT, &alice_bundle) && !commit.verify(TEXT, &bob_bundle));
         assert_eq!(*commit.open(&bob).unwrap(), secret);
         assert_eq!(*commit.open(&alice).unwrap(), secret);
         // The signed bytes, as JSON.stringify writes them.

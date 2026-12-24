@@ -15,6 +15,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use invid_engine::{
     groups::Result,
     session::{self, Input, Queues},
+    whisper::{Hold, Order},
     text::Groups,
 };
 use rustls::{
@@ -292,6 +293,10 @@ impl Client {
 
     /// A tone into the microphone for a while, in 5 ms blocks.
     fn speak(&self, millis: u64) -> JoinHandle<()> {
+        self.sound(millis, 440.)
+    }
+
+    fn sound(&self, millis: u64, hz: f32) -> JoinHandle<()> {
         let local = self.local.clone();
         tokio::spawn(async move {
             let mut clock = 0f32;
@@ -300,7 +305,7 @@ impl Client {
                 tick.tick().await;
                 let block: [f32; 240] = std::array::from_fn(|_| {
                     clock += 1.;
-                    (clock * 440. * std::f32::consts::TAU / 48000.).sin() * 0.3
+                    (clock * hz * std::f32::consts::TAU / 48000.).sin() * 0.3
                 });
                 if local.send(Input::TestCapture(block)).await.is_err() {
                     return;
@@ -622,4 +627,267 @@ async fn a_connection_that_cannot_open_says_why() {
     let silent_port = silent.local_addr().unwrap().port();
     assert_eq!(open_failure(silent_port, pinned, &"cd".repeat(32)).await, OpenFailure::Unreachable);
     drop(silent);
+}
+
+/// How loud `hz` is in `sound`: the amplitude of that tone.
+fn level(sound: &[f32], hz: f64) -> f64 {
+    let (mut re, mut im) = (0f64, 0f64);
+    for (i, s) in sound.iter().enumerate() {
+        let angle = i as f64 * hz * std::f64::consts::TAU / 48_000.;
+        re += f64::from(*s) * angle.cos();
+        im += f64::from(*s) * angle.sin();
+    }
+    2. * (re * re + im * im).sqrt() / sound.len() as f64
+}
+
+/// The sound of an Ogg Opus file, as stereo.
+fn played(data: &[u8]) -> Vec<f32> {
+    let mut decoder = opus::Decoder::new(48_000, opus::Channels::Stereo).unwrap();
+    let (mut at, mut page, mut end, mut skip, mut pcm) = (0, 0, 0, 0, Vec::new());
+    while at < data.len() {
+        assert_eq!(&data[at..at + 4], b"OggS");
+        end = u64::from_le_bytes(data[at + 6..at + 14].try_into().unwrap()) as usize;
+        let laces = &data[at + 27..at + 27 + data[at + 26] as usize];
+        let mut from = at + 27 + laces.len();
+        if page == 0 {
+            assert_eq!(data[from + 9], 2);
+            skip = u16::from_le_bytes(data[from + 10..from + 12].try_into().unwrap()) as usize;
+        }
+        let mut packet = Vec::new();
+        for lace in laces {
+            packet.extend_from_slice(&data[from..from + *lace as usize]);
+            from += *lace as usize;
+            if *lace < 255 {
+                if page > 1 {
+                    let mut frame = [0.; 2 * 5760];
+                    let n = decoder.decode_float(&packet, &mut frame, false).unwrap();
+                    pcm.extend_from_slice(&frame[..2 * n]);
+                }
+                packet.clear();
+            }
+        }
+        (at, page) = (from, page + 1);
+    }
+    pcm.truncate(2 * end);
+    pcm.drain(..2 * skip);
+    pcm
+}
+
+/// Ana records ben and carl with her own voice in it, and ben, a priority
+/// speaker, turns carl down while he speaks. INVID_RECORDING names a file to
+/// keep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recording_has_both_sides_and_a_priority_speaker_over_the_rest() {
+    let Some(server) = Server::start() else { return };
+    let (mut ana, lobby) = connected(&server, 1, "ana", Voice::Honest).await;
+    let (mut ben, _) = connected(&server, 2, "ben", Voice::Honest).await;
+    let (mut carl, _) = connected(&server, 3, "carl", Voice::Honest).await;
+    for client in [&mut ana, &mut ben, &mut carl] {
+        client.join(&lobby).await;
+    }
+    // The group everyone is in: each hears both others.
+    let hello = [ana.sound(20_000, 440.), ben.sound(20_000, 1200.), carl.sound(20_000, 800.)];
+    for (client, others) in [(&mut ana, [2, 3]), (&mut ben, [1, 3]), (&mut carl, [1, 2])] {
+        for other in others {
+            client.hears(other).await;
+        }
+    }
+    for task in hello {
+        task.abort();
+    }
+    let config = json!({"op":"local.config","channelId":lobby,"muted":false,"deafened":false,
+        "mayTalk":true,"held":false,"pushMuted":false,"transmit":"continuous","sensitivity":-50,
+        "voiceReleaseMs":300,"pttReleaseMs":100,"noiseSuppression":false,"echoCancellation":false,
+        "autoGainControl":false,"outputVolume":0.5,"userVolume":{},"mutedUsers":[],"quietShares":[],
+        "quietAll":false,"inputId":"","outputId":"","priority":[2]});
+    ana.local.send(Input::Local(config.to_string())).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let keep = std::env::var_os("INVID_RECORDING").map(PathBuf::from);
+    let path = keep.clone().unwrap_or_else(|| {
+        std::env::temp_dir().join(format!("invid-e2e-recording-{}.ogg", std::process::id()))
+    });
+    let (tell, told) = tokio::sync::oneshot::channel();
+    let tap = invid_engine::recording::start(
+        std::fs::File::create(&path).unwrap(),
+        lobby.clone(),
+        move |finished| {
+            let _ = tell.send(finished);
+        },
+    )
+    .unwrap();
+    ana.local.send(Input::Record(Some(tap))).await.unwrap();
+    // Carl speaks for six seconds, ben from two to four, ana from the start
+    // to three.
+    let carls = carl.sound(6_000, 800.);
+    let anas = ana.sound(3_000, 440.);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let bens = ben.sound(2_000, 1200.);
+    for task in [carls, anas, bens] {
+        task.await.unwrap();
+    }
+    ana.local.send(Input::Record(None)).await.unwrap();
+    let finished = timeout(WAIT, told).await.unwrap().unwrap();
+    assert!(finished.error.is_none(), "{:?}", finished.error);
+    assert!((5.8..7.).contains(&finished.seconds), "{finished:?}");
+    assert!(finished.lost < Duration::from_millis(500), "{finished:?}");
+
+    let pcm = played(&std::fs::read(&path).unwrap());
+    let sound: Vec<f32> = pcm.iter().step_by(2).copied().collect();
+    let part = |ms: usize, hz| level(&sound[ms * 48..(ms + 800) * 48], hz);
+    let table = [800., 1200., 440.].map(|hz| [900, 2_900, 4_900].map(|ms| part(ms, hz)));
+    eprintln!("carl, ben and ana before, during and after ben: {table:.3?}");
+    eprintln!("{finished:?}, {} bytes", std::fs::metadata(&path).unwrap().len());
+    let [carl, ben, _] = table;
+    // Recorded at its own strength, not at the output volume of a half.
+    assert!(carl[0] > 0.2);
+    let ratio = carl[1] / carl[0];
+    assert!((0.15..0.25).contains(&ratio), "{ratio}");
+    assert!((carl[2] / carl[0] - 1.).abs() < 0.1);
+    assert!(ben[0] < 0.01 && ben[1] > 0.2 && ben[2] < 0.01);
+    assert!(part(900, 440.) > 0.2 && part(4_900, 440.) < 0.01);
+    if keep.is_none() {
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+/// Records what `client` plays in `channel` until the tap is dropped.
+async fn record(client: &Client, channel: &str) -> (PathBuf, tokio::sync::oneshot::Receiver<()>) {
+    let name = format!("invid-e2e-whisper-{}-{}.ogg", client.user, std::process::id());
+    let path = std::env::temp_dir().join(name);
+    let (tell, told) = tokio::sync::oneshot::channel();
+    let file = std::fs::File::create(&path).unwrap();
+    let tap = invid_engine::recording::start(file, channel.into(), move |finished| {
+        assert!(finished.error.is_none(), "{:?}", finished.error);
+        let _ = tell.send(());
+    })
+    .unwrap();
+    client.local.send(Input::Record(Some(tap))).await.unwrap();
+    (path, told)
+}
+
+/// The loudest `hz` gets in any 100 ms from `from` to `to` ms.
+fn peak(sound: &[f32], hz: f64, from: usize, to: usize) -> f64 {
+    sound[from * 48..to * 48].as_chunks::<4_800>().0.iter().map(|part| level(part, hz)).fold(0., f64::max)
+}
+
+/// Ana whispers to ben, beside her, and dan, in another channel. Carl, beside
+/// her too, hears nothing of it and not her either meanwhile: judged by the
+/// sound each plays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_whisper_is_played_to_its_targets_and_to_nobody_else() {
+    let Some(server) = Server::start() else { return };
+    let (mut ana, lobby) = connected(&server, 1, "ana", Voice::Honest).await;
+    let features = ana.ask(json!({"op":"key.redeem","key":server.initial_key})).await;
+    assert_eq!(features["ok"], true, "{features}");
+    let (mut ben, _) = connected(&server, 2, "ben", Voice::Honest).await;
+    let (mut carl, _) = connected(&server, 3, "carl", Voice::Honest).await;
+    let (mut dan, _) = connected(&server, 4, "dan", Voice::Honest).await;
+    let made = ana.ask(json!({"op":"channel.create","name":"Studio","kind":"voice"})).await;
+    assert_eq!(made["ok"], true, "{made}");
+    let studio = made["channel"]["id"].as_str().unwrap().to_owned();
+    for client in [&mut ana, &mut ben, &mut carl, &mut dan] {
+        let told = client.ask(json!({"op":"client.caps","caps":["voice.red","whisper"]})).await;
+        assert_eq!(told["ok"], true, "{told}");
+    }
+    dan.join(&studio).await;
+    dan.secured().await;
+    for client in [&mut ana, &mut ben, &mut carl] {
+        client.join(&lobby).await;
+    }
+    let hello = ana.speak(20_000);
+    ben.hears(1).await;
+    carl.hears(1).await;
+    hello.abort();
+
+    let found = ana.ask(json!({"op":"whisper.targets","users":[2, 4]})).await;
+    if found["error"] == "unknown_op" || std::env::var_os("INVID_VOICE_NATIVE").is_none() {
+        eprintln!("skipped: this server has no whispers");
+        return;
+    }
+    assert_eq!(found["ok"], true, "{found}");
+    let id = found["id"].as_u64().unwrap();
+    let sender = {
+        let grant = ana.next(|f| f["event"] == "voice.grant" && f["epoch"] == 1).await;
+        grant["sender"].as_u64().unwrap()
+    };
+    let commit = |epoch: u8| {
+        server.ask(json!({"op":"commit","device":ana.device,"scope":"whisper",
+            "channelId":format!("whisper:{id}"),"epoch":epoch,"recipients":[ben.device, dan.device]}))["commit"]
+            .take()
+    };
+    let commits = [commit(1), commit(2)];
+    let opened = ana.ask(json!({"op":"whisper.open","commit":commits[0]})).await;
+    assert_eq!(opened["to"], json!([2, 4]), "{opened}");
+    let first = opened["mediaEpoch"].as_u64().unwrap() as u32;
+    let key = |n: u8| zeroize::Zeroizing::new([n; 32]);
+    let hear = |epoch, n, last| Order::Hear { user: 1, sender, epoch, key: key(n), last };
+    let own = |epoch, n| Order::Own { id, sender, epoch, key: key(n), red: true };
+    for client in [&mut ben, &mut dan] {
+        let told = client.next(|f| f["event"] == "whisper.key").await;
+        assert_eq!((told["from"].as_u64(), told["sender"].as_u64()), (Some(1), Some(sender)));
+        client.local.send(Input::Whisper(hear(first, 1, None))).await.unwrap();
+    }
+    assert!(!carl.seen.iter().any(|f| f["event"] == "whisper.key"));
+    ana.local.send(Input::Whisper(own(first, 1))).await.unwrap();
+
+    let mut tapes = Vec::new();
+    for (client, channel) in [(&ben, &lobby), (&carl, &lobby), (&dan, &studio)] {
+        tapes.push(record(client, channel).await);
+    }
+    // To the channel at 440 Hz, whispering at 1200, and to the channel again.
+    ana.sound(1_500, 440.).await.unwrap();
+    ana.local.send(Input::Whisper(Order::Hold(Some(Hold::Whisper(id))))).await.unwrap();
+    ana.sound(1_000, 1200.).await.unwrap();
+    // The next key comes in the middle of the whisper.
+    let opened = ana.ask(json!({"op":"whisper.open","whisperId":id,"commit":commits[1]})).await;
+    let next = opened["mediaEpoch"].as_u64().unwrap() as u32;
+    for client in [&ben, &dan] {
+        client.local.send(Input::Whisper(hear(next, 2, Some(first)))).await.unwrap();
+    }
+    ana.local.send(Input::Whisper(own(next, 2))).await.unwrap();
+    ana.sound(1_000, 1200.).await.unwrap();
+    ana.local.send(Input::Whisper(Order::Hold(None))).await.unwrap();
+    // The whisper goes on for the 100 ms of the push-to-talk release. What is
+    // said up to there must not reach the channel after; what follows starts
+    // only once it is over, so it is the channel's alone.
+    ana.sound(90, 1200.).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    ana.sound(1_500, 440.).await.unwrap();
+    for client in [&ben, &carl, &dan] {
+        client.local.send(Input::Record(None)).await.unwrap();
+    }
+
+    let mut sounds = Vec::new();
+    for (path, done) in tapes {
+        timeout(WAIT, done).await.unwrap().unwrap();
+        let pcm = played(&std::fs::read(&path).unwrap());
+        std::fs::remove_file(path).unwrap();
+        sounds.push(pcm.iter().step_by(2).copied().collect::<Vec<f32>>());
+    }
+    let all = |sound: &[f32], hz| peak(sound, hz, 0, sound.len() / 48);
+    let table: Vec<[f64; 3]> = (sounds.iter())
+        .map(|s| [all(s, 1200.), peak(s, 440., 2_000, 3_300), peak(s, 440., 200, 1_300)])
+        .collect();
+    eprintln!("ben, carl and dan; the whisper, ana to the channel meanwhile and before: {table:.4?}");
+    let [ben_heard, carl_heard, dan_heard] = [table[0], table[1], table[2]];
+    // Ben hears both, the whisper instead of the channel's.
+    assert!(ben_heard[0] > 0.2 && ben_heard[1] < 0.01 && ben_heard[2] > 0.2);
+    // Carl hears ana before, and then nothing at all.
+    assert!(carl_heard[2] > 0.2, "{carl_heard:?}");
+    assert!(carl_heard[0] < 0.01, "carl heard the whisper");
+    let silence = sounds[1][2_000 * 48..3_300 * 48].iter().fold(0f32, |m, s| m.max(s.abs()));
+    assert!(silence < 0.001, "carl heard something: {silence}");
+    // Dan, elsewhere, hears the whisper alone.
+    assert!(dan_heard[0] > 0.2 && all(&sounds[2], 440.) < 0.01, "{dan_heard:?}");
+    // Both targets hear it through the change of key.
+    for sound in [&sounds[0], &sounds[2]] {
+        let parts: Vec<f64> = (1_900..3_200).step_by(100).map(|at| peak(sound, 1200., at, at + 100)).collect();
+        assert!(parts.iter().all(|part| *part > 0.1), "{parts:.3?}");
+    }
+    for client in [&mut ben, &mut dan] {
+        for active in [true, false] {
+            client.next(|f| f["event"] == "native.whisper" && f["user"] == 1 && f["active"] == active).await;
+        }
+    }
 }

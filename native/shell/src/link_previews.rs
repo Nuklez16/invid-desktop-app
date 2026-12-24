@@ -3,11 +3,11 @@
 //! no card is fetched, none is sent and none is shown.
 //!
 //! The Messages tab is the direct messages' own while signed in to
-//! Invid.au; signed out, it holds only this switch, so people who use voice
-//! servers alone can still turn previews off.
+//! Invid.au; signed out, it holds only this switch and Check spelling, the
+//! two that voice channel chat uses.
 use crate::screens::settings;
 use crate::ui::Switch;
-use gpui::{AnyElement, App, Global, IntoElement};
+use gpui::{AnyElement, App, Global, IntoElement, ParentElement, Styled};
 use invid_core::migration::NativeProfile;
 use std::{rc::Rc, sync::Arc};
 
@@ -76,9 +76,18 @@ pub fn group(cx: &App) -> AnyElement {
     )
 }
 
-/// The Messages tab with only this switch, for while nobody is signed in
-/// to Invid.au.
+/// The Messages tab with only what voice channel chat uses, for while
+/// nobody is signed in to Invid.au.
 pub fn register_tab(cx: &mut App) {
-    let panel: settings::Panel = Rc::new(|_, cx| group(cx));
+    let panel: settings::Panel = Rc::new(|_, cx| {
+        gpui::div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap(crate::theme::sp(24.))
+            .child(crate::spelling::group(cx))
+            .child(group(cx))
+            .into_any_element()
+    });
     settings::register("messages", panel, cx);
 }

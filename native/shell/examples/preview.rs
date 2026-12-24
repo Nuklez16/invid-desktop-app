@@ -100,6 +100,56 @@ const STATES: &[(&str, &str, Build)] = &[
         screens::settings_hotkeys,
     ),
     (
+        "settings-recordings",
+        "no 1.0.0 picture: playback and recordings in Voice audio",
+        screens::settings_recordings,
+    ),
+    (
+        "whisper-lists",
+        "no 1.0.0 picture: whisper lists and their keys, in Hotkeys",
+        screens::whisper_lists,
+    ),
+    (
+        "whisper-lists-end",
+        "The same scrolled down: a list without a key, and who may whisper here",
+        screens::whisper_lists_end,
+    ),
+    (
+        "whisper-editor",
+        "no 1.0.0 picture: a whisper list's editor, with people ticked",
+        screens::whisper_editor,
+    ),
+    (
+        "whisper-editor-role",
+        "The same for a role",
+        screens::whisper_editor_role,
+    ),
+    (
+        "whisper-overlay",
+        "The overlay while cara whispers from another channel",
+        screens::whisper_overlay,
+    ),
+    (
+        "settings-overlay",
+        "no 1.0.0 picture: the overlay's settings",
+        screens::settings_overlay,
+    ),
+    (
+        "settings-overlay-unavailable",
+        "The same where the desktop can't show an overlay",
+        screens::settings_overlay_unavailable,
+    ),
+    (
+        "overlay",
+        "The overlay's list over a game (INVID_PREVIEW_OVERLAY=\"bottom-right large talking\")",
+        screens::overlay,
+    ),
+    (
+        "overlay-window",
+        "The overlay's own window over a game that counts clicks, to try by hand",
+        screens::overlay_window,
+    ),
+    (
         "settings-away",
         "extra-settings-away.png (at 1440x900)",
         screens::settings_away,
@@ -108,6 +158,21 @@ const STATES: &[(&str, &str, Build)] = &[
         "settings-notifications",
         "extra-settings-notifications.png (at 1440x900)",
         screens::settings_notifications,
+    ),
+    (
+        "settings-server-log",
+        "no 1.0.0 picture: how long the Server log is kept",
+        screens::settings_server_log,
+    ),
+    (
+        "settings-server-log-open",
+        "The same with its list open",
+        screens::settings_server_log_open,
+    ),
+    (
+        "settings-server-log-stop",
+        "On Connection chosen while lines are saved",
+        screens::settings_server_log_stop,
     ),
     (
         "settings-security",

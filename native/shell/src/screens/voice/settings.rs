@@ -1,6 +1,6 @@
 //! The voice tabs of Settings (`VoiceSettings.tsx`, `DeveloperStats.tsx`):
 //! Voice audio (with Troubleshooting and the developer figures), Voice
-//! sounds, Hotkeys, Away, Notifications and Security. The Settings dialog's
+//! sounds, Hotkeys, Overlay, Away, Notifications and Security. The Settings dialog's
 //! frame draws the tab list; each tab here is an id, a label, an icon and a
 //! function that draws its panel ([`tabs`]).
 //!
@@ -13,7 +13,7 @@ use crate::ui::Keyboard as _;
 use crate::{
     theme,
     ui::{
-        Button, IconButton, Select, Slider, Switch, TextField, Toast,
+        Button, IconButton, Segmented, Select, Slider, Switch, TextField, Toast,
         confirm::{Confirm, ConfirmDialog},
         text_field::{FieldChrome, FieldEvent},
         toast,
@@ -28,11 +28,17 @@ use invid_core::{
     away,
     community::Request,
     migration::NativeProfile,
+    moderation::{Keep, MAX_LINES},
     sounds,
     voice::Command,
-    voice_settings::{Hotkey, HotkeyAction, NotifyLevel, ServerNotify, VoiceSettings},
+    voice_settings::{
+        Hotkey, HotkeyAction, NotifyLevel, Overlay, OverlayCorner, OverlaySize, ServerNotify,
+        VoiceSettings,
+    },
 };
-use std::{path::Path, rc::Rc, sync::Arc};
+use std::{io, path::Path, rc::Rc, sync::Arc};
+
+mod whispers;
 
 /// Lock keys as the Hotkeys tab would show them on Windows, for previews
 /// and tests on other systems: the locks named here are on.
@@ -77,10 +83,11 @@ pub struct Tab {
     pub panel: Panel,
 }
 
-pub const TABS: [(&str, &str, &str); 6] = [
+pub const TABS: [(&str, &str, &str); 7] = [
     ("audio", "Voice audio", "mic"),
     ("sounds", "Voice sounds", "music_note"),
     ("hotkeys", "Hotkeys", "keyboard"),
+    ("overlay", "Overlay", "sports_esports"),
     ("away", "Away", "schedule"),
     ("notifications", "Notifications", "notifications"),
     ("security", "Security", "lock"),
@@ -109,7 +116,18 @@ pub trait Store {
     fn save_away(&self, prefs: away::Preferences);
     /// A server's notification settings (changes go through its session).
     fn notify(&self, server: &str) -> ServerNotify;
+    /// How long the Server log is kept on this computer.
+    fn log_keep(&self) -> Keep {
+        Keep::default()
+    }
+    /// Saves the choice. The answer comes once the lines it no longer keeps
+    /// are deleted.
+    fn set_log_keep(&self, _: Keep) -> io::Result<LogDeleted> {
+        Ok(Box::pin(std::future::ready(Ok(()))))
+    }
 }
+
+pub type LogDeleted = std::pin::Pin<Box<dyn Future<Output = Result<(), io::ErrorKind>>>>;
 
 /// The signed-in profile.
 struct ProfileStore(Arc<NativeProfile>);
@@ -153,6 +171,12 @@ impl Store for ProfileStore {
     }
     fn notify(&self, server: &str) -> ServerNotify {
         self.0.server_notify(server)
+    }
+    fn log_keep(&self) -> Keep {
+        self.0.server_log_keep()
+    }
+    fn set_log_keep(&self, keep: Keep) -> io::Result<LogDeleted> {
+        Ok(Box::pin(self.0.set_server_log_keep(keep)?))
     }
 }
 
@@ -277,11 +301,24 @@ fn settings_row(
         .into_any_element()
 }
 
-/// What a confirmation in the Security tab runs.
+/// Whose keys are being recorded in the Hotkeys tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Capturing {
+    /// A row of the list, among all of the settings' hotkeys.
+    Row(usize),
+    /// A whisper list, by id.
+    Whisper(String),
+}
+
+/// What a confirmation runs.
 #[derive(Clone)]
 enum Ask {
     RemoveDevice(String),
     ResetKeys(String),
+    /// Removes a whisper list, by server and id.
+    RemoveWhispers(String, String),
+    /// Stops saving the Server log, which deletes what was saved.
+    StopKeepingLog,
 }
 
 /// `.vsettings__group`: a legend, then its rows 12px apart.
@@ -390,14 +427,17 @@ pub struct VoicePrefs {
     pub tab: &'static str,
     test: Option<MicTest>,
     test_error: Option<String>,
-    /// The Hotkeys row whose keys are being recorded.
-    capturing: Option<usize>,
+    /// Whose keys are being recorded in the Hotkeys tab.
+    capturing: Option<Capturing>,
+    /// The whisper list being made or changed.
+    whispers: Option<whispers::Editor>,
     /// Caps Lock's last known state, to see it change on Linux.
     caps_lock: Option<bool>,
     focus: gpui::FocusHandle,
     /// Plain values in place of the signed-in profile (previews).
     store: Option<Rc<dyn Store>>,
     away_message: Option<Entity<TextField>>,
+    status: Option<Entity<super::status::StatusEditor>>,
     ask: Option<Ask>,
     /// The last pack added, for what it brought and left out.
     imported: Option<sounds::Imported>,
@@ -436,10 +476,12 @@ impl VoicePrefs {
             test: None,
             test_error: None,
             capturing: None,
+            whispers: None,
             caps_lock: None,
             focus: cx.focus_handle(),
             store: None,
             away_message: None,
+            status: None,
             ask: None,
             imported: None,
             left_out: false,
@@ -531,7 +573,11 @@ impl VoicePrefs {
         let mut s = store.voice();
         f(&mut s);
         store.save_voice(&s);
-        self.session.update(cx, |s, cx| s.bind_hotkeys(cx));
+        let overlay = s.overlay;
+        self.session.update(cx, |s, cx| {
+            s.set_overlay(overlay, cx);
+            s.bind_hotkeys(cx);
+        });
         cx.notify();
     }
 
@@ -1044,6 +1090,15 @@ impl VoicePrefs {
                     }))),
             ));
         }
+        playback.push(
+            Switch::new(
+                "vs-duck",
+                audio.duck_priority,
+                "Turn others down for priority speakers",
+            )
+            .on_change(toggle(|a, on| a.duck_priority = on))
+            .into_any_element(),
+        );
         {
             playback.push(
                 div()
@@ -1076,8 +1131,71 @@ impl VoicePrefs {
             .child(group("Test", test_rows))
             .child(group("Processing", processing))
             .child(group("Playback", playback))
+            .children(self.recordings(cx).map(|rows| group("Recordings", rows)))
             .child(self.troubleshooting(cx))
             .into_any_element()
+    }
+
+    /// Where recordings are saved. None while signed out.
+    fn recordings(&self, cx: &mut Context<Self>) -> Option<Vec<AnyElement>> {
+        let settings = self.store(cx)?.voice();
+        let usual = invid_core::recording::default_folder();
+        let folder = (settings.recordings.as_ref().or(usual.as_ref()))
+            .map_or_else(|| "No folder yet.".into(), |f| f.display().to_string());
+        let changed = settings.recordings.is_some();
+        Some(vec![
+            field(
+                "Save recordings in",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme::sp(10.))
+                    .child(row_text(div().truncate().child(folder)))
+                    .when(changed, |d| {
+                        d.child(
+                            Button::new("vs-recordings-usual", "Use the usual folder")
+                                .small()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.change_voice(|s| s.recordings = None, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("vs-recordings-choose", "Change…")
+                            .small()
+                            .icon("folder_open")
+                            .on_click(cx.listener(|this, _, _, cx| this.choose_recordings(cx))),
+                    ),
+            ),
+            small(match settings.keys_for(HotkeyAction::ToggleRecording) {
+                Some(keys) => format!(
+                    "Record a voice channel from ⋯ in the voice bar, or with {}, where the server lets you. Everyone in the channel is told.",
+                    model::hotkey_label(keys)
+                ),
+                None => "Record a voice channel from ⋯ in the voice bar, where the server lets you. Everyone in the channel is told."
+                    .to_owned(),
+            }),
+        ])
+    }
+
+    fn choose_recordings(&mut self, cx: &mut Context<Self>) {
+        let dialog = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Save recordings here".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = dialog.await else {
+                return;
+            };
+            if let Some(folder) = paths.into_iter().next() {
+                let _ = this.update(cx, |this, cx| {
+                    this.change_voice(|s| s.recordings = Some(folder), cx);
+                });
+            }
+        })
+        .detach();
     }
 
     /// `Troubleshooting`: Copy diagnostics, and the developer figures.
@@ -1592,18 +1710,27 @@ impl VoicePrefs {
         let settings = store.voice();
         let audio = self.audio(cx);
         let rows = settings.rows(&audio.ptt_key);
+        // Whisper keys are set beside their lists, under this list; those of
+        // another server's lists are at rest while connected here.
+        let server = self.whisper_server(cx);
+        let here = |h: &Hotkey| {
+            let id = h.list.as_deref();
+            id.is_none_or(|id| {
+                (server.iter()).any(|s| settings.whisper_lists(s).iter().any(|l| l.id == id))
+            })
+        };
         let refs: Vec<(usize, &str)> = rows
             .iter()
             .enumerate()
+            .filter(|(_, h)| here(h))
             .map(|(i, h)| (i, h.keys.as_str()))
             .collect();
         let clashes = model::hotkey_conflicts(&refs);
-        let all_keys: Vec<&str> = rows
+        let all_keys: Vec<&str> = refs
             .iter()
-            .map(|h| h.keys.as_str())
+            .map(|(_, k)| *k)
             .filter(|k| !k.is_empty())
             .collect();
-        let locks_kept = locks_kept_from_system(cx);
         let session = self.session.read(cx);
         let connected = session.connected_view().is_some();
         let bound = &session.hotkeys;
@@ -1611,7 +1738,7 @@ impl VoicePrefs {
         let labels: Vec<&'static str> = HotkeyAction::ALL.iter().map(|a| a.label()).collect();
 
         let mut group_rows: Vec<AnyElement> = Vec::new();
-        if rows.is_empty() {
+        if rows.iter().all(|h| h.list.is_some()) {
             group_rows.push(small(
                 "No hotkeys yet. Add one to mute, talk or switch microphone from the keyboard.",
             ));
@@ -1625,73 +1752,19 @@ impl VoicePrefs {
             .flex()
             .flex_col()
             .gap(theme::sp(4.));
-        for (index, row) in rows.iter().enumerate() {
+        for (index, row) in rows.iter().enumerate().filter(|(_, h)| h.list.is_none()) {
             let label = row.action.label();
             let at = HotkeyAction::ALL
                 .iter()
                 .position(|a| *a == row.action)
                 .unwrap_or(0);
-            let capturing = self.capturing == Some(index);
-            let keys_text = if capturing {
-                "Press keys or a mouse button…".to_string()
-            } else if row.keys.is_empty() {
-                "Not set".to_string()
-            } else {
-                model::hotkey_label(&row.keys)
-            };
-            let mut notes: Vec<String> = Vec::new();
-            if clashes.contains(&index) {
-                notes.push("These keys are bound twice; both actions will run.".into());
-            }
-            if !row.keys.is_empty() && bound.failed.contains(&row.keys) {
-                notes.push(format!(
-                    "{}, so they only work while Invid Desktop has the focus.",
-                    if cfg!(target_os = "linux") {
-                        "Your desktop didn't take these keys"
-                    } else {
-                        "Another app holds these keys"
-                    }
-                ));
-            }
-            if let Some((_, trigger)) = bound.triggers.iter().find(|(k, _)| *k == row.keys) {
-                notes.push(format!(
-                    "Your desktop triggers this with {trigger}. Change it in your desktop's keyboard settings."
-                ));
-            }
-            if global && hotkeys::bare(&row.keys) {
-                notes.push(if cfg!(windows) {
-                    "A single key also sets this off while you type, in any app. Pick a key you don't type with, or add Ctrl, Alt or Shift.".into()
-                } else {
-                    "A single key is taken from other apps while you are connected. Pick a key you don't type with, or add Ctrl, Alt or Shift.".into()
-                });
-            }
-            // A lock key kept from its lock: a switch to keep the lock
-            // working, and while it's off, how to switch the lock anyway.
-            let lock = (locks_kept && global && hotkeys::lock_key(&row.keys))
-                .then(|| row.keys.rsplit('+').next().unwrap_or_default().to_owned());
-            let keep = lock.as_deref().is_some_and(|k| settings.keeps_lock(k));
-            if let Some(key) = lock.as_deref()
-                && !keep
-                && let Some(note) = hotkeys::lock_note(&row.keys, &all_keys, lock_is_on(key, cx))
-            {
-                notes.push(format!(
-                    "While you are connected, {} sets this off without switching its lock. {note}",
-                    model::hotkey_label(key)
-                ));
-            }
-            let keep_switch = lock.map(|key| {
-                let (name, job) = hotkeys::lock_job(&key);
-                Switch::new(
-                    ("vs-hotkey-keep-lock", index),
-                    keep,
-                    format!("{name} also {job}"),
-                )
-                .on_change(style::owned(cx.listener(
-                    move |this, on: &bool, _, cx| {
-                        this.change_voice(|s| s.set_keep_lock(&key, *on), cx);
-                    },
-                )))
-            });
+            let (notes, keep_switch) = self.key_notes(
+                &row.keys,
+                clashes.contains(&index),
+                &all_keys,
+                &settings,
+                cx,
+            );
             let edit = rows.clone();
             let remove = rows.clone();
             list = list.child(
@@ -1721,57 +1794,13 @@ impl VoicePrefs {
                                         ))),
                                 ),
                             )
-                            .child(
-                                div()
-                                    .id(("vs-hotkey-keys", index))
-                                    .keyboard()
-                                    .role(gpui::Role::Button)
-                                    .aria_label(if capturing {
-                                        format!("Press the keys for {label}")
-                                    } else {
-                                        format!("Keys for {label}: {keys_text}")
-                                    })
-                                    .flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .justify_center()
-                                    .min_w(theme::sp(140.))
-                                    .min_h(theme::CONTROL_SM)
-                                    .px(theme::sp(10.))
-                                    .border_1()
-                                    .rounded(theme::RADIUS_CONTROL)
-                                    .border_color(if capturing {
-                                        theme::ACCENT_LINE
-                                    } else {
-                                        theme::CONTROL_BORDER
-                                    })
-                                    .bg(if capturing {
-                                        theme::ACCENT_TINT
-                                    } else {
-                                        theme::RAISED
-                                    })
-                                    .text_size(theme::TEXT_CONTROL)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::TEXT)
-                                    .font_features(theme::tabular_nums())
-                                    .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .when(!capturing, |d| {
-                                        d.hover(|s| {
-                                            s.border_color(theme::CONTROL_HOVER).bg(theme::OVERLAY)
-                                        })
-                                    })
-                                    .child(keys_text)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.capturing = if this.capturing == Some(index) {
-                                            None
-                                        } else {
-                                            Some(index)
-                                        };
-                                        window.focus(&this.focus, cx);
-                                        cx.notify();
-                                    })),
-                            )
+                            .child(self.keys_button(
+                                ("vs-hotkey-keys", index),
+                                label,
+                                &row.keys,
+                                Capturing::Row(index),
+                                cx,
+                            ))
                             .child(
                                 IconButton::new(
                                     ("vs-hotkey-remove", index),
@@ -1792,13 +1821,7 @@ impl VoicePrefs {
                             ),
                     )
                     .children(keep_switch)
-                    .children(notes.into_iter().map(|n| {
-                        div()
-                            .text_size(theme::sp(12.))
-                            .line_height(theme::sp(18.))
-                            .text_color(theme::TEXT_3)
-                            .child(n)
-                    })),
+                    .children(notes.into_iter().map(small)),
             );
         }
         group_rows.push(list.into_any_element());
@@ -1813,10 +1836,7 @@ impl VoicePrefs {
                         .icon_size(theme::sp(18.))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let mut rows = add.clone();
-                            rows.push(Hotkey {
-                                action: VoiceSettings::unused_action(&rows),
-                                keys: String::new(),
-                            });
+                            rows.push(Hotkey::new(VoiceSettings::unused_action(&rows), ""));
                             this.set_hotkeys(rows, cx);
                         })),
                 )
@@ -1837,8 +1857,138 @@ impl VoicePrefs {
             .flex_col()
             .gap(theme::sp(24.))
             .child(group("Hotkeys", group_rows))
+            .child(self.whisper_lists(&settings, &all_keys, cx))
             .child(group("While in another app", other))
             .into_any_element()
+    }
+
+    /// What there is to say under a key: bound twice, or not system-wide;
+    /// and the switch of a lock key kept from its lock.
+    fn key_notes(
+        &self,
+        keys: &str,
+        clash: bool,
+        all_keys: &[&str],
+        settings: &VoiceSettings,
+        cx: &mut Context<Self>,
+    ) -> (Vec<String>, Option<Switch>) {
+        let bound = &self.session.read(cx).hotkeys;
+        let global = settings.global_hotkeys;
+        let mut notes: Vec<String> = Vec::new();
+        if clash {
+            notes.push("These keys are bound twice; both actions will run.".into());
+        }
+        if !keys.is_empty() && bound.failed.iter().any(|f| f == keys) {
+            notes.push(format!(
+                "{}, so they only work while Invid Desktop has the focus.",
+                if cfg!(target_os = "linux") {
+                    "Your desktop didn't take these keys"
+                } else {
+                    "Another app holds these keys"
+                }
+            ));
+        }
+        if let Some((_, trigger)) = bound.triggers.iter().find(|(k, _)| k == keys) {
+            notes.push(format!(
+                    "Your desktop triggers this with {trigger}. Change it in your desktop's keyboard settings."
+                ));
+        }
+        if global && hotkeys::bare(keys) {
+            notes.push(if cfg!(windows) {
+                    "A single key also sets this off while you type, in any app. Pick a key you don't type with, or add Ctrl, Alt or Shift.".into()
+                } else {
+                    "A single key is taken from other apps while you are connected. Pick a key you don't type with, or add Ctrl, Alt or Shift.".into()
+                });
+        }
+        // A lock key kept from its lock: a switch to keep the lock
+        // working, and while it's off, how to switch the lock anyway.
+        let lock = (locks_kept_from_system(cx) && global && hotkeys::lock_key(keys))
+            .then(|| keys.rsplit('+').next().unwrap_or_default().to_owned());
+        let keep = lock.as_deref().is_some_and(|k| settings.keeps_lock(k));
+        if let Some(key) = lock.as_deref()
+            && !keep
+            && let Some(note) = hotkeys::lock_note(keys, all_keys, lock_is_on(key, cx))
+        {
+            notes.push(format!(
+                "While you are connected, {} sets this off without switching its lock. {note}",
+                model::hotkey_label(key)
+            ));
+        }
+        let id_keys = keys.to_owned();
+        let keep_switch = lock.map(|key| {
+            let (name, job) = hotkeys::lock_job(&key);
+            Switch::new(
+                SharedString::from(format!("vs-hotkey-keep-lock-{id_keys}")),
+                keep,
+                format!("{name} also {job}"),
+            )
+            .on_change(style::owned(cx.listener(move |this, on: &bool, _, cx| {
+                this.change_voice(|s| s.set_keep_lock(&key, *on), cx);
+            })))
+        });
+        (notes, keep_switch)
+    }
+
+    /// The button that shows a key and, pressed, records another.
+    fn keys_button(
+        &self,
+        id: (&'static str, usize),
+        label: &str,
+        keys: &str,
+        of: Capturing,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let capturing = self.capturing.as_ref() == Some(&of);
+        let keys_text = if capturing {
+            "Press keys or a mouse button…".to_string()
+        } else if keys.is_empty() {
+            "Not set".to_string()
+        } else {
+            model::hotkey_label(keys)
+        };
+        div()
+            .id(id)
+            .keyboard()
+            .role(gpui::Role::Button)
+            .aria_label(if capturing {
+                format!("Press the keys for {label}")
+            } else {
+                format!("Keys for {label}: {keys_text}")
+            })
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .min_w(theme::sp(140.))
+            .min_h(theme::CONTROL_SM)
+            .px(theme::sp(10.))
+            .border_1()
+            .rounded(theme::RADIUS_CONTROL)
+            .border_color(if capturing {
+                theme::ACCENT_LINE
+            } else {
+                theme::CONTROL_BORDER
+            })
+            .bg(if capturing {
+                theme::ACCENT_TINT
+            } else {
+                theme::RAISED
+            })
+            .text_size(theme::TEXT_CONTROL)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme::TEXT)
+            .font_features(theme::tabular_nums())
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .when(!capturing, |d| {
+                d.hover(|s| s.border_color(theme::CONTROL_HOVER).bg(theme::OVERLAY))
+            })
+            .child(keys_text)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.capturing = (this.capturing.as_ref() != Some(&of)).then(|| of.clone());
+                window.focus(&this.focus, cx);
+                cx.notify();
+            }))
     }
 
     /// A key pressed while a row records: Escape cancels; a combination
@@ -1906,18 +2056,128 @@ impl VoicePrefs {
 
     /// Sets the recording row to a stored combination.
     fn capture_keys(&mut self, keys: String, cx: &mut Context<Self>) {
-        let Some(index) = self.capturing else { return };
+        let index = match self.capturing.take() {
+            None => return,
+            Some(Capturing::Row(index)) => index,
+            Some(Capturing::Whisper(list)) => {
+                self.change_voice(|s| s.bind_whisper(&list, &keys), cx);
+                return;
+            }
+        };
         let Some(store) = self.store(cx) else { return };
         let mut rows = store.voice().rows(&self.audio(cx).ptt_key);
         if let Some(row) = rows.get_mut(index) {
             row.keys = keys;
         }
-        self.capturing = None;
         self.set_hotkeys(rows, cx);
     }
 
     /// `Away`: mute carried over, going away when idle, the away message
     /// and muting while away.
+    fn overlay_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(store) = self.store(cx) else {
+            return small("Sign in to change the overlay.");
+        };
+        let settings = store.voice();
+        let overlay = settings.overlay;
+        let mut rows = Vec::new();
+        if let Some(why) = super::overlay::problem(cx) {
+            rows.push(
+                crate::ui::Alert::new("info", why)
+                    .kind(crate::ui::alert::AlertKind::Info)
+                    .into_any_element(),
+            );
+        }
+        rows.push(
+            Switch::new("vs-overlay", overlay.on, "Show the overlay")
+                .on_change(style::owned(cx.listener(|this, on: &bool, _, cx| {
+                    this.change_voice(|s| s.overlay.on = *on, cx);
+                })))
+                .into_any_element(),
+        );
+        rows.push(small(
+            "Shows who is in your voice channel and who is talking, over other windows on your main screen, while you are in a voice channel. Clicks go through it.",
+        ));
+        rows.push(small(
+            "It shows over games in a window or in borderless full screen, not in exclusive full screen.",
+        ));
+        rows.push(small(
+            match settings.keys_for(HotkeyAction::ToggleOverlay) {
+                Some(keys) => format!("{} shows or hides it.", model::hotkey_label(keys)),
+                None => {
+                    "To show or hide it from the keyboard, add \"Show or hide overlay\" in Hotkeys."
+                        .to_string()
+                }
+            },
+        ));
+        let looks = [
+            select_field(
+                "Corner",
+                Select::new(
+                    "vs-overlay-corner",
+                    OverlayCorner::ALL.map(OverlayCorner::label),
+                    OverlayCorner::ALL
+                        .iter()
+                        .position(|c| *c == overlay.corner)
+                        .unwrap_or(0),
+                )
+                .large()
+                .label("Corner")
+                .on_change(style::owned(cx.listener(|this, i: &usize, _, cx| {
+                    if let Some(corner) = OverlayCorner::ALL.get(*i) {
+                        this.change_voice(|s| s.overlay.corner = *corner, cx);
+                    }
+                }))),
+            ),
+            field(
+                "Size",
+                Segmented::new(
+                    "vs-overlay-size",
+                    OverlaySize::ALL.map(OverlaySize::label),
+                    OverlaySize::ALL
+                        .iter()
+                        .position(|s| *s == overlay.size)
+                        .unwrap_or(0),
+                )
+                .on_change(style::owned(cx.listener(|this, i: &usize, _, cx| {
+                    if let Some(size) = OverlaySize::ALL.get(*i) {
+                        this.change_voice(|s| s.overlay.size = *size, cx);
+                    }
+                }))),
+            ),
+            field(
+                format!("Opacity: {}%", overlay.opacity),
+                Slider::new(
+                    "vs-overlay-opacity",
+                    f32::from(overlay.opacity),
+                    f32::from(Overlay::FAINTEST),
+                    100.,
+                )
+                .step(5.)
+                .label("Opacity")
+                .on_change(style::owned(cx.listener(|this, v: &f32, _, cx| {
+                    this.change_voice(|s| s.overlay.opacity = v.round() as u8, cx);
+                }))),
+            ),
+            Switch::new(
+                "vs-overlay-talking",
+                overlay.only_talking,
+                "Only show people who are talking",
+            )
+            .on_change(style::owned(cx.listener(|this, on: &bool, _, cx| {
+                this.change_voice(|s| s.overlay.only_talking = *on, cx);
+            })))
+            .into_any_element(),
+        ];
+        div()
+            .flex()
+            .flex_col()
+            .gap(theme::sp(24.))
+            .child(group("Overlay", rows))
+            .child(group("How it looks", looks))
+            .into_any_element()
+    }
+
     fn away_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(store) = self.store(cx) else {
             return small("Sign in to change away settings.");
@@ -1959,6 +2219,17 @@ impl VoicePrefs {
             }
         };
         let _ = window;
+        // Not on a server without them; with none, it is kept for the next.
+        let statuses = (self.session.read(cx).connected_view())
+            .is_none_or(|v| v.community.server.has("member.status"));
+        let status = statuses.then(|| {
+            let session = self.session.clone();
+            (self.status)
+                .get_or_insert_with(|| {
+                    cx.new(|cx| super::status::StatusEditor::new(session, false, cx))
+                })
+                .clone()
+        });
         let choices: [u16; 6] = [0, 5, 10, 15, 30, 60];
         let names: Vec<String> = choices
             .iter()
@@ -2023,6 +2294,15 @@ impl VoicePrefs {
                         .into_any_element(),
                 ],
             ))
+            .children(status.map(|editor| {
+                group(
+                    "Custom status",
+                    [
+                        small("Shown by your name on voice servers, away or not. Unlike the settings above, it changes when you press Save."),
+                        editor.into_any_element(),
+                    ],
+                )
+            }))
             .into_any_element()
     }
 
@@ -2034,10 +2314,11 @@ impl VoicePrefs {
         let store = self.store(cx);
         let session = self.session.read(cx);
         let (Some(view), Some(store)) = (session.connected_view(), store) else {
-            return paragraphs([
+            let items = [
                 small("Connect to a server to change its notifications."),
                 after,
-            ]);
+            ];
+            return paragraphs(items.into_iter().chain(self.server_log(cx)));
         };
         let server = view.community.server.id.clone();
         let name = view.community.server.name.clone();
@@ -2080,7 +2361,7 @@ impl VoicePrefs {
                     .on_change(move |on: bool, _, cx| send(&|p| f(p, on), &p, cx))
                     .into_any_element()
             };
-        paragraphs([
+        let items = [
             group(
                 name.clone(),
                 [
@@ -2106,7 +2387,80 @@ impl VoicePrefs {
                 ],
             ),
             after,
-        ])
+        ];
+        paragraphs(items.into_iter().chain(self.server_log(cx)))
+    }
+
+    /// Server Log Settings: how long the Server log is kept here.
+    fn server_log(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let keep = self.store(cx)?.log_keep();
+        let this = cx.weak_entity();
+        let choices = Select::new(
+            "vs-server-log",
+            Keep::ALL.map(Keep::label),
+            Keep::ALL.iter().position(|k| *k == keep).unwrap_or(1),
+        )
+        .label("Server Log Settings")
+        .on_change(move |at, _, cx| {
+            let _ = this.update(cx, |v, cx| {
+                let next = Keep::ALL[at];
+                if keep.saves() && !next.saves() {
+                    v.ask = Some(Ask::StopKeepingLog);
+                    cx.notify();
+                } else if next != keep {
+                    v.keep_log(next, cx);
+                }
+            });
+        });
+        let about = if keep.saves() {
+            format!(
+                "Saved on this computer only, for each server, and encrypted. Choosing a shorter time deletes older lines at once. At most the newest {},{:03} lines are kept for each server; past that the oldest go.",
+                MAX_LINES / 1000,
+                MAX_LINES % 1000
+            )
+        } else {
+            "The Server log lasts while you're connected, and nothing is saved. The other choices save it on this computer, for each server, and show it again next time.".to_owned()
+        };
+        Some(group(
+            "Server log",
+            [select_field("Server Log Settings", choices), small(about)],
+        ))
+    }
+
+    fn keep_log(&mut self, keep: Keep, cx: &mut Context<Self>) {
+        let Some(store) = self.store(cx) else {
+            return;
+        };
+        let failed = |title: &'static str, plain: &'static str, error: io::Error, cx: &mut App| {
+            let why =
+                crate::debug::io_error(cx, plain, "NativeProfile::set_server_log_keep", &error);
+            toast::show(Toast::danger(title, why), cx);
+        };
+        match store.set_log_keep(keep) {
+            Ok(deleted) => cx
+                .spawn(async move |_, cx| {
+                    if let Err(kind) = deleted.await {
+                        cx.update(|cx| {
+                            failed(
+                                "Couldn't delete all of the saved log",
+                                "Invid Desktop tries again within the hour.",
+                                kind.into(),
+                                cx,
+                            )
+                        });
+                    }
+                })
+                .detach(),
+            Err(error) => failed(
+                "Couldn't save the setting",
+                "Unlock your keyring and try again.",
+                error,
+                cx,
+            ),
+        }
+        // An open Server log follows the choice.
+        self.session.update(cx, |_, cx| cx.notify());
+        cx.notify();
     }
 
     /// `Security`: your devices on the connected server,
@@ -2240,6 +2594,12 @@ impl VoicePrefs {
                 }
             }
             Ask::ResetKeys(_) => super::screen::reset_confirm(&self.session.read(cx).viewed_name()),
+            Ask::RemoveWhispers(server, list) => self.remove_whispers(server, list, cx)?,
+            Ask::StopKeepingLog => Confirm {
+                title: "Stop saving the Server log?".into(),
+                body: "This deletes the saved logs of all your servers from this computer. You can't undo this.".into(),
+                label: "Delete saved logs".into(),
+            },
         };
         let this = cx.entity().downgrade();
         let close = this.clone();
@@ -2262,6 +2622,15 @@ impl VoicePrefs {
                             Some(Ask::ResetKeys(address)) => {
                                 v.session.update(cx, |s, cx| s.reset_keys_at(address, cx))
                             }
+                            Some(Ask::RemoveWhispers(server, list)) => v.change_voice(
+                                |s| {
+                                    let mut lists = s.whisper_lists(&server).to_vec();
+                                    lists.retain(|l| l.id != list);
+                                    s.set_whisper_lists(&server, lists);
+                                },
+                                cx,
+                            ),
+                            Some(Ask::StopKeepingLog) => v.keep_log(Keep::OnConnection, cx),
                             None => {}
                         }
                         cx.notify();
@@ -2301,12 +2670,16 @@ impl Render for VoicePrefs {
         let body = match self.tab {
             "sounds" => self.sounds_tab(cx),
             "hotkeys" => self.hotkeys_tab(window, cx),
+            "overlay" => self.overlay_tab(cx),
             "away" => self.away_tab(window, cx),
             "notifications" => self.notifications_tab(cx),
             "security" => self.security_tab(cx),
             _ => self.audio_tab(cx),
         };
         let ask = self.ask_dialog(cx);
+        let editor = (self.tab == "hotkeys")
+            .then(|| self.whisper_editor(cx))
+            .flatten();
         if self.capturing.is_none() {
             self.caps_lock = Some(window.capslock().on);
         }
@@ -2319,6 +2692,7 @@ impl Render for VoicePrefs {
             .w_full()
             .child(body)
             .children(ask)
+            .children(editor)
     }
 }
 

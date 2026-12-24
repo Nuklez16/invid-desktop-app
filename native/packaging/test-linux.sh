@@ -33,6 +33,9 @@ if dpkg-deb -f "$out"/*_amd64.deb Depends | grep -i webkit ||
     exit 1
 fi
 cmp {deb,rpm}/usr/share/applications/au.invid.desktop.desktop
+# Invite links open the app.
+grep -qx 'MimeType=x-scheme-handler/invid;' deb/usr/share/applications/au.invid.desktop.desktop
+grep -qx 'Exec=/usr/bin/invid-desktop-app %u' deb/usr/share/applications/au.invid.desktop.desktop
 rpm -qp --qf '%{PREIN}\n' "$out"/*.x86_64.rpm >pre
 # Supply only the installed version from a fixture. Compare using actual rpm.
 export REAL_RPM

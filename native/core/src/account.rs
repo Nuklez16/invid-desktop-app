@@ -1160,19 +1160,52 @@ impl NativeProfile {
         user: u64,
         password: Option<&str>,
     ) -> Result<Connected, crate::session::Error> {
-        let mut peer = self
-            .connect_imported(index, user, password, |server| {
-                let profile = self.clone();
-                async move {
-                    tokio::spawn(async move { profile.voice_pass(&Site, user, &server).await })
-                        .await
-                        .map_err(|_| crate::session::Error::Credential)?
-                        .map_err(crate::session::Error::Account)
-                }
+        let peer = self
+            .connect_saved(index, user, password, |server| {
+                self.website_pass(user, server)
             })
             .await?;
-        peer.profile = Some(self.clone());
-        Ok(peer)
+        Ok(peer.with_profile(self.clone()))
+    }
+
+    /// As `connect_account`, for a link to a server saved here already.
+    pub(crate) async fn connect_account_opened(
+        self: &Arc<Self>,
+        index: usize,
+        user: u64,
+        link: &crate::invite::Link,
+    ) -> Result<Connected, crate::session::Error> {
+        let peer = self
+            .connect_opened(index, user, link, |server| self.website_pass(user, server))
+            .await?;
+        Ok(peer.with_profile(self.clone()))
+    }
+
+    /// As `connect_account`, joining the server an invite link leads to.
+    pub(crate) async fn connect_account_link(
+        self: &Arc<Self>,
+        preview: &crate::invite::Preview,
+        user: u64,
+    ) -> Result<Connected, crate::session::Error> {
+        let peer = self
+            .connect_link(preview, user, |server| self.website_pass(user, server))
+            .await?;
+        Ok(peer.with_profile(self.clone()))
+    }
+
+    fn website_pass(
+        self: &Arc<Self>,
+        user: u64,
+        server: String,
+    ) -> impl Future<Output = Result<zeroize::Zeroizing<String>, crate::session::Error>> + use<>
+    {
+        let profile = self.clone();
+        async move {
+            tokio::spawn(async move { profile.voice_pass(&Site, user, &server).await })
+                .await
+                .map_err(|_| crate::session::Error::Credential)?
+                .map_err(crate::session::Error::Account)
+        }
     }
 
     /// Best effort on app exit. Never restore a session or rotate credentials
@@ -1313,6 +1346,60 @@ pub(crate) async fn oembed(host: &str, path_and_query: &str) -> Result<Value, Er
         serde_json::from_slice(&body?).map_err(|_| Error::Invalid)
     };
     timeout(Duration::from_secs(8), fetch)
+        .await
+        .map_err(|_| Error::Network)?
+}
+
+/// One request to the site at `host`, for its public voice invite links
+/// (`crate::invite_link`): the status and the JSON answered, of at most
+/// 16 KB. It carries no cookies and says nothing of who is signed in.
+pub(crate) async fn site_api(
+    host: &str,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<&Value>,
+) -> Result<(u16, Value), Error> {
+    let exchange = async {
+        let tls = tls_to(host).await?;
+        let (mut tx, conn) = hyper::client::conn::http1::Builder::new()
+            .handshake(hyper_util::rt::TokioIo::new(tls))
+            .await
+            .map_err(|_| Error::Network)?;
+        let driver = tokio::spawn(conn);
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("Host", host)
+            .header("Accept", "application/json")
+            .header("User-Agent", "InvidDesktop");
+        if body.is_some() {
+            request = request.header("Content-Type", "application/json");
+        }
+        if let Some(bearer) = bearer {
+            request = request.header("Authorization", format!("Bearer {bearer}"));
+        }
+        let body = body.map(Value::to_string).unwrap_or_default();
+        let request = request
+            .body(Full::new(Bytes::from(body)))
+            .map_err(|_| Error::Invalid)?;
+        let answer = match tx.send_request(request).await {
+            Ok(r) => {
+                let status = r.status().as_u16();
+                (Limited::new(r.into_body(), 16 * 1024).collect().await)
+                    .map(|b| (status, b.to_bytes()))
+                    .map_err(|_| Error::Invalid)
+            }
+            Err(_) => Err(Error::Network),
+        };
+        driver.abort();
+        let (status, bytes) = answer?;
+        Ok((
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        ))
+    };
+    timeout(Duration::from_secs(8), exchange)
         .await
         .map_err(|_| Error::Network)?
 }

@@ -39,6 +39,12 @@ pub enum Error {
     Left,
     /// A sixth device: the server's message.
     TooManyDevices(String),
+    /// The invite was revoked, expired, used up or never made: the server's
+    /// message.
+    InviteInvalid(String),
+    /// The server wants its password now: the invite that stood in for it
+    /// no longer works.
+    InviteOver,
 }
 
 #[derive(Serialize)]
@@ -47,6 +53,10 @@ struct Login<'a> {
     protocol: u8,
     pass: &'a str,
     password: Option<&'a str>,
+    /// An invite's token, in place of the password. Left out for servers
+    /// that don't know it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invite: Option<&'a str>,
     device_id: String,
 }
 
@@ -60,6 +70,9 @@ struct Grant {
     port: u16,
     sender: u64,
     expires_at: u64,
+    /// The channel the invite leads to; anything odd is none.
+    #[serde(default)]
+    invite_channel: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -79,6 +92,7 @@ pub struct Pending {
     token: Zeroizing<String>,
     id: String,
     account: u64,
+    invite_channel: Option<String>,
 }
 
 /// Both streams are open. Device proof is still required before joining a channel.
@@ -110,6 +124,20 @@ pub struct Connected {
     /// In: the Server log of the last session of this feed, to carry on.
     /// Out: this session's, when it ended.
     pub(crate) log: Option<crate::moderation::Carried>,
+    /// The channel the invite just used leads to, for the first view.
+    pub(crate) invite_channel: Option<String>,
+}
+
+impl Connected {
+    /// Read and keep this session's settings (mute, the custom status, what
+    /// was learned of other devices) in `profile`.
+    pub fn with_profile(
+        mut self,
+        profile: std::sync::Arc<crate::migration::NativeProfile>,
+    ) -> Self {
+        self.profile = Some(profile);
+        self
+    }
 }
 
 impl Verified<'_> {
@@ -121,6 +149,7 @@ impl Verified<'_> {
         device: [u8; 16],
         pass: &str,
         password: Option<&str>,
+        invite: Option<&str>,
     ) -> Result<Pending, Error> {
         if !(1..=9_007_199_254_740_991).contains(&account)
             || pass.is_empty()
@@ -134,6 +163,7 @@ impl Verified<'_> {
                 protocol: 2,
                 pass,
                 password,
+                invite,
                 device_id: B64.encode(device),
             })
             .map_err(|_| Error::Invalid)?,
@@ -162,6 +192,9 @@ impl Verified<'_> {
                 "full" => Error::Full,
                 "slow_down" => Error::SlowDown,
                 "unavailable" => Error::Unavailable,
+                "invite_invalid" => {
+                    Error::InviteInvalid(crate::community::display(&refusal.message, 200))
+                }
                 _ => Error::Invalid,
             });
         }
@@ -187,6 +220,7 @@ impl Verified<'_> {
             token,
             id: self.id,
             account,
+            invite_channel: crate::community::plain_id(&grant.invite_channel, 128),
         })
     }
 }
@@ -236,6 +270,7 @@ impl Pending {
                 kept: None,
                 epochs: Default::default(),
                 log: None,
+                invite_channel: self.invite_channel,
             })
         })
         .await
@@ -246,6 +281,18 @@ impl Pending {
 fn lenient_avatar<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     let v = serde_json::Value::deserialize(d)?;
     Ok(v.as_str().and_then(crate::avatars::avatar_path))
+}
+
+fn lenient_nickname<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(crate::community::read_nickname(&v))
+}
+
+fn lenient_status<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<crate::status::CustomStatus>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(crate::status::CustomStatus::read(&v))
 }
 
 fn lenient_away<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
@@ -266,6 +313,11 @@ fn lenient_caps<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D
         .collect())
 }
 
+/// A yes or no; anything else is no.
+fn lenient_flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(serde_json::Value::deserialize(d)? == true)
+}
+
 fn lenient_time<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
     let v = serde_json::Value::deserialize(d)?;
     Ok(v.as_u64())
@@ -275,7 +327,12 @@ fn lenient_time<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D
 #[serde(rename_all = "camelCase")]
 pub struct Member {
     pub id: u64,
+    /// The account name, everywhere the same. To show someone, use
+    /// [`Member::shown`] or [`View::name_of`].
     pub username: String,
+    /// What they are called on this server (`member.nickname`), or None.
+    #[serde(default, deserialize_with = "lenient_nickname")]
+    pub nickname: Option<String>,
     pub devices: u32,
     pub muted: bool,
     pub deafened: bool,
@@ -295,6 +352,9 @@ pub struct Member {
     /// Shown while away; cleaned and cut to 80 characters.
     #[serde(default, deserialize_with = "lenient_away")]
     pub away_message: String,
+    /// Their custom status (`member.status`); see [`Member::status_at`].
+    #[serde(default, deserialize_with = "lenient_status")]
+    pub status: Option<crate::status::CustomStatus>,
     /// When their time-out ends (ms since the epoch), or None.
     #[serde(default, deserialize_with = "lenient_time")]
     pub timeout_until: Option<u64>,
@@ -302,6 +362,105 @@ pub struct Member {
     /// `voice.red`. Servers without the feature send none.
     #[serde(default, deserialize_with = "lenient_caps")]
     pub caps: Vec<String>,
+    /// They record the voice channel they are in (`voice.record`).
+    #[serde(default, deserialize_with = "lenient_flag")]
+    pub recording: bool,
+    /// They are a priority speaker now (`voice.priority`): others give way
+    /// while they are heard.
+    #[serde(default, deserialize_with = "lenient_flag")]
+    pub priority: bool,
+}
+
+/// The name shown for a person on a server: their nickname there, else
+/// their account name.
+pub(crate) fn shown_name<'a>(nickname: Option<&'a str>, account: &'a str) -> &'a str {
+    nickname.unwrap_or(account)
+}
+
+impl Member {
+    /// The name to show for them.
+    pub fn shown(&self) -> &str {
+        shown_name(self.nickname.as_deref(), &self.username)
+    }
+
+    /// Their custom status, unless its time has passed: the server takes up
+    /// to 15 seconds to say so.
+    pub fn status_at(&self, now_ms: u64) -> Option<&crate::status::CustomStatus> {
+        self.status.as_ref().filter(|s| !s.over(now_ms))
+    }
+}
+
+impl View {
+    /// The name to show for someone: as the people connected have it, else
+    /// as the full member list does. None for someone neither knows.
+    pub fn name_of(&self, user: u64) -> Option<&str> {
+        let known = || self.community.known.iter().flatten();
+        (self
+            .members
+            .iter()
+            .find(|m| m.id == user)
+            .map(Member::shown))
+        .or_else(|| {
+            known()
+                .find(|k| k.user_id == user)
+                .map(crate::community::KnownMember::shown)
+        })
+    }
+
+    /// The name to show for the author of something kept, such as a message:
+    /// `stored`, the account name it carries, for people who left.
+    pub fn author_name<'a>(&'a self, user: u64, stored: &'a str) -> &'a str {
+        self.name_of(user).unwrap_or(stored)
+    }
+
+    /// The name to show for someone the server names by account name alone,
+    /// such as who kicked a person. Account names are unique.
+    pub fn name_for_account<'a>(&'a self, account: &'a str) -> &'a str {
+        let known = || self.community.known.iter().flatten();
+        (self
+            .members
+            .iter()
+            .find(|m| m.username == account)
+            .map(Member::shown))
+        .or_else(|| {
+            known()
+                .find(|k| k.name == account)
+                .map(crate::community::KnownMember::shown)
+        })
+        .unwrap_or(account)
+    }
+
+    /// Someone's account name, when a nickname is shown in its place.
+    pub fn account_behind(&self, user: u64) -> Option<&str> {
+        let behind = |nickname: &Option<String>| nickname.is_some();
+        if let Some(m) = self.members.iter().find(|m| m.id == user) {
+            return behind(&m.nickname).then_some(m.username.as_str());
+        }
+        (self.community.known.iter().flatten())
+            .find(|k| k.user_id == user)
+            .filter(|k| behind(&k.nickname))
+            .map(|k| k.name.as_str())
+    }
+
+    /// The name to show for everyone the server knows, by id.
+    pub(crate) fn names(&self) -> std::collections::HashMap<u64, String> {
+        let known = self.community.known.iter().flatten();
+        let mut names: std::collections::HashMap<u64, String> =
+            known.map(|k| (k.user_id, k.shown().to_owned())).collect();
+        names.extend(self.members.iter().map(|m| (m.id, m.shown().to_owned())));
+        names
+    }
+
+    /// The account names of the people who have a nickname, by id.
+    pub(crate) fn accounts_behind(&self) -> std::collections::HashMap<u64, String> {
+        let known = (self.community.known.iter().flatten())
+            .filter(|k| k.nickname.is_some())
+            .map(|k| (k.user_id, k.name.clone()));
+        let online = (self.members.iter())
+            .filter(|m| m.nickname.is_some())
+            .map(|m| (m.id, m.username.clone()));
+        known.chain(online).collect()
+    }
 }
 
 #[derive(Clone)]
@@ -369,10 +528,42 @@ pub(crate) struct Waits {
     offline: std::sync::atomic::AtomicBool,
 }
 
+/// The lists whose whisper keys are held: see `Remote::whisper`.
+pub(crate) type WhisperKeys = Vec<String>;
+
+/// The keys held now, as the shell says. Only the latest state counts, so a
+/// release can't be lost the way a command to a full queue is.
+#[derive(Clone, Default)]
+pub(crate) struct Keys {
+    talk: tokio::sync::watch::Sender<Option<bool>>,
+    whisper: tokio::sync::watch::Sender<WhisperKeys>,
+    priority: tokio::sync::watch::Sender<bool>,
+    push_mute: tokio::sync::watch::Sender<bool>,
+}
+
+impl Keys {
+    fn held(&self) -> Held {
+        Held {
+            talk: self.talk.subscribe(),
+            whisper: self.whisper.subscribe(),
+            priority: self.priority.subscribe(),
+            push_mute: self.push_mute.subscribe(),
+        }
+    }
+}
+
+/// `Keys`, as a session follows them.
+pub(crate) struct Held {
+    pub(crate) talk: tokio::sync::watch::Receiver<Option<bool>>,
+    pub(crate) whisper: tokio::sync::watch::Receiver<WhisperKeys>,
+    pub(crate) priority: tokio::sync::watch::Receiver<bool>,
+    pub(crate) push_mute: tokio::sync::watch::Receiver<bool>,
+}
+
 #[derive(Clone)]
 pub struct Remote(
     tokio::sync::mpsc::Sender<crate::voice::Command>,
-    tokio::sync::watch::Sender<Option<bool>>,
+    Keys,
     std::sync::Arc<Waits>,
 );
 impl Remote {
@@ -404,12 +595,37 @@ impl Remote {
 
     /// None revokes the shortcut immediately, bypassing the release tail.
     pub fn push_to_talk(&self, held: Option<bool>) {
-        self.1.send_replace(held);
+        self.1.talk.send_replace(held);
+    }
+
+    /// The whisper keys held now, as the ids of their lists, the last
+    /// pressed last. A release is never lost, as with push to talk: until it
+    /// the microphone is kept from the channel.
+    pub fn whisper(&self, down: Vec<String>) {
+        self.1.whisper.send_if_modified(|now| {
+            let changed = *now != down;
+            *now = down;
+            changed
+        });
+    }
+
+    /// The priority speaker key is held. It opens the microphone as push to
+    /// talk does, and turns the others in the channel down for everyone
+    /// where this person may do that.
+    pub fn priority(&self, held: bool) {
+        self.1.priority.send_replace(held);
+    }
+
+    /// The push-to-mute key is held: the microphone stays closed meanwhile,
+    /// without changing the mute others see (1.0.0's `setMuteKey`).
+    pub fn push_mute(&self, held: bool) {
+        self.1.push_mute.send_replace(held);
     }
 
     pub fn voice(&self, command: crate::voice::Command) {
         let _ = self.try_voice(command);
     }
+    /// Whether the session will see `command`: not when its queue is full.
     pub fn try_voice(&self, command: crate::voice::Command) -> bool {
         self.0.try_send(command).is_ok()
     }
@@ -419,7 +635,7 @@ pub struct Feed(
     tokio::sync::watch::Receiver<Option<Update>>,
     tokio::task::JoinHandle<()>,
     tokio::sync::mpsc::Sender<crate::voice::Command>,
-    tokio::sync::watch::Sender<Option<bool>>,
+    Keys,
     std::sync::Arc<Waits>,
 );
 impl Feed {
@@ -503,7 +719,8 @@ impl Feed {
         use crate::reconnect::{Outcome, Retries};
         use std::time::Instant;
         let (tx, rx) = tokio::sync::watch::channel(None);
-        let (hold, mut held) = tokio::sync::watch::channel(None);
+        let keys = Keys::default();
+        let mut held = keys.held();
         let (commands, mut requests) = tokio::sync::mpsc::channel(16);
         let retries = std::sync::Arc::new(Waits::default());
         let waits = retries.clone();
@@ -641,9 +858,14 @@ impl Feed {
                 *waits.next.lock().unwrap_or_else(|p| p.into_inner()) = None;
                 attempt = waiting.begin(Instant::now(), true);
             };
+            if let Some((log, saver)) = (carried.as_ref())
+                .and_then(|c: &crate::moderation::Carried| Some((&c.log, c.saver.as_ref()?)))
+            {
+                saver.end(log);
+            }
             let _ = tx.send(Some(Update::Ended(error)));
         });
-        Self(rx, job, commands, hold, retries)
+        Self(rx, job, commands, keys, retries)
     }
 }
 
@@ -905,15 +1127,30 @@ mod tests {
 #[test]
 fn release_survives_a_full_command_queue() {
     let (tx, _rx) = tokio::sync::mpsc::channel(1);
-    let (hold, mut state) = tokio::sync::watch::channel(None);
-    let remote = Remote(tx, hold, Default::default());
-    remote.voice(crate::voice::Command::Leave);
+    let keys = Keys::default();
+    let mut held = keys.held();
+    let remote = Remote(tx, keys, Default::default());
+    assert!(remote.try_voice(crate::voice::Command::Leave));
+    assert!(!remote.try_voice(crate::voice::Command::Leave));
     assert_eq!(remote.0.capacity(), 0);
     remote.push_to_talk(Some(true));
-    assert_eq!(*state.borrow_and_update(), Some(true));
+    assert_eq!(*held.talk.borrow_and_update(), Some(true));
     remote.push_to_talk(Some(false));
-    assert_eq!(*state.borrow_and_update(), Some(false));
+    assert_eq!(*held.talk.borrow_and_update(), Some(false));
     remote.push_to_talk(Some(true));
     remote.push_to_talk(None);
-    assert_eq!(*state.borrow_and_update(), None);
+    assert_eq!(*held.talk.borrow_and_update(), None);
+    remote.whisper(vec!["a".into()]);
+    remote.whisper(Vec::new());
+    assert!(held.whisper.borrow_and_update().is_empty());
+    for (set, seen) in [
+        (Remote::priority as fn(&Remote, bool), &mut held.priority),
+        (Remote::push_mute, &mut held.push_mute),
+    ] {
+        for down in [true, false] {
+            set(&remote, down);
+            assert!(seen.has_changed().unwrap());
+            assert_eq!(*seen.borrow_and_update(), down);
+        }
+    }
 }

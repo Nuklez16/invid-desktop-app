@@ -29,10 +29,11 @@ use invid_core::{
 use std::collections::HashMap;
 use std::time::Duration;
 
+/// The ring round a 24px picture while its person speaks.
 #[derive(IntoElement)]
-struct SpeakingRing {
-    in_channel: bool,
-    speaking: bool,
+pub(super) struct SpeakingRing {
+    pub in_channel: bool,
+    pub speaking: bool,
 }
 
 impl RenderOnce for SpeakingRing {
@@ -416,7 +417,7 @@ impl VoiceScreen {
             let muted = session
                 .profile()
                 .is_some_and(|p| p.server_notify(&view.community.server.id).muted);
-            (unread, muted)
+            (unread, muted, super::invites::may_invite(view))
         });
         let groups = super::bookmarks::menu_groups(session);
         let full = saved.len() >= super::bookmarks::MAX;
@@ -622,9 +623,19 @@ impl VoiceScreen {
                     ),
             );
         }
-        if let Some((unread, muted)) = this_server {
+        if let Some((unread, muted, invite)) = this_server {
             list = list
                 .child(menu_rule())
+                .when(invite, |d| {
+                    d.child(
+                        MenuRow::new("vserver-invite", "Invite people…")
+                            .icon("person_add")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.switcher = false;
+                                this.open_ask(Ask::Invite(None), window, cx);
+                            })),
+                    )
+                })
                 .child(
                     MenuRow::new("vserver-read", "Mark server as read")
                         .icon("mark_chat_read")
@@ -1438,6 +1449,7 @@ impl VoiceScreen {
             && model::outranks(standing, m.id, &m.roles, m.admin);
         let speaking =
             in_mine && (view.voice.speaking.contains(&m.id) || (me && view.voice.talking));
+        let whispering = super::whisper::from(view, m.id);
         let timed_out = session::timed_out(m.timeout_until);
         let quality = view.community.quality.get(&m.id).copied();
         let colour = if me {
@@ -1461,7 +1473,7 @@ impl VoiceScreen {
         // This device watches with them.
         let joined =
             (view.voice.watch.session.as_ref()).is_some_and(|s| s.viewers.contains(&ctx.me));
-        let mut status = model::member_status(m, elsewhere, timed_out, speaking);
+        let mut status = model::member_status(m, elsewhere, timed_out, speaking, whispering);
         if together {
             status.push_str(", watching together");
         }
@@ -1479,10 +1491,13 @@ impl VoiceScreen {
         let held = self.drag.member == Some(m.id);
         let picture = self.avatar(m.avatar.as_deref(), cx);
         let id = m.id;
-        let name = m.username.clone();
-        let profile_name = name.clone();
-        let profile_picture = picture.clone();
-        let profile_status = member_profile_status(m);
+        // The account name finds their profile; the other is what shows.
+        let (name, account) = (m.shown().to_owned(), m.username.clone());
+        let person = crate::ui::profile_card::Person {
+            avatar: picture.clone(),
+            ..super::status::person(&self.session, view, id, &m.username, cx)
+        };
+        let custom = person.custom.clone();
         let title = if elsewhere {
             Some(
                 "In voice on your other device. Use Take voice back in the voice bar to join here."
@@ -1497,6 +1512,16 @@ impl VoiceScreen {
         } else {
             None
         };
+        // The row has room for the status's emoji; its words are on hover
+        // and for screen readers, after why the person is away.
+        let title = match (title, &custom) {
+            (Some(t), Some(s)) if !elsewhere => Some(format!("{t} · {}", s.words)),
+            (None, Some(s)) => Some(s.words.clone()),
+            (title, _) => title,
+        };
+        if let Some(s) = &custom {
+            status.push_str(&format!(", {}", s.words));
+        }
         let surface = theme::SUNKEN;
         let mut avatar = Avatar::new(name.clone()).size(theme::sp(24.)).round(true);
         if let Some(p) = picture {
@@ -1535,17 +1560,14 @@ impl VoiceScreen {
             .aria_label(SharedString::from(status))
             .when_some(title, |d, t| d.tooltip(crate::ui::tooltip(t)))
             .on_hover({
-                let name = profile_name.clone();
+                let name = account.clone();
                 let hover = self.row_hover.clone();
                 move |hovered, _, cx| hover.row(id, &name, *hovered, cx)
             })
             .on_click(move |event: &gpui::ClickEvent, window, cx| {
                 crate::ui::profile_card::show(
                     format!("vmember-{id}"),
-                    id,
-                    profile_name.clone(),
-                    Some(profile_status.clone()),
-                    profile_picture.clone(),
+                    person.clone(),
                     event,
                     window,
                     cx,
@@ -1582,6 +1604,11 @@ impl VoiceScreen {
                     } else {
                         name.clone()
                     }),
+            )
+            .children(
+                (custom.as_ref())
+                    .and_then(|s| s.emoji())
+                    .map(|e| e.opacity(dim)),
             )
             .when(elsewhere, |d| {
                 d.child(
@@ -1620,7 +1647,7 @@ impl VoiceScreen {
                     d.child(
                         self.row_button(
                             id,
-                            &name,
+                            &account,
                             format!("Open {name}'s screen"),
                             model::Live::Share(id),
                             cx,
@@ -1665,7 +1692,7 @@ impl VoiceScreen {
                     d.child(
                         self.row_button(
                             id,
-                            &name,
+                            &account,
                             "Open Watch together".to_string(),
                             model::Live::Together,
                             cx,
@@ -1684,6 +1711,33 @@ impl VoiceScreen {
                         ),
                     )
                 }
+            })
+            .when(m.recording, |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("vmember-recording-{id}")))
+                        .debug_selector(move || format!("vmember-recording-{id}"))
+                        .tooltip(crate::ui::tooltip("Recording this channel"))
+                        .child(super::recording::mark(14.)),
+                )
+            })
+            .when(whispering, |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("vmember-whispering-{id}")))
+                        .debug_selector(move || format!("vmember-whispering-{id}"))
+                        .tooltip(crate::ui::tooltip(super::whisper::MARK))
+                        .child(super::whisper::mark(14.)),
+                )
+            })
+            .when(m.priority, |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("vmember-priority-{id}")))
+                        .debug_selector(move || format!("vmember-priority-{id}"))
+                        .tooltip(crate::ui::tooltip("Priority speaker"))
+                        .child(super::recording::priority_mark(14.)),
+                )
             })
             .when(timed_out, |d| {
                 d.child(Icon::new("timer").size(theme::sp(14.)).color(theme::WARN))

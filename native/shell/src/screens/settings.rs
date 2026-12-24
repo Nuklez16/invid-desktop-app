@@ -1,6 +1,6 @@
 //! The Settings dialog (`Settings.tsx`, `.vsettings` in voice/settings.css):
 //! a tab list on the left and the chosen tab's panel. Each side registers
-//! its own tabs: Messages here, the six voice tabs in
+//! its own tabs: Messages here, the seven voice tabs in
 //! `screens/voice/settings.rs`, and Advanced (what 1.0.0 did not have) from
 //! the app. A tab nobody registered is not shown.
 use crate::theme::sp;
@@ -14,12 +14,13 @@ use gpui::{
 };
 use std::rc::Rc;
 
-/// 1.0.0's tabs in order, then Advanced.
-pub const ORDER: [(&str, &str, &str); 8] = [
+/// 1.0.0's tabs in order, with Overlay among them, then Advanced.
+pub const ORDER: [(&str, &str, &str); 9] = [
     ("messages", "Messages", "chat_bubble"),
     ("audio", "Voice audio", "mic"),
     ("sounds", "Voice sounds", "music_note"),
     ("hotkeys", "Hotkeys", "keyboard"),
+    ("overlay", "Overlay", "sports_esports"),
     ("away", "Away", "schedule"),
     ("notifications", "Notifications", "notifications"),
     ("security", "Security", "lock"),

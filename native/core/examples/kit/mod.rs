@@ -1,0 +1,189 @@
+//! What the probes for things done in voice share: two clients with test
+//! identities from a disposable issuer, as the application connects them.
+//! Never print a ticket or pass.
+// Each probe uses some of it.
+#![allow(dead_code)]
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use invid_core::{
+    community::{Outcome, Request},
+    migration::NativeProfile,
+    session::{Error, Feed, Member, Update, View},
+    voice::Command,
+};
+use invid_engine::{handoff, identity};
+use serde::Deserialize;
+use serde_json::json;
+use std::{
+    io::{self, BufRead},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use zeroize::Zeroizing;
+
+#[derive(Deserialize)]
+pub struct Fixture {
+    port: u16,
+    pin: String,
+    server: String,
+    /// Two voice channels.
+    pub channels: [String; 2],
+    /// A role with the permission being tried, which client 1 has.
+    pub role: String,
+    pub clients: Vec<Client>,
+}
+#[derive(Deserialize)]
+pub struct Client {
+    pub account: u64,
+    /// One pass for each sign-in, in order.
+    passes: Vec<String>,
+}
+
+pub struct Peer {
+    pub feed: Feed,
+    pub view: View,
+    pub me: u64,
+    pub root: tempfile::TempDir,
+}
+
+impl Peer {
+    pub async fn until(
+        &mut self,
+        what: &str,
+        seconds: u64,
+        done: impl Fn(&View) -> bool,
+    ) -> Result<(), Error> {
+        let wait = async {
+            while !done(&self.view) {
+                match self.feed.next().await {
+                    Some(Update::Ready(view)) => self.view = view,
+                    Some(Update::Synchronising | Update::Reconnecting(_)) => {}
+                    Some(Update::Ended(error)) => return Err(error),
+                    None => return Err(Error::Transport),
+                }
+            }
+            Ok(())
+        };
+        match tokio::time::timeout(Duration::from_secs(seconds), wait).await {
+            Ok(result) => result,
+            Err(_) => {
+                eprintln!("timed out waiting for {what}");
+                Err(Error::Timeout)
+            }
+        }
+    }
+
+    /// Someone as this client sees them.
+    pub fn member(&self, id: u64) -> &Member {
+        member(&self.view, id).expect("a member")
+    }
+
+    /// Joins a voice channel and waits until it is secured.
+    pub async fn join(&mut self, channel: &str) -> Result<(), Error> {
+        self.feed.voice(Command::Join(channel.into(), None));
+        self.until("a secured channel", 30, |v| {
+            v.voice.channel.as_deref() == Some(channel) && v.voice.secured
+        })
+        .await
+    }
+
+    /// Send a community request and wait for its answer.
+    pub async fn ask(&mut self, request: Request) -> Result<Outcome, Error> {
+        let before = self.view.community.result.as_ref().map_or(0, |r| r.0);
+        self.feed.voice(Command::Community(request));
+        self.until("an answer", 20, |v| {
+            v.community.result.as_ref().is_some_and(|r| r.0 > before)
+        })
+        .await?;
+        Ok(self.view.community.result.clone().unwrap().1)
+    }
+}
+
+pub async fn connect(fixture: &Fixture, index: usize) -> Result<Peer, Error> {
+    let client = &fixture.clients[index];
+    let saved = json!([{"host":"127.0.0.1","name":"Test","port":fixture.port,
+        "serverId":fixture.server,"pin":fixture.pin}])
+    .to_string();
+    let root = tempfile::tempdir().unwrap();
+    // One device for each account: a device ID belongs to whoever registered it.
+    let id = B64.encode([client.account as u8; 16]);
+    let keys =
+        identity::handle(json!({"op":"create","device":id})).map_err(|_| Error::Credential)?;
+    let mut input = b"invid-e2ee-device-v1\n".to_vec();
+    let fields = (
+        1,
+        client.account,
+        &id,
+        &keys["x25519"],
+        &keys["mlkem"],
+        &keys["ed25519"],
+        1000,
+    );
+    serde_json::to_writer(&mut input, &fields).unwrap();
+    let sig = identity::handle(
+        json!({"op":"sign","device":id,"credential":keys["credential"],
+        "data":B64.encode(input)}),
+    )
+    .map_err(|_| Error::Credential)?;
+    let device = json!({"credential":keys["credential"],"bundle":{"v":1,"userId":client.account,
+        "deviceId":id,"x25519":keys["x25519"],"mlkem":keys["mlkem"],"ed25519":keys["ed25519"],
+        "createdAt":1000,"sig":sig}});
+    let mut bytes = Zeroizing::new(
+        serde_json::to_vec(&json!({"schema":1,"source":"1.0.0",
+            "preferences":{"invid.voice.servers":saved},
+            "records":[{"store":"devices","slot":format!("127.0.0.1:{}\0{}",fixture.port,client.account),
+                "data":B64.encode(device.to_string())}],"packs":[]}))
+        .unwrap(),
+    );
+    let sealed = handoff::seal(&mut bytes).map_err(|_| Error::Credential)?;
+    std::fs::write(root.path().join(handoff::FILE), sealed.as_slice()).unwrap();
+    let profile = Arc::new(NativeProfile::open(root.path()).map_err(|_| Error::Credential)?);
+    let passes = Arc::new(Mutex::new(client.passes.clone().into_iter()));
+    let server = fixture.server.clone();
+    let (source, tickets) = (profile.clone(), passes.clone());
+    // As the application does: every connection signs in with a fresh pass.
+    let account = client.account;
+    let mut feed = Feed::open(move || {
+        let (profile, passes, server) = (source.clone(), tickets.clone(), server.clone());
+        async move {
+            profile
+                .connect_imported(0, account, None, |audience| {
+                    let pass = passes.lock().unwrap().next().filter(|_| audience == server);
+                    std::future::ready(pass.map(Zeroizing::new).ok_or(Error::Identity))
+                })
+                .await
+                .map(|peer| peer.with_profile(profile.clone()))
+        }
+    });
+    let view = match feed.next().await {
+        Some(Update::Ready(view)) => view,
+        Some(Update::Ended(error)) => return Err(error),
+        _ => return Err(Error::Invalid),
+    };
+    Ok(Peer {
+        feed,
+        view,
+        me: account,
+        root,
+    })
+}
+
+pub fn member(view: &View, id: u64) -> Option<&Member> {
+    view.members.iter().find(|m| m.id == id)
+}
+
+/// Tells the script to do something, and waits until it has.
+pub async fn please(what: &str) {
+    println!("{what}");
+    tokio::task::spawn_blocking(|| io::stdin().lock().lines().next())
+        .await
+        .unwrap()
+        .expect("an answer")
+        .expect("stdin");
+}
+
+/// The fixture is the first line of stdin.
+pub fn fixture() -> Fixture {
+    let mut line = Zeroizing::new(String::new());
+    io::stdin().lock().read_line(&mut line).expect("stdin");
+    serde_json::from_str(&line).expect("invalid fixture")
+}

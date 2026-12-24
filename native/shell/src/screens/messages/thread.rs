@@ -8,7 +8,6 @@ use super::{
     model::{Messenger, MessengerEvent, View, fail, open_site, profile_path},
     outbox::{DmDraft, PendingPhoto},
     photo, presence,
-    spelling::Speller,
 };
 use crate::theme::sp;
 use crate::ui::Keyboard as _;
@@ -165,7 +164,6 @@ pub struct ThreadView {
     mention: Option<Mention>,
     ask: Option<(Ask, bool)>,
     newest: u64,
-    speller: Speller,
     hovered: context_menu::MessageHover<String>,
     focus: HashMap<String, FocusHandle>,
     first_load: bool,
@@ -213,7 +211,6 @@ impl ThreadView {
     pub fn new(
         id: String,
         messenger: Entity<Messenger>,
-        speller: Speller,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -258,13 +255,8 @@ impl ThreadView {
             field.set_paste_hook(move |item, _, cx| {
                 paste.update(cx, |t, cx| t.paste(item, cx)).unwrap_or(false)
             });
-            let menu = this.clone();
-            field.set_menu_hook(move |field, at, _, cx| {
-                let (value, underlines) = (field.value(), field.underlines());
-                menu.update(cx, |t, cx| t.spelling_menu(value, underlines, at, cx))
-                    .unwrap_or_default()
-            });
         });
+        crate::spelling::attach(&composer, cx);
         cx.subscribe_in(
             &composer,
             window,
@@ -272,6 +264,7 @@ impl ThreadView {
                 FieldEvent::Changed => this.composer_changed(cx),
                 FieldEvent::Submit => this.send(window, cx),
                 FieldEvent::Focused | FieldEvent::Blurred => cx.notify(),
+                FieldEvent::Moved => {}
             },
         )
         .detach();
@@ -333,7 +326,6 @@ impl ThreadView {
             mention: None,
             ask: None,
             newest: 0,
-            speller,
             hovered: Default::default(),
             focus: HashMap::new(),
             first_load: true,
@@ -845,94 +837,7 @@ impl ThreadView {
         } else {
             m.typing(&self.id);
         }
-        self.check_spelling(cx);
         self.update_mention(cx);
-    }
-
-    fn check_spelling(&mut self, cx: &mut Context<Self>) {
-        let enabled = self.messenger.read(cx).prefs.spellcheck;
-        let field = self.composer.read(cx);
-        let text = field.value().to_owned();
-        let buffer = field.buffer();
-        let caret = crate::prompt::byte(&buffer.value, buffer.caret());
-        let wrong = if enabled && !buffer.composing() {
-            let me = cx.weak_entity();
-            self.speller.wrong(
-                &text,
-                caret,
-                move |cx| {
-                    let _ = me.update(cx, |t, cx| t.check_spelling(cx));
-                },
-                cx,
-            )
-        } else {
-            Vec::new()
-        };
-        self.composer
-            .update(cx, |f, cx| f.set_underlines(wrong, cx));
-    }
-
-    fn spelling_menu(
-        &mut self,
-        value: &str,
-        underlines: &[std::ops::Range<usize>],
-        at: usize,
-        cx: &mut Context<Self>,
-    ) -> Vec<context_menu::Item> {
-        let Some(range) = underlines
-            .iter()
-            .find(|r| r.start <= at && at <= r.end)
-            .cloned()
-        else {
-            return Vec::new();
-        };
-        let Some(word) = value.get(range.clone()).map(str::to_owned) else {
-            return Vec::new();
-        };
-        let mut items = Vec::new();
-        let suggestions = self.speller.suggestions(&word);
-        if suggestions.is_empty() {
-            items.push(context_menu::Item::action("No suggestions", |_, _| {}).disabled(true));
-        }
-        for suggestion in suggestions {
-            let me = cx.weak_entity();
-            let range = range.clone();
-            items.push(context_menu::Item::action(
-                suggestion.clone(),
-                move |window, cx| {
-                    let _ = me.update(cx, |t, cx| {
-                        t.replace(range.clone(), &suggestion, window, cx)
-                    });
-                },
-            ));
-        }
-        items.push(context_menu::Item::Separator);
-        let (me, add) = (cx.weak_entity(), word.clone());
-        items.push(
-            context_menu::Item::action("Add to dictionary", move |_, cx| {
-                let _ = me.update(cx, |t, cx| {
-                    if !t.speller.add(&add) {
-                        toast::show(
-                            crate::ui::Toast::danger("Couldn't add the word", "Try again."),
-                            cx,
-                        );
-                    }
-                    t.check_spelling(cx);
-                });
-            })
-            .icon("menu_book"),
-        );
-        let me = cx.weak_entity();
-        items.push(
-            context_menu::Item::action("Ignore", move |_, cx| {
-                let _ = me.update(cx, |t, cx| {
-                    t.speller.ignore(&word);
-                    t.check_spelling(cx);
-                });
-            })
-            .icon("visibility_off"),
-        );
-        items
     }
 
     fn replace(
@@ -943,12 +848,7 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) {
         self.composer.update(cx, |f, cx| {
-            f.update_buffer(window, cx, |b| {
-                let start = crate::prompt::utf16(&b.value, range.start);
-                let end = crate::prompt::utf16(&b.value, range.end);
-                b.selected = start..end;
-                b.edit(None, text, false, None);
-            })
+            crate::spelling::replace(f, range, text, window, cx)
         });
     }
 
@@ -2151,10 +2051,13 @@ impl ThreadView {
                                 .on_click(move |event, window, cx| {
                                     crate::ui::profile_card::show(
                                         format!("dm-author-{message_id}"),
-                                        id,
-                                        profile_name.clone(),
-                                        status.clone(),
-                                        avatar_picture.clone(),
+                                        crate::ui::profile_card::Person {
+                                            id,
+                                            name: profile_name.clone(),
+                                            status: status.clone(),
+                                            avatar: avatar_picture.clone(),
+                                            ..Default::default()
+                                        },
                                         event,
                                         window,
                                         cx,

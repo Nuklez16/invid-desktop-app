@@ -50,6 +50,8 @@ struct Server {
     cert: CertificateDer<'static>,
     #[allow(dead_code)]
     initial_key: String,
+    /// The lobby's id, for a server whose first hello lists no channels.
+    lobby: String,
 }
 
 impl Server {
@@ -81,6 +83,7 @@ impl Server {
                 .unwrap()
                 .into_owned(),
             initial_key: ready["initialKey"].as_str().unwrap().into(),
+            lobby: ready["lobby"].as_str().unwrap().into(),
         })
     }
 
@@ -261,7 +264,7 @@ impl Client {
         };
         // Device proof, as the app sends on every connect.
         let hello = client.next(|f| f["event"] == "hello").await;
-        client.lobby = hello["channels"][0]["id"].as_str().expect("a channel").to_owned();
+        client.lobby = hello["channels"][0]["id"].as_str().unwrap_or(&server.lobby).to_owned();
         let key = SigningKey::from_bytes(&B64.decode(&client.seed).unwrap().try_into().unwrap());
         let signed = format!(
             "invid-device-proof-v2\n{}",

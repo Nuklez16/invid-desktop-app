@@ -5,12 +5,12 @@ use crate::{
         Activity, Duplex, FrameSize, Gate, Mode, Playout, Settings, Suppression, VoiceEncoder,
     },
     groups::{Device, Group, Result},
-    media::{Receiver, Sender},
+    media::{Receiver, Sender, WHISPER},
 };
 use quinn::Connection;
 use std::{
     collections::HashMap,
-    sync::Weak,
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
@@ -42,8 +42,40 @@ impl Permission {
     }
 }
 
+/// Whom the microphone goes to.
+#[derive(Clone, Default)]
+pub(crate) enum Aim {
+    #[default]
+    Channel,
+    /// Not even the channel: a whisper key is held, but nobody can be
+    /// whispered to.
+    Nobody,
+    Whisper(Arc<Whispering>),
+}
+
+/// One key of a whisper of this device's.
+pub(crate) struct Whispering {
+    /// The whisper, whose later keys go on from this one.
+    pub id: u64,
+    pub sender: Mutex<Sender>,
+    /// Everyone it goes to reads RED.
+    pub red: bool,
+}
+
+impl Aim {
+    /// Whether what is said to one may be heard by the other.
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Channel, Self::Channel) | (Self::Nobody, Self::Nobody) => true,
+            (Self::Whisper(a), Self::Whisper(b)) => a.id == b.id,
+            _ => false,
+        }
+    }
+}
+
 pub struct Microphone {
     sender: Sender,
+    aim: Aim,
     gate: Gate,
     encoder: VoiceEncoder,
     size: FrameSize,
@@ -64,6 +96,8 @@ pub struct Microphone {
     red_budget: Option<usize>,
     /// The last frame sent and its timestamp, for the next one to carry.
     last: Option<(u32, Vec<u8>)>,
+    /// While recording: what went through the gate, 48 kHz stereo.
+    heard: Option<Vec<f32>>,
 }
 
 impl Microphone {
@@ -79,6 +113,7 @@ impl Microphone {
             encoder: VoiceEncoder::new(size, bitrate)?,
             size,
             sender: Sender::new(group, device, handle, 1)?,
+            aim: Aim::Channel,
             gate: Gate::default(),
             duplex: None,
             echo: false,
@@ -92,6 +127,7 @@ impl Microphone {
             bitrate,
             red_budget: None,
             last: None,
+            heard: None,
         })
     }
 
@@ -144,6 +180,29 @@ impl Microphone {
     /// Whether datagrams carry the previous frame now.
     pub fn red(&self) -> bool {
         self.red_budget.is_some()
+    }
+
+    /// Keep what goes through the gate from now on, or no longer, and give
+    /// what was kept.
+    pub(crate) fn heard(&mut self, keep: bool) -> Vec<f32> {
+        let next = keep.then(Vec::new);
+        std::mem::replace(&mut self.heard, next).unwrap_or_default()
+    }
+
+    /// Whom to send to from the next frame. Between two audiences everything
+    /// that holds sound starts afresh (the filters, the encoder with its FEC,
+    /// the frame RED repeats), so nothing said to one reaches the other.
+    /// Authorise again after.
+    pub(crate) fn aim(&mut self, aim: Aim) -> Result<()> {
+        if !self.aim.same(&aim) {
+            self.close()?;
+        }
+        self.aim = aim;
+        Ok(())
+    }
+
+    pub(crate) fn whispering(&self) -> bool {
+        matches!(self.aim, Aim::Whisper(_))
     }
 
     fn close(&mut self) -> Result<()> {
@@ -284,6 +343,10 @@ impl Microphone {
             let timestamp = self.clock;
             self.clock = self.clock.wrapping_add(self.size.samples() as u32);
             self.gate.process_channels(frame, channels);
+            if let Some(heard) = &mut self.heard {
+                let copies = 3 - channels;
+                heard.extend(frame.iter().flat_map(|s| std::iter::repeat_n(*s, copies)));
+            }
             if frame.iter().any(|s| *s != 0.) || self.gate.activity.open {
                 let mut encoded = [0; 512];
                 let n = self.encoder.encode(frame, &mut encoded)?;
@@ -291,7 +354,13 @@ impl Microphone {
                 let samples = self.size.samples() as u32;
                 // The frame just before, sent in the datagram before this
                 // one, while both fit one frame of the grant.
-                let red = match (&self.last, self.red_budget) {
+                let whisper = match &self.aim {
+                    Aim::Channel => None,
+                    Aim::Whisper(whisper) => Some(whisper),
+                    Aim::Nobody => return self.close(),
+                };
+                let budget = (self.red_budget).filter(|_| whisper.is_none_or(|w| w.red));
+                let red = match (&self.last, budget) {
                     (Some((stamp, previous)), Some(budget))
                         if stamp.wrapping_add(samples) == timestamp
                             && crate::protection::RED_HEADER + previous.len() + n <= budget =>
@@ -300,7 +369,15 @@ impl Microphone {
                     }
                     _ => None,
                 };
-                self.sender.seal(
+                let mut lent;
+                let sender = match whisper {
+                    None => &mut self.sender,
+                    Some(whisper) => {
+                        lent = whisper.sender.lock().unwrap_or_else(|e| e.into_inner());
+                        &mut *lent
+                    }
+                };
+                sender.seal(
                     red.as_deref().unwrap_or(current),
                     timestamp,
                     false,
@@ -311,13 +388,28 @@ impl Microphone {
                         Ok(())
                     },
                 )?;
-                self.last = self.red_budget.map(|_| (timestamp, current.to_vec()));
+                self.last = budget.map(|_| (timestamp, current.to_vec()));
             }
             if !self.gate.eligible() || !valid() {
                 return self.close();
             }
         }
         Ok(())
+    }
+}
+
+/// The length of the frame a voice payload carries, if it is one we play.
+fn frame_size(payload: &[u8], red: bool) -> Option<FrameSize> {
+    use crate::protection::{Payload, red_unpack};
+    let frame = match red.then(|| red_unpack(payload)) {
+        None | Some(Payload::Plain(_)) => payload,
+        Some(Payload::Red(_, current)) => current,
+        Some(Payload::Malformed) => return None,
+    };
+    match opus::packet::get_nb_samples(frame, crate::audio::RATE).ok()? {
+        240 => Some(FrameSize::Five),
+        480 => Some(FrameSize::Ten),
+        _ => None,
     }
 }
 
@@ -328,22 +420,75 @@ fn resume_clock(clock: u32, paused: Duration, size: FrameSize) -> u32 {
     clock.wrapping_add((frames * samples) as u32)
 }
 
+/// What others are turned down to while a priority speaker is heard.
+const DUCKED: f32 = 0.2;
+
+/// Someone's voice, turned down smoothly under a priority speaker and back
+/// up after.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Duck(f32);
+
+impl Duck {
+    /// How long the way down and the way back take, in samples.
+    const DOWN: f32 = 4_800.;
+    const UP: f32 = 14_400.;
+
+    /// The gain of the next sample.
+    fn next(&mut self, down: bool) -> f32 {
+        let way = 1. - DUCKED;
+        self.0 = if down {
+            (self.0 - way / Self::DOWN).max(DUCKED)
+        } else {
+            (self.0 + way / Self::UP).min(1.)
+        };
+        self.0
+    }
+}
+
 struct Incoming {
     receiver: Receiver,
     audio: Playout,
+    size: FrameSize,
     volume: f32,
     meter: Option<Gate>,
     second: Option<StereoBlock>,
     speaking: bool,
+    /// A priority speaker: others give way while they are heard.
+    priority: bool,
+    duck: Duck,
 }
+
+impl Incoming {
+    fn new(receiver: Receiver, size: FrameSize, meter: Option<Gate>) -> Result<Self> {
+        Ok(Self {
+            receiver,
+            // Opus places mono packets in both output channels.
+            audio: Playout::new(size, true)?,
+            size,
+            volume: 1.,
+            meter,
+            second: None,
+            speaking: false,
+            priority: false,
+            duck: Duck(1.),
+        })
+    }
+}
+
+/// A stream's media sender number, datagram kind and, for a whisper, media
+/// epoch: someone's whispers and their next keys are streams of their own.
+type Key = (u64, u8, u32);
 
 pub struct Mixer {
     active: Weak<()>,
-    streams: HashMap<(u64, u8), Incoming>,
-    size: FrameSize,
+    streams: HashMap<Key, Incoming>,
+    /// The playout delay voice starts from, for whispers still to come.
+    base: Duration,
     mono_voice: bool,
     /// This device declared `voice.red`: voice payloads may be RED.
     red: bool,
+    /// The last block mixed, before the output volume.
+    mixed: StereoBlock,
 }
 
 /// What the mixer's playouts did, across every stream that has played.
@@ -364,7 +509,7 @@ pub struct Diagnostics {
 }
 impl Mixer {
     pub fn new(group: &mut Group, device: &Device, peers: &[u64], size: FrameSize) -> Result<Self> {
-        let mut streams = HashMap::new();
+        let mut mixer = Self::empty(group.lease()?);
         for &peer in peers {
             for kind in [1, 2] {
                 let meter = (kind == 1).then(|| {
@@ -376,34 +521,38 @@ impl Mixer {
                     gate.authorise(true, false);
                     gate
                 });
-                streams.insert(
-                    (peer, kind),
-                    Incoming {
-                        receiver: Receiver::new(group, device, peer, kind)?,
-                        // Opus places mono packets in both output channels.
-                        audio: {
-                            let mut audio =
-                                Playout::new(if kind == 2 { FrameSize::Ten } else { size }, true)?;
-                            if kind == 2 {
-                                audio.set_ceiling(crate::audio::SHARE_CEILING);
-                            }
-                            audio
-                        },
-                        volume: 1.,
-                        meter,
-                        second: None,
-                        speaking: false,
-                    },
-                );
+                let receiver = Receiver::new(group, device, peer, kind)?;
+                let size = if kind == 2 { FrameSize::Ten } else { size };
+                let mut stream = Incoming::new(receiver, size, meter)?;
+                if kind == 2 {
+                    stream.audio.set_ceiling(crate::audio::SHARE_CEILING);
+                }
+                mixer.streams.insert((peer, kind, 0), stream);
             }
         }
-        Ok(Self {
-            active: group.lease()?,
-            streams,
-            size,
+        Ok(mixer)
+    }
+    /// With no streams yet: whispers come and go (`listen`).
+    pub(crate) fn empty(active: Weak<()>) -> Self {
+        Self {
+            active,
+            streams: HashMap::new(),
+            base: Playout::BASE,
             mono_voice: false,
             red: false,
-        })
+            mixed: [0.; 480],
+        }
+    }
+    /// Plays whispered audio of `sender` under `epoch`, sealed with `key`.
+    pub(crate) fn listen(&mut self, sender: u64, epoch: u32, key: &[u8; 32]) -> Result<()> {
+        let receiver = Receiver::whisper(sender, epoch, key, self.active.clone())?;
+        let mut stream = Incoming::new(receiver, FrameSize::Ten, None)?;
+        stream.audio.set_base(self.base);
+        self.streams.insert((sender, WHISPER, epoch), stream);
+        Ok(())
+    }
+    pub(crate) fn forget(&mut self, sender: u64, epoch: u32) {
+        self.streams.remove(&(sender, WHISPER, epoch));
     }
     /// Whether this device declared `voice.red`, so voice payloads that
     /// start with the RED magic are read as RED.
@@ -416,7 +565,13 @@ impl Mixer {
         self.mono_voice = enabled;
     }
     pub fn volume(&mut self, peer: u64, share: bool, gain: f32) {
-        if let Some(stream) = self.streams.get_mut(&(peer, if share { 2 } else { 1 })) {
+        self.gain((peer, if share { 2 } else { 1 }, 0), gain)
+    }
+    pub(crate) fn whisper_volume(&mut self, sender: u64, epoch: u32, gain: f32) {
+        self.gain((sender, WHISPER, epoch), gain)
+    }
+    fn gain(&mut self, key: Key, gain: f32) {
+        if let Some(stream) = self.streams.get_mut(&key) {
             stream.volume = if gain.is_finite() {
                 gain.clamp(0., 2.)
             } else {
@@ -424,24 +579,60 @@ impl Mixer {
             };
         }
     }
+    /// Whether others in the channel give way to `peer`'s voice.
+    pub fn priority(&mut self, peer: u64, on: bool) {
+        if let Some(stream) = self.streams.get_mut(&(peer, 1, 0)) {
+            stream.priority = on;
+        }
+    }
+    /// Take over from the mixer of the last generation: who was turned down
+    /// stays so, rather than jumping up and going down again.
+    pub(crate) fn follow(&mut self, last: &Self) {
+        for (key, stream) in &mut self.streams {
+            if let Some(last) = last.streams.get(key) {
+                stream.duck = last.duck;
+            }
+        }
+    }
+    /// The last block rendered as it was before the output volume, which is
+    /// the person's own and not part of a recording.
+    pub(crate) fn mixed(&self) -> &StereoBlock {
+        &self.mixed
+    }
     /// The playout delay voice streams start from: the voice profile's
     /// jitter target. Shared screen audio keeps its own, as it follows video.
     pub fn jitter_target(&mut self, base: Duration) {
-        for (&(_, kind), stream) in &mut self.streams {
-            if kind == 1 {
+        self.base = base;
+        for (&(_, kind, _), stream) in &mut self.streams {
+            if kind != 2 {
                 stream.audio.set_base(base)
             }
         }
     }
     pub fn receive(&mut self, packet: &[u8], now: Instant) -> Result<()> {
         let id = u64::from_be_bytes(packet.get(8..16).ok_or("short datagram")?.try_into()?);
+        let epoch = match packet[0] {
+            WHISPER => u32::from_be_bytes(packet.get(16..20).ok_or("short datagram")?.try_into()?),
+            _ => 0,
+        };
         let stream = self
             .streams
-            .get_mut(&(id, packet[0]))
+            .get_mut(&(id, packet[0], epoch))
             .ok_or("unknown stream")?;
         if let Some(frame) = stream.receiver.receive(packet, now)? {
             // Screen-share sound never carries RED.
-            let red = self.red && packet[0] == 1;
+            let red = self.red && packet[0] != 2;
+            // A whisper's frames are as long as those of the channel it
+            // comes from, which may be another, or change.
+            if packet[0] == WHISPER
+                && let Some(size) = frame_size(&frame.payload, red)
+                && size.samples() != stream.size.samples()
+            {
+                stream.audio = Playout::new(size, true)?;
+                stream.audio.set_base(self.base);
+                stream.size = size;
+                stream.second = None;
+            }
             stream
                 .audio
                 .receive(frame.sequence, frame.timestamp, &frame.payload, now, red);
@@ -449,7 +640,7 @@ impl Mixer {
         Ok(())
     }
     pub fn timing(&self, peer: u64) -> Option<(u32, Instant)> {
-        self.streams.get(&(peer, 2))?.audio.played
+        self.streams.get(&(peer, 2, 0))?.audio.played
     }
     pub fn diagnostics(&self) -> Diagnostics {
         self.streams
@@ -472,7 +663,9 @@ impl Mixer {
     ) -> StereoBlock {
         let mut out = [0.; 480];
         let active = self.active.strong_count() > 0;
-        for (&(peer, kind), stream) in &mut self.streams {
+        // By what was heard up to the last block.
+        let ducking = active && (self.streams.values()).any(|s| s.priority && s.speaking);
+        for (&(peer, kind, _), stream) in &mut self.streams {
             if !active {
                 if stream.speaking {
                     activity(peer, false);
@@ -482,7 +675,7 @@ impl Mixer {
             }
             let mut block = stream.second.take().unwrap_or_else(|| {
                 let mut pcm = [0.; 960];
-                let len = if kind == 2 { 480 } else { self.size.samples() };
+                let len = stream.size.samples();
                 if stream.audio.pull(now, &mut pcm[..len * 2]).ok() != Some(len) {
                     pcm.fill(0.)
                 }
@@ -498,8 +691,12 @@ impl Mixer {
                     frame[1] = sample;
                 }
             }
-            for (out, sample) in out.iter_mut().zip(block) {
-                *out += sample * stream.volume
+            // Voices only: a share's sound stays as it is.
+            let down = ducking && kind == 1 && !stream.priority;
+            for (out, frame) in out.chunks_exact_mut(2).zip(block.chunks_exact(2)) {
+                let volume = stream.volume * stream.duck.next(down);
+                out[0] += frame[0] * volume;
+                out[1] += frame[1] * volume;
             }
             if let Some(meter) = &mut stream.meter {
                 meter.process_channels(&mut block, 2);
@@ -509,6 +706,7 @@ impl Mixer {
                 }
             }
         }
+        self.mixed = out;
         out.map(|sample| {
             if sample.is_finite() && gain.is_finite() {
                 (sample * gain.clamp(0., 1.)).clamp(-1., 1.)
@@ -534,5 +732,26 @@ mod tests {
         assert_eq!(resume_clock(0, ten * 3 + ten / 2, FrameSize::Five), 7 * 240);
         // It wraps as the timestamp does.
         assert_eq!(resume_clock(u32::MAX - 239, ten, FrameSize::Ten), 240);
+    }
+
+    #[test]
+    fn a_ducked_voice_goes_to_a_fifth_in_100_ms_and_back_in_300() {
+        let mut duck = Duck(1.);
+        let gains: Vec<f32> = (0..4_800).map(|_| duck.next(true)).collect();
+        assert!((gains[2_399] - 0.6).abs() < 0.001, "{}", gains[2_399]);
+        assert!((gains[4_799] - DUCKED).abs() < 0.001, "{}", gains[4_799]);
+        // No step large enough to click.
+        assert!(gains.windows(2).all(|w| w[0] - w[1] < 0.000_2));
+        assert_eq!((0..10).map(|_| duck.next(true)).last(), Some(DUCKED));
+        let up: Vec<f32> = (0..14_400).map(|_| duck.next(false)).collect();
+        assert!((up[7_199] - 0.6).abs() < 0.001, "{}", up[7_199]);
+        assert!(up[14_399] > 0.999, "{}", up[14_399]);
+        assert_eq!((0..10).map(|_| duck.next(false)).last(), Some(1.));
+        // Turned round halfway, it goes on from where it was.
+        for _ in 0..2_400 {
+            duck.next(true);
+        }
+        let half = duck.0;
+        assert!(duck.next(false) - half < 0.000_1);
     }
 }

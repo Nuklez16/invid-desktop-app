@@ -59,8 +59,15 @@ fn main() -> ExitCode {
     // import error as a signal to create a replacement account.
     let hidden = args.len() == 1 && args[0] == integration::HIDDEN;
     let recovering = args.len() == 1 && args[0] == update::RECOVER;
+    // An invite link opened from a browser or a message, which any page can
+    // make the system start the app with. The app reads it as a stranger's.
+    let link = match args.as_slice() {
+        [arg] => integration::link_argument(arg),
+        _ => None,
+    };
+    let plain = args.is_empty() || link.is_some();
     let (result, custom_root) = match args.as_slice() {
-        [] => (NativeProfile::open_installed(), None),
+        _ if plain => (NativeProfile::open_installed(), None),
         [_] if hidden || recovering => (NativeProfile::open_installed(), None),
         [flag] if flag == "--first-install" => (NativeProfile::first_install(), None),
         [dir] if Path::new(dir).is_absolute() => {
@@ -69,7 +76,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "Usage: invid-shell [--hidden | --first-install | <absolute profile directory>]"
+                "Usage: invid-shell [--hidden | --first-install | <invite link> | <absolute profile directory>]"
             );
             return ExitCode::from(2);
         }
@@ -77,12 +84,19 @@ fn main() -> ExitCode {
     let fresh = result
         .as_ref()
         .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-        && args.is_empty()
+        && plain
         && NativeProfile::can_offer_setup();
     let profile = match result {
         Ok(profile) => Some(profile),
         Err(e) => {
-            if e.kind() == io::ErrorKind::WouldBlock
+            let running = e.kind() == io::ErrorKind::WouldBlock;
+            if running
+                && let (Some(link), Some(root)) = (&link, integration::installed_root())
+                && let Err(error) = integration::leave_link(&root, link)
+            {
+                eprintln!("Could not hand the invite link to the running app: {error}");
+            }
+            if running
                 && (hidden
                     || custom_root
                         .map(Path::to_path_buf)
@@ -103,14 +117,20 @@ fn main() -> ExitCode {
                     }
                 );
             }
-            if !args.is_empty() && !recovering {
+            // An app that is busy updating opens the link once it is ready.
+            if (!plain || running && link.is_some()) && !recovering {
                 return ExitCode::FAILURE;
             }
             None
         }
     };
     let installed = custom_root.is_none();
-    let updates = update::Gate::new(installed, recovering);
+    let updates = update::Gate::new(installed, recovering, link);
+    // Only the registered install, never a copy run from elsewhere.
+    #[cfg(windows)]
+    if updates.installed() {
+        integration::register_links();
+    }
     let gate = updates.clone();
     let worker = startup::Worker::default();
     let slot = worker.clone();
@@ -129,8 +149,12 @@ fn main() -> ExitCode {
             // after a launch into the tray. The rule below decides instead.
             cx.set_quit_mode(gpui::QuitMode::Explicit);
             cx.on_window_closed(|cx, _| {
-                // With the tray icon showing, the app goes on without a window.
-                if cx.windows().is_empty() && !invid_shell::state::close_to_tray(cx) {
+                // With the tray icon showing, the app goes on without a
+                // window. The overlay goes with the app's own window, and
+                // never keeps the app running.
+                let main = cx.try_global::<integration::MainWindow>().map(|m| m.0);
+                let alone = invid_shell::screens::voice::overlay::window_closed(main, cx);
+                if alone && !invid_shell::state::close_to_tray(cx) {
                     cx.quit();
                 }
             })
@@ -338,7 +362,7 @@ fn wire_messages(
     let titlebar = root.read(cx).titlebar().clone();
     screen.update(cx, |s, cx| {
         s.attach(titlebar, cx);
-        s.attach_voice(running.voice.clone());
+        s.attach_voice(running.voice.clone(), cx);
     });
     quit.detach();
     titles.detach();
@@ -417,6 +441,7 @@ fn launch(
         }
     });
     let running = run_session(list, discovery, profile.clone(), cx);
+    let invited = running.voice.clone();
     // Window placement is kept beside the profile.
     let state_dir = Some(root.clone()).filter(|dir| dir.is_dir());
     let open = move |cx: &mut App| {
@@ -470,5 +495,15 @@ fn launch(
             }
         },
         checks.then_some(update::check_from_tray),
+        move |link, app| match link {
+            Ok(link) => invited.update(app, |voice, cx| voice.offer_link(link, cx)),
+            Err(()) => {
+                use invid_shell::{screens::voice::session::links, ui};
+                ui::toast::show(
+                    ui::Toast::danger("Couldn't open the invite", links::BROKEN),
+                    app,
+                );
+            }
+        },
     );
 }

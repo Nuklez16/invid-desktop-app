@@ -116,6 +116,34 @@ _Avoid_: Audience, spectators, watchers
 A screen share in its own small window, apart from the app's window, so it can be watched over other apps. The share stays watched, and so counted among the **Viewers**. On Windows it stays above other windows.
 _Avoid_: Mini player, overlay (popping a share out is how it gets there)
 
+**Nickname**:
+What a person is called on one **Voice server**, shown there in place of their account name. Set by themselves, or by someone with the permission and a higher role. The account name stays the same everywhere, and finds the person too.
+_Avoid_: Display name, alias, username (that is the account name)
+
+**Custom status**:
+A short text, an emoji or both that a person sets to show by their name on **Voice servers**, until they clear it or its time passes. Separate from **Presence** and from being away, which has a message of its own.
+_Avoid_: Away message, activity, presence
+
+**Overlay**:
+The list of who is in the person's voice **Channel**, and who of them is talking, **Muted** or **Deafened**, drawn over other windows such as a game. Clicks go through it. It shows only while it is turned on in Settings and the person is in a voice channel, and never over a game in exclusive full screen.
+_Avoid_: HUD, widget, picture-in-picture (that is a screen share in its own window)
+
+**Recording**:
+A sound file a person makes of the voice **Channel** they are in, with their own microphone in it, kept on their computer only. Everyone in the channel is shown that it runs, and the **Voice server** ends it when that can't be so. Needs a permission and the `voice.record` **Feature**.
+_Avoid_: Capture, clip, voice message (that is recorded to be sent in chat)
+
+**Priority speaker**:
+A person whose voice turns everyone else in the voice **Channel** down while they hold a key and talk. Each listener's app does the turning down, and a listener may turn that off. Needs a permission and the `voice.priority` **Feature**.
+_Avoid_: Broadcaster, announcer, priority mode
+
+**Whisper**:
+Speech to chosen people on a **Voice server** while a key is held, whatever voice **Channel** they are in. The speaker's own channel doesn't hear it. The people it is for are its targets; each is shown who whispers to them, and can turn whispers off. Needs a permission and the `voice.whisper` **Feature**.
+_Avoid_: Private call, direct talk, poke (that is a note, not speech)
+
+**Whisper list**:
+Whom one whisper key is for on one **Voice server**: people by name, everyone with a role, or everyone in a channel. Kept on this computer with the hotkeys; other people don't see it.
+_Avoid_: Group, whisper group, contact list
+
 **Voice pass**:
 A short-lived statement from Invid.au of who a person is, made out to one **Voice server**. It is how the server knows the person's name without ever seeing their Invid session.
 _Avoid_: Token, ticket, login
@@ -123,6 +151,10 @@ _Avoid_: Token, ticket, login
 **Fingerprint**:
 The short identity of a **Voice server** whose certificate no public authority vouches for, such as a self-signed one, whether the server is addressed by domain or by IP address. The person confirms it the first time they connect, and the app holds the server to it afterwards.
 _Avoid_: Certificate, key, hash
+
+**Invite link**:
+A link that lets people join a **Voice server** without typing its address, checking its **Fingerprint** or knowing its password. The one people share is short, `https://voice.invid.au/invite/<code>`, and stands for a direct link (`invid://`) that the Invid website keeps. It may lead to one **Channel**, and works until it expires, reaches its maximum uses or is revoked. Making one needs a permission and the `invite` **Feature**; what the server keeps behind the link is the invite.
+_Avoid_: Join link, server link, invite code; short link, unless set against the direct one
 
 **Bookmark**:
 A **Voice server** the person keeps so they can return in one click, with its name and address. Up to 20; the name and address sync between one account's devices. Bookmarks sit in **Bookmark folders** or loose below them, and one may connect on startup.
@@ -178,5 +210,5 @@ The card that fills Voice mode's main area while the **Voice server** on screen 
 _Avoid_: Disconnect notice, toast
 
 **Server log**:
-The running account of what happens on a **Voice server** while a person is connected: people connecting, leaving and moving, admin actions, file changes, and changed **Devices**. It says how each person went (disconnected, lost connection, left the server, kicked or banned and by whom) when the server tells it, and its own lines cover the server closing or restarting and this **Connection** dropping and reconnecting. A reconnect to the same server carries the log on; connecting again by hand starts a new one. Its new count on the channel header counts nothing while the log is open or its feed is muted.
+The running account of what happens on a **Voice server** while a person is connected: people connecting, leaving and moving, admin actions, file changes, and changed **Devices**. It says how each person went (disconnected, lost connection, left the server, kicked or banned and by whom) when the server tells it, and its own lines cover the server closing or restarting and this **Connection** dropping and reconnecting. A reconnect to the same server carries the log on; connecting again by hand starts a new one. It lasts for the connection, unless the person has their app keep it on their computer (**Server Log Settings**): then earlier connections' lines stand above this one's. Its new count on the channel header counts nothing while the log is open or its feed is muted.
 _Avoid_: Activity feed, audit log, history

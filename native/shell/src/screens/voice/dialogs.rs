@@ -76,8 +76,9 @@ pub fn render(
                 .unwrap_or_default();
             let name = session
                 .connected_view()
-                .and_then(|v| v.members.iter().find(|m| m.id == user))
-                .map_or("them".into(), |m| m.username.clone());
+                .and_then(|v| v.name_of(user))
+                .unwrap_or("them")
+                .to_owned();
             let level = audio.user_volume.get(&user).copied().unwrap_or(1.);
             let sharing =
                 (session.connected_view()).is_some_and(|v| v.voice.share.sharers.contains(&user));
@@ -124,14 +125,99 @@ pub fn render(
                 )
                 .into_any_element()
         }
+        Ask::Nickname(user) => nickname(screen, user, dismiss, cx),
+        Ask::Status => match screen.status.clone() {
+            Some(editor) => Dialog::new("vask-status", "Custom status", dismiss)
+                .autofocus(&editor.focus_handle(cx))
+                .child(editor)
+                .into_any_element(),
+            None => div().into_any_element(),
+        },
         Ask::Info(user) => client_info(screen, user, dismiss, cx),
         Ask::Bans => bans(screen, dismiss, cx),
+        Ask::Invite(_) => super::invites::render(screen, dismiss, cx),
         Ask::MemberRoles(user) => member_roles(screen, user, dismiss, cx),
         Ask::Roles => super::roles::render(screen, dismiss, window, cx),
         Ask::Files(channel) => super::files::render(screen, channel, dismiss, cx),
         Ask::Permissions(channel) => permissions(screen, channel, dismiss, cx),
         Ask::Password { channel, error } => password(screen, &channel, error, dismiss, cx),
     }
+}
+
+/// Someone's nickname on this server: one's own, or another person's with
+/// the permission for it.
+fn nickname(
+    screen: &mut VoiceScreen,
+    user: u64,
+    dismiss: impl Fn(&mut Window, &mut gpui::App) + 'static,
+    cx: &mut Context<VoiceScreen>,
+) -> AnyElement {
+    let field = screen.fields.ask.clone();
+    let session = screen.session.read(cx);
+    let Some(view) = session.connected_view() else {
+        return div().into_any_element();
+    };
+    let me = view.board.standing.me == user;
+    let shown = view.name_of(user).unwrap_or("Someone").to_owned();
+    let nicknamed = view.account_behind(user).is_some();
+    let account = view.account_behind(user).unwrap_or(&shown).to_owned();
+    let typed = invid_core::community::nickname(field.read(cx).value());
+    // Nothing to save while it is empty (there is a button to remove it) or
+    // as it was.
+    let ready = matches!(&typed, Ok(Some(n)) if !nicknamed || *n != shown);
+    let note = if me {
+        format!("What people see on this server only. Your account name stays {account}.")
+    } else {
+        format!("What people see on this server only. Their account name stays {account}.")
+    };
+    let (note, tone) = match typed {
+        Err(words) => (words.to_owned(), theme::DANGER_TEXT),
+        Ok(_) => (note, theme::TEXT_3),
+    };
+    let title = if me {
+        "Change nickname".into()
+    } else {
+        format!("Change nickname for {shown}")
+    };
+    let mut dialog = Dialog::new("vask-nickname", title, dismiss)
+        .autofocus(&field.focus_handle(cx))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(theme::sp(6.))
+                .child(super::screen::field_label("Nickname"))
+                .child(field)
+                .child(
+                    div()
+                        .pt(theme::sp(6.))
+                        .text_size(theme::TEXT_META)
+                        .text_color(tone)
+                        .child(note),
+                ),
+        );
+    if nicknamed {
+        dialog = dialog.footer(
+            Button::new("vask-nickname-remove", "Remove nickname")
+                .ghost()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_nickname(user, None, cx);
+                })),
+        );
+    }
+    dialog
+        .footer(
+            Button::new("vask-cancel", "Cancel")
+                .ghost()
+                .on_click(cx.listener(|this, _, _, cx| close(this, cx))),
+        )
+        .footer(
+            Button::new("vask-go", "Save")
+                .primary()
+                .disabled(!ready)
+                .on_click(cx.listener(|this, _, w, cx| this.submit_ask(w, cx))),
+        )
+        .into_any_element()
 }
 
 /// Asks for a voice channel's password before joining it, and again
@@ -222,6 +308,7 @@ fn info_row(label: &'static str, value: AnyElement, n: usize, last: bool) -> imp
         )
         .child(
             div()
+                .min_w_0()
                 .text_size(theme::sp(14.))
                 .text_color(theme::TEXT)
                 .text_right()
@@ -265,22 +352,16 @@ fn client_info(
     dismiss: impl Fn(&mut Window, &mut gpui::App) + 'static,
     cx: &mut Context<VoiceScreen>,
 ) -> AnyElement {
-    let session = screen.session.read(cx);
-    let Some(view) = session.connected_view() else {
+    let Some(view) = screen.session.read(cx).connected_view().cloned() else {
         return div().into_any_element();
     };
     let member = view.members.iter().find(|m| m.id == user);
-    let name = member.map_or_else(
-        || {
-            view.community
-                .known
-                .iter()
-                .flatten()
-                .find(|k| k.user_id == user)
-                .map_or("Someone".into(), |k| k.name.clone())
-        },
-        |m| m.username.clone(),
-    );
+    let name = view.name_of(user).unwrap_or("Someone").to_owned();
+    let nickname = view.account_behind(user).is_some().then(|| name.clone());
+    let custom = member
+        .and_then(|m| m.status_at(super::session::now_ms()))
+        .map(|s| super::status::line(&screen.session, &view, s, cx))
+        .filter(|s| !s.words.is_empty());
     let info = view.community.info.as_ref().filter(|i| i.id == user);
     // The answer's times keep counting from when it came.
     let since = view
@@ -368,15 +449,20 @@ fn client_info(
             let or_none = |f: &dyn Fn(&invid_core::community::MediaStats) -> String| {
                 stats.as_ref().map_or_else(|| none.to_owned(), f)
             };
-            let mut rows: Vec<(&'static str, AnyElement)> = vec![
-                (
-                    "Username",
-                    member
-                        .map_or_else(|| i.username.clone(), |m| m.username.clone())
-                        .into_any_element(),
-                ),
-                ("Roles", roles_value),
-            ];
+            let mut rows: Vec<(&'static str, AnyElement)> = Vec::new();
+            if let Some(nickname) = nickname {
+                rows.push(("Nickname", nickname.into_any_element()));
+            }
+            rows.push((
+                "Username",
+                member
+                    .map_or_else(|| i.username.clone(), |m| m.username.clone())
+                    .into_any_element(),
+            ));
+            if let Some(status) = custom {
+                rows.push(("Status", status.wrapped().into_any_element()));
+            }
+            rows.push(("Roles", roles_value));
             if let Some(t) = timeout {
                 rows.push((
                     "Timed out",
@@ -651,10 +737,7 @@ fn member_roles(
         .unwrap_or_default();
     let admin = online.is_some_and(|m| m.admin)
         || known.is_some_and(|k| k.role_ids.iter().any(|r| r == ADMIN));
-    let name = online
-        .map(|m| m.username.clone())
-        .or_else(|| known.map(|k| k.name.clone()))
-        .unwrap_or_default();
+    let name = view.name_of(user).unwrap_or_default().to_owned();
     let standing = &view.board.standing;
     let roles: Vec<_> = ranked(&view.community.roles)
         .into_iter()
@@ -762,9 +845,7 @@ fn permissions(
             });
         let mut grid = div().flex().flex_col().gap(theme::sp(2.));
         for (key, label, voice_only) in invid_core::sidebar::CHANNEL_PERMISSIONS {
-            if voice_only && !c.voice
-                || key == "poll.create" && !view.community.server.has("poll.create")
-            {
+            if voice_only && !c.voice || !view.community.server.offers(key) {
                 continue;
             }
             let state = if entry.allow.iter().any(|a| a == key) {

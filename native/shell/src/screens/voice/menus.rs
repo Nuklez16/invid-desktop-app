@@ -67,6 +67,7 @@ pub fn channel_items(screen: &VoiceScreen, id: &str, cx: &mut Context<VoiceScree
         afk_feature: view.community.server.has("channel.afk"),
         is_afk: c.details.afk.is_some(),
         has_password: c.details.has_password,
+        invite: super::invites::may_invite(view),
         unread: view.text.badges.contains_key(id),
         muted: session
             .profile()
@@ -95,6 +96,7 @@ pub fn channel_items(screen: &VoiceScreen, id: &str, cx: &mut Context<VoiceScree
                     let items = notification_items(screen, &id, cx);
                     crate::ui::context_menu::open(at_pointer(window), items, window, cx);
                 }
+                ChannelAction::Invite => screen.open_ask(Ask::Invite(Some(id)), window, cx),
                 ChannelAction::Edit => screen.open_ask(Ask::Channel(id), window, cx),
                 ChannelAction::Permissions => screen.open_ask(Ask::Permissions(id), window, cx),
                 ChannelAction::MakeDefault => {
@@ -288,7 +290,7 @@ pub fn member_items(
         .cloned();
     let (name, roles, admin, channel, server_muted, timeout) = match (&online, &known) {
         (Some(m), _) => (
-            m.username.clone(),
+            m.shown().to_owned(),
             m.roles.clone(),
             m.admin,
             m.channel_id.clone(),
@@ -296,7 +298,7 @@ pub fn member_items(
             m.timeout_until,
         ),
         (None, Some(k)) => (
-            k.name.clone(),
+            k.shown().to_owned(),
             k.role_ids.clone(),
             false,
             None,
@@ -322,6 +324,9 @@ pub fn member_items(
         target_channel: channel.as_deref(),
         my_channel: view.voice.channel.as_deref(),
         timed_out_until: until,
+        nicknames: view.community.server.has("member.nickname"),
+        status: (view.community.server.has("member.status"))
+            .then_some(view.community.status.is_some()),
     });
     let _ = me;
     let my_channel = view.voice.channel.clone();
@@ -373,6 +378,8 @@ pub fn member_items(
                         }
                         screen.session.read(cx).send(Command::Audio(a));
                     }
+                    MemberAction::Nickname => screen.open_ask(Ask::Nickname(id), window, cx),
+                    MemberAction::Status => screen.open_ask(Ask::Status, window, cx),
                     MemberAction::Volume => screen.open_ask(Ask::Volume(id), window, cx),
                     MemberAction::Poke => screen.open_ask(
                         Ask::Text(TextAsk {

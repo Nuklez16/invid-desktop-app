@@ -43,7 +43,8 @@ impl Group {
 /// What plays for an event when the pack has no sound of its own for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fallback {
-    /// The event's own standard tone (the 19 events from before 1.8).
+    /// The event's own standard tone (the 19 events from before 1.8, and
+    /// recordings).
     Tone,
     /// Another event's sound, as it would play for that event (its pack
     /// sound, else its own fallback). Newer, more precise events fall back
@@ -265,6 +266,24 @@ pub const EVENTS: &[Event] = &[
         &["CLIENT_SWITCHED_FROM_CURRENT_CHANNEL*"],
         "User left your channel",
         &[880, 660],
+    ),
+    tone(
+        "recording_started",
+        People,
+        "A recording started in your channel",
+        "You or someone else in your channel starts recording it",
+        &[],
+        "Recording started",
+        &[523, 784, 523],
+    ),
+    tone(
+        "recording_stopped",
+        People,
+        "A recording stopped in your channel",
+        "A recording of your channel stops",
+        &[],
+        "Recording stopped",
+        &[784, 523],
     ),
     child(
         "member_moved_in",
@@ -544,13 +563,13 @@ mod tests {
                 assert!(!e.hz.is_empty(), "{}", e.id);
             }
         }
-        // The 19 events from before keep their tones.
+        // The 19 events from before keep their tones, and recordings have theirs.
         assert_eq!(
             EVENTS
                 .iter()
                 .filter(|e| e.fallback == Fallback::Tone)
                 .count(),
-            19
+            21
         );
     }
 

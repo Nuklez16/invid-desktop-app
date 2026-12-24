@@ -2,7 +2,7 @@
 //! (`reference-100/INDEX.md`): Modes Server and Outage Server, dialogs,
 //! panels and menus. Like `fixtures`, no core runs.
 use super::{
-    fixtures::{ANA, BEN, member, message, server_view, voice_row},
+    fixtures::{ANA, BEN, EVE, member, message, server_view, voice_row},
     model::{Ended, Phase, Reconnect},
     screen::{Ask, NewKind, Panel, VoiceScreen},
     session::{EndedAt, Live, VoiceSession, saved},
@@ -36,6 +36,14 @@ pub const SCENES: &[&str] = &[
     "voice-channel-full",
     "voice-log",
     "voice-log-server",
+    // Desktop 1.10: lines saved before under their days, the ⋯ menu with
+    // Clear saved log, and its question.
+    "voice-log-kept",
+    "voice-log-kept-menu",
+    "voice-log-kept-clear",
+    // Desktop 1.10: spelling in the message box, and its right-click menu.
+    "voice-spelling",
+    "voice-spelling-menu",
     "voice-files-uploading",
     "voice-files-finishing",
     "voice-files-queued",
@@ -153,7 +161,157 @@ pub const SCENES: &[&str] = &[
     "share-pip-failed",
     "both-watch-blocked",
     "both-share-failed",
+    // Desktop 1.10: nicknames and custom statuses.
+    "nickname-members",
+    "nickname-member-menu",
+    "nickname-client-info",
+    "nickname-card",
+    "nickname-dialog",
+    "nickname-dialog-long",
+    "status-menu",
+    "status-editor",
+    "status-editor-new",
+    "status-emoji",
+    // Desktop 1.10: joining with an invite link, and making and managing
+    // them.
+    "invite-offered",
+    "invite-offered-local",
+    "invite-offered-saved",
+    "vstate-invite-over",
+    "invite-checking",
+    "invite-join",
+    "invite-join-first",
+    // No 1.0.0 pictures: recording and priority speakers (desktop 1.10).
+    "record-menu",
+    "record-own",
+    "record-other",
+    "record-refused",
+    "record-saved",
+    "priority-speaker",
+    // No 1.0.0 pictures: whispers (desktop 1.10); the lists and their editor
+    // are in Settings (`whisper-lists`, `whisper-editor`).
+    "whisper-own",
+    "whisper-other",
+    "whisper-both",
+    "whisper-refused",
+    "invite-over",
+    "invite-changed",
+    "invite-unreachable",
+    "invite-new",
+    "invite-made",
+    "invite-made-local",
+    "invite-made-direct",
+    "invite-finding",
+    "invite-gone",
+    "invite-site-down",
+    "invite-list",
+    "invite-revoke",
+    "invite-menu",
+    "invite-channel-menu",
 ];
+
+/// The server the invite scenes' links lead to.
+const RAID: &str = "raid.example.com";
+
+/// A link to a server on the standard port.
+pub fn invite_link(host: &str) -> invid_core::invite::Link {
+    let token = "Vq3xJ0aWm-7tYbLr_2KdNg";
+    invid_core::invite::Link::new(host, 9987, [0x5c; 32], token).expect("a valid link")
+}
+
+/// Members with nicknames, on a server that has invites, with ana an admin;
+/// `list` is the invites made.
+fn invites_view(list: Vec<invid_core::invite::Invite>) -> View {
+    let mut view = nicknamed_view();
+    as_me(&mut view, ANA);
+    view.community.server.name = "Friday Night Squad".into();
+    view.community.server.features.push("invite".into());
+    let link = invite_link("voice.example.com");
+    view.community.reached = Some(invid_core::invite::Reached {
+        host: link.host.clone(),
+        port: link.port,
+        fingerprint: link.fingerprint,
+    });
+    view.community.invites = Some(list);
+    view
+}
+
+/// Live, used-up, paused, expired and revoked invites, as the server orders them.
+fn invites_made() -> Vec<invid_core::invite::Invite> {
+    use invid_core::invite::Invite;
+    let now = super::session::now_ms();
+    let hour = 3_600_000;
+    let invite = |n: u8, creator, name: &str| Invite {
+        token: format!("Vq3xJ0aWm-7tYbLr_2KdN{}", char::from(b'a' + n)),
+        creator,
+        creator_name: name.into(),
+        channel: None,
+        created_at: now - hour,
+        expires_at: None,
+        max_uses: None,
+        uses: 0,
+        revoked: false,
+        paused: None,
+    };
+    vec![
+        Invite {
+            channel: Some("lobby".into()),
+            expires_at: Some(now + 7 * 24 * hour - 60_000),
+            max_uses: Some(10),
+            uses: 3,
+            ..invite(0, ANA, "ana")
+        },
+        invite(1, EVE, "eve"),
+        Invite {
+            channel: Some("gone".into()),
+            expires_at: Some(now + 40 * 60_000),
+            uses: 1,
+            ..invite(2, 77, "someone-with-a-rather-long-account-name")
+        },
+        Invite {
+            max_uses: Some(1),
+            uses: 1,
+            ..invite(3, ANA, "ana")
+        },
+        invite(7, invid_core::invite::PANEL, "The web panel"),
+        Invite {
+            uses: 2,
+            paused: Some(invid_core::invite::Pause::Permission),
+            ..invite(6, EVE, "eve")
+        },
+        Invite {
+            expires_at: Some(now - hour),
+            uses: 12,
+            ..invite(4, EVE, "eve")
+        },
+        Invite {
+            revoked: true,
+            max_uses: Some(5),
+            ..invite(5, ANA, "ana")
+        },
+    ]
+}
+
+/// The join dialog's state for a scene.
+fn invite_step(state: &str) -> Option<super::session::links::Step> {
+    use super::session::links::{Refused, Step};
+    let link = invite_link(RAID);
+    let preview = invid_core::invite::Preview::made_up(link, "Thursday Raiders", 14);
+    Some(match state {
+        "invite-offered" | "invite-offered-local" | "invite-offered-saved" => Step::Offered,
+        "invite-checking" => Step::Checking,
+        "invite-join" | "invite-join-first" => Step::Ready(preview),
+        "invite-over" => Step::Refused(
+            Some(preview),
+            Refused::Over("This invite is no longer valid.".into()),
+        ),
+        "invite-changed" => Step::Refused(None, Refused::Certificate { trusted: true }),
+        "invite-unreachable" => {
+            Step::Refused(None, Refused::Other("Unable to reach this server.".into()))
+        }
+        _ => return None,
+    })
+}
 
 /// The messages with a wide and a small link preview picture in
 /// voice-link-preview.
@@ -761,6 +919,155 @@ fn people(view: &mut View, list: &[(u64, &str, Option<&str>)], speaking: &[u64])
 
 /// Signs the view in as `me`: their standing, and which messages are theirs.
 /// Only an admin keeps the admin standing `make_admin` gave.
+/// People with nicknames and statuses: ana (Wren, away with a message and
+/// a status), eve (Captain, a long status), dana (a server emoji) and fay,
+/// offline, with a nickname.
+fn nicknamed_view() -> View {
+    use invid_core::status::CustomStatus;
+    let mut view = super::fixtures::members_view();
+    make_admin(&mut view, ANA);
+    for feature in ["member.nickname", "member.status"] {
+        view.community.server.features.push(feature.into());
+    }
+    view.community.emojis = vec![invid_core::community::Emoji {
+        id: "e1".into(),
+        name: "topkek".into(),
+    }];
+    let status = |text: &str, emoji: &str, until| {
+        CustomStatus::new(text, Some(emoji).filter(|e| !e.is_empty()), until).unwrap_or_default()
+    };
+    let mine = status(
+        "Playing ranked",
+        "🎮",
+        Some(super::session::now_ms() + 90 * 60_000),
+    );
+    view.community.status = mine.clone();
+    let mut members = (*view.members).clone();
+    for m in &mut members {
+        match m.username.as_str() {
+            "ana" => {
+                m.nickname = Some("Wren".into());
+                (m.away, m.away_message) = (true, "back in 5".into());
+                m.status = mine.clone();
+            }
+            "eve" => {
+                m.nickname = Some("Captain".into());
+                m.status = status(
+                    "Running the raid tonight, ask me for a spot before eight o'clock please",
+                    "⚔️",
+                    None,
+                );
+            }
+            _ => m.status = status("Drawing", ":topkek:", None),
+        }
+    }
+    view.members = Arc::new(members);
+    if let Some(known) = &mut view.community.known {
+        for k in known.iter_mut().filter(|k| k.name == "fay") {
+            k.nickname = Some("Moss".into());
+        }
+    }
+    let eve = view.members.iter().find(|m| m.username == "eve");
+    view.community.info = eve.map(|m| MemberInfo {
+        id: m.id,
+        username: m.username.clone(),
+        admin: false,
+        channel_id: Some("lobby".into()),
+        connected_ms: 8_000,
+        idle_ms: 0,
+        ping: Some(24),
+        devices: Some(1),
+        stats: None,
+    });
+    view
+}
+
+/// Ben in Lobby with ana and cara, where he may record.
+fn recording_view(state: &str) -> View {
+    let mut view = server_view();
+    let mut members = (*view.members).clone();
+    members.push(member(CARA, "cara", Some("lobby")));
+    for m in &mut members {
+        m.recording = match state {
+            "record-own" => m.id == BEN,
+            "record-other" => m.id == ANA,
+            _ => false,
+        };
+        m.priority = state == "priority-speaker" && m.id == ANA;
+    }
+    view.members = Arc::new(members);
+    let server = &mut view.community.server;
+    server
+        .features
+        .extend(["voice.record", "voice.priority"].map(String::from));
+    let recording = &mut view.voice.recording;
+    recording.can = state != "record-other";
+    recording.since = (state == "record-own").then(std::time::Instant::now);
+    view.voice.speaking = vec![ANA];
+    let who = match state {
+        "record-own" => (BEN, "ben"),
+        _ => (ANA, "ana"),
+    };
+    if matches!(state, "record-own" | "record-other") {
+        let log = Arc::make_mut(&mut view.board.log.entries);
+        log.push_back(super::fixtures::log_entry(
+            3,
+            invid_core::moderation::LogKind::Status,
+            "radio_button_checked",
+            Some(who),
+            "started recording in Lobby",
+        ));
+    }
+    view
+}
+
+/// The whisper lists of [`whisper_view`]'s server, by id, name and keys.
+pub const WHISPER_LISTS: [(&str, &str, &str); 3] = [
+    ("leads", "Raid leads", "F6"),
+    ("raiders", "Raiders", "F7"),
+    ("gaming", "Gaming channel", ""),
+];
+
+/// Ben in Lobby with ana, on a server with whispers: cara and eli are in
+/// Gaming, eli with an app that has none, dana is in no channel.
+pub fn whisper_view(state: &str) -> View {
+    let mut view = server_view();
+    let mut members = (*view.members).clone();
+    members.push(member(CARA, "cara", Some("gaming")));
+    members.push(member(4, "dana", None));
+    members.push(member(6, "eli", Some("gaming")));
+    for m in &mut members {
+        if m.username != "eli" {
+            m.caps = vec!["whisper".into()];
+        }
+        if matches!(m.username.as_str(), "cara" | "dana" | "eli") {
+            m.roles = vec!["raider".into()];
+        }
+    }
+    view.members = Arc::new(members);
+    let community = &mut view.community;
+    community.server.features.push("voice.whisper".into());
+    community.roles.push(Role {
+        id: "raider".into(),
+        name: "Raider".into(),
+        colour: Some("#7fb0f0".into()),
+        position: 1,
+        permissions: Vec::new(),
+        mentionable: false,
+        hoist: false,
+    });
+    view.voice.speaking = Vec::new();
+    let whisper = &mut view.voice.whisper;
+    (whisper.offered, whisper.can) = (true, true);
+    if matches!(state, "whisper-own" | "whisper-both") {
+        whisper.to = Some("leads".into());
+    }
+    if matches!(state, "whisper-other" | "whisper-both") {
+        whisper.from = vec![CARA];
+    }
+    view
+}
+
 fn as_me(view: &mut View, me: u64) {
     view.board.standing.me = me;
     let admin = view.members.iter().any(|m| m.id == me && m.admin);
@@ -1036,6 +1343,43 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
             }
             (fns(), Some(live(view, None)), None)
         }
+        "nickname-members"
+        | "nickname-member-menu"
+        | "nickname-client-info"
+        | "nickname-card"
+        | "nickname-dialog"
+        | "nickname-dialog-long"
+        | "status-menu"
+        | "status-editor"
+        | "status-editor-new"
+        | "status-emoji" => {
+            let mut view = nicknamed_view();
+            if state == "status-editor-new" {
+                view.community.status = None;
+            }
+            (fns(), Some(live(view, None)), None)
+        }
+        "invite-join-first" => (Vec::new(), None, None),
+        "record-menu" | "record-own" | "record-other" | "record-refused" | "record-saved"
+        | "priority-speaker" => (fns(), Some(live(recording_view(state), None)), None),
+        s if s.starts_with("whisper-") => (fns(), Some(live(whisper_view(state), None)), None),
+        s if s.starts_with("invite-") => {
+            let mut view = invites_view(
+                if state.starts_with("invite-made")
+                    || matches!(state, "invite-list" | "invite-revoke")
+                {
+                    invites_made()
+                } else {
+                    Vec::new()
+                },
+            );
+            if state == "invite-made-local"
+                && let Some(reached) = &mut view.community.reached
+            {
+                reached.host = "192.168.1.20".into();
+            }
+            (fns(), Some(live(view, None)), None)
+        }
         "voice-member-menu"
         | "voice-client-info"
         | "voice-files"
@@ -1182,6 +1526,11 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         | "voice-channel-full"
         | "voice-log"
         | "voice-log-server"
+        | "voice-log-kept"
+        | "voice-log-kept-menu"
+        | "voice-log-kept-clear"
+        | "voice-spelling"
+        | "voice-spelling-menu"
         | "voice-files-uploading"
         | "voice-files-finishing"
         | "voice-files-queued"
@@ -1202,7 +1551,13 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                 "voice-channel-info" => (ANA, 94),
                 "voice-channel-description" => (BEN, 94),
                 "voice-channel-full" => (CARA, 96),
-                "voice-log" | "voice-log-server" => (ANA, 96),
+                "voice-log"
+                | "voice-log-server"
+                | "voice-log-kept"
+                | "voice-log-kept-menu"
+                | "voice-log-kept-clear"
+                | "voice-spelling"
+                | "voice-spelling-menu" => (ANA, 96),
                 "voice-files-uploading"
                 | "voice-files-finishing"
                 | "voice-files-queued"
@@ -1254,7 +1609,12 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                     view.voice.channel = Some("lobby".into());
                     log_badge(&mut view, 3);
                 }
-                "voice-log-server" => {
+                "voice-log-server"
+                | "voice-log-kept"
+                | "voice-log-kept-menu"
+                | "voice-log-kept-clear"
+                | "voice-spelling"
+                | "voice-spelling-menu" => {
                     people(
                         &mut view,
                         &[(ANA, "ana", lobby), (BEN, "ben", None)],
@@ -1418,6 +1778,11 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                     | "voice-channel-info"
                     | "voice-log"
                     | "voice-log-server"
+                    | "voice-log-kept"
+                    | "voice-log-kept-menu"
+                    | "voice-log-kept-clear"
+                    | "voice-spelling"
+                    | "voice-spelling-menu"
                     | "voice-share-ended"
                     | "voice-old-server"
                     | "voice-channel-drag"
@@ -1447,7 +1812,14 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         "vstate-password-wrong" => (
             outage(),
             None,
-            Some(outage_ended(Ended::Password { wrong: true })),
+            Some(outage_ended(Ended::Password(super::model::Asked::Wrong))),
+        ),
+        "vstate-invite-over" => (
+            outage(),
+            None,
+            Some(outage_ended(Ended::Password(
+                super::model::Asked::InviteOver,
+            ))),
         ),
         "vstate-voice-offline" => {
             let mut view = outage_view();
@@ -1731,7 +2103,73 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         signal_bars(view, bars);
     }
     let entity = cx.new(|cx| VoiceSession::fixture(saved, live_now, ended, cx));
+    if let Some(step) = invite_step(state) {
+        let host = match state {
+            "invite-offered-local" => "192.168.1.20",
+            _ => RAID,
+        };
+        entity.update(cx, |s, _| {
+            if state == "invite-offered-saved" {
+                s.fixture_saved("Thursday Raiders", host);
+            }
+            s.fixture_link(invite_link(host), step);
+        });
+    }
+    use invid_core::invite_link::LinkError;
+    let finding = match state {
+        "invite-finding" => Some(None),
+        "invite-gone" => Some(Some(LinkError::Gone)),
+        "invite-site-down" => Some(Some(LinkError::Unavailable)),
+        _ => None,
+    };
+    if let Some(error) = finding {
+        entity.update(cx, |s, _| s.fixture_finding(error));
+    }
     Some(entity)
+}
+
+/// A press and release at one place.
+fn click_at(x: f32, y: f32) -> gpui::ClickEvent {
+    let position = point(px(x), px(y));
+    gpui::ClickEvent::Mouse(gpui::MouseClickEvent {
+        down: gpui::MouseDownEvent {
+            position,
+            ..Default::default()
+        },
+        up: gpui::MouseUpEvent {
+            position,
+            ..Default::default()
+        },
+    })
+}
+
+/// Presses and lets go of a mouse button once the scene has been drawn, for
+/// what opens only by that.
+#[cfg(feature = "preview")]
+pub fn press_soon(
+    position: gpui::Point<gpui::Pixels>,
+    button: gpui::MouseButton,
+    window: &mut Window,
+) {
+    window.on_next_frame(move |window, _| {
+        window.refresh();
+        window.on_next_frame(move |window, cx| {
+            let down = gpui::MouseDownEvent {
+                button,
+                position,
+                click_count: 1,
+                ..Default::default()
+            };
+            let up = gpui::MouseUpEvent {
+                button,
+                position,
+                click_count: 1,
+                ..Default::default()
+            };
+            window.dispatch_event(gpui::PlatformInput::MouseDown(down), cx);
+            window.dispatch_event(gpui::PlatformInput::MouseUp(up), cx);
+        });
+    });
 }
 
 /// Opens what a scene shows over the screen: a dialog, panel or menu.
@@ -1893,6 +2331,14 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         _ => {}
     }
     if matches!(state, "voice-stress" | "voice-stress-scroll") {
+        let chat = screen.read(cx).chat().clone();
+        chat.update(cx, |c, cx| c.open_panel(Panel::Users, cx));
+    }
+    if state.starts_with("nickname-") || state.starts_with("status-") {
+        let pictures = screen.read(cx).session.read(cx).pictures.clone();
+        pictures.update(cx, |p, _| {
+            p.insert("emoji:e1".into(), solid(32, 32, [0x2b, 0xb3, 0xf4, 0xff]))
+        });
         let chat = screen.read(cx).chat().clone();
         chat.update(cx, |c, cx| c.open_panel(Panel::Users, cx));
     }
@@ -2071,6 +2517,26 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             c.log_prefs.hidden.clear();
             c.open_panel(Panel::Log, cx);
         }),
+        "voice-log-kept" | "voice-log-kept-menu" | "voice-log-kept-clear" => {
+            s.chat().update(cx, |c, cx| {
+                c.log_prefs.hidden.clear();
+                c.open_panel(Panel::Log, cx);
+                c.fixture_kept_log(super::fixtures::kept_log(), cx);
+                c.log_menu = state == "voice-log-kept-menu";
+                if state == "voice-log-kept-clear" {
+                    c.ask_to_clear_kept_log(cx);
+                }
+            })
+        }
+        #[cfg(feature = "preview")]
+        "voice-spelling" | "voice-spelling-menu" => {
+            crate::spelling::load_now(cx);
+            let text = "@ana has anyone recieved the update? See https://exmple.test/a :thumbsup:";
+            s.chat().update(cx, |c, cx| c.fixture_draft(text, cx));
+            if state == "voice-spelling-menu" {
+                press_soon(point(px(518.), px(862.)), gpui::MouseButton::Right, window);
+            }
+        }
         "voice-log" => s.chat().update(cx, |c, cx| {
             use invid_core::moderation::LogKind;
             c.open_panel(Panel::Log, cx);
@@ -2141,7 +2607,29 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             s.drag.over = Some("raid-night".into());
             s.drag.still = Some(Some(("ben".into(), point(px(62.), px(354.)))));
         }
-        "voice-saved-servers" => s.switcher = true,
+        "voice-saved-servers" | "invite-menu" => s.switcher = true,
+        "invite-new" | "invite-list" => s.open_ask(Ask::Invite(None), window, cx),
+        "invite-made" | "invite-made-local" | "invite-made-direct" => {
+            s.open_ask(Ask::Invite(Some("lobby".into())), window, cx);
+            if let (Some(editor), Some(invite)) =
+                (s.invite.clone(), invites_made().into_iter().next())
+            {
+                editor.update(cx, |e, cx| {
+                    e.show_made(invite, cx);
+                    if state == "invite-made-direct" {
+                        e.fixture_direct(cx);
+                    }
+                });
+            }
+        }
+        "invite-revoke" => {
+            s.open_ask(Ask::Invite(None), window, cx);
+            s.ask_revoke("your invite", "token".into(), cx);
+        }
+        "invite-channel-menu" => {
+            let items = super::menus::channel_items(s, "lobby", cx);
+            crate::ui::context_menu::open(point(px(120.), px(200.)), items, window, cx);
+        }
         "voice-search"
         | "voice-search-results"
         | "voice-search-matches"
@@ -2159,7 +2647,66 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             });
             cx.notify();
         }),
-        "voice-bar-menu" => s.bar().update(cx, |b, cx| b.open_menu(cx)),
+        "nickname-dialog" => s.open_ask(Ask::Nickname(EVE), window, cx),
+        "nickname-dialog-long" => {
+            s.open_ask(Ask::Nickname(ANA), window, cx);
+            let long = "The one and only Wren of the north";
+            s.fields.ask.update(cx, |f, cx| f.set_value(long, cx));
+        }
+        "nickname-card" => {
+            let session = s.session.clone();
+            if let Some(view) = session.read(cx).connected_view().cloned() {
+                let person = super::status::person(&session, &view, EVE, "eve", cx);
+                let click = click_at(160., 364.);
+                crate::ui::profile_card::show("preview", person, &click, window, cx);
+            }
+        }
+        "nickname-client-info" => s.open_ask(Ask::Info(EVE), window, cx),
+        "nickname-member-menu" => s.member_menu(ANA, false, point(px(160.), px(324.)), window, cx),
+        "status-menu" => s.bar().update(cx, |b, cx| b.open_menu(cx)),
+        "status-editor" | "status-editor-new" => s.open_ask(Ask::Status, window, cx),
+        "status-emoji" => {
+            s.open_ask(Ask::Status, window, cx);
+            if let Some(editor) = s.status.clone() {
+                editor.update(cx, |e, cx| {
+                    let click = click_at(520., 420.);
+                    e.pick(&click, window, cx)
+                });
+            }
+        }
+        "voice-bar-menu" | "record-menu" => s.bar().update(cx, |b, cx| b.open_menu(cx)),
+        "record-own" => {
+            s.session.update(cx, |s, _| {
+                let since = (s.connected_view()).and_then(|v| v.voice.recording.since);
+                s.frozen = since.map(|at| at + std::time::Duration::from_secs(754));
+            });
+            s.chat().update(cx, |c, cx| c.open_panel(Panel::Log, cx));
+        }
+        "record-other" | "priority-speaker" => {
+            s.chat().update(cx, |c, cx| c.open_panel(Panel::Users, cx));
+        }
+        "whisper-own" | "whisper-other" | "whisper-both" => {
+            s.session.update(cx, |s, _| {
+                s.hotkeys.whispers_for_preview(&WHISPER_LISTS);
+            });
+            s.chat().update(cx, |c, cx| c.open_panel(Panel::Users, cx));
+        }
+        "whisper-refused" => {
+            let why = "Nobody on “Raid leads” can be whispered to now.";
+            crate::ui::toast::show(crate::ui::Toast::danger("Not whispering", why), cx);
+        }
+        "record-refused" => s.session.update(cx, |s, cx| {
+            let why = "Can't record: cara has an older version of Invid, which can't show that you are recording.";
+            s.tell_recording_for_preview(invid_core::recording::Told::Failed(why.into()), cx);
+        }),
+        "record-saved" => s.session.update(cx, |s, cx| {
+            let told = invid_core::recording::Told::Saved {
+                path: "/home/ben/Music/Invid Recordings/Friday Night Squad - Lobby - 2026-12-24 07.55.12.ogg".into(),
+                seconds: 754.,
+                why: invid_core::recording::Why::Notice,
+            };
+            s.tell_recording_for_preview(told, cx);
+        }),
         "voice-share-picker" => {
             // Patch notes picked, at 1080p and 30 fps.
             let thumbnails = s

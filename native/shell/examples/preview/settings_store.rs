@@ -3,11 +3,17 @@
 //! app; it is only built into the `preview` example.
 use invid_core::{
     audio_profile::AudioPrefs,
-    away, sounds,
+    away,
+    moderation::Keep,
+    sounds,
     voice_settings::{Hotkey, HotkeyAction, ServerNotify, VoiceSettings},
 };
-use invid_shell::screens::voice::settings::Store;
-use std::{cell::RefCell, path::Path, rc::Rc};
+use invid_shell::screens::voice::settings::{LogDeleted, Store};
+use std::{
+    cell::{Cell, RefCell},
+    path::Path,
+    rc::Rc,
+};
 
 /// The id of [`Sample::named_pack`]'s pack.
 pub const NAMED_PACK: &str =
@@ -19,6 +25,7 @@ pub struct Sample {
     packs: Vec<(String, String)>,
     voice: RefCell<VoiceSettings>,
     away: RefCell<away::Preferences>,
+    log_keep: Cell<Keep>,
 }
 
 /// What 1.0.0's pictures were taken with: its defaults, and for some a
@@ -33,6 +40,7 @@ pub fn sample(tweak: impl FnOnce(&mut Sample)) -> Rc<dyn Store> {
             ("off".into(), "Off".into()),
         ],
         voice: RefCell::new(VoiceSettings::default()),
+        log_keep: Cell::new(Keep::default()),
         away: RefCell::new(away::Preferences {
             minutes: 10,
             mute: false,
@@ -43,32 +51,47 @@ pub fn sample(tweak: impl FnOnce(&mut Sample)) -> Rc<dyn Store> {
 }
 
 impl Sample {
+    pub fn keeps_log(&mut self, keep: Keep) {
+        self.log_keep.set(keep);
+    }
+
     /// 29: push to talk on F8, mute on Ctrl + Shift + M.
     pub fn hotkeys(&mut self) {
         self.voice.get_mut().hotkeys = vec![
-            Hotkey {
-                action: HotkeyAction::PushToTalk,
-                keys: "F8".into(),
-            },
-            Hotkey {
-                action: HotkeyAction::ToggleMute,
-                keys: "Control+Shift+KeyM".into(),
-            },
+            Hotkey::new(HotkeyAction::PushToTalk, "F8"),
+            Hotkey::new(HotkeyAction::ToggleMute, "Control+Shift+KeyM"),
         ];
+    }
+
+    /// Three whisper lists for the preview's server, two of them with keys.
+    pub fn whispers(&mut self) {
+        use invid_core::voice_settings::{WhisperList, WhisperTarget};
+        use invid_shell::screens::voice::scenes::WHISPER_LISTS;
+        let voice = self.voice.get_mut();
+        let targets = [
+            WhisperTarget::people([1, 3, 4]),
+            WhisperTarget::Role("raider".into()),
+            WhisperTarget::Channel("gaming".into()),
+        ];
+        let lists = (WHISPER_LISTS.iter().zip(targets))
+            .map(|((id, name, _), target)| WhisperList {
+                id: id.to_string(),
+                name: name.to_string(),
+                target,
+            })
+            .collect();
+        voice.set_whisper_lists("fns", lists);
+        for (id, _, keys) in WHISPER_LISTS {
+            voice.bind_whisper(id, keys);
+        }
     }
 
     /// Push to talk on Caps Lock; mute on Num Lock, which keeps its lock.
     pub fn lock_keys(&mut self) {
         let voice = self.voice.get_mut();
         voice.hotkeys = vec![
-            Hotkey {
-                action: HotkeyAction::PushToTalk,
-                keys: "CapsLock".into(),
-            },
-            Hotkey {
-                action: HotkeyAction::ToggleMute,
-                keys: "NumLock".into(),
-            },
+            Hotkey::new(HotkeyAction::PushToTalk, "CapsLock"),
+            Hotkey::new(HotkeyAction::ToggleMute, "NumLock"),
         ];
         voice.set_keep_lock("NumLock", true);
     }
@@ -147,5 +170,12 @@ impl Store for Sample {
     }
     fn notify(&self, _: &str) -> ServerNotify {
         ServerNotify::default()
+    }
+    fn log_keep(&self) -> Keep {
+        self.log_keep.get()
+    }
+    fn set_log_keep(&self, keep: Keep) -> std::io::Result<LogDeleted> {
+        self.log_keep.set(keep);
+        Ok(Box::pin(std::future::ready(Ok(()))))
     }
 }

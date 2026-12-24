@@ -13,9 +13,11 @@ const MAX_SUGGESTIONS: usize = 6;
 static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\p{L}[\p{L}\p{M}'’]*").unwrap());
 static NOT_PROSE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
-        r"(?i)\b(?:https?://|www\.)\S+",
+        // Links, "www." and an address with a path (a short invite link).
+        r"(?i)\b(?:[a-z][a-z0-9+.-]*://|www\.)\S+",
+        r"[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+/\S*",
         r"[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+",
-        r"(?s:```.*?(?:```|\z))|`[^`\n]*`?",
+        r"(?s:```.*?(?:```|\z))|``.*?(?:``|$)|`[^`\n]*`?",
         r"<[@#][^>\s]*>",
         r"(?:^|[^\p{L}\p{N}])[@#][\p{L}\p{N}_.-]+",
         r"(?i):[a-z0-9_+-]+:",
@@ -30,8 +32,14 @@ pub fn parse() -> Option<Dictionary> {
     Dictionary::new(include_str!("index.aff"), include_str!("index.dic")).ok()
 }
 
-fn identifier(c: char) -> bool {
-    c == '_' || c.is_numeric()
+/// Whether what touches a word, nearest first, makes it part of a name such
+/// as `mp4` or `snake_case`. Underscores with nothing beyond them are the
+/// marks of voice chat's italic and underline.
+fn identifier(mut beside: impl Iterator<Item = char>) -> bool {
+    match beside.next() {
+        Some('_') => (beside.find(|c| *c != '_')).is_some_and(char::is_alphanumeric),
+        c => c.is_some_and(char::is_numeric),
+    }
 }
 
 fn enough_letters(word: &str) -> bool {
@@ -69,8 +77,8 @@ pub fn words(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
             || raw.len() > MAX_WORD_BYTES
             || !enough_letters(raw)
             || raw.chars().skip(1).any(char::is_uppercase)
-            || text[..start].chars().next_back().is_some_and(identifier)
-            || text[matched.end()..].chars().next().is_some_and(identifier)
+            || identifier(text[..start].chars().rev())
+            || identifier(text[matched.end()..].chars())
         {
             return None;
         }
@@ -124,6 +132,47 @@ mod tests {
             assert!(!dictionary.check(word), "{word}");
         }
         assert_eq!(suggestions(&dictionary, "teh").first().unwrap(), "the");
+    }
+
+    #[test]
+    fn what_voice_chat_writes_for_its_own_use_is_not_prose() {
+        let found =
+            |text: &str| -> Vec<String> { words(text).map(|r| text[r].to_owned()).collect() };
+        // Members, roles, channels, @everyone and custom emoji.
+        for text in [
+            "<@12>",
+            "<@&raider>",
+            "<#genral>",
+            "@everyone",
+            ":partyparrott:",
+            "invid://join/?a=hoem&t=abcd",
+            "https://voice.invid.au/invite/hTkQmx",
+            "voice.invid.au/invite/hTkQmx",
+            "``npm ` instal``",
+            "```rust\nlet x = teh;",
+            "snake_case __init_subclass__",
+        ] {
+            assert!(found(text).is_empty(), "{text}: {:?}", found(text));
+        }
+        // Words between formatting marks are.
+        for text in [
+            "_helo_",
+            "__helo__",
+            "*helo*",
+            "**helo**",
+            "***helo***",
+            "~~helo~~",
+            "||helo||",
+            "> helo",
+            "(helo)",
+            "helo.",
+        ] {
+            assert_eq!(found(text), ["helo"], "{text}");
+        }
+        assert_eq!(
+            found("**teh** `teh` ||wrld|| <@3> fin"),
+            ["teh", "wrld", "fin"]
+        );
     }
 
     #[test]

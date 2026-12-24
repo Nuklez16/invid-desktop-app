@@ -4,6 +4,8 @@
 //! connect dialog's steps, drafts, pictures, sounds and notifications.
 //! One per window, so it survives switching to Messages and back. Views
 //! observe it; nothing here blocks the UI thread.
+pub mod links;
+
 use super::model::{self, Ended, Phase, Reconnect};
 use super::pictures::Pictures;
 use super::seen::Seen;
@@ -154,6 +156,8 @@ pub enum SessionEvent {
         channel: String,
         error: Option<String>,
     },
+    /// An invite link was opened: its dialog is in Voice mode.
+    LinkOpened,
 }
 
 /// How often the activity rules are checked.
@@ -180,6 +184,8 @@ pub struct VoiceSession {
     /// The channel whose text is shown.
     selected: Option<String>,
     pub flow: Option<Flow>,
+    /// The invite link opened, and one waiting.
+    links: links::Links,
     /// Unsent text per channel, by the server's address and the channel:
     /// two servers may use the same channel ids.
     pub drafts: HashMap<(String, String), String>,
@@ -203,6 +209,8 @@ pub struct VoiceSession {
     pokes: Seen,
     /// The person's own user id once known.
     pub me: Option<u64>,
+    /// The overlay's settings, as saved.
+    pub overlay: invid_core::voice_settings::Overlay,
     /// A fixed "now" for previews, so captures don't change.
     pub frozen: Option<Instant>,
     /// A fixture's next reconnect attempt, after `frozen`.
@@ -214,8 +222,30 @@ pub struct VoiceSession {
     remembered: Option<(usize, Option<String>)>,
     /// The last "Not back in voice" told.
     not_back: u64,
+    /// The last "Can't whisper" told.
+    pub(super) not_whispered: u64,
     /// The last password refusal that opened the prompt.
     password_asks: u64,
+    /// Recordings asked for (true) and stopped, and the priority speaker and
+    /// push-to-mute keys.
+    #[cfg(test)]
+    pub records: std::cell::RefCell<Vec<bool>>,
+    #[cfg(test)]
+    pub priorities: std::cell::RefCell<Vec<bool>>,
+    #[cfg(test)]
+    pub push_mutes: std::cell::RefCell<Vec<bool>>,
+    /// The servers asked who they are for an invite link.
+    #[cfg(test)]
+    pub lookups: std::cell::RefCell<Vec<String>>,
+    /// The saved servers opened for an invite link.
+    #[cfg(test)]
+    pub opens: std::cell::RefCell<Vec<String>>,
+    /// The servers whose invites the website was asked for a short link for.
+    #[cfg(test)]
+    pub shortened: std::cell::RefCell<Vec<String>>,
+    /// The whisper lists whose keys are held, each time that changed.
+    #[cfg(test)]
+    pub whispers: std::cell::RefCell<Vec<Vec<String>>>,
     /// The messages a fixture's screens asked the core to send.
     #[cfg(test)]
     pub asked: std::cell::RefCell<Vec<(String, invid_core::text::Write)>>,
@@ -267,6 +297,7 @@ impl VoiceSession {
         })
         .detach();
         this.sounds = sounds;
+        this.overlay = profile.voice_settings().overlay;
         // No window yet (a launch into the tray): the screen says when it has the focus.
         this.focused = false;
         this.backend = Some(Backend { profile, discovery });
@@ -285,6 +316,7 @@ impl VoiceSession {
             ended: None,
             selected: None,
             flow: None,
+            links: Default::default(),
             drafts: HashMap::new(),
             pictures,
             sounds: None,
@@ -300,12 +332,28 @@ impl VoiceSession {
             password_asks: 0,
             pokes: Seen::default(),
             me: None,
+            overlay: Default::default(),
             frozen: None,
             fixture_retry: None,
             pending_removal: None,
             remembered: None,
             not_back: 0,
+            not_whispered: 0,
             hotkeys: Default::default(),
+            #[cfg(test)]
+            records: Default::default(),
+            #[cfg(test)]
+            priorities: Default::default(),
+            #[cfg(test)]
+            push_mutes: Default::default(),
+            #[cfg(test)]
+            lookups: Default::default(),
+            #[cfg(test)]
+            opens: Default::default(),
+            #[cfg(test)]
+            shortened: Default::default(),
+            #[cfg(test)]
+            whispers: Default::default(),
             #[cfg(test)]
             asked: Default::default(),
             #[cfg(test)]
@@ -356,6 +404,13 @@ impl VoiceSession {
         this
     }
 
+    /// A profile for a fixture session, which has none.
+    #[cfg(test)]
+    pub fn set_profile_for_test(&mut self, profile: Arc<NativeProfile>) {
+        let discovery = Arc::new(profile.discovery().unwrap());
+        self.backend = Some(Backend { profile, discovery });
+    }
+
     pub fn profile(&self) -> Option<&Arc<NativeProfile>> {
         self.backend.as_ref().map(|b| &b.profile)
     }
@@ -369,7 +424,7 @@ impl VoiceSession {
         self.bookmarks.layout = b.discovery.layout();
         self.bookmarks.info = b.discovery.bookmarks();
         self.bookmarks.pending = b.discovery.sync_pending();
-        let mut saved: Vec<_> = b
+        let saved: Vec<_> = b
             .discovery
             .saved_servers()
             .into_iter()
@@ -379,6 +434,12 @@ impl VoiceSession {
                 startup,
             })
             .collect();
+        self.adopt_saved(saved);
+    }
+
+    /// Takes a changed list of saved servers, and points what is on screen
+    /// at the same servers in it.
+    fn adopt_saved(&mut self, mut saved: Vec<Saved>) {
         let old = std::mem::take(&mut self.saved);
         if let Some(live) = &self.live
             && let Some(row) = old.get(live.index)
@@ -654,6 +715,7 @@ impl VoiceSession {
         }
         #[cfg(test)]
         match &command {
+            Command::Record(start) => self.records.borrow_mut().push(start.is_some()),
             Command::Watch { user, .. } => {
                 self.shown_asked
                     .borrow_mut()
@@ -750,6 +812,7 @@ impl VoiceSession {
     /// Shows and follows a connection the core is opening.
     fn follow(&mut self, index: usize, mut feed: Feed, land: bool, cx: &mut Context<Self>) {
         self.task = None;
+        self.link_replaced();
         // The Connected sound is moments away: decode it and open the output.
         if let Some(s) = &self.sounds {
             s.warm();
@@ -830,8 +893,9 @@ impl VoiceSession {
                         self.flow = None;
                     }
                     self.refresh_saved();
+                    self.link_joined(cx);
                     if land
-                        && self.land()
+                        && self.land_on_invite(cx).unwrap_or_else(|| self.land())
                         && let Some(s) = &mut self.sounds
                     {
                         // Part of connecting: the Connected sound covers it.
@@ -843,7 +907,7 @@ impl VoiceSession {
                     self.bind_hotkeys(cx);
                     // A new connection's microphone starts open.
                     if self.hotkeys.push_muted() {
-                        self.send(Command::PushMute(true));
+                        self.push_mute(true);
                     }
                 }
                 self.after_view(old.as_ref(), cx);
@@ -955,6 +1019,7 @@ impl VoiceSession {
             self.not_back = *seq;
             toast::show(Toast::info("Not back in voice", words.clone()), cx);
         }
+        self.whisper_told(&view, old, cx);
         // A join refused for its password: ask (again).
         if let Some(ask) = &view.voice.password
             && ask.seq > self.password_asks
@@ -1114,10 +1179,17 @@ impl VoiceSession {
             cx.notify();
             return;
         }
+        if !opened && self.link_failed(&error, cx) {
+            cx.notify();
+            return;
+        }
         // Going back on launch didn't work: say so wherever the person is.
         // A server that needs a password is left for them to open.
         if live.launch && !opened {
-            if matches!(error, Error::PasswordRequired | Error::WrongPassword) {
+            if matches!(
+                error,
+                Error::PasswordRequired | Error::WrongPassword | Error::InviteOver
+            ) {
                 cx.notify();
                 return;
             }
@@ -1162,6 +1234,11 @@ impl VoiceSession {
                     flow.needs_password = true;
                     flow.error = None;
                 }
+                Error::InviteOver => {
+                    flow.step = Step::Address;
+                    flow.needs_password = true;
+                    flow.error = Some(voice_error(cx, error_words(&error), &error));
+                }
                 Error::WrongPassword => {
                     flow.step = Step::Address;
                     flow.needs_password = true;
@@ -1185,8 +1262,9 @@ impl VoiceSession {
             Error::Banned(reason) => Ended::Banned(reason),
             Error::Replaced => Ended::Replaced,
             Error::Discovery(Failure::Changed(f) | Failure::Untrusted(f)) => Ended::Certificate(f),
-            Error::PasswordRequired => Ended::Password { wrong: false },
-            Error::WrongPassword => Ended::Password { wrong: true },
+            Error::PasswordRequired => Ended::Password(model::Asked::Changed),
+            Error::InviteOver => Ended::Password(model::Asked::InviteOver),
+            Error::WrongPassword => Ended::Password(model::Asked::Wrong),
             Error::Credential => Ended::DeviceKeys(voice_error(
                 cx,
                 error_words(&Error::Credential),
@@ -1212,6 +1290,7 @@ impl VoiceSession {
         self.generation += 1;
         self.task = None;
         self.activity = None;
+        self.link_replaced();
         if self.live.take().is_some()
             && let Some(s) = &mut self.sounds
         {
@@ -1241,6 +1320,24 @@ impl VoiceSession {
     pub fn try_again(&mut self, cx: &mut Context<Self>) {
         if let Some(e) = self.ended.take() {
             self.connect(e.index, None, None, cx);
+        }
+    }
+
+    /// Whether the priority speaker key is held.
+    pub(super) fn priority(&self, held: bool) {
+        #[cfg(test)]
+        self.priorities.borrow_mut().push(held);
+        if let Some(remote) = self.live.as_ref().and_then(|l| l.remote.as_ref()) {
+            remote.priority(held);
+        }
+    }
+
+    /// Whether the push-to-mute key is held.
+    pub(super) fn push_mute(&self, held: bool) {
+        #[cfg(test)]
+        self.push_mutes.borrow_mut().push(held);
+        if let Some(remote) = self.live.as_ref().and_then(|l| l.remote.as_ref()) {
+            remote.push_mute(held);
         }
     }
 
@@ -1315,6 +1412,11 @@ impl VoiceSession {
         if self.bookmarks.account != name || self.bookmarks.signed_in != signed_in {
             self.bookmarks.account = name;
             self.bookmarks.signed_in = signed_in;
+            if signed_in {
+                self.next_link(cx);
+            } else {
+                self.links_signed_out();
+            }
             cx.notify();
         }
     }
@@ -1608,6 +1710,17 @@ impl VoiceSession {
         password: Option<Zeroizing<String>>,
         cx: &mut Context<Self>,
     ) {
+        if self.flow.is_none() {
+            return;
+        }
+        if let Some(taken) = self.paste_link(&address, cx) {
+            match (taken, self.flow.as_mut()) {
+                (Err(words), Some(flow)) => flow.error = Some(words),
+                _ => self.flow = None,
+            }
+            cx.notify();
+            return;
+        }
         let Some(flow) = self.flow.as_mut() else {
             return;
         };
@@ -1628,6 +1741,8 @@ impl VoiceSession {
             .position(|s| s.address.eq_ignore_ascii_case(&address))
         {
             flow.index = Some(i);
+            // What keeps the dialog on this server when the list changes.
+            flow.address = self.saved[i].address.clone();
             self.connect(i, password, None, cx);
             return;
         }
@@ -1641,6 +1756,9 @@ impl VoiceSession {
                         session.refresh_saved();
                         if let Some(flow) = session.flow.as_mut() {
                             flow.index = Some(index);
+                            if let Some(server) = session.saved.get(index) {
+                                flow.address = server.address.clone();
+                            }
                         }
                         session.connect(index, password, None, cx);
                     }
@@ -1942,6 +2060,7 @@ fn voice_error(cx: &App, friendly: impl Into<String>, failure: &Error) -> String
         Error::Banned(_) => error(cx, friendly, format_args!("Voice::Banned")),
         Error::Closing(_) => error(cx, friendly, format_args!("Voice::Closing")),
         Error::TooManyDevices(_) => error(cx, friendly, format_args!("Voice::TooManyDevices")),
+        Error::InviteInvalid(_) => error(cx, friendly, format_args!("Voice::InviteInvalid")),
         other => error(cx, friendly, format_args!("Voice::{other:?}")),
     }
 }
@@ -1956,10 +2075,12 @@ pub fn error_words(error: &Error) -> String {
         Error::Credential => "This computer's encryption keys for this server can't be used. Reset the keys for this server to continue.",
         Error::PasswordRequired => "This server needs a password.",
         Error::WrongPassword => "That password is wrong.",
+        Error::InviteOver => model::INVITE_OVER,
         Error::Discovery(Failure::Identity(_)) | Error::Identity => {
             "This server's identity doesn't match the one saved."
         }
         Error::Discovery(Failure::Protocol) => "This server runs a version Invid Desktop can't use.",
+        Error::Discovery(Failure::Storage) => "Cannot save to the protected profile.",
         Error::Discovery(_) | Error::Transport => "Unable to reach this server.",
         Error::Full => "The server is full.",
         Error::Banned(_) => "You're banned from this server.",
@@ -1974,6 +2095,8 @@ pub fn error_words(error: &Error) -> String {
         Error::Registration | Error::BadPass | Error::Invalid => {
             "The server refused this device. Try again."
         }
+        Error::InviteInvalid(message) if !message.is_empty() => return message.clone(),
+        Error::InviteInvalid(_) => "This invite is no longer valid.",
         Error::Left => "You left this server.",
     }
     .into()
@@ -2126,6 +2249,30 @@ mod tests {
                 assert_eq!(*s.joins.borrow(), [joined], "{chosen:?}");
             });
         }
+    }
+
+    #[gpui::test]
+    fn a_new_servers_dialog_stays_with_it_when_the_list_changes(cx: &mut gpui::TestAppContext) {
+        let session = cx.update(|cx| super::super::fixtures::session("voice-bookmarks", cx));
+        session.update(cx, |s, cx| {
+            // Typed as a new address, then trusted: the list is read again
+            // in between, with another server in front of it.
+            let address = s.saved[0].address.clone();
+            s.open_connect(None, cx);
+            s.submit_connect(address.to_uppercase(), None, cx);
+            let mut list = s.saved.clone();
+            list.insert(0, saved("Another", "another.example:9987"));
+            s.adopt_saved(list);
+            let live = s.live.as_mut().unwrap();
+            live.opened = false;
+            assert_eq!(live.index, 1);
+            assert_eq!(s.flow.as_ref().unwrap().index, Some(1));
+            // The dialog asks for the password, not the page behind it.
+            s.ended(Error::PasswordRequired, cx);
+            let flow = s.flow.as_ref().unwrap();
+            assert!(flow.needs_password && !flow.busy);
+            assert!(s.ended.is_none());
+        });
     }
 
     #[gpui::test]
@@ -2367,6 +2514,22 @@ mod tests {
             }
             view.channels = Arc::new(vec![lobby]);
             assert_eq!(tray_voice(s), TrayVoice::Muted);
+        });
+    }
+
+    #[gpui::test]
+    fn held_keys_are_let_go_while_reconnecting(cx: &mut gpui::TestAppContext) {
+        use invid_core::voice_settings::HotkeyAction::{PrioritySpeaker, PushToMute};
+        let session = cx.update(|cx| super::super::fixtures::session("voice-server", cx));
+        session.update(cx, |s, cx| {
+            s.hotkey(PrioritySpeaker, true, cx);
+            s.hotkey(PushToMute, true, cx);
+            s.apply(Some(Update::Reconnecting(1)), cx);
+            assert!(super::super::mute::live_view(s).is_none());
+            s.hotkey(PrioritySpeaker, false, cx);
+            s.hotkey(PushToMute, false, cx);
+            assert_eq!(*s.priorities.borrow(), [true, false]);
+            assert_eq!(*s.push_mutes.borrow(), [true, false]);
         });
     }
 }

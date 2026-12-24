@@ -4,7 +4,8 @@ use crate::{
     audio::{ChannelAudio, FrameSize, Mode, Settings},
     groups::Result,
     room::Room,
-    voice::{Microphone, Mixer, Permission},
+    voice::{Aim, Microphone, Mixer, Permission},
+    whisper::Whispers,
 };
 use quinn::Connection;
 use serde::Deserialize;
@@ -18,6 +19,10 @@ use tokio::sync::mpsc;
 pub enum Input {
     /// A local RMS sample slot, owned by the open settings panel.
     Meter(std::sync::Weak<std::sync::atomic::AtomicU32>),
+    /// Record the channel the tap is for, or stop: dropping it ends the file.
+    Record(Option<crate::recording::Tap>),
+    /// This device's whispers and those it hears. Kept until voice is left.
+    Whisper(crate::whisper::Order),
     #[cfg(devices)]
     Surface(u64, Option<invid_devices::video::Surface>),
     /// An endpoint appeared or disappeared. Permit another open if the
@@ -78,6 +83,10 @@ struct Config {
     /// Everyone else in the channel declared it too: RED may be sent.
     #[serde(default)]
     red_peers: bool,
+    /// The priority speakers in the channel, others being turned down while
+    /// one is heard. None when the person doesn't want that.
+    #[serde(default)]
+    priority: Vec<u64>,
 }
 struct Audio {
     shares: crate::share::Shares,
@@ -152,6 +161,9 @@ struct State {
     /// Windows: whether 1 ms timers and MMCSS priority were granted.
     timer_1ms: Option<bool>,
     audio_priority: Option<bool>,
+    /// The recording being made, kept through new generations.
+    recording: Option<crate::recording::Tap>,
+    whispers: Whispers,
     /// Test builds only: whether the last mixed block was audible, to report onsets.
     #[cfg(feature = "testing")]
     test_loud: bool,
@@ -266,6 +278,7 @@ impl State {
                 self.channel_audio = None;
                 self.clear();
                 self.config = None;
+                self.whispers = Whispers::default();
             }
             "local.config" if local => {
                 let config: Config = serde_json::from_value(frame)?;
@@ -425,6 +438,7 @@ impl State {
                         previous.audio.mic.authorise(Permission::default())?;
                         previous.until = previous.until.min(Instant::now() + GRACE);
                         audio.local = previous.audio.local;
+                        audio.mixer.follow(&previous.audio.mixer);
                         // The open devices carry over: no reopen, no gap.
                         #[cfg(devices)]
                         {
@@ -466,6 +480,13 @@ impl State {
             return Ok(());
         };
         let joined = config.channel_id == self.channel;
+        self.whispers.configure(
+            config.red_caps,
+            config.profile.jitter_target(),
+            |user| levels(config, user).0,
+        );
+        let aim = self.whispers.aim(Instant::now());
+        let nobody = matches!(aim, Aim::Nobody);
         self.protection
             .set_grant(audio.bitrate, audio.mic.frame_ms() as u32);
         self.protection
@@ -477,7 +498,7 @@ impl State {
             server_muted: !audio.allowed,
             muted: config.muted,
             deafened: config.deafened,
-            push_mute: config.push_muted,
+            push_mute: config.push_muted || nobody,
             push_talk: config.held,
         };
         let mode = match config.transmit.as_str() {
@@ -505,6 +526,7 @@ impl State {
             .protect(self.protection.bitrate(), self.protection.red_budget())?;
         volumes(&mut audio.mixer, room, config);
         audio.mixer.jitter_target(config.profile.jitter_target());
+        audio.mic.aim(aim)?;
         let _capture = match audio.mic.authorise(permission) {
             Ok(capture) => capture,
             Err(_) => {
@@ -579,6 +601,8 @@ impl State {
             }
             _ => None,
         };
+        let late_mixed =
+            (late.as_ref().and(self.previous.as_ref())).map(|p| *p.audio.mixer.mixed());
         let config = self.config.as_ref();
         let (audio, room) = match (&mut self.audio, &self.room, &mut self.previous) {
             (Some(audio), Some(room), _) => (audio, &*room),
@@ -620,7 +644,8 @@ impl State {
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
-        let speaking = audio.mic.activity().speaking;
+        // To the channel: a whisper is not speech there.
+        let speaking = audio.mic.activity().speaking && !audio.mic.whispering();
         if audio.local != speaking {
             audio.local = speaking;
             emit(
@@ -634,6 +659,35 @@ impl State {
             for (out, sample) in _pcm.iter_mut().zip(late) {
                 *out = (*out + sample).clamp(-1., 1.);
             }
+        }
+        let (whispered, whispered_mixed) = self.whispers.render(
+            Instant::now(),
+            config.output_volume,
+            self.channel_audio,
+            |user, active| {
+                emit(json!({"event":"native.whisper","user":user,"active":active,"channelId":self.channel}))
+            },
+        );
+        for (out, sample) in _pcm.iter_mut().zip(whispered) {
+            *out = (*out + sample).clamp(-1., 1.);
+        }
+        // The recording: what is played, deafened being silence, and the
+        // microphone as it is sent.
+        let recording = (self.recording.as_mut()).filter(|tap| tap.channel() == self.channel);
+        let heard = audio.mic.heard(recording.is_some());
+        if let Some(tap) = recording {
+            let mut played = [0.; 480];
+            if !config.deafened {
+                played = *audio.mixer.mixed();
+                let others = late_mixed.iter().chain([&whispered_mixed]);
+                for block in others {
+                    for (out, sample) in played.iter_mut().zip(block) {
+                        *out += sample;
+                    }
+                }
+            }
+            tap.microphone(heard);
+            tap.played(&played, Instant::now());
         }
         // Test builds only: when sound starts coming out of the mixer, for
         // microphone-to-playout latency (devices excluded).
@@ -669,7 +723,14 @@ fn volumes(mixer: &mut Mixer, room: &Room, config: &Config) {
         let (voice, share) = levels(config, user);
         mixer.volume(sender, false, voice);
         mixer.volume(sender, true, share);
+        mixer.priority(sender, gives_way_to(config, user));
     }
+}
+
+/// Whether others are turned down while `user` speaks: a priority speaker
+/// this person hasn't silenced.
+fn gives_way_to(config: &Config, user: u64) -> bool {
+    config.priority.contains(&user) && levels(config, user).0 > 0.
 }
 
 /// `user`'s voice and screen share sound. Muting someone silences both;
@@ -733,6 +794,19 @@ mod channel_audio_tests {
         // Muting the person silences both.
         let c = config(json!({"shareVolume":{"7":1.5},"mutedUsers":[7]}));
         assert_eq!(levels(&c, 7), (0., 0.));
+    }
+
+    #[test]
+    fn others_give_way_only_to_a_priority_speaker_who_is_heard() {
+        let c = config(json!({}));
+        assert!(!gives_way_to(&c, 7));
+        let c = config(json!({"priority":[7]}));
+        assert!(gives_way_to(&c, 7) && !gives_way_to(&c, 8));
+        // Silenced here: nobody makes room for a voice that isn't played.
+        let c = config(json!({"priority":[7],"mutedUsers":[7]}));
+        assert!(!gives_way_to(&c, 7));
+        let c = config(json!({"priority":[7],"userVolume":{"7":0.0}}));
+        assert!(!gives_way_to(&c, 7));
     }
 
     #[test]
@@ -930,6 +1004,9 @@ pub async fn run(
                             for _ in 0..due {
                                 state.tick(&connection,&emit)?;
                             }
+                            if state.whispers.due(Instant::now()) {
+                                let _ = state.configure(&queue);
+                            }
                             state.flush(&control);
                             state.processing_us=state.processing_us.max(start.elapsed().as_micros());
                         },
@@ -974,6 +1051,16 @@ impl State {
             Input::Meter(slot) => {
                 self.meter = slot;
                 return Ok(());
+            }
+            Input::Record(tap) => {
+                self.recording = tap;
+                return Ok(());
+            }
+            Input::Whisper(order) => {
+                let release = self.config.as_ref().map_or(0, |c| c.ptt_release_ms);
+                let release = Duration::from_millis(release.min(1000).into());
+                // One that can't be used is as one never given.
+                let _ = self.whispers.order(order, release, Instant::now());
             }
             Input::Local(record) => match serde_json::from_str(&record) {
                 Ok(frame) => self.apply(frame, true, control, emit),
@@ -1175,6 +1262,9 @@ impl State {
             return;
         }
         let now = Instant::now();
+        if packet.first() == Some(&crate::media::WHISPER) {
+            return self.whispers.receive(packet, now);
+        }
         let channel = &self.channel;
         let notify = |mut event: Value| {
             event["channelId"] = json!(channel);

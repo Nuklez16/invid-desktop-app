@@ -111,6 +111,7 @@ impl PollForm {
                 .label("Question")
                 .placeholder("What question do you want to ask?")
         });
+        crate::spelling::attach(&question, cx);
         let answers = vec![Self::answer(cx), Self::answer(cx)];
         let mut form = Self {
             question,
@@ -350,10 +351,7 @@ impl Chat {
                 if *id == me {
                     "You".to_owned()
                 } else {
-                    view.members
-                        .iter()
-                        .find(|x| x.id == *id)
-                        .map_or("Someone".into(), |x| x.username.clone())
+                    view.name_of(*id).unwrap_or("Someone").to_owned()
                 }
             })
             .collect();

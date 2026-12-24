@@ -4,6 +4,7 @@ use crate::{
     messages::{self, GROUP, PRAXIS},
 };
 use gpui::{AnyView, App, AppContext, Entity, Window, point, px};
+use invid_shell::screens::voice::overlay::{OverlayView, SupportForTest};
 use invid_shell::{
     screens::{
         messages::{logic::FriendTab, login::Login, model::View, screen::MessagesScreen},
@@ -163,12 +164,13 @@ pub fn account_menu(state: &Entity<AppState>, window: &mut Window, cx: &mut App)
     Built::view(view(&screen))
 }
 
-/// The six voice tabs as the voice screens will register them.
+/// The seven voice tabs as the voice screens will register them.
 fn voice_tabs(cx: &mut App) {
     for id in [
         "audio",
         "sounds",
         "hotkeys",
+        "overlay",
         "away",
         "notifications",
         "security",
@@ -250,6 +252,80 @@ fn settings_over_voice_with(
         }));
     }
     built
+}
+
+/// The end of the Audio tab: priority speakers and where recordings go.
+pub fn settings_recordings(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    settings_over_voice_with(
+        "voice-settings-capture",
+        "audio",
+        |_| {},
+        Some(1000.),
+        state,
+        window,
+        cx,
+    )
+}
+
+/// The Hotkeys tab with whisper lists, scrolled down by `scroll` pixels;
+/// `edit` opens one's editor.
+fn whispers(
+    edit: Option<usize>,
+    scroll: f32,
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    use invid_shell::screens::voice::{fixtures, settings as voice_settings};
+    let (screen, _) = messages::screen(state, None, window, cx);
+    let session = fixtures::session("whisper-lists", cx);
+    let store = crate::settings_store::sample(|s| {
+        s.hotkeys();
+        s.whispers();
+    });
+    let list = edit.and_then(|at| store.voice().whisper_lists("fns").get(at).cloned());
+    let prefs = cx.new(|cx| voice_settings::VoicePrefs::new(session, cx).with_store(store));
+    if list.is_some() {
+        prefs.update(cx, |p, cx| p.edit_whispers("fns".into(), list, cx));
+    }
+    for t in voice_settings::tabs_of(prefs) {
+        settings::register(t.id, t.panel, cx);
+    }
+    screen.update(cx, |s, cx| s.open_settings("hotkeys", window, cx));
+    let mut built = Built::view(view(&screen));
+    built.after = Some(Box::new(move |window: &mut Window, cx: &mut App| {
+        if let Some(settings) = screen.read(cx).settings_dialog() {
+            let handle = settings.read(cx).scroll().clone();
+            handle.set_offset(gpui::point(gpui::px(0.), gpui::px(-scroll)));
+        }
+        window.refresh();
+    }));
+    built
+}
+
+pub fn whisper_lists(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    whispers(None, 0., state, window, cx)
+}
+
+/// The same scrolled down: a list without a key, and who may whisper here.
+pub fn whisper_lists_end(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    whispers(None, 260., state, window, cx)
+}
+
+pub fn whisper_editor(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    whispers(Some(0), 0., state, window, cx)
+}
+
+pub fn whisper_editor_role(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    whispers(Some(1), 0., state, window, cx)
+}
+
+/// The overlay while cara whispers from another channel.
+pub fn whisper_overlay(_: &Entity<AppState>, _: &mut Window, cx: &mut App) -> Built {
+    let session = invid_shell::screens::voice::fixtures::session("whisper-other", cx);
+    session.update(cx, |s, _| s.overlay = overlay_prefs());
+    let list = cx.new(|cx| OverlayView::new(session, true, cx));
+    game(Some(list), cx)
 }
 
 /// 30: an added sound pack chosen.
@@ -413,6 +489,125 @@ pub fn settings_hotkeys(state: &Entity<AppState>, window: &mut Window, cx: &mut 
     settings_voice("hotkeys", state, window, cx)
 }
 
+pub fn settings_overlay(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    cx.set_global(SupportForTest(Ok(())));
+    settings_voice("overlay", state, window, cx)
+}
+
+/// On a desktop that can't show one, as GNOME under Wayland.
+pub fn settings_overlay_unavailable(
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    cx.set_global(SupportForTest(Err(
+        invid_shell::screens::voice::overlay::NO_LAYER_SHELL,
+    )));
+    settings_voice("overlay", state, window, cx)
+}
+
+/// Stands in for a game under the overlay. It counts the clicks that reach
+/// it, to try the real window by hand (`overlay-window`).
+struct Game {
+    clicks: usize,
+    /// The list drawn in this window, for captures; the real window can't
+    /// be captured with it.
+    overlay: Option<gpui::Entity<OverlayView>>,
+}
+
+impl gpui::Render for Game {
+    fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::{InteractiveElement as _, ParentElement as _, Styled as _};
+        use invid_shell::theme;
+        gpui::div()
+            .id("game")
+            .relative()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::linear_gradient(
+                180.,
+                gpui::linear_color_stop(gpui::rgb(0x7fb2d9), 0.),
+                gpui::linear_color_stop(gpui::rgb(0x4d7a3a), 1.),
+            ))
+            .font_family("Invid Inter")
+            .text_color(theme::WHITE)
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.clicks += 1;
+                    window.set_window_title(&format!("Clicks: {}", this.clicks));
+                    cx.notify();
+                }),
+            )
+            .child(format!("A game. Clicks: {}", self.clicks))
+            .children(self.overlay.clone().map(|overlay| {
+                gpui::div()
+                    .absolute()
+                    .inset_0()
+                    .p(theme::sp(16.))
+                    .child(overlay)
+            }))
+    }
+}
+
+/// The overlay's settings from INVID_PREVIEW_OVERLAY, any of: a corner
+/// (top-right, bottom-left, bottom-right), small, large, talking.
+fn overlay_prefs() -> invid_core::voice_settings::Overlay {
+    use invid_core::voice_settings::{Overlay, OverlayCorner, OverlaySize};
+    let mut prefs = Overlay {
+        on: true,
+        ..Default::default()
+    };
+    let asked = std::env::var("INVID_PREVIEW_OVERLAY").unwrap_or_default();
+    for word in asked.split_whitespace() {
+        match word {
+            "top-right" => prefs.corner = OverlayCorner::TopRight,
+            "bottom-left" => prefs.corner = OverlayCorner::BottomLeft,
+            "bottom-right" => prefs.corner = OverlayCorner::BottomRight,
+            "small" => prefs.size = OverlaySize::Small,
+            "large" => prefs.size = OverlaySize::Large,
+            "talking" => prefs.only_talking = true,
+            other => eprintln!("INVID_PREVIEW_OVERLAY: {other}?"),
+        }
+    }
+    prefs
+}
+
+fn game(overlay: Option<gpui::Entity<OverlayView>>, cx: &mut App) -> Built {
+    let mut built = Built::view(cx.new(|_| Game { clicks: 0, overlay }).into());
+    built.bare = true;
+    built
+}
+
+/// The overlay's list over a game, drawn in one window.
+pub fn overlay(_: &Entity<AppState>, _: &mut Window, cx: &mut App) -> Built {
+    let session = invid_shell::screens::voice::fixtures::overlay_session(overlay_prefs(), cx);
+    // Cara records, and ana is a priority speaker.
+    session.update(cx, |s, _| {
+        if let Some(view) = s.live.as_mut().and_then(|l| l.view.as_mut()) {
+            for m in std::sync::Arc::make_mut(&mut view.members) {
+                m.recording = m.id == 3;
+                m.priority = m.id == 1;
+            }
+        }
+    });
+    let list = cx.new(|cx| OverlayView::new(session, true, cx));
+    game(Some(list), cx)
+}
+
+/// The overlay's own window over a game, where the desktop can show it.
+pub fn overlay_window(_: &Entity<AppState>, _: &mut Window, cx: &mut App) -> Built {
+    use invid_shell::screens::voice::{fixtures, overlay};
+    let session = fixtures::overlay_session(overlay_prefs(), cx);
+    overlay::start(&session, cx);
+    if let Some(why) = overlay::problem(cx) {
+        eprintln!("{why}");
+    }
+    game(None, cx)
+}
+
 pub fn settings_away(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
     settings_voice("away", state, window, cx)
 }
@@ -423,6 +618,70 @@ pub fn settings_notifications(
     cx: &mut App,
 ) -> Built {
     settings_voice("notifications", state, window, cx)
+}
+
+/// Notifications scrolled to Server Log Settings, `presses` made in turn.
+fn server_log_settings(
+    presses: &'static [(f32, f32)],
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    use invid_core::moderation::Keep;
+    let mut built = settings_over_voice_with(
+        "voice-settings-capture",
+        "notifications",
+        |s| s.keeps_log(Keep::Days7),
+        Some(2000.),
+        state,
+        window,
+        cx,
+    );
+    let scrolled = built.after.take();
+    built.after = Some(Box::new(move |window: &mut Window, cx: &mut App| {
+        if let Some(scrolled) = scrolled {
+            scrolled(window, cx);
+        }
+        press_each(presses, window);
+    }));
+    built
+}
+
+fn press_each(presses: &'static [(f32, f32)], window: &mut Window) {
+    let Some(((x, y), rest)) = presses.split_first() else {
+        return;
+    };
+    let at = gpui::point(gpui::px(*x), gpui::px(*y));
+    invid_shell::screens::voice::scenes::press_soon(at, gpui::MouseButton::Left, window);
+    // After the press has been made and drawn.
+    window.on_next_frame(move |window, _| {
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |window, _| {
+                window.refresh();
+                press_each(rest, window)
+            });
+        });
+    });
+}
+
+pub fn settings_server_log(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    server_log_settings(&[], state, window, cx)
+}
+
+pub fn settings_server_log_open(
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    server_log_settings(&[(800., 648.)], state, window, cx)
+}
+
+pub fn settings_server_log_stop(
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    server_log_settings(&[(800., 648.), (620., 730.)], state, window, cx)
 }
 
 pub fn settings_security(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {

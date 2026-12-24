@@ -83,12 +83,18 @@ pub enum Ask {
     NewChannel(NewKind, Option<String>),
     Category(String),
     Info(u64),
+    /// Someone's nickname on this server.
+    Nickname(u64),
+    /// One's own custom status.
+    Status,
     Volume(u64),
     Files(String),
     Roles,
     MemberRoles(u64),
     Permissions(String),
     Bans,
+    /// Making invite links, to a channel or none, and the ones made.
+    Invite(Option<String>),
     /// A voice channel's password, before joining it; `error` after the
     /// server refused the one given, in its words.
     Password {
@@ -122,6 +128,8 @@ pub enum ConfirmRun {
     DeleteFolder(String),
     /// A bookmark's certificate and identity.
     ForgetIdentity(usize),
+    /// An invite, by its token.
+    RevokeInvite(String),
 }
 
 pub struct VoiceScreen {
@@ -139,6 +147,10 @@ pub struct VoiceScreen {
     /// The Roles dialog's state while it is open.
     pub(super) roles: Option<super::roles::RolesEditor>,
     pub(super) channel_form: Option<super::channel_form::ChannelForm>,
+    /// The custom status dialog's editor while it is open.
+    pub(super) status: Option<Entity<super::status::StatusEditor>>,
+    /// The invite dialog's form while it is open.
+    pub(super) invite: Option<Entity<super::invites::InviteEditor>>,
     /// The Files dialog's uploads, going or failed.
     pub(super) uploads: Vec<super::files::Upload>,
     /// The uploads going: dropping one's task cancels it in the core.
@@ -253,6 +265,15 @@ impl VoiceScreen {
             subscriptions.push(cx.subscribe_in(f, window, Self::field_event));
         }
         subscriptions.push(cx.subscribe_in(
+            &bar,
+            window,
+            |this: &mut Self, _, event: &super::voice_bar::BarEvent, window, cx| {
+                if matches!(event, super::voice_bar::BarEvent::Status) {
+                    this.open_ask(Ask::Status, window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
             &chat,
             window,
             |this: &mut Self, _, event: &super::chat::ChatEvent, window, cx| match event {
@@ -333,6 +354,8 @@ impl VoiceScreen {
             ask: None,
             roles: None,
             channel_form: None,
+            status: None,
+            invite: None,
             uploads: Vec::new(),
             upload_tasks: Default::default(),
             next_upload: 0,
@@ -468,6 +491,8 @@ impl VoiceScreen {
                 };
                 self.open_ask(ask, window, cx);
             }
+            // The dialog shows what the session holds.
+            SessionEvent::LinkOpened => {}
         }
     }
 
@@ -490,7 +515,9 @@ impl VoiceScreen {
                     self.submit_password(cx);
                 }
             }
-            FieldEvent::Changed | FieldEvent::Focused | FieldEvent::Blurred => cx.notify(),
+            FieldEvent::Changed | FieldEvent::Focused | FieldEvent::Blurred | FieldEvent::Moved => {
+                cx.notify()
+            }
         }
     }
 
@@ -512,6 +539,35 @@ impl VoiceScreen {
                 f.set_value(&value, cx);
                 f.set_placeholder(String::new(), cx);
             });
+        }
+        if let Ask::Nickname(user) = &ask {
+            let session = self.session.read(cx);
+            let Some(view) = session.connected_view() else {
+                return;
+            };
+            let shown = view.name_of(*user).unwrap_or_default().to_owned();
+            let account = view.account_behind(*user).map(str::to_owned);
+            self.fields.ask.update(cx, |f, cx| {
+                let value = if account.is_some() { &shown } else { "" };
+                f.set_value(value, cx);
+                f.set_placeholder(account.unwrap_or_else(|| shown.clone()), cx);
+            });
+        }
+        if ask == Ask::Status {
+            let session = self.session.clone();
+            let editor = cx.new(|cx| super::status::StatusEditor::new(session, true, cx));
+            cx.subscribe(&editor, |this, _, _: &super::status::Done, cx| {
+                if this.ask == Some(Ask::Status) {
+                    this.close_ask(cx);
+                }
+            })
+            .detach();
+            self.status = Some(editor);
+        }
+        if let Ask::Invite(channel) = &ask {
+            let (session, channel) = (self.session.clone(), channel.clone());
+            self.invite =
+                Some(cx.new(|cx| super::invites::InviteEditor::new(session, channel, cx)));
         }
         let form = match &ask {
             Ask::NewChannel(kind, category) => {
@@ -568,6 +624,8 @@ impl VoiceScreen {
         self.ask = None;
         self.roles = None;
         self.channel_form = None;
+        self.status = None;
+        self.invite = None;
         cx.notify();
     }
 
@@ -690,6 +748,9 @@ impl VoiceScreen {
                 session.update(cx, |s, _| s.request(Request::DeleteRole(id)))
             }
             ConfirmRun::Unban(id) => session.update(cx, |s, _| s.request(Request::Unban(id))),
+            ConfirmRun::RevokeInvite(token) => {
+                session.update(cx, |s, _| s.request(Request::RevokeInvite(token.into())))
+            }
             ConfirmRun::DeleteFile(channel, file) => {
                 let change = invid_core::sidebar::Change::DeleteFile { channel, file };
                 let _ = super::channels::manage(session.read(cx), change);
@@ -699,7 +760,24 @@ impl VoiceScreen {
         cx.notify();
     }
 
+    /// Sends a nickname (None removes it) and closes its dialog; a refusal
+    /// comes as a toast, as for other requests.
+    pub(super) fn set_nickname(&mut self, user: u64, name: Option<String>, cx: &mut Context<Self>) {
+        self.session.update(cx, |s, _| {
+            s.request(invid_core::community::Request::Nickname(user, name))
+        });
+        self.close_ask(cx);
+    }
+
     pub(super) fn submit_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Ask::Nickname(user)) = self.ask {
+            let typed = invid_core::community::nickname(self.fields.ask.read(cx).value());
+            // Emptying the field is not a way to remove one: a button is.
+            if let Ok(Some(name)) = typed {
+                self.set_nickname(user, Some(name), cx);
+            }
+            return;
+        }
         let Some(Ask::Text(t)) = self.ask.clone() else {
             return;
         };
@@ -1000,7 +1078,7 @@ impl VoiceScreen {
         // The one pane that asks for something takes the focus; the others
         // leave it where it was.
         if ended != self.pane_ended {
-            if matches!(ended, Some(Ended::Password { .. })) {
+            if matches!(ended, Some(Ended::Password(_))) {
                 window.focus(&self.fields.pane_password.focus_handle(cx), cx);
             }
             self.pane_ended = ended.clone();
@@ -1092,7 +1170,7 @@ impl VoiceScreen {
             Some(Ended::Certificate(f)) => Some(model::fingerprint(f)),
             _ => None,
         };
-        let password = matches!(ended, Some(Ended::Password { .. }));
+        let password = matches!(ended, Some(Ended::Password(_)));
         let action = |a: PaneAction, primary: bool, disabled: bool, cx: &mut Context<Self>| {
             let mut b = Button::new(SharedString::from(format!("vstate-{a:?}")), a.label())
                 .icon(a.icon())
@@ -1307,6 +1385,8 @@ impl VoiceScreen {
                 .into_any_element(),
             );
         }
+        // Over the rest: it came from outside.
+        out.extend(super::invites::join_dialog(self, cx));
         out
     }
 
@@ -1512,7 +1592,7 @@ pub fn fingerprint_box(text: String) -> impl IntoElement {
 }
 
 /// A paragraph that starts with a bold name.
-fn strong_lead(name: &str, rest: &str) -> impl IntoElement {
+pub(super) fn strong_lead(name: &str, rest: &str) -> impl IntoElement {
     let text = format!("{name}{rest}");
     let bold = gpui::HighlightStyle {
         font_weight: Some(FontWeight::BOLD),

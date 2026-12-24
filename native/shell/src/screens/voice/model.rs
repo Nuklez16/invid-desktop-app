@@ -115,12 +115,22 @@ pub enum Ended {
     Replaced,
     /// The server presented another certificate; its fingerprint.
     Certificate([u8; 32]),
-    /// Its password changed; `wrong` once one typed here was refused.
-    Password {
-        wrong: bool,
-    },
+    /// Its password is needed: it changed, one typed here was refused, or
+    /// the invite that stood in for it no longer works.
+    Password(Asked),
     /// This computer's keys for the server cannot be used.
     DeviceKeys(String),
+}
+
+/// Said where a server wants its password from someone an invite let in.
+pub const INVITE_OVER: &str = "Your invite to this server no longer works. Enter the server's password, or ask for a new invite.";
+
+/// Why a server's password is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+    Changed,
+    Wrong,
+    InviteOver,
 }
 
 /// A connection being made or won back.
@@ -250,15 +260,18 @@ pub fn connection_view(
                 "Disconnected · certificate changed",
                 None,
             ),
-            Ended::Password { wrong } => gone(
+            Ended::Password(asked) => gone(
                 Tone::Warn,
-                "Password changed",
+                match asked {
+                    Asked::InviteOver => "Password needed",
+                    Asked::Changed | Asked::Wrong => "Password changed",
+                },
                 "password",
                 "password",
-                if *wrong {
-                    format!("{name} didn't accept that password")
-                } else {
-                    format!("{name} needs its new password")
+                match asked {
+                    Asked::Wrong => format!("{name} didn't accept that password"),
+                    Asked::Changed => format!("{name} needs its new password"),
+                    Asked::InviteOver => format!("{name} needs its password"),
                 },
                 "Disconnected",
                 "Enter the password to connect again.",
@@ -474,11 +487,13 @@ pub fn pane_text(phase: Option<&Phase>, ended: Option<&Ended>, name: &str) -> Pa
                 t.note = "That happens when the server was reinstalled, and also when someone is intercepting the connection. Only trust it if the server's owner confirms this fingerprint.".into();
                 t.primary = Some(PaneAction::Trust);
             }
-            Ended::Password { wrong } => {
-                t.note = if *wrong {
-                    "Check the password with the server's owner and try again."
-                } else {
-                    "The password was changed while you were connected. Ask the server's owner for the new one."
+            Ended::Password(asked) => {
+                t.note = match asked {
+                    Asked::Wrong => "Check the password with the server's owner and try again.",
+                    Asked::Changed => {
+                        "The password was changed while you were connected. Ask the server's owner for the new one."
+                    }
+                    Asked::InviteOver => INVITE_OVER,
                 }
                 .into();
                 t.primary = Some(PaneAction::Connect);
@@ -800,6 +815,26 @@ pub fn people<'a>(members: &'a [Member], rows: &[Row], community: &'a Community)
     out
 }
 
+/// Whether `@word` (lower case) finds someone: by what they are called here
+/// or by their account name, from its start or that of a word in it.
+pub fn mention_matches(m: &Member, word: &str) -> bool {
+    let starts = |name: &str| {
+        let name = name.to_lowercase();
+        name.starts_with(word) || name.split_whitespace().any(|w| w.starts_with(word))
+    };
+    starts(m.shown()) || starts(&m.username)
+}
+
+/// Someone in the `@` picker: "Captain (sam)" for a nickname, so people
+/// called alike can be told apart.
+pub fn mention_label(m: &Member) -> String {
+    if m.nickname.is_some() {
+        format!("{} ({})", m.shown(), m.username)
+    } else {
+        m.username.clone()
+    }
+}
+
 /// Three bars, as a phone shows signal (`signalLevel`): None without figures.
 pub fn signal_level(q: Option<&Quality>) -> Option<u8> {
     let q = q?;
@@ -913,7 +948,13 @@ pub fn signal_label(q: &Quality) -> Option<String> {
 }
 
 /// What a person's row says to a screen reader (`MemberRow`'s status).
-pub fn member_status(m: &Member, elsewhere: bool, timed_out: bool, speaking: bool) -> String {
+pub fn member_status(
+    m: &Member,
+    elsewhere: bool,
+    timed_out: bool,
+    speaking: bool,
+    whispering: bool,
+) -> String {
     let parts: Vec<&str> = [
         (elsewhere, "in voice on your other device, not this one"),
         (m.away, "away"),
@@ -921,15 +962,18 @@ pub fn member_status(m: &Member, elsewhere: bool, timed_out: bool, speaking: boo
         (m.server_muted, "muted by an admin"),
         (m.deafened, "deafened"),
         (m.muted && !m.deafened, "muted"),
+        (m.recording, "recording"),
+        (m.priority, "priority speaker"),
         (speaking, "talking"),
+        (whispering, "whispering to you"),
     ]
     .into_iter()
     .filter_map(|(on, s)| on.then_some(s))
     .collect();
     if parts.is_empty() {
-        m.username.clone()
+        m.shown().to_owned()
     } else {
-        format!("{}, {}", m.username, parts.join(", "))
+        format!("{}, {}", m.shown(), parts.join(", "))
     }
 }
 
@@ -1050,6 +1094,7 @@ pub enum ChannelAction {
     Leave,
     Join,
     Files,
+    Invite,
     Notifications,
     Edit,
     Permissions,
@@ -1071,6 +1116,8 @@ pub struct ChannelMenu {
     /// This is the server's AFK channel.
     pub is_afk: bool,
     pub has_password: bool,
+    /// This person may make invites to it (`invite.create`).
+    pub invite: bool,
     /// It has unread messages or mentions.
     pub unread: bool,
     /// Muted on this computer: no notifications and no unread count.
@@ -1112,6 +1159,9 @@ pub fn channel_menu(c: &ChannelMenu) -> Vec<MenuEntry<ChannelAction>> {
                 hint: None,
             });
         }
+    }
+    if c.invite {
+        out.push(item(ChannelAction::Invite, "person_add", "Invite people…"));
     }
     out.push(item(ChannelAction::Files, "folder", "Files"));
     out.push(item(
@@ -1190,6 +1240,8 @@ pub enum MemberAction {
     Poke,
     SetAway,
     ComeBack,
+    Nickname,
+    Status,
     MoveHere,
     RemoveFromChannel,
     ServerMute,
@@ -1213,6 +1265,10 @@ pub struct MemberMenu<'a> {
     pub my_channel: Option<&'a str>,
     /// Until when they are timed out, as words, when they are now.
     pub timed_out_until: Option<String>,
+    /// The server has nicknames.
+    pub nicknames: bool,
+    /// Whether one has a custom status now; None on a server without them.
+    pub status: Option<bool>,
 }
 
 pub fn member_menu(m: &MemberMenu) -> Vec<MenuEntry<MemberAction>> {
@@ -1241,6 +1297,16 @@ pub fn member_menu(m: &MemberMenu) -> Vec<MenuEntry<MemberAction>> {
         } else {
             item(MemberAction::SetAway, "schedule", "Set away")
         });
+        if let Some(set) = m.status {
+            out.push(item(
+                MemberAction::Status,
+                "mood",
+                super::status::menu_label(set),
+            ));
+        }
+    }
+    if m.nicknames && (me || over && has(s, "nickname.manage")) {
+        out.push(item(MemberAction::Nickname, "edit", "Change nickname…"));
     }
     out.push(MenuEntry::Rule);
     let can_move = has(s, "member.move");
@@ -1472,13 +1538,16 @@ pub enum Presence {
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub id: u64,
+    /// The name to show, and the account name.
     pub name: String,
+    pub account: String,
     pub presence: Presence,
     /// Role ids held (Admin's carried by `admin`).
     pub roles: Vec<String>,
     pub admin: bool,
     pub channel: Option<String>,
     pub away_message: String,
+    pub status: Option<invid_core::status::CustomStatus>,
     pub avatar: Option<String>,
     pub last_seen: Option<u64>,
 }
@@ -1497,7 +1566,7 @@ fn entry_rank(roles: &[Role], held: &[String], admin: bool) -> i64 {
 }
 
 /// Everyone known and everyone connected, once each: online, away and
-/// offline, each highest role first, then by name ignoring case
+/// offline, each highest role first, then by the name shown ignoring case
 /// (`groupUsers`). The live member's name and roles win.
 pub fn group_users(
     known: Option<&[invid_core::community::KnownMember]>,
@@ -1508,7 +1577,8 @@ pub fn group_users(
     let mut seen = HashSet::new();
     let from_live = |m: &Member, last_seen| Entry {
         id: m.id,
-        name: m.username.clone(),
+        name: m.shown().to_owned(),
+        account: m.username.clone(),
         presence: if m.away {
             Presence::Away
         } else {
@@ -1518,6 +1588,7 @@ pub fn group_users(
         admin: m.admin,
         channel: m.channel_id.clone(),
         away_message: m.away_message.clone(),
+        status: m.status_at(super::session::now_ms()).cloned(),
         avatar: m.avatar.clone(),
         last_seen,
     };
@@ -1529,7 +1600,8 @@ pub fn group_users(
             Some(m) => from_live(m, k.last_seen),
             None => Entry {
                 id: k.user_id,
-                name: k.name.clone(),
+                name: k.shown().to_owned(),
+                account: k.name.clone(),
                 presence: Presence::Offline,
                 roles: k
                     .role_ids
@@ -1540,6 +1612,7 @@ pub fn group_users(
                 admin: k.role_ids.iter().any(|r| r == "admin"),
                 channel: None,
                 away_message: String::new(),
+                status: None,
                 avatar: None,
                 last_seen: k.last_seen,
             },
@@ -1635,7 +1708,7 @@ pub fn member_sections(
 ) -> Vec<Section> {
     let keep = |list: &[Entry]| -> Vec<Entry> {
         list.iter()
-            .filter(|e| name_matches(&e.name, query))
+            .filter(|e| name_matches(&e.name, query) || name_matches(&e.account, query))
             .cloned()
             .collect()
     };
@@ -1796,8 +1869,12 @@ mod members_panel_tests {
             roles: Vec::new(),
             avatar: None,
             away_message: String::new(),
+            status: None,
+            nickname: None,
             timeout_until: None,
             caps: Vec::new(),
+            recording: false,
+            priority: false,
         }
     }
 
@@ -1805,10 +1882,59 @@ mod members_panel_tests {
         invid_core::community::KnownMember {
             user_id,
             name: name.into(),
+            nickname: None,
             role_ids: roles.iter().map(|r| r.to_string()).collect(),
             last_seen: Some(0),
             timeout_until: None,
         }
+    }
+
+    #[test]
+    fn people_are_sorted_and_found_by_either_name() {
+        let nicknamed = |id, name: &str, nickname: &str| Member {
+            nickname: Some(nickname.into()),
+            ..live(id, name, false)
+        };
+        let members = [
+            live(1, "ben", false),
+            nicknamed(2, "zoe", "Alpha"),
+            nicknamed(3, "ana", "Night Owl"),
+        ];
+        let offline = invid_core::community::KnownMember {
+            nickname: Some("Moss".into()),
+            ..known(4, "fay", &[])
+        };
+        let groups = group_users(Some(&[offline]), &members, &[]);
+        let names = |g: &[Entry]| g.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&groups[0]), ["Alpha", "ben", "Night Owl"]);
+        assert_eq!(
+            (names(&groups[2]), groups[2][0].account.as_str()),
+            (vec!["Moss".into()], "fay")
+        );
+        let search = |query: &str| {
+            member_sections(&groups, &[], false, query)
+                .iter()
+                .flat_map(|s| names(&s.entries))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(search("owl"), ["Night Owl"]);
+        assert_eq!(search("ana"), ["Night Owl"]);
+        assert_eq!(search("fay"), ["Moss"]);
+
+        let found = |word: &str| {
+            let hits = members.iter().filter(|m| mention_matches(m, word));
+            hits.map(mention_label).collect::<Vec<_>>()
+        };
+        assert_eq!(found("an"), ["Night Owl (ana)"]);
+        assert_eq!(found("night"), ["Night Owl (ana)"]);
+        assert_eq!(found("owl"), ["Night Owl (ana)"]);
+        assert_eq!(found("b"), ["ben"]);
+        assert_eq!(found("wl"), Vec::<String>::new());
+        assert_eq!(found("").len(), 3);
+        assert_eq!(
+            member_status(&members[1], false, false, true, false),
+            "Alpha, talking"
+        );
     }
 
     #[test]
@@ -2001,9 +2127,16 @@ mod tests {
         assert_eq!(t.primary, None);
         let v = connection_view(None, Some(&Ended::Banned(String::new())), "Squad", "a").unwrap();
         assert_eq!(v.status, "You were banned from Squad");
-        let v =
-            connection_view(None, Some(&Ended::Password { wrong: true }), "Squad", "a").unwrap();
+        let v = connection_view(None, Some(&Ended::Password(Asked::Wrong)), "Squad", "a").unwrap();
         assert_eq!(v.status, "Squad didn't accept that password");
+        let over = Ended::Password(Asked::InviteOver);
+        let v = connection_view(None, Some(&over), "Squad", "a").unwrap();
+        assert_eq!(v.status, "Squad needs its password");
+        let t = pane_text(None, Some(&over), "Squad");
+        assert_eq!(
+            (t.note.as_str(), t.primary),
+            (INVITE_OVER, Some(PaneAction::Connect))
+        );
     }
 
     #[test]
@@ -2134,8 +2267,12 @@ mod tests {
             roles: roles.iter().map(|r| r.to_string()).collect(),
             avatar: None,
             away_message: String::new(),
+            status: None,
+            nickname: None,
             timeout_until: None,
             caps: Vec::new(),
+            recording: false,
+            priority: false,
         }
     }
 
@@ -2276,6 +2413,8 @@ mod tests {
             target_channel: Some("v1"),
             my_channel: Some("v2"),
             timed_out_until: None,
+            nicknames: false,
+            status: None,
         };
         assert_eq!(
             actions(&member_menu(&base(&plain))),
@@ -2344,6 +2483,58 @@ mod tests {
     }
 
     #[test]
+    fn nicknames_and_statuses_on_the_menu() {
+        use MemberAction::*;
+        let has_nick = |m: &MemberMenu| actions(&member_menu(m)).contains(&Nickname);
+        let has_status = |m: &MemberMenu| actions(&member_menu(m)).contains(&Status);
+        let plain = standing(&[], false, &[]);
+        let mut mods = standing(&["nickname.manage"], false, &["mods"]);
+        mods.positions.push(("admin".into(), 100));
+        let peer = ["mods".to_string()];
+        let base = |s, target| MemberMenu {
+            standing: s,
+            target,
+            roles: &[],
+            admin: false,
+            offline: false,
+            muted_for_me: false,
+            away_now: false,
+            server_muted: false,
+            target_channel: None,
+            my_channel: None,
+            timed_out_until: None,
+            nicknames: true,
+            status: Some(false),
+        };
+        // One's own: always, with the features. Others': with the permission.
+        assert!(has_nick(&base(&plain, 1)) && has_status(&base(&plain, 1)));
+        assert!(!has_nick(&base(&plain, 2)) && !has_status(&base(&plain, 2)));
+        assert!(has_nick(&base(&mods, 2)) && !has_status(&base(&mods, 2)));
+        assert!(has_nick(&MemberMenu {
+            offline: true,
+            ..base(&mods, 2)
+        }));
+        // Not over someone as high, nor an admin.
+        assert!(!has_nick(&MemberMenu {
+            roles: &peer,
+            ..base(&mods, 2)
+        }));
+        assert!(!has_nick(&MemberMenu {
+            admin: true,
+            ..base(&mods, 2)
+        }));
+        // A server without them.
+        for target in [1, 2] {
+            let old = MemberMenu {
+                nicknames: false,
+                status: None,
+                ..base(&mods, target)
+            };
+            assert!(!has_nick(&old) && !has_status(&old));
+        }
+    }
+
+    #[test]
     fn channel_menus_by_permission() {
         use ChannelAction::*;
         let c = ChannelMenu {
@@ -2356,6 +2547,7 @@ mod tests {
             afk_feature: false,
             is_afk: false,
             has_password: false,
+            invite: false,
             unread: false,
             muted: false,
         };
@@ -2363,6 +2555,15 @@ mod tests {
             actions(&channel_menu(&c)),
             [MarkRead, Mute, Join, Files, Notifications]
         );
+        // For those who may invite, in text and voice channels.
+        for voice in [true, false] {
+            let m = channel_menu(&ChannelMenu {
+                invite: true,
+                voice,
+                ..c
+            });
+            assert!(actions(&m).contains(&Invite));
+        }
         let m = channel_menu(&ChannelMenu { manage: true, ..c });
         assert_eq!(
             actions(&m),

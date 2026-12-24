@@ -33,6 +33,8 @@ cargo build --locked -p invid-core --examples
 node ../scripts/test-direct-discovery.mjs
 node watch/tests/player.mjs
 cargo build --locked -p invid-core --example share_probe --features test-source
+# With tones for a microphone; the other probes keep the engine the app has.
+cargo build --locked -p invid-core --example whisper_probe --features test-audio
 
 # Keep secrets and test identities out of the running desktop session.
 umask 077
@@ -56,6 +58,8 @@ check_keyring() {
 gdbus wait --session --timeout 10 org.freedesktop.secrets
 check_keyring
 cargo test -p invid-core --locked -- --ignored --test-threads=1
+# The Server log panel over a real profile.
+cargo test -p invid-shell --locked --lib kept_log -- --ignored
 probes="$desktop/native/target/debug/examples"
 control="$server/native/target/debug/invid-control"
 peer="$server/native/target/debug/examples/peer"
@@ -82,5 +86,35 @@ if grep -q '"watch.start"' "$server/native/control/src/permissions.rs"; then
   check_keyring
 else
   echo 'Skipping Watch together: the server checkout predates it.'
+fi
+# Nicknames and custom statuses need Voice Server 1.7.0 or later.
+if grep -q '"nickname.manage"' "$server/native/control/src/permissions.rs"; then
+  node native/core/tests/nickname.mjs "$control" "$probes/nickname_probe"
+  check_keyring
+else
+  echo 'Skipping nicknames: the server checkout predates them.'
+fi
+# As do invite links.
+if grep -q '"invite.create"' "$server/native/control/src/permissions.rs"; then
+  node native/core/tests/invite.mjs "$control" "$probes/invite_probe"
+  check_keyring
+else
+  echo 'Skipping invite links: the server checkout predates them.'
+fi
+# Recording and priority speakers, too.
+if grep -q '"voice.record"' "$server/native/control/src/permissions.rs"; then
+  node native/core/tests/record.mjs "$control" "$peer" "$probes/record_probe"
+  check_keyring
+  node native/core/tests/priority.mjs "$control" "$probes/priority_probe"
+  check_keyring
+else
+  echo 'Skipping recording and priority speakers: the server checkout predates them.'
+fi
+# And whispers, judged by the sound each engine plays.
+if grep -q '"voice.whisper"' "$server/native/control/src/permissions.rs"; then
+  node native/core/tests/whisper.mjs "$control" "$probes/whisper_probe"
+  check_keyring
+else
+  echo 'Skipping whispers: the server checkout predates them.'
 fi
 TEST

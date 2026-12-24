@@ -11,6 +11,7 @@ pub mod outbox;
 pub mod prompt;
 pub mod root;
 pub mod screens;
+pub mod spelling;
 pub mod state;
 pub mod theme;
 pub mod titlebar;

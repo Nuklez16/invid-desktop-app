@@ -17,6 +17,7 @@ use std::{collections::VecDeque, sync::Arc};
 
 pub const ANA: u64 = 1;
 pub const BEN: u64 = 2;
+pub const EVE: u64 = 5;
 
 pub fn member(id: u64, name: &str, channel: Option<&str>) -> Member {
     Member {
@@ -32,8 +33,12 @@ pub fn member(id: u64, name: &str, channel: Option<&str>) -> Member {
         roles: Vec::new(),
         avatar: None,
         away_message: String::new(),
+        nickname: None,
+        status: None,
         timeout_until: None,
         caps: Vec::new(),
+        recording: false,
+        priority: false,
     }
 }
 
@@ -181,10 +186,48 @@ pub fn server_view() -> View {
     }
 }
 
+/// The overlay's channel: ben (this person) and ana talking, cara muted,
+/// dana deafened, gus muted by an admin; eli elsewhere and fay in none.
+pub fn overlay_view() -> View {
+    let mut view = server_view();
+    let mut members = vec![
+        member(ANA, "ana", Some("lobby")),
+        member(5, "eli", Some("gaming")),
+        member(BEN, "ben", Some("lobby")),
+        member(3, "cara", Some("lobby")),
+        member(4, "dana", Some("lobby")),
+        member(6, "fay", None),
+        member(7, "gus", Some("lobby")),
+    ];
+    members[3].muted = true;
+    members[4].muted = true;
+    members[4].deafened = true;
+    members[6].server_muted = true;
+    view.members = Arc::new(members);
+    view.board.standing.me = BEN;
+    view.voice.channel = Some("lobby".into());
+    view.voice.speaking = vec![ANA];
+    view.voice.talking = true;
+    view
+}
+
+/// A session in [`overlay_view`] with the overlay set to `overlay`.
+pub fn overlay_session(
+    overlay: invid_core::voice_settings::Overlay,
+    cx: &mut App,
+) -> Entity<VoiceSession> {
+    let live = live(Some(overlay_view()), None);
+    let saved = vec![saved("Friday Night Squad", "127.0.0.1:44531")];
+    cx.new(|cx| {
+        let mut session = VoiceSession::fixture(saved, Some(live), None, cx);
+        session.overlay = overlay;
+        session
+    })
+}
+
 /// polish-members.png: ana (admin) with eve in Lobby, dana not in a
 /// channel, ben and fay offline; a sound file and two replies to ana.
 pub fn members_view() -> View {
-    const EVE: u64 = 5;
     const DANA: u64 = 4;
     const FAY: u64 = 6;
     let mut view = server_view();
@@ -223,6 +266,7 @@ pub fn members_view() -> View {
     let known = |user_id, name: &str, roles: &[&str], seen: Option<u64>| KnownMember {
         user_id,
         name: name.into(),
+        nickname: None,
         role_ids: roles.iter().map(|r| r.to_string()).collect(),
         last_seen: seen,
         timeout_until: None,
@@ -256,6 +300,14 @@ pub fn members_view() -> View {
     view
 }
 
+/// What a reply says of the original.
+fn quoted(words: &str) -> invid_core::text::Quote {
+    invid_core::text::Quote {
+        words: words.into(),
+        ..Default::default()
+    }
+}
+
 /// Polish Server's chat at 7:48 AM: ana's caption with a picture, then the
 /// sound on its own; ben replies to the picture and, with `second`, to the
 /// sound.
@@ -285,12 +337,12 @@ pub fn reply_messages(second: bool) -> Vec<Message> {
     }
     let mut first = message(22, (BEN, "ben"), "nice one", 7, false);
     first.reply_to = Some(20);
-    first.quote = Some(caption.into());
+    first.quote = Some(quoted(caption));
     let mut out = vec![picture, sound, first];
     if second {
         let mut next = message(23, (BEN, "ben"), "and the sound", 7, false);
         next.reply_to = Some(21);
-        next.quote = Some(String::new());
+        next.quote = Some(quoted(""));
         out.push(next);
     }
     out
@@ -457,7 +509,7 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
         "vstate-password" => (
             outage(),
             None,
-            Some(ended(Ended::Password { wrong: false })),
+            Some(ended(Ended::Password(super::model::Asked::Changed))),
         ),
         "vstate-certificate" => (outage(), None, Some(ended(Ended::Certificate([0xab; 32])))),
         _ => (servers(), Some(live(None, Some(Phase::Connecting))), None),
@@ -815,6 +867,56 @@ pub fn server_log() -> VecDeque<LogEntry> {
         .enumerate()
         .map(|(seq, (kind, icon, who, text))| log_entry(seq as u64 + 1, kind, icon, who, text))
         .collect()
+}
+
+/// The Server log of two earlier connections, days apart.
+pub fn kept_log() -> Vec<invid_core::moderation::SavedLine> {
+    const HOUR: u64 = 3_600_000;
+    let line = |hours_ago: u64, kind, icon, who, text| {
+        let mut entry = log_entry(1, kind, icon, who, text);
+        entry.at -= hours_ago * HOUR;
+        invid_core::moderation::SavedLine {
+            entry,
+            current: false,
+        }
+    };
+    vec![
+        line(
+            170,
+            LogKind::Server,
+            "link",
+            None,
+            "Connected to Modes Server",
+        ),
+        line(
+            169,
+            LogKind::People,
+            "person_add",
+            Some((BEN, "ben")),
+            "connected",
+        ),
+        line(
+            168,
+            LogKind::Moves,
+            "swap_horiz",
+            Some((BEN, "ben")),
+            "joined Lobby",
+        ),
+        line(
+            26,
+            LogKind::Server,
+            "link",
+            None,
+            "Connected to Modes Server",
+        ),
+        line(
+            25,
+            LogKind::People,
+            "person_remove",
+            Some((7, "dee")),
+            "disconnected",
+        ),
+    ]
 }
 
 pub fn log_entry(

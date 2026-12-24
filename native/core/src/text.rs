@@ -94,6 +94,35 @@ pub struct TextView {
     pub search: Arc<search::Status>,
 }
 
+/// What a reply answers, in a line, for when the original isn't loaded.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Quote {
+    /// The original's author: 0 and no name when it can't be shown.
+    pub author_id: u64,
+    /// Their account name.
+    pub author: String,
+    /// Its first words, or why there are none.
+    pub words: String,
+}
+
+impl Quote {
+    fn plain(words: &str) -> Self {
+        Self {
+            words: words.into(),
+            ..Default::default()
+        }
+    }
+
+    /// "ana · in 5", with the name `view` shows for the author.
+    pub fn line(&self, view: &crate::session::View) -> String {
+        if self.author.is_empty() {
+            return self.words.clone();
+        }
+        let author = view.author_name(self.author_id, &self.author);
+        format!("{author} · {}", self.words)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     pub id: u64,
@@ -108,7 +137,7 @@ pub struct Message {
     pub edited: bool,
     pub mine: bool,
     pub reply_to: Option<u64>,
-    pub quote: Option<String>,
+    pub quote: Option<Quote>,
     pub filenames: Vec<String>,
     pub pinned: bool,
     pub reactions: Vec<(String, usize, bool)>,
@@ -577,7 +606,7 @@ fn refusal(reply: &Value) -> String {
     }
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
@@ -1831,17 +1860,17 @@ impl Shared {
                         body,
                         verified: true,
                         ..
-                    } => format!(
-                        "{} · {}",
-                        quoted.author,
-                        markup::plain(&body)
+                    } => Quote {
+                        author_id: quoted.author_id,
+                        author: quoted.author,
+                        words: markup::plain(&body)
                             .chars()
                             .take(44)
                             .collect::<String>()
-                            .replace(['\n', '\r'], " ")
-                    ),
-                    Content::Deleted => "Deleted message".into(),
-                    _ => "Original unavailable".into(),
+                            .replace(['\n', '\r'], " "),
+                    },
+                    Content::Deleted => Quote::plain("Deleted message"),
+                    _ => Quote::plain("Original unavailable"),
                 });
             }
             refetch |= waiting;
@@ -2160,7 +2189,7 @@ impl Shared {
     async fn accept(self: &Arc<Self>, commit: Value) -> Result<()> {
         let commit = Commit::deserialize(&commit).map_err(|_| Fail("invalid commit".into()))?;
         let signer = self.lock().signer(&commit.sender);
-        if !signer.is_some_and(|s| commit.verify(&s)) {
+        if !signer.is_some_and(|s| commit.verify(e2ee::TEXT, &s)) {
             return fail("A key from an unknown device was ignored.");
         }
         let channel = commit.channel_id.clone();
@@ -2240,7 +2269,7 @@ impl Shared {
             let copy = secret.clone();
             let commit = blocking(move || {
                 let refs: Vec<&Bundle> = recipients.iter().collect();
-                Commit::create(&*keys, &owned, epoch, &copy, &refs, at)
+                Commit::create(&*keys, e2ee::TEXT, &owned, epoch, &copy, &refs, at)
             })
             .await??;
             let reply = self
@@ -2337,7 +2366,15 @@ impl Shared {
             };
             let (keys, owned, bundle) = (self.keys.clone(), channel.to_owned(), recipient.clone());
             let Ok(Ok(commit)) = blocking(move || {
-                Commit::create(&*keys, &owned, epoch, &secret, &[&bundle], now_ms())
+                Commit::create(
+                    &*keys,
+                    e2ee::TEXT,
+                    &owned,
+                    epoch,
+                    &secret,
+                    &[&bundle],
+                    now_ms(),
+                )
             })
             .await
             else {

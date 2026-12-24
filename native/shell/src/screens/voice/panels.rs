@@ -2,7 +2,7 @@
 //! `PinsPanel.tsx`, `ThreadPanel.tsx`, `ServerLogPanel`, `MembersPanel.tsx`,
 //! `ChannelInfo.tsx`).
 use super::{
-    chat::{Chat, IntoDismiss},
+    chat::{Chat, IntoDismiss, kept_log::LogRow},
     model,
     screen::Panel,
     style,
@@ -16,7 +16,7 @@ use gpui::{
     AnyElement, Context, FontWeight, IntoElement, SharedString, Window, div, prelude::*, relative,
 };
 use invid_core::{
-    moderation::LogKind,
+    moderation::{LogEntry, LogKind},
     session::View,
     text::{Content, Message},
     voice::Command,
@@ -222,9 +222,8 @@ pub fn render(
                 .flex_col()
                 .flex_1()
                 .min_h_0()
-                .when(panel != Panel::Users, |d| d.overflow_y_scroll())
-                .when(panel == Panel::Log, |d| {
-                    d.pt(theme::sp(6.)).px(theme::sp(8.)).pb(theme::sp(12.))
+                .when(!matches!(panel, Panel::Users | Panel::Log), |d| {
+                    d.overflow_y_scroll()
                 })
                 .when(
                     !matches!(panel, Panel::Users | Panel::Log | Panel::Info),
@@ -242,7 +241,14 @@ fn empty(icon: &'static str, title: &'static str, sub: &'static str) -> AnyEleme
         .into_any_element()
 }
 
-fn card(m: &Message, channel: &str, can_manage: bool, cx: &mut Context<Chat>) -> AnyElement {
+fn card(
+    view: &View,
+    m: &Message,
+    channel: &str,
+    can_manage: bool,
+    cx: &mut Context<Chat>,
+) -> AnyElement {
+    let author = view.author_name(m.author_id, &m.author).to_owned();
     let channel = channel.to_owned();
     let id = m.id;
     let body = match &m.content {
@@ -275,16 +281,12 @@ fn card(m: &Message, channel: &str, can_manage: bool, cx: &mut Context<Chat>) ->
                 .flex()
                 .items_center()
                 .gap(theme::sp(8.))
-                .child(
-                    Avatar::new(m.author.clone())
-                        .size(theme::sp(20.))
-                        .round(true),
-                )
+                .child(Avatar::new(author.clone()).size(theme::sp(20.)).round(true))
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(theme::TEXT_CONTROL)
-                        .child(m.author.clone()),
+                        .child(author),
                 )
                 .child(
                     div()
@@ -452,7 +454,7 @@ fn search(view: &View, cx: &mut Context<Chat>) -> AnyElement {
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::TEXT_2)
-                                .child(hit.author.clone()),
+                                .child(view.author_name(hit.author_id, &hit.author).to_owned()),
                         )
                         .child(where_)
                         .child(invid_core::local_time::message_time(
@@ -495,6 +497,7 @@ fn pins(view: &View, cx: &mut Context<Chat>) -> AnyElement {
             .gap(theme::sp(8.))
             .children(p.iter().map(|m| {
                 card(
+                    view,
                     m,
                     view.text.channel.as_deref().unwrap_or_default(),
                     view.text.can_manage && view.text.channel.is_some(),
@@ -643,7 +646,8 @@ fn threads(view: &View, cx: &mut Context<Chat>) -> AnyElement {
 }
 
 /// The Server log's muted mark and options button with its menu: the five
-/// filters, Mute the feed and Clear the log.
+/// filters, Mute the feed, Clear the log and, where it is kept on this
+/// computer, Clear saved log.
 fn log_options(chat: &Chat, cx: &mut Context<Chat>) -> Vec<AnyElement> {
     use crate::ui::{MenuRow, Popover, menu_rule, popover::Placement, popover_surface};
     let mut out = Vec::new();
@@ -740,7 +744,16 @@ fn log_options(chat: &Chat, cx: &mut Context<Chat>) -> Vec<AnyElement> {
                 .icon_size(theme::sp(18.))
                 .icon_colour(theme::TEXT_3)
                 .on_click(cx.listener(|this, _, _, cx| this.clear_log(cx))),
-        );
+        )
+        .when(chat.log_is_kept(cx), |menu| {
+            menu.child(
+                MenuRow::new("vlog-clear-saved", "Clear saved log…")
+                    .icon("delete")
+                    .icon_size(theme::sp(18.))
+                    .icon_colour(theme::TEXT_3)
+                    .on_click(cx.listener(|this, _, _, cx| this.ask_to_clear_kept_log(cx))),
+            )
+        });
     out.push(
         Popover::new(
             "vlog-options-menu",
@@ -761,15 +774,16 @@ fn log_options(chat: &Chat, cx: &mut Context<Chat>) -> Vec<AnyElement> {
 }
 
 /// The Server log (`ServerLogPanel`): one event a line, time first, the
-/// icon in its kind's colour.
-fn log(chat: &Chat, view: &View) -> AnyElement {
+/// icon in its kind's colour. Lines kept from earlier connections come
+/// first, under their days.
+fn log(chat: &mut Chat, view: &View) -> AnyElement {
     let me = view.board.standing.me;
     let entries = &view.board.log.entries;
-    let shown: Vec<_> = entries.iter().filter(|e| chat.log_shows(e)).collect();
-    if shown.is_empty() {
+    let rows = chat.log_rows(&view.board.log);
+    if rows.is_empty() {
         return div()
-            .my(theme::sp(24.))
-            .mx(theme::sp(8.))
+            .my(theme::sp(30.))
+            .mx(theme::sp(16.))
             .text_size(theme::TEXT_CONTROL)
             .text_color(theme::TEXT_3)
             .text_center()
@@ -780,84 +794,137 @@ fn log(chat: &Chat, view: &View) -> AnyElement {
             })
             .into_any_element();
     }
+    let list = chat.kept_log.list.clone();
+    let count = rows.len();
     div()
         .id("vlog-list")
+        .relative()
         .flex()
         .flex_col()
+        .size_full()
+        .min_h_0()
         .role(gpui::Role::Log)
         .aria_label("Server events")
-        .children(shown.into_iter().map(|e| {
-            let colour = match e.kind {
-                LogKind::People => theme::ONLINE,
-                LogKind::Moves => gpui::rgb(0x5b8def),
-                LogKind::Status => gpui::rgb(0xf0a73a),
-                LogKind::Files => gpui::rgb(0xa77bf3),
-                LogKind::Server => theme::ACCENT_TEXT,
-            };
-            // `.vlogline__text`: the name bold in the text colour, then
-            // the rest ("You are away" for oneself).
-            let (who, rest) = e.parts(me);
-            let (line, bold) = match who {
-                Some(name) => {
-                    let space = if rest.starts_with('\'') { "" } else { " " };
-                    (format!("{name}{space}{rest}"), Some(0..name.len()))
-                }
-                None => (rest, None),
-            };
-            let highlights: Vec<_> = bold
-                .into_iter()
-                .map(|range| {
-                    (
-                        range,
-                        gpui::HighlightStyle {
-                            color: Some(theme::colour(theme::TEXT)),
-                            font_weight: Some(FontWeight::SEMIBOLD),
-                            ..Default::default()
-                        },
-                    )
-                })
-                .collect();
-            // `.vlogline`: baseline-aligned in 1.0.0; the 11px time sits
-            // 3px below the 13px text's line box top, the icon centred.
+        .child(
+            gpui::list(list.clone(), move |ix, _, _| {
+                let row = match rows.get(ix) {
+                    Some(LogRow::Line(e)) => log_line(ix, e, me),
+                    Some(LogRow::Day(day)) => log_rule(day.clone(), theme::BORDER, theme::TEXT_3),
+                    Some(LogRow::Now) => log_rule(
+                        "Since you connected".into(),
+                        theme::ACCENT,
+                        theme::ACCENT_TEXT,
+                    ),
+                    None => div().into_any_element(),
+                };
+                div()
+                    .px(theme::sp(8.))
+                    .when(ix == 0, |d| d.pt(theme::sp(6.)))
+                    .when(ix + 1 == count, |d| d.pb(theme::sp(12.)))
+                    .child(row)
+                    .into_any_element()
+            })
+            .flex_1()
+            .min_h_0(),
+        )
+        .child(crate::ui::Scrollbar::list("vlog-scroll", &list))
+        .into_any_element()
+}
+
+/// A day's heading, or where this connection starts.
+fn log_rule(label: SharedString, rule: gpui::Rgba, text: gpui::Rgba) -> AnyElement {
+    let side = || div().flex_1().h(theme::sp(1.)).bg(rule);
+    div()
+        .flex()
+        .items_center()
+        .gap(theme::sp(8.))
+        .px(theme::sp(8.))
+        .py(theme::sp(8.))
+        .child(side())
+        .child(
             div()
-                .id(("vlogline", e.seq))
-                .flex()
-                .items_start()
-                .gap(theme::sp(8.))
-                .py(theme::sp(4.))
-                .px(theme::sp(8.))
-                .rounded(theme::RADIUS_CONTROL)
-                .hover(|s| s.bg(theme::SURFACE))
-                .text_size(theme::TEXT_CONTROL)
-                .line_height(theme::sp(18.2))
-                .text_color(theme::TEXT_3)
-                .tooltip(crate::ui::tooltip(invid_core::local_time::date_time(
-                    (e.at / 1000) as i64,
-                )))
-                .child(
-                    div()
-                        .flex_none()
-                        .w(theme::sp(52.))
-                        .mt(theme::sp(3.))
-                        .text_size(theme::sp(11.))
-                        .line_height(theme::sp(15.4))
-                        .whitespace_nowrap()
-                        .font_features(theme::tabular_nums())
-                        .child(invid_core::local_time::clock_time((e.at / 1000) as i64)),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .self_center()
-                        .child(Icon::new(e.icon).size(theme::sp(14.)).color(colour)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(gpui::StyledText::new(line).with_highlights(highlights)),
-                )
-        }))
+                .flex_none()
+                .text_size(theme::sp(11.))
+                .line_height(theme::sp(15.4))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(text)
+                .child(label),
+        )
+        .child(side())
+        .into_any_element()
+}
+
+fn log_line(ix: usize, e: &LogEntry, me: u64) -> AnyElement {
+    let colour = match e.kind {
+        LogKind::People => theme::ONLINE,
+        LogKind::Moves => gpui::rgb(0x5b8def),
+        LogKind::Status => gpui::rgb(0xf0a73a),
+        LogKind::Files => gpui::rgb(0xa77bf3),
+        LogKind::Server => theme::ACCENT_TEXT,
+    };
+    // `.vlogline__text`: the name bold in the text colour, then
+    // the rest ("You are away" for oneself).
+    let (who, rest) = e.parts(me);
+    let (line, bold) = match who {
+        Some(name) => {
+            let space = if rest.starts_with('\'') { "" } else { " " };
+            (format!("{name}{space}{rest}"), Some(0..name.len()))
+        }
+        None => (rest, None),
+    };
+    let highlights: Vec<_> = bold
+        .into_iter()
+        .map(|range| {
+            (
+                range,
+                gpui::HighlightStyle {
+                    color: Some(theme::colour(theme::TEXT)),
+                    font_weight: Some(FontWeight::SEMIBOLD),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    // `.vlogline`: baseline-aligned in 1.0.0; the 11px time sits
+    // 3px below the 13px text's line box top, the icon centred.
+    div()
+        .id(("vlogline", ix))
+        .flex()
+        .items_start()
+        .gap(theme::sp(8.))
+        .py(theme::sp(4.))
+        .px(theme::sp(8.))
+        .rounded(theme::RADIUS_CONTROL)
+        .hover(|s| s.bg(theme::SURFACE))
+        .text_size(theme::TEXT_CONTROL)
+        .line_height(theme::sp(18.2))
+        .text_color(theme::TEXT_3)
+        .tooltip(crate::ui::tooltip(invid_core::local_time::date_time(
+            (e.at / 1000) as i64,
+        )))
+        .child(
+            div()
+                .flex_none()
+                .w(theme::sp(52.))
+                .mt(theme::sp(3.))
+                .text_size(theme::sp(11.))
+                .line_height(theme::sp(15.4))
+                .whitespace_nowrap()
+                .font_features(theme::tabular_nums())
+                .child(invid_core::local_time::clock_time((e.at / 1000) as i64)),
+        )
+        .child(
+            div()
+                .flex_none()
+                .self_center()
+                .child(Icon::new(e.icon).size(theme::sp(14.)).color(colour)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(gpui::StyledText::new(line).with_highlights(highlights)),
+        )
         .into_any_element()
 }
 
@@ -943,9 +1010,17 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
                 model::Presence::Away => Presence::Idle,
                 model::Presence::Offline => Presence::Offline,
             };
+            let status = (e.status.as_ref())
+                .map(|s| super::status::line(&chat.session, view, s, cx))
+                .filter(|s| !s.words.is_empty());
+            let online = view.members.iter().find(|m| m.id == id);
+            let recording = online.is_some_and(|m| m.recording);
+            let priority = online.is_some_and(|m| m.priority);
+            let whispering = super::whisper::from(view, id);
             let you = if id == me { " (you)" } else { "" };
             let label = [
                 Some(format!("{}{you}", e.name)),
+                (e.account != e.name).then(|| format!("account name {}", e.account)),
                 e.admin.then(|| "Admin".to_string()),
                 Some(match e.presence {
                     model::Presence::Online => "online".into(),
@@ -953,6 +1028,10 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
                     model::Presence::Offline => "offline".into(),
                 }),
                 Some(detail.clone()),
+                recording.then(|| "recording".into()),
+                priority.then(|| "priority speaker".into()),
+                whispering.then(|| "whispering to you".into()),
+                status.as_ref().map(|s| s.words.clone()),
                 (!held.is_empty()).then(|| {
                     held.iter()
                         .map(|r| r.name.clone())
@@ -978,9 +1057,13 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
                 label: label.into(),
                 colour,
                 admin: e.admin,
+                recording,
+                priority,
+                whispering,
                 icon,
                 tone,
                 detail: detail.into(),
+                status,
                 top: top.map(|(role, more)| {
                     let dot = role
                         .colour
@@ -1069,7 +1152,8 @@ impl MemberItem {
         match self {
             MemberItem::Empty(_) => 0,
             MemberItem::Head { .. } => 1,
-            MemberItem::Row(r) => 2 + r.id,
+            // A person's row is taller with a status.
+            MemberItem::Row(r) => 2 + r.id * 2 + u64::from(r.status.is_some()),
         }
     }
 }
@@ -1087,9 +1171,14 @@ struct MemberRow {
     label: SharedString,
     colour: Option<gpui::Rgba>,
     admin: bool,
+    recording: bool,
+    priority: bool,
+    whispering: bool,
     icon: Option<&'static str>,
     tone: gpui::Rgba,
     detail: SharedString,
+    /// Their custom status, on a line of its own.
+    status: Option<crate::ui::StatusLine>,
     top: Option<(gpui::Rgba, SharedString, usize)>,
 }
 
@@ -1158,7 +1247,7 @@ fn member_item(
                 .flex()
                 .items_center()
                 .gap(theme::sp(10.))
-                .h(theme::sp(44.))
+                .h(theme::sp(if r.status.is_some() { 60. } else { 44. }))
                 .px(theme::sp(8.))
                 .when(!r.last, |d| d.mb(theme::sp(1.)))
                 .rounded(theme::RADIUS_CONTROL)
@@ -1210,6 +1299,11 @@ fn member_item(
                                         .text_color(r.colour.unwrap_or(theme::TEXT_2))
                                         .child(r.name.clone()),
                                 )
+                                .when(r.recording, |d| d.child(super::recording::mark(14.)))
+                                .when(r.whispering, |d| d.child(super::whisper::mark(14.)))
+                                .when(r.priority, |d| {
+                                    d.child(super::recording::priority_mark(14.))
+                                })
                                 .when(r.admin, |d| {
                                     d.child(
                                         Icon::new("shield")
@@ -1230,7 +1324,16 @@ fn member_item(
                                     d.child(Icon::new(i).size(theme::sp(14.)).color(r.tone))
                                 })
                                 .child(div().truncate().child(r.detail.clone())),
-                        ),
+                        )
+                        .when_some(r.status.clone(), |d, status| {
+                            d.child(
+                                status
+                                    .element()
+                                    .h(theme::sp(16.2))
+                                    .text_size(theme::TEXT_META)
+                                    .text_color(theme::TEXT_2),
+                            )
+                        }),
                 )
                 .when_some(r.top.clone(), |d, (dot, role, more)| {
                     d.child(

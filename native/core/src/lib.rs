@@ -12,6 +12,8 @@ pub mod discovery;
 mod e2ee;
 pub mod file_list;
 pub mod inbox;
+pub mod invite;
+pub mod invite_link;
 pub mod link_preview;
 pub mod local_time;
 mod mentions;
@@ -21,11 +23,13 @@ pub mod network;
 mod pins;
 pub mod profile_preview;
 pub mod reconnect;
+pub mod recording;
 pub mod session;
 pub mod settings;
 pub mod share;
 pub mod sidebar;
 pub mod sounds;
+pub mod status;
 pub mod text;
 pub mod video;
 mod video_codec;
@@ -34,6 +38,7 @@ pub mod voice_note;
 pub mod voice_settings;
 mod voice_tls;
 pub mod watch;
+pub mod whisper;
 
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU16;
@@ -155,7 +160,11 @@ pub fn parse_address(text: &str) -> Option<(String, u16)> {
             text
         }
     });
-    let text = text.split('/').next().unwrap_or_default();
+    parse_endpoint(text.split('/').next().unwrap_or_default())
+}
+
+/// `host`, `host:port` or `[ipv6]:port` and nothing else.
+fn parse_endpoint(text: &str) -> Option<(String, u16)> {
     let (host, port) = match text.strip_prefix('[') {
         Some(rest) => {
             let (host, tail) = rest.split_once(']')?;

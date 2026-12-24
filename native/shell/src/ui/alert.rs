@@ -67,6 +67,9 @@ impl RenderOnce for Alert {
                 div()
                     .flex()
                     .flex_col()
+                    // Long text wraps rather than running out of the box.
+                    .flex_1()
+                    .min_w_0()
                     .gap(sp(2.))
                     .when_some(self.title, |d, title| {
                         d.child(

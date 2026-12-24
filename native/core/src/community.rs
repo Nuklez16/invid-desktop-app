@@ -28,6 +28,8 @@ const TYPING_EVERY: Duration = Duration::from_secs(2);
 pub const AWAY_MAX: usize = 80;
 /// The longest role name the server takes, in characters.
 pub const ROLE_NAME_MAX: usize = 32;
+/// The longest nickname the server takes, in UTF-16 units.
+pub const NICKNAME_MAX: usize = 32;
 const MAX_ID: u64 = 9_007_199_254_740_991;
 
 /// Text from the server for display: control and direction characters
@@ -115,7 +117,11 @@ pub(crate) fn roles(value: &Value) -> Vec<Role> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KnownMember {
     pub user_id: u64,
+    /// The account name. To show someone, use [`KnownMember::shown`] or
+    /// `session::View::name_of`.
     pub name: String,
+    /// What they are called on this server (`member.nickname`), or None.
+    pub nickname: Option<String>,
     /// Role ids held; Admin is among them.
     pub role_ids: Vec<String>,
     /// When their last connection closed (ms), or None.
@@ -129,11 +135,34 @@ impl KnownMember {
         Some(Self {
             user_id: user_id(&v["userId"])?,
             name: display(&v["name"], 64),
+            nickname: read_nickname(&v["nickname"]),
             role_ids: strings(&v["roleIds"], MAX_ROLES, 64),
             last_seen: v["lastSeen"].as_u64(),
             timeout_until: None,
         })
     }
+
+    /// The name to show for them.
+    pub fn shown(&self) -> &str {
+        crate::session::shown_name(self.nickname.as_deref(), &self.name)
+    }
+}
+
+/// A nickname from the server, cleaned for display; None for none.
+pub(crate) fn read_nickname(value: &Value) -> Option<String> {
+    let name = display(value, NICKNAME_MAX);
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// A nickname as typed, cleaned as the server cleans names: None when it is
+/// empty, which removes the nickname.
+pub fn nickname(text: &str) -> Result<Option<String>, &'static str> {
+    let name = clean_name(text);
+    if name.encode_utf16().count() > NICKNAME_MAX {
+        return Err("A nickname is 1 to 32 characters.");
+    }
+    Ok((!name.is_empty()).then_some(name))
 }
 
 /// A banned person, for the bans dialog.
@@ -276,6 +305,10 @@ impl ServerInfo {
     pub fn has(&self, feature: &str) -> bool {
         self.features.iter().any(|f| f == feature)
     }
+    /// Whether a permission does anything here, and so is worth showing.
+    pub fn offers(&self, permission: &str) -> bool {
+        crate::sidebar::permission_feature(permission).is_none_or(|f| self.has(f))
+    }
     fn read(&mut self, v: &Value) {
         self.name = display(&v["name"], 100);
         self.version = display(&v["version"], 64);
@@ -391,6 +424,12 @@ pub enum Request {
     Typing(String),
     /// The away message sent with the away state (up to 80 characters).
     AwayMessage(String),
+    /// The custom status shown beside this person's name, or None to clear
+    /// it. Kept for later connections, and sent again after each.
+    Status(Option<crate::status::CustomStatus>),
+    /// Name someone on this server, or None to remove their nickname.
+    /// Oneself with one's own id; others need `nickname.manage` and rank.
+    Nickname(u64, Option<String>),
     /// Show the engine's developer figures in `developer`.
     DeveloperStats(bool),
     /// Someone's security code and trust, into `security.code`; also
@@ -399,6 +438,18 @@ pub enum Request {
     /// This person compared someone's code and it matched: trust their
     /// devices as they are now. Refused if they changed meanwhile.
     ConfirmCode(u64, String),
+    /// Make an invite, answered in `made_invite`: the channel it leads to,
+    /// how many hours it lasts (one of `invite::HOURS`) and how many people
+    /// may use it, with None for no channel, no end and no limit.
+    CreateInvite {
+        channel: Option<String>,
+        hours: Option<u32>,
+        max_uses: Option<u32>,
+    },
+    /// Load the invites this person may manage into `invites`.
+    ListInvites,
+    /// Stop an invite working, by its token.
+    RevokeInvite(zeroize::Zeroizing<String>),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -438,6 +489,11 @@ pub enum Kind {
     RemoveDevice,
     Info,
     ConfirmCode,
+    Nickname,
+    Status,
+    CreateInvite,
+    ListInvites,
+    RevokeInvite,
 }
 
 /// The answer to one request, in words for the person.
@@ -477,6 +533,8 @@ pub struct Community {
     pub typing: Vec<(String, u64, Instant)>,
     /// The away message last set here.
     pub away_message: String,
+    /// The custom status last set here, until its time passes.
+    pub status: Option<crate::status::CustomStatus>,
     /// This app's own media figures, while in a channel.
     pub stats: Option<MediaStats>,
     /// The engine's latest figures while in voice: name and value. Copy
@@ -487,6 +545,15 @@ pub struct Community {
     pub info: Option<MemberInfo>,
     /// When it came, so times in it can keep counting.
     pub info_at: Option<Instant>,
+    /// The invites this person may manage, once listed: live ones first.
+    pub invites: Option<Vec<crate::invite::Invite>>,
+    /// The invite last made here.
+    pub made_invite: Option<crate::invite::Invite>,
+    /// Where this session reached the server, for making links.
+    pub reached: Option<crate::invite::Reached>,
+    /// The channel the link just used leads to, in the first session after
+    /// joining with one. It may be gone, or not for this person to see.
+    pub invite_channel: Option<String>,
     /// The latest outcome and its sequence number, which grows with each.
     pub result: Option<(u64, Outcome)>,
 }
@@ -566,14 +633,7 @@ impl crate::session::View {
             })
             .unwrap_or_else(|| "thread".into());
         let title = format!("{} · #{channel}", self.community.server.name);
-        let mut users: HashMap<u64, String> = self
-            .community
-            .known
-            .iter()
-            .flatten()
-            .map(|m| (m.user_id, m.name.clone()))
-            .collect();
-        users.extend(self.members.iter().map(|m| (m.id, m.username.clone())));
+        let users = self.names();
         let roles: HashMap<String, String> = self
             .community
             .roles
@@ -584,7 +644,7 @@ impl crate::session::View {
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let line = format!(
             "{}: {}",
-            alert.author,
+            self.author_name(alert.author_id, &alert.author),
             if text.is_empty() {
                 "Sent an attachment"
             } else {
@@ -616,6 +676,9 @@ pub(crate) enum Pending {
     /// Nothing is awaited (typing).
     None,
     Plain(Kind),
+    /// The saved status, sent without being asked to: a time-out that
+    /// refuses it is no news.
+    SavedStatus,
     /// `RefreshInfo`: no outcome either way.
     Refresh,
     Page {
@@ -631,7 +694,12 @@ pub(crate) struct Tracker {
     seq: u64,
     paging: Option<Vec<KnownMember>>,
     typed: Option<(String, Instant)>,
+    /// When to send the status again that a time-out refused.
+    status_again: Option<Instant>,
 }
+
+/// The longest wait before a status refused for a time-out is tried again.
+const STATUS_AGAIN_MAX: Duration = Duration::from_secs(24 * 3600);
 
 fn known_upsert(list: &mut Vec<KnownMember>, member: KnownMember) {
     if let Some(old) = list.iter_mut().find(|m| m.user_id == member.user_id) {
@@ -644,10 +712,22 @@ fn known_upsert(list: &mut Vec<KnownMember>, member: KnownMember) {
     }
 }
 
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
 fn refusal(reply: &Value) -> String {
     let message = display(&reply["message"], 300);
     if !message.trim().is_empty() {
-        return message;
+        // How long to wait, when it says (ms).
+        return match reply["retryAfter"].as_u64() {
+            Some(ms) if reply["error"] == "slow_down" => {
+                format!("{message} Try again in {} s.", ms.div_ceil(1000).max(1))
+            }
+            _ => message,
+        };
     }
     match reply["error"].as_str().unwrap_or("") {
         "forbidden" => "You don't have permission to do that.",
@@ -655,6 +735,7 @@ fn refusal(reply: &Value) -> String {
         "invalid" => "The server did not accept that.",
         "invalid_key" => "That key is not valid.",
         "slow_down" => "Wait a moment and try again.",
+        "timed_out" => "You are timed out.",
         "full" => "The limit has been reached.",
         "unknown_op" => "This server cannot do that.",
         _ => "The server refused that.",
@@ -670,29 +751,41 @@ fn done(kind: Kind) -> &'static str {
         Kind::ReorderRoles => "Role order saved.",
         Kind::MemberRoles => "Roles updated.",
         Kind::MemberAdmin => "Admin updated.",
-        Kind::ListMembers | Kind::ListBans | Kind::Info => "",
+        Kind::ListMembers | Kind::ListBans | Kind::Info | Kind::ListInvites => "",
+        Kind::CreateInvite => "Invite link made.",
+        Kind::RevokeInvite => "Invite revoked.",
         Kind::Unban => "Unbanned.",
         Kind::RedeemKey => "Key redeemed: you are an Admin.",
         Kind::Leave => "You left the server.",
         Kind::RemoveDevice => "Device removed.",
         Kind::ConfirmCode => "Security code confirmed.",
+        Kind::Nickname => "Nickname saved.",
+        Kind::Status => "",
     }
 }
 
+/// As the server cleans names: no control or invisible characters.
+fn clean_name(name: &str) -> String {
+    let mut kept = String::with_capacity(name.len());
+    for c in name.chars() {
+        let hidden = c.is_control()
+            || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}');
+        // A joiner inside an emoji ("👩‍💻") stays.
+        let joins = c == '\u{200D}'
+            && (kept.chars().next_back()).is_some_and(|p| !p.is_ascii() && !p.is_alphabetic());
+        if !hidden || joins {
+            kept.push(c);
+        }
+    }
+    kept.trim().to_owned()
+}
+
 fn role_name(name: &str) -> Result<String, &'static str> {
-    // As the server cleans names: no control or invisible characters.
-    let name: String = name
-        .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
-        })
-        .collect();
-    let name = name.trim();
+    let name = clean_name(name);
     if name.is_empty() || name.chars().count() > ROLE_NAME_MAX {
         return Err("A role's name is 1 to 32 characters.");
     }
-    Ok(name.to_owned())
+    Ok(name)
 }
 
 fn checked_colour(c: &Option<String>) -> Result<Value, &'static str> {
@@ -835,9 +928,42 @@ impl Tracker {
                 view.away_message = crate::inbox::display_text(text.trim(), AWAY_MAX);
                 return None;
             }
+            Request::Status(status) => {
+                let status = status.filter(|s| !s.over(now_ms()));
+                view.status = status;
+                // Sent by the session, with how it is muted.
+                return None;
+            }
+            Request::Nickname(user, name) => nickname(name.as_deref().unwrap_or_default())
+                .map(|name| (json!({"op":"nickname.set","userId":user,"name":name}), plain(Kind::Nickname)))
+                .map_err(|e| (Kind::Nickname, e)),
             Request::DeveloperStats(on) => {
                 view.developer_on = on;
                 return None;
+            }
+            Request::CreateInvite { channel, hours, max_uses } => {
+                if hours.is_some_and(|h| !crate::invite::HOURS.contains(&h))
+                    || max_uses.is_some_and(|n| !(1..=crate::invite::USES_MAX).contains(&n))
+                {
+                    Err((Kind::CreateInvite, "Those limits are not valid."))
+                } else {
+                    let mut record = json!({"op":"invite.create"});
+                    // What is not limited is left out.
+                    if let Some(channel) = channel {
+                        record["channelId"] = channel.into();
+                    }
+                    if let Some(hours) = hours {
+                        record["hours"] = hours.into();
+                    }
+                    if let Some(uses) = max_uses {
+                        record["maxUses"] = uses.into();
+                    }
+                    Ok((record, plain(Kind::CreateInvite)))
+                }
+            }
+            Request::ListInvites => Ok((json!({"op":"invite.list"}), plain(Kind::ListInvites))),
+            Request::RevokeInvite(token) => {
+                Ok((json!({"op":"invite.revoke","token":*token}), plain(Kind::RevokeInvite)))
             }
             // Answered by the session from its pins.
             Request::SecurityCode(_) | Request::ConfirmCode(..) => return None,
@@ -855,6 +981,51 @@ impl Tracker {
         if pending != Pending::None {
             self.pending.insert(id, pending);
         }
+    }
+
+    /// When the status that a time-out refused is to be sent again.
+    pub(crate) fn status_again(&self) -> Option<Instant> {
+        self.status_again
+    }
+
+    /// The time-out was lifted: a status it refused is sent now.
+    pub(crate) fn timeout_over(&mut self) {
+        if self.status_again.is_some() {
+            self.status_again = Some(Instant::now());
+        }
+    }
+
+    /// The status is being sent, or there is none any more.
+    pub(crate) fn status_settled(&mut self) {
+        self.status_again = None;
+    }
+
+    /// The server refused the status. One refused for a time-out is kept
+    /// and sent again when that ends; one refused for good is dropped.
+    fn status_refused(&mut self, view: &mut Community, reply: &Value, asked: bool) {
+        let mut message = refusal(reply);
+        match reply["error"].as_str() {
+            Some("timed_out") => {
+                if view.status.is_some() {
+                    let left = reply["retryAfter"].as_u64().or_else(|| {
+                        let until = reply["timeoutUntil"].as_u64()?;
+                        Some(until.saturating_sub(now_ms()))
+                    });
+                    let wait = Duration::from_millis(left.unwrap_or(60_000))
+                        .clamp(Duration::from_secs(1), STATUS_AGAIN_MAX);
+                    self.status_again = Some(Instant::now() + wait);
+                }
+                if !asked {
+                    return;
+                }
+                message = "You can't change your status while you're timed out. The new one is shown when the time-out ends.".into();
+            }
+            // It passes.
+            Some("busy") => {}
+            // Anything else would be refused again.
+            _ => view.status = None,
+        }
+        self.finish(view, Kind::Status, false, message, None);
     }
 
     /// An answer to one of these requests; None when it was not one.
@@ -919,6 +1090,16 @@ impl Tracker {
                 view.listing = false;
                 Some(Follow::Nothing)
             }
+            Pending::SavedStatus => {
+                if !ok {
+                    self.status_refused(view, reply, false);
+                }
+                Some(Follow::Nothing)
+            }
+            Pending::Plain(Kind::Status) if !ok => {
+                self.status_refused(view, reply, true);
+                Some(Follow::Nothing)
+            }
             Pending::Plain(kind) => {
                 if !ok {
                     self.finish(view, kind, false, refusal(reply), None);
@@ -926,6 +1107,12 @@ impl Tracker {
                 }
                 match kind {
                     Kind::ListBans => view.bans = Some(bans(&reply["bans"])),
+                    Kind::ListInvites => {
+                        view.invites = Some(crate::invite::invites(&reply["invites"]));
+                    }
+                    Kind::CreateInvite => {
+                        view.made_invite = crate::invite::Invite::read(&reply["invite"]);
+                    }
                     Kind::Info => {
                         view.info = member_info(&reply["info"]);
                         view.info_at = Some(Instant::now());
@@ -943,10 +1130,14 @@ impl Tracker {
                     view.roles.sort_by_key(|r| r.position);
                 }
                 self.finish(view, kind, true, done(kind).into(), role);
-                Some(if kind == Kind::Leave {
-                    Follow::Left
-                } else {
-                    Follow::Nothing
+                Some(match kind {
+                    Kind::Leave => Follow::Left,
+                    // The server doesn't announce changes to invites.
+                    Kind::CreateInvite | Kind::RevokeInvite => Follow::Send(
+                        json!({"op":"invite.list"}),
+                        Pending::Plain(Kind::ListInvites),
+                    ),
+                    _ => Follow::Nothing,
                 })
             }
         }
@@ -1149,6 +1340,295 @@ mod picture_tests {
         };
         assert_eq!(view.notification(&empty).1, "Ana: Sent an attachment");
         assert!(!format!("{alert:?}").contains("there"));
+    }
+
+    /// Sam (5) is Captain here, Ana (6) left with a nickname, Bo (7) with
+    /// none.
+    fn nicknamed() -> crate::session::View {
+        let known = |id: u64, name: &str, nickname: Value| {
+            KnownMember::read(&json!({"userId":id,"name":name,"roleIds":[],"nickname":nickname}))
+                .unwrap()
+        };
+        crate::session::View {
+            channels: Default::default(),
+            members: crate::session::members(&json!([{"id":5,"username":"Sam","devices":1,
+                "nickname":" Captain\u{202e} ","muted":false,"deafened":false,
+                "serverMuted":false,"away":false,"admin":false,
+                "status":{"text":"Raiding","emoji":"🎮","until":50}},
+                {"id":8,"username":"Di","devices":1,"nickname":"","muted":false,
+                "deafened":false,"serverMuted":false,"away":false,"admin":false,"status":7}]))
+            .unwrap(),
+            voice: Default::default(),
+            text: Default::default(),
+            board: Default::default(),
+            community: Box::new(Community {
+                known: Some(vec![
+                    // Older than what the connected list says.
+                    known(5, "Sam", json!("Old")),
+                    known(6, "Ana", json!("Wren")),
+                    known(7, "Bo", Value::Null),
+                    known(8, "Di", json!("Stale")),
+                ]),
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn invites_are_made_listed_and_revoked() {
+        use crate::invite::State;
+        let token = "AbCdEfGhIjKlMnOpQrSt_-";
+        let invite = |uses: u32| {
+            json!({"token":token,"creator":{"id":5,"username":"Sam"},"channelId":null,
+                "createdAt":1,"expiresAt":null,"maxUses":5,"uses":uses,"revoked":false})
+        };
+        let (mut view, mut asks) = (Community::default(), Tracker::default());
+        let make = |channel: Option<&str>, hours, max_uses| Request::CreateInvite {
+            channel: channel.map(Into::into),
+            hours,
+            max_uses,
+        };
+        // Limits the server doesn't offer never leave.
+        for (hours, uses) in [(Some(2), None), (None, Some(0)), (None, Some(1001))] {
+            assert!(asks.prepare(&mut view, make(None, hours, uses)).is_none());
+            assert!(!view.result.take().unwrap().1.ok);
+        }
+        let (record, _) = asks.prepare(&mut view, make(None, None, None)).unwrap();
+        assert_eq!(record, json!({"op":"invite.create"}));
+        let (record, pending) =
+            (asks.prepare(&mut view, make(Some("c1"), Some(24), Some(5)))).unwrap();
+        assert_eq!(
+            record,
+            json!({"op":"invite.create","channelId":"c1","hours":24,"maxUses":5})
+        );
+        asks.sent(1, pending);
+        // Made: the list is asked for again.
+        let follow = asks.reply(&mut view, &json!({"re":1,"ok":true,"invite":invite(0)}));
+        let Some(Follow::Send(record, pending)) = follow else {
+            panic!("not listed again");
+        };
+        assert_eq!(record, json!({"op":"invite.list"}));
+        assert_eq!(view.made_invite.as_ref().unwrap().token, token);
+        assert_eq!(view.result.as_ref().unwrap().1.kind, Kind::CreateInvite);
+        asks.sent(2, pending);
+        let follow = asks.reply(
+            &mut view,
+            &json!({"re":2,"ok":true,"invites":[invite(5), 3]}),
+        );
+        assert_eq!(follow, Some(Follow::Nothing));
+        let list = view.invites.clone().unwrap();
+        assert_eq!((list.len(), list[0].state(2)), (1, State::UsedUp));
+        let (record, pending) = asks
+            .prepare(&mut view, Request::RevokeInvite(token.to_owned().into()))
+            .unwrap();
+        assert_eq!(record, json!({"op":"invite.revoke","token":token}));
+        asks.sent(3, pending);
+        // Refused: in the server's words, and the list stays.
+        asks.reply(
+            &mut view,
+            &json!({"re":3,"ok":false,"error":"forbidden","message":"No."}),
+        );
+        let (_, outcome) = view.result.clone().unwrap();
+        assert_eq!((outcome.ok, outcome.message.as_str()), (false, "No."));
+        assert_eq!(view.invites, Some(list));
+    }
+
+    #[test]
+    fn one_name_is_shown_for_a_person_everywhere() {
+        let view = nicknamed();
+        assert_eq!(view.name_of(5), Some("Captain"));
+        assert_eq!(view.name_of(6), Some("Wren"));
+        assert_eq!(view.name_of(7), Some("Bo"));
+        // Connected without a nickname: the older list doesn't bring it back.
+        assert_eq!(view.name_of(8), Some("Di"));
+        assert_eq!(view.name_of(9), None);
+        // Someone who left the server keeps the name their message carries.
+        assert_eq!(view.author_name(9, "Zed"), "Zed");
+        assert_eq!(view.author_name(5, "Sam"), "Captain");
+        assert_eq!(view.name_for_account("Ana"), "Wren");
+        assert_eq!(view.name_for_account("Nobody"), "Nobody");
+        assert_eq!(view.account_behind(5), Some("Sam"));
+        assert_eq!(view.account_behind(6), Some("Ana"));
+        assert_eq!(
+            (view.account_behind(7), view.account_behind(8)),
+            (None, None)
+        );
+        let names = view.names();
+        assert_eq!(
+            (names[&5].as_str(), names[&6].as_str()),
+            ("Captain", "Wren")
+        );
+        assert_eq!(view.accounts_behind()[&5], "Sam");
+        assert!(!view.accounts_behind().contains_key(&7));
+        // Notifications use it for the author and for people mentioned.
+        let alert = crate::text::Alert {
+            seq: 1,
+            channel: "c".into(),
+            message_id: 1,
+            author_id: 6,
+            author: "Ana".into(),
+            text: "hi <@5>".into(),
+            attachments: 0,
+            mentioned: false,
+        };
+        assert_eq!(view.notification(&alert).1, "Wren: hi @Captain");
+        let quote = crate::text::Quote {
+            author_id: 5,
+            author: "Sam".into(),
+            words: "in 5".into(),
+        };
+        assert_eq!(quote.line(&view), "Captain · in 5");
+    }
+
+    #[test]
+    fn members_carry_a_status_until_it_is_over() {
+        let view = nicknamed();
+        let sam = &view.members[0];
+        assert_eq!(sam.status_at(49).map(|s| s.text.as_str()), Some("Raiding"));
+        assert_eq!(sam.status_at(50), None);
+        // An odd one is no reason to refuse the list.
+        assert_eq!(view.members[1].status, None);
+    }
+
+    #[test]
+    fn nicknames_are_cleaned_and_counted_as_the_server_does() {
+        assert_eq!(nickname("  Big\n Ben\u{200b} "), Ok(Some("Big Ben".into())));
+        assert_eq!(nickname("  "), Ok(None));
+        assert_eq!(nickname("👩‍💻").unwrap().unwrap(), "👩‍💻");
+        assert_eq!(nickname("a\u{200d}b"), Ok(Some("ab".into())));
+        assert!(nickname(&"a".repeat(32)).is_ok());
+        assert!(nickname(&"a".repeat(33)).is_err());
+        assert!(nickname(&"🦀".repeat(17)).is_err());
+    }
+
+    #[test]
+    fn nickname_requests_and_their_refusals() {
+        let (mut tracker, mut view) = (Tracker::default(), Community::default());
+        let ask = |t: &mut Tracker, v: &mut Community, name: Option<&str>| {
+            t.prepare(v, Request::Nickname(5, name.map(str::to_owned)))
+        };
+        let (record, pending) = ask(&mut tracker, &mut view, Some(" Cap ")).unwrap();
+        assert_eq!(record, json!({"op":"nickname.set","userId":5,"name":"Cap"}));
+        assert_eq!(
+            ask(&mut tracker, &mut view, None).unwrap().0["name"],
+            Value::Null
+        );
+        assert!(ask(&mut tracker, &mut view, Some(&"a".repeat(33))).is_none());
+        assert!(!view.result.as_ref().unwrap().1.ok);
+        let mut said = |reply: Value| {
+            tracker.sent(1, pending.clone());
+            tracker.reply(&mut view, &reply).unwrap();
+            view.result.clone().unwrap().1.message
+        };
+        let refused = |error: &str, message: &str| json!({"re":1,"ok":false,"error":error,"message":message,"retryAfter":41_200});
+        assert_eq!(
+            said(refused(
+                "slow_down",
+                "You're changing nicknames too quickly."
+            )),
+            "You're changing nicknames too quickly. Try again in 42 s."
+        );
+        assert_eq!(
+            said(refused("timed_out", "You are timed out.")),
+            "You are timed out."
+        );
+        assert_eq!(
+            said(refused("forbidden", "")),
+            "You don't have permission to do that."
+        );
+    }
+
+    #[test]
+    fn a_status_is_kept_until_the_server_refuses_it() {
+        let (mut tracker, mut view) = (Tracker::default(), Community::default());
+        let status = |until| crate::status::CustomStatus::new("Raiding", None, until).unwrap();
+        let set = |t: &mut Tracker, v: &mut Community, s| {
+            assert!(t.prepare(v, Request::Status(s)).is_none());
+        };
+        set(&mut tracker, &mut view, status(Some(5)));
+        assert_eq!(view.status, None, "already over");
+        set(&mut tracker, &mut view, status(None));
+        assert!(view.status.is_some());
+        for (error, kept) in [("busy", true), ("invalid", false)] {
+            tracker.sent(1, Pending::Plain(Kind::Status));
+            let reply = json!({"re":1,"ok":false,"error":error});
+            tracker.reply(&mut view, &reply).unwrap();
+            assert_eq!(view.status.is_some(), kept, "{error}");
+        }
+    }
+
+    #[test]
+    fn a_status_refused_for_a_time_out_is_sent_again_when_it_ends() {
+        let (mut tracker, mut view) = (Tracker::default(), Community::default());
+        let refused = |more: Value| {
+            let mut reply = json!({"re":1,"ok":false,"error":"timed_out",
+                "message":"You are timed out and can't set a status for now."});
+            for (k, v) in more.as_object().unwrap() {
+                reply[k] = v.clone();
+            }
+            reply
+        };
+        let left = |t: &Tracker| {
+            let at = t.status_again().expect("sent again");
+            at.saturating_duration_since(Instant::now()).as_millis()
+        };
+        view.status = crate::status::CustomStatus::new("Raiding", None, None).unwrap();
+        // Sent again by itself, as on connecting: kept, and nothing is said.
+        tracker.sent(1, Pending::SavedStatus);
+        let reply = refused(json!({"retryAfter":90_000}));
+        tracker.reply(&mut view, &reply).unwrap();
+        assert!(view.status.is_some() && view.result.is_none());
+        assert!((80_000..=90_000).contains(&left(&tracker)));
+        // Set by hand: kept too, and the person is told.
+        tracker.sent(1, Pending::Plain(Kind::Status));
+        let reply = refused(json!({"timeoutUntil":now_ms() + 50_000}));
+        tracker.reply(&mut view, &reply).unwrap();
+        assert!(view.status.is_some());
+        assert!((40_000..=50_000).contains(&left(&tracker)));
+        let (_, said) = view.result.take().unwrap();
+        assert!(!said.ok && said.message.contains("while you're timed out"));
+        // Odd times are neither at once, for ever nor a panic.
+        for (ms, range) in [(0, 500..=1000), (u64::MAX, 60_000..=u128::MAX)] {
+            tracker.sent(1, Pending::SavedStatus);
+            let reply = refused(json!({"retryAfter":ms}));
+            tracker.reply(&mut view, &reply).unwrap();
+            assert!(range.contains(&left(&tracker)), "{ms}");
+        }
+        // Lifted early.
+        tracker.timeout_over();
+        assert_eq!(left(&tracker), 0);
+        tracker.status_settled();
+        tracker.timeout_over();
+        assert_eq!(tracker.status_again(), None);
+        // Cleared meanwhile: there is nothing to send again.
+        view.status = None;
+        tracker.sent(1, Pending::SavedStatus);
+        tracker.reply(&mut view, &refused(json!({}))).unwrap();
+        assert_eq!(tracker.status_again(), None);
+        // Refused for good: dropped, and said even when nobody asked.
+        view.status = crate::status::CustomStatus::new("Raiding", None, None).unwrap();
+        tracker.sent(1, Pending::SavedStatus);
+        let reply = json!({"re":1,"ok":false,"error":"invalid"});
+        tracker.reply(&mut view, &reply).unwrap();
+        assert!(view.status.is_none() && view.result.is_some());
+    }
+
+    #[test]
+    fn permissions_are_offered_with_their_feature() {
+        let mut server = ServerInfo::default();
+        assert!(server.offers("voice.speak") && server.offers("member.kick"));
+        for (key, feature) in [
+            ("poll.create", "poll.create"),
+            ("nickname.manage", "member.nickname"),
+            ("invite.create", "invite"),
+            ("voice.record", "voice.record"),
+            ("voice.priority", "voice.priority"),
+            ("voice.whisper", "voice.whisper"),
+        ] {
+            assert!(!server.offers(key), "{key}");
+            server.features = vec![feature.into()];
+            assert!(server.offers(key), "{key}");
+        }
     }
 
     #[test]

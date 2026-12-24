@@ -88,7 +88,7 @@ Priority: optional
 Section: net
 Installed-Size: $installed_size
 Depends: $depends, libfontconfig1, libvulkan1, libwayland-client0, libx11-6
-Recommends: gnome-keyring | kwalletmanager | keepassxc, xdg-desktop-portal, pipewire, mesa-vulkan-drivers | vulkan-icd, fonts-dejavu-core, libwebkit2gtk-4.1-0
+Recommends: gnome-keyring | kwalletmanager | keepassxc, xdg-desktop-portal, pipewire, mesa-vulkan-drivers | vulkan-icd, fonts-dejavu-core, libwebkit2gtk-4.1-0, desktop-file-utils
 Homepage: https://invid.au
 Description: Native desktop client for Invid.au
 CONTROL

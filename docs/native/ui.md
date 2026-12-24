@@ -64,7 +64,8 @@ Call `ui::init(cx)` once, after `Application::with_assets(Assets)`.
 | `Button::new(id, label)` | `.primary()`, `.ghost()`, `.danger(true)`, `.small()`, `.large()`, `.icon(name)`, `.square()`, `.block()`, `.disabled(b)`, `.title(tooltip)`, `.on_click` |
 | `IconButton::new(id, icon, label)` | 28px; `.medium()` for 36px, `.active(b)`, `.outlined()`, `.fill(b)`, `.expanded(b)`, `.child(badge)` |
 | `Icon::new(name)` | `.size`, `.fill(true)`, `.color`, `.hover_color(group, c)`. Names are Material Symbols; `assets::has_icon` checks one |
-| `TextField` (entity) | `cx.new(\|cx\| TextField::new(cx).placeholder(..))`; `.secret()`, `.multiline(max_h)`, `.chrome(FieldChrome::Large/Bare)`, `.leading_icon`, `.on_key(\|FieldKey, w, cx\| handled)` for Enter, Up, Escape; `.on_context_menu` for spelling items; `set_underlines(ranges)`; subscribe to `FieldEvent` |
+| `TextField` (entity) | `cx.new(\|cx\| TextField::new(cx).placeholder(..))`; `.secret()`, `.multiline(max_h)`, `.chrome(FieldChrome::Large/Bare)`, `.leading_icon`, `.on_key(\|FieldKey, w, cx\| handled)` for Enter, Up, Escape; `.on_context_menu` for extra right-click items; `set_underlines(ranges)`; subscribe to `FieldEvent` (`Moved` when only the caret did) |
+| `spelling::attach(&field, cx)` | checks the spelling in a `TextField` of prose: underlines, suggestions, Add to dictionary and Ignore, following the one Check spelling switch. Every box shares one speller, loaded once off the UI thread. Never attach it to names, passwords, searches or addresses |
 | `Switch`, `Checkbox` | `::new(id, checked, label).on_change(\|bool, w, cx\|)` |
 | `Slider::new(id, value, min, max)` | `.step`, `.label`, `.on_change(\|f32, ..\|)`; drag, click and keys |
 | `Select::new(id, options, selected)` | a dropdown list in a popover |
@@ -80,7 +81,8 @@ Call `ui::init(cx)` once, after `Application::with_assets(Assets)`.
 | `ConfirmDialog::new(id, Confirm, on_close, on_confirm)` | delete confirmations; `.busy(b)` |
 | `toast::show(Toast::info/danger/done(..).action(..), cx)` | one at a time, 5s (8s with a button) |
 | `Lightbox::new(id, picture, on_close)` | the photo viewer's frame |
-| `profile_card::show(opener, id, name, status, avatar, click, w, cx)` | a person's card from their name, toggled by its opener; `hover` reads it ahead. Lookups go through the `profile_card::Directory` global that `main.rs` sets |
+| `profile_card::show(opener, Person, click, w, cx)` | a person's card from their name, toggled by its opener; `hover` reads it ahead. Lookups go through the `profile_card::Directory` global that `main.rs` sets |
+| `StatusLine` | a custom status: `.element()` in one line, `.wrapped()` whole, `.emoji()` alone; made by `voice::status::line` |
 | `Scrollbar::new(id, &scroll_handle)` / `Scrollbar::list(id, &list_state)` | overlay scrollbar; place in a relative parent beside the scroller |
 | `Spinner`, `Busy::new(label)`, `Alert`, `EmptyState` | status pieces |
 | `Spaced`, `overline(text)`, `display_title(text)` | letter-spaced text (GPUI has no letter-spacing) |
@@ -180,6 +182,29 @@ the lavapipe Vulkan driver into `native/target/preview/<state>-<W>x<H>.png`
 (all states at 1440x900 by default). Compare with the reference at the same
 size; the JSON next to each reference gives element boxes to check against.
 `INVID_PREVIEW_PLAYER=1` lets Watch together's player start, `INVID_PREVIEW_SCALE=150` sets the interface size, and `INVID_PREVIEW_EMBEDDED=1` lays Watch together out as on Windows (the video box and full screen button, with no player) so E1 and E3 to E6 can be captured on Linux.
+
+The overlay (`src/screens/voice/overlay.rs`) has a window of its own, which a
+capture of the preview's window can't include. `overlay` draws its list inside
+the preview instead, over a stand-in for a game, and `settings-overlay` and
+`settings-overlay-unavailable` show its settings. `INVID_PREVIEW_OVERLAY` takes
+any of `top-right`, `bottom-left`, `bottom-right`, `small`, `large` and
+`talking`. To try the real window, run `overlay-window` by hand on a desktop
+that can show it: the game under it counts the clicks that reach it, those on
+the overlay included.
+
+Recording and priority speakers: `record-menu`, `record-own`, `record-other`,
+`record-refused`, `record-saved`, `priority-speaker` and `settings-recordings`.
+`overlay` has one of each in its list.
+
+Whispers: `whisper-lists`, `whisper-lists-end`, `whisper-editor` and
+`whisper-editor-role` are the lists in Settings; `whisper-own`,
+`whisper-other`, `whisper-both` and `whisper-refused` the voice screen; and
+`whisper-overlay` the overlay with someone who whispers from another channel.
+
+Spelling: `voice-spelling` and `voice-spelling-menu`. The saved Server log:
+`voice-log-kept`, `voice-log-kept-menu` and `voice-log-kept-clear` are the
+panel; `settings-server-log`, `settings-server-log-open` and
+`settings-server-log-stop` its setting.
 
 ## Known differences from 1.0.0
 
