@@ -280,10 +280,18 @@ async fn run(
         return Err(Error::Invalid);
     }
     let back = |other: u64| together(other);
-    a.until("the loss", 30, |v| !v.voice.secured).await?;
-    b.until("the loss", 30, |v| !v.voice.secured).await?;
-    a.until("the channel again", 60, back(second)).await?;
-    b.until("the channel again", 60, back(first)).await?;
+    // Followed side by side: one may lose and win back its session while
+    // the other is waited for.
+    let (lost_a, lost_b) = (a.view.voice.connection, b.view.voice.connection);
+    let (a_back, b_back) = (back(second), back(first));
+    tokio::try_join!(
+        a.until("the channel again", 90, |v| {
+            v.voice.connection != lost_a && a_back(v)
+        }),
+        b.until("the channel again", 90, |v| {
+            v.voice.connection != lost_b && b_back(v)
+        }),
+    )?;
     if a.reconnects == 0 || b.reconnects == 0 {
         eprintln!("no reconnect seen: {} {}", a.reconnects, b.reconnects);
         return Err(Error::Invalid);
