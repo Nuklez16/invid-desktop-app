@@ -172,6 +172,12 @@ impl Link {
         &self.token
     }
 
+    /// Whether the address only works on this computer or its network, so
+    /// the link is no use to anyone elsewhere.
+    pub fn is_local(&self) -> bool {
+        is_local(&self.host)
+    }
+
     /// Whether it leads to the server of the bookmark at its address: one
     /// known by its identity, with nothing in the link against what the
     /// bookmark trusts. Told without asking any server.
@@ -292,16 +298,40 @@ impl Reached {
         Link::new(&self.host, self.port, self.fingerprint, token)
     }
 
-    /// Whether the address only works on this computer or its network, so a
-    /// link with it is no use to anyone elsewhere.
+    /// As `Link::is_local`.
     pub fn is_local(&self) -> bool {
-        use std::net::IpAddr;
-        match self.host.parse::<IpAddr>() {
-            Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
-            Ok(IpAddr::V6(ip)) => {
-                ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
-            }
-            Err(_) => !self.host.contains('.') || self.host.ends_with(".local"),
+        is_local(&self.host)
+    }
+}
+
+/// Endings of names that only a home or office network answers for.
+const LOCAL_NAMES: [&str; 5] = [".local", ".localhost", ".lan", ".internal", ".home.arpa"];
+
+/// Whether a host can't be reached from the internet, by how it is written:
+/// a public name for a private address isn't told from any other.
+fn is_local(host: &str) -> bool {
+    use std::net::IpAddr;
+    // An IPv4 address may be written as an IPv6 one.
+    match host.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
+        Ok(IpAddr::V4(ip)) => {
+            // The last is what providers and VPNs share out behind their own
+            // address (100.64.0.0/10).
+            let [a, b, ..] = ip.octets();
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || (a == 100 && b & 0xc0 == 64)
+        }
+        Ok(IpAddr::V6(ip)) => {
+            ip.is_loopback()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+                || ip.is_unspecified()
+        }
+        Err(_) => {
+            let name = host.trim_end_matches('.').to_ascii_lowercase();
+            !name.contains('.') || LOCAL_NAMES.iter().any(|end| name.ends_with(end))
         }
     }
 }
@@ -993,6 +1023,25 @@ pub(crate) mod tests {
             ("fd00::1", true),
             ("localhost", true),
             ("nas.local", true),
+            ("10.1.2.3", true),
+            ("172.31.0.1", true),
+            ("172.32.0.1", false),
+            ("169.254.10.1", true),
+            ("100.64.0.1", true),
+            ("100.127.0.1", true),
+            ("100.128.0.1", false),
+            ("fe80::1", true),
+            ("::ffff:192.168.1.4", true),
+            ("::ffff:203.0.113.10", false),
+            ("NAS.Local", true),
+            ("nas.local.", true),
+            ("nas", true),
+            ("voice.lan", true),
+            ("voice.home.arpa", true),
+            ("voice.internal", true),
+            ("local.example.com", false),
+            ("notlocal", true),
+            ("my.notlocal", false),
         ] {
             let reached = Reached {
                 host: host.into(),
@@ -1000,7 +1049,7 @@ pub(crate) mod tests {
                 fingerprint: FP,
             };
             assert_eq!(reached.is_local(), local, "{host}");
-            assert!(reached.link(TOKEN).is_some());
+            assert_eq!(reached.link(TOKEN).unwrap().is_local(), local, "{host}");
             assert!(reached.link("no").is_none());
         }
     }

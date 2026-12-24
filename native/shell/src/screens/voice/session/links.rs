@@ -162,13 +162,15 @@ impl VoiceSession {
     }
 
     /// The short link for one of the connected server's invites, from the
-    /// website.
+    /// website, which is given the server's address and the invite for it.
     pub fn short_link(
         &self,
         link: Link,
         ends: Option<u64>,
         cx: &App,
     ) -> Task<Result<String, LinkError>> {
+        #[cfg(test)]
+        self.shortened.borrow_mut().push(link.address());
         match &self.backend {
             Some(backend) => {
                 let job = backend.discovery.short_link(link, ends);

@@ -54,6 +54,9 @@ fn no_short(why: LinkError) -> &'static str {
     }
 }
 
+/// Said where the website isn't asked for a link by itself.
+const LOCAL: &str = "Short links are for servers reachable from the internet.";
+
 /// The short link of an invite just made.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Shared {
@@ -61,6 +64,8 @@ enum Shared {
     Short(String),
     /// There is none: the direct one is given out.
     Direct(LinkError),
+    /// The website wasn't asked: the server is on the person's own network.
+    Local,
 }
 
 /// "3 hours", for how long an invite still has; a minute at least.
@@ -507,9 +512,26 @@ impl InviteEditor {
     /// Shows a link that was just made, in place of the form.
     pub(super) fn show_made(&mut self, invite: Invite, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
-        let direct = session.connected_view().and_then(|v| direct(v, &invite));
-        let job = direct.map(|link| session.short_link(link, invite.expires_at, cx));
+        let local = (session.connected_view().and_then(|v| direct(v, &invite)))
+            .is_some_and(|link| link.is_local());
         self.made = Some(invite);
+        if local {
+            // The website would be told of a server nobody can reach by it.
+            self.shorten = None;
+            self.share(Shared::Local, cx);
+        } else {
+            self.shorten(cx);
+        }
+    }
+
+    /// Asks the website for the short link of the invite made.
+    fn shorten(&mut self, cx: &mut Context<Self>) {
+        let Some(invite) = &self.made else {
+            return;
+        };
+        let session = self.session.read(cx);
+        let direct = session.connected_view().and_then(|v| direct(v, invite));
+        let job = direct.map(|link| session.short_link(link, invite.expires_at, cx));
         self.share(Shared::Making, cx);
         self.shorten = job.map(|job| {
             cx.spawn(async move |this, cx| {
@@ -527,7 +549,7 @@ impl InviteEditor {
         let text = match &self.shared {
             Shared::Making => "Making the link…".into(),
             Shared::Short(url) => url.clone(),
-            Shared::Direct(_) => self.direct_url(cx).unwrap_or_default(),
+            Shared::Direct(_) | Shared::Local => self.direct_url(cx).unwrap_or_default(),
         };
         self.link.update(cx, |f, cx| {
             f.set_value(&text, cx);
@@ -649,7 +671,9 @@ impl InviteEditor {
             Shared::Making => (None, COPIED, None),
             Shared::Short(url) => (Some(url.clone()), COPIED, None),
             Shared::Direct(why) => (direct.clone(), COPIED_DIRECT, Some(*why)),
+            Shared::Local => (direct.clone(), COPIED_DIRECT, None),
         };
+        let unasked = self.shared == Shared::Local;
         let local = view.community.reached.as_ref().filter(|r| r.is_local());
         div()
             .flex()
@@ -699,6 +723,14 @@ impl InviteEditor {
                     .kind(AlertKind::Info),
                 )
             })
+            .when(unasked, |d| {
+                d.child(
+                    div()
+                        .text_size(theme::TEXT_META)
+                        .text_color(theme::TEXT_3)
+                        .child(LOCAL),
+                )
+            })
             .when_some(local, |d, at| {
                 d.child(
                     Alert::new(
@@ -724,7 +756,15 @@ impl InviteEditor {
                                 cx.notify();
                             })),
                     )
-                    .when_some(direct.filter(|_| failed.is_none()), |d, direct| {
+                    .when(unasked, |d| {
+                        d.child(
+                            Button::new("vinvite-short", "Get a short link anyway")
+                                .small()
+                                .ghost()
+                                .on_click(cx.listener(|this, _, _, cx| this.shorten(cx))),
+                        )
+                    })
+                    .when_some(direct.filter(|_| failed.is_none() && !unasked), |d, direct| {
                         d.child(
                             Button::new("vinvite-direct", "Copy direct link")
                                 .small()
@@ -864,15 +904,28 @@ fn row(
                 ),
         )
         .when_some(link, |d, link| {
-            let direct = link.url();
+            let (direct, local) = (link.clone(), link.is_local());
+            // On the person's own network the other button copies the direct
+            // link, and this one is the way to a short one.
+            let words = if local {
+                "Get a short link anyway"
+            } else {
+                "Copy direct link"
+            };
             d.child(
                 IconButton::new(
                     SharedString::from(format!("vinvite-direct-{i}")),
                     "link",
-                    "Copy direct link",
+                    words,
                 )
                 .medium()
-                .on_click(move |_, _, cx| copy(direct.clone(), COPIED_DIRECT, cx)),
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if local {
+                        this.copy_short(direct.clone(), ends_at, cx);
+                    } else {
+                        copy(direct.url(), COPIED_DIRECT, cx);
+                    }
+                })),
             )
             .child(
                 IconButton::new(
@@ -899,9 +952,20 @@ fn row(
 }
 
 impl VoiceScreen {
+    /// Copies the link of an invite to share: its short one, or for a server
+    /// on the person's own network the direct one, saying so.
+    fn copy_invite(&mut self, link: Link, ends: Option<u64>, cx: &mut Context<Self>) {
+        if link.is_local() {
+            let words = format!("{LOCAL} This is the direct link.");
+            copy(link.url(), &words, cx);
+        } else {
+            self.copy_short(link, ends, cx);
+        }
+    }
+
     /// Copies an invite's short link once the website has given it, or the
     /// direct one, saying so.
-    fn copy_invite(&mut self, link: Link, ends: Option<u64>, cx: &mut Context<Self>) {
+    fn copy_short(&mut self, link: Link, ends: Option<u64>, cx: &mut Context<Self>) {
         let direct = link.url();
         let job = self.session.read(cx).short_link(link, ends, cx);
         cx.spawn(async move |_, cx| {
@@ -1106,6 +1170,40 @@ mod tests {
             let link = Link::parse(e.link.read(cx).value()).unwrap();
             assert_eq!(link.address(), "voice.example.com:9987");
         });
+        // On the person's own network the website is asked only when they
+        // say so.
+        let asked = |cx: &gpui::VisualTestContext| {
+            session.read_with(cx, |s, _| s.shortened.borrow().clone())
+        };
+        assert_eq!(asked(cx), ["voice.example.com:9987"]);
+        session.update(cx, |s, _| {
+            let view = s.live.as_mut().and_then(|l| l.view.as_mut()).unwrap();
+            view.community.reached.as_mut().unwrap().host = "192.168.1.20".into();
+        });
+        let lan = editor.update(cx, |e, cx| {
+            e.create(cx);
+            Link::new("192.168.1.20", 9987, [0x5c; 32], "Vq3xJ0aWm-7tYbLr_2KdNg").unwrap()
+        });
+        answer(cx, true, false);
+        editor.read_with(cx, |e, cx| {
+            assert_eq!(e.shared, Shared::Local);
+            assert_eq!(e.link.read(cx).value(), lan.url());
+        });
+        screen.update(cx, |s, cx| s.copy_invite(lan.clone(), None, cx));
+        cx.run_until_parked();
+        let copied = |cx: &mut gpui::VisualTestContext| {
+            cx.read_from_clipboard().and_then(|c| c.text()).unwrap()
+        };
+        assert_eq!(copied(cx), lan.url());
+        assert_eq!(asked(cx).len(), 1);
+        screen.update(cx, |s, cx| s.copy_short(lan.clone(), None, cx));
+        editor.update(cx, |e, cx| e.shorten(cx));
+        cx.run_until_parked();
+        assert_eq!(copied(cx), "https://voice.invid.au/invite/hT7kQm4x");
+        editor.read_with(cx, |e, _| {
+            assert!(matches!(e.shared, Shared::Short(_)), "{:?}", e.shared);
+        });
+        assert_eq!(asked(cx)[1..], ["192.168.1.20:9987", "192.168.1.20:9987"]);
         // Revoked in the list below: the form is back.
         answer(cx, true, true);
         editor.read_with(cx, |e, _| {

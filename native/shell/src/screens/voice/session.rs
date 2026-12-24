@@ -240,6 +240,9 @@ pub struct VoiceSession {
     /// The saved servers opened for an invite link.
     #[cfg(test)]
     pub opens: std::cell::RefCell<Vec<String>>,
+    /// The servers whose invites the website was asked for a short link for.
+    #[cfg(test)]
+    pub shortened: std::cell::RefCell<Vec<String>>,
     /// The whisper lists whose keys are held, each time that changed.
     #[cfg(test)]
     pub whispers: std::cell::RefCell<Vec<Vec<String>>>,
@@ -347,6 +350,8 @@ impl VoiceSession {
             lookups: Default::default(),
             #[cfg(test)]
             opens: Default::default(),
+            #[cfg(test)]
+            shortened: Default::default(),
             #[cfg(test)]
             whispers: Default::default(),
             #[cfg(test)]
