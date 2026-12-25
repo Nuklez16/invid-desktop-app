@@ -165,7 +165,7 @@ A named group of **Bookmarks**, one level deep, kept on this computer only along
 _Avoid_: Group, category (a category groups **Channels**)
 
 **Watch together**:
-A YouTube or SoundCloud link played in step for the people in a voice **Channel** who join it, each in the provider's own player. One person at a time is in control of play, pause, seeking and the queue; they can hand control to another viewer, and it passes to the earliest viewer when they leave. Only the queue and the playback position are shared, through the **Voice server**, and nothing of it is stored.
+A YouTube, SoundCloud or Twitch link played in step for the people in a voice **Channel** who join it, each in the provider's own player. Twitch needs a **Voice server** with that **Feature**, and an app that plays it for everyone watching; a live channel is only played and paused together, as it has no position. One person at a time is in control of play, pause, seeking and the queue; they can hand control to another viewer, and it passes to the earliest viewer when they leave. Only the queue and where playback is are shared, through the **Voice server**, and nothing of it is stored.
 _Avoid_: Watch party, stream (a stream is a screen share), listen along
 
 **Personal player**:

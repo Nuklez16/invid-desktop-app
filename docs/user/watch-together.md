@@ -1,6 +1,6 @@
 # Watch together
 
-Watch together plays a YouTube video or a SoundCloud track for everyone in your voice channel who joins in, in step, while you keep talking.
+Watch together plays a YouTube video, a SoundCloud track or a Twitch stream for everyone in your voice channel who joins in, in step, while you keep talking.
 
 Screen shares open and look the same way, so this page covers them too where the two work alike.
 
@@ -17,10 +17,11 @@ You can also choose **+** › **Watch together**, which puts `/watch ` in the bo
 These links work:
 - YouTube: `youtube.com/watch?v=…`, `youtu.be/…`, Shorts and live streams.
 - SoundCloud: tracks and sets (`soundcloud.com/artist/track`). Shortened `on.soundcloud.com` links don't work; open them and copy the full address.
+- Twitch: live channels (`twitch.tv/name`) and past videos (`twitch.tv/videos/…`). These need Voice Server 1.8.0 or later, and Invid Desktop 1.11.0 or later for everyone watching.
 
-A YouTube or SoundCloud link in the chat also has a **Watch together** button, which does the same.
+These links in the chat also have a **Watch together** button, which does the same.
 
-Twitch, Kick and Spotify links can't be watched together. You can [play them for yourself](play-links.md).
+Twitch clips, Kick and Spotify can't be watched together. You can [play them for yourself](play-links.md).
 
 ## Join and leave
 
@@ -43,7 +44,7 @@ The title row says what is playing. For Watch together it also says who is in co
 Watch together's controls are:
 - play or pause, and skip, for the person in control
 - the position in the video. Only the person in control can move it.
-- the time
+- the time. A live Twitch channel has no position or time, and says "Live" instead.
 - volume, for you only. Press the icon to mute or unmute. The slider appears beside it when you point at it or move to it with the keyboard.
 - the queue, while something is waiting
 - full screen (Windows)
@@ -84,7 +85,7 @@ The chat also has short lines when a link is added to the queue, and when a scre
 
 ## The queue
 
-Links added while something is playing wait in the queue. When one ends, the next starts for everyone. A queue holds up to 50 links.
+Links added while something is playing wait in the queue. When one ends, or a Twitch channel goes offline while you watch it, the next starts for everyone. A queue holds up to 50 links.
 
 The queue button in the controls shows how many are waiting. It opens **Up next** beside the video, with each title and who added it. In a wide window it starts open. In a narrow window it takes the video's place while the sound carries on. Press the button again, or the close button, to shut it.
 
@@ -100,7 +101,7 @@ The queue button shows only while Watch together is the large one.
 
 ## Small windows
 
-In a low window, the controls have a chat button: **Hide the chat** or **Show the chat**. With the chat hidden, the video fills the space. In a very low window the chat starts hidden. A dot on the button means something new has arrived in the chat.
+In a low window, the controls have a chat button: **Hide the chat** or **Show the chat**. With the chat hidden, the video fills the space. In a very low window the chat starts hidden. With Twitch, which needs a larger player, that happens a little sooner. A dot on the button means something new has arrived in the chat.
 
 ## When it can't play
 
@@ -110,10 +111,14 @@ The video area says why.
 | --- | --- |
 | Its owner doesn't allow it to play outside YouTube. | The person in control presses **Skip**. |
 | This video was removed or made private. (and other player errors) | The person in control presses **Skip**. |
+| This channel isn't live right now. | The person in control presses **Skip**. |
+| Twitch needs a larger player. | Make it the large one, or give the window more room. The others carry on, and you rejoin them where they are. |
 | The queue is empty. | The person in control presses **Add a link**, which puts `/watch ` in the message box. |
 | Install Microsoft Edge WebView2 to watch together. | Install it, then press **Try again**. |
 | Waiting for ben's screen… | Wait for the picture. |
 | This screen share can't be shown. (with the reason) | Press **Try again**. |
+
+When a Twitch link can't be added or joined, a message says why. "This server needs updating" means its voice server is older than 1.8.0. "ben needs to update Invid to watch this" means ben is watching with a version older than 1.11.0: he can update, or leave Watch together until the Twitch link is over.
 
 ## Windows and Linux
 
@@ -122,7 +127,8 @@ The video area says why.
 
 ## Good to know
 
-- Each person watches through YouTube's or SoundCloud's own player, so ads and sign-in rules are theirs, and everyone may see different ads. After an ad, the player catches up with the others.
-- Everyone stays within about a second of the person in control. A YouTube video that falls a little behind or ahead plays slightly faster or slower for a few seconds to catch up; further off, or on SoundCloud, it jumps to the right place. If your player stops to load, it catches up as soon as it plays again.
+- Each person watches through YouTube's, SoundCloud's or Twitch's own player, so ads and sign-in rules are theirs, and everyone may see different ads. After an ad, the player catches up with the others.
+- Everyone stays within about a second of the person in control. A YouTube video that falls a little behind or ahead plays slightly faster or slower for a few seconds to catch up; further off, or on SoundCloud and Twitch, it jumps to the right place. If your player stops to load, it catches up as soon as it plays again.
+- A live Twitch channel isn't kept in step: each person sees it as Twitch sends it, so one may be some seconds ahead of another.
 - The voice server only passes on the link, its title and where playback is. It keeps nothing, and a session ends if the server restarts.
 - Watch together needs a voice server version that has it, and the **Watch together** permission in that channel, which everyone has unless an admin turns it off.

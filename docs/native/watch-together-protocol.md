@@ -1,12 +1,13 @@
 # Watch together: voice server protocol (Voice Server 1.4.0)
 
-Watch together lets the people in a voice channel play a YouTube or SoundCloud link in step. Each app plays the item in the provider's own embedded player. The server only holds the shared state and relays it: the queue, who is in control, and where playback is.
+Watch together lets the people in a voice channel play a YouTube, SoundCloud or Twitch link in step. Each app plays the item in the provider's own embedded player. The server only holds the shared state and relays it: the queue, who is in control, and where playback is.
 
 The state is kept in memory for each voice channel, like `share.watch`. It is not stored, and it is gone after a restart.
 
 ## Discovery
 
 - Feature flag: `watch` (in `FEATURES`).
+- Feature flag: `watch.twitch` (Voice Server 1.8.0 and later). Twitch links are taken, from and for apps that declare the `watch.twitch` capability ([below](#twitch-and-older-apps)).
 - Channel permission: `watch.start` ("Watch together"). It lets someone start a session and, while they are in control, use it. Schema step 13 grants it to the `everyone` role.
 - Taking control from someone else needs `watch.start` and the moderator permission used for muting or moving others in that channel.
 
@@ -38,9 +39,27 @@ Every other link is `invalid`. The server returns the canonical `url`.
 
 **SoundCloud.** Hosts: `soundcloud.com`, `www.soundcloud.com`, `m.soundcloud.com`. The path is `/<user>/<track>` or `/<user>/sets/<set>`, and each segment matches `[A-Za-z0-9_-]{1,100}`. `mediaId` is the path without its leading slash. The canonical URL is `https://soundcloud.com/<path>`. Short links (`on.soundcloud.com`) are refused, because resolving them would mean fetching them.
 
-The desktop recognises more links than these for its personal player ([link-previews.md](link-previews.md#play-on-links)). It never sends them here: `/watch` refuses them first (`Media::together`).
+**Twitch** (feature `watch.twitch`). Hosts: `twitch.tv`, `www.twitch.tv`, `m.twitch.tv`. Forms:
+- `/<channel>`, a live stream: 4 to 25 of `[A-Za-z0-9_]`, made lower case, and not a page of the site such as `/directory`. `mediaId` is `channel/<name>`.
+- `/videos/<id>`, a recording: 1 to 20 digits. `mediaId` is `video/<id>`.
+
+The canonical URLs are `https://www.twitch.tv/<channel>` and `https://www.twitch.tv/videos/<id>`. Clips are refused, because Twitch's clip player takes no commands.
+
+The desktop recognises more links than these for its personal player ([link-previews.md](link-previews.md#play-on-links)). It never sends them here: `/watch` refuses them first (`Media::together`), and a Twitch link on a server without `watch.twitch` too (`Media::together_on`).
 
 Only `https` and `http` schemes are accepted. Fragments are ignored.
+
+### Live streams
+
+A Twitch channel (`mediaId` `channel/…`) has no position. Its `positionMs` is always 0, in `watch.state` and `watch.sync`. Play and pause work, and their `positionMs` is not used. `watch.seek` is taken and changes nothing. An app sends `watch.ended` when the stream goes offline.
+
+## Twitch and older apps
+
+An app without a Twitch player would load the item in the wrong one, so the server keeps such apps out of a session with a Twitch item, current or queued:
+
+- An app that plays them declares `watch.twitch` with `client.caps`, before `channel.join`. `client.caps` replaces what was declared before, so the capability has to be in every later one too: a viewer whose app leaves it out stops watching a session with a Twitch item. The desktop builds the whole list in one place (`voice::caps_record`), at connect and when **Allow whispers from** changes.
+- `watch.add` of a Twitch link is `unsupported` when the caller's app or a viewer's lacks the capability. `watch.join` and `watch.take` are when the caller's does. `userIds` names whose, sorted.
+- The desktop puts that in words with the people's names: "ben needs to update Invid to watch this."
 
 ## Requests (control stream, with `id`; reply `ok` or the usual error codes)
 
@@ -110,8 +129,10 @@ How the desktop uses it (`core/src/watch.rs`):
 These need no help from the server, so they work with every server that has `watch`.
 
 - **Clock.** Each `nowMs` (from `watch.state` and `watch.sync`) is a reading of the server's clock that arrived some time after it was taken. The desktop keeps the readings of the last 30 seconds and uses the least delayed one (the largest `nowMs - local time`), plus half the media connection's smoothed round trip (the engine's figure; the server's `quality` ping of this person until the engine has one; 0 before either). A reading more than a second below the best kept means this computer's clock was set forward, and the older readings are dropped.
-- **Drift.** Where the player should be is `positionMs + (server now - atMs)`. A viewer's player may be 0.75 seconds off. Between that and 3 seconds it plays a little faster or slower until it has caught up: the speed nearest normal that the video offers (YouTube usually offers 0.75 and 1.25) that catches up within 20 seconds, then normal speed again. SoundCloud's player can't change speed, so it jumps. Further than 3 seconds off, it jumps.
+- **Drift.** Where the player should be is `positionMs + (server now - atMs)`. A viewer's player may be 0.75 seconds off. Between that and 3 seconds it plays a little faster or slower until it has caught up: the speed nearest normal that the video offers (YouTube usually offers 0.75 and 1.25) that catches up within 20 seconds, then normal speed again. SoundCloud's and Twitch's players can't change speed, so they jump. Further than 3 seconds off, it jumps.
 - **After a change.** Drift counts 3 seconds after the player was changed (an item loaded, play, pause, a jump). A jump that doesn't hold doubles the wait, up to 24 seconds, so a player that can't keep up isn't sent jumping over and over. Where a jump lands says how long the player takes to resume, and the next jump aims that much further ahead (at most 2 seconds).
+- **Live streams.** A Twitch channel is only told to play or pause, again if it does the other for more than 6 seconds. It is never seeked, sped up or slowed down, and its seek bar and time aren't shown. A stream that played here and goes offline is ended with `watch.ended`. One that was offline when it loaded is not: the app says "This channel isn't live right now." and waits for the person in control to skip it, so a queue of offline channels doesn't run through by itself.
+- **Room.** Twitch asks for a player of at least 400 x 300. On Windows the pane gives it that height, from the chat in a small window. Where it can't have it, as in a small tile, the app pauses it on this device only, says so, and goes on where the others are once there is room.
 - **Buffering.** The player tells buffering apart from playing. Drift doesn't count while it buffers. When a player that stalled on its own plays again, it is brought back at once, without the 3-second wait; buffering after the app's own jump waits as usual. The server is told nothing about buffering.
 - **The person in control.** Their player is the session's reference. It is never sped up or slowed down, and it jumps only when it is more than 1.5 seconds off, as before.
 - **The person's own changes.** A jump of more than 2 seconds in the player that the app didn't ask for is still the person seeking, at whatever speed the player runs.

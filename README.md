@@ -29,7 +29,7 @@ Further reading:
 | `native/engine/` | Voice and media: MLS groups, SFrame, Opus, QUIC transport, sound devices (`engine/devices`). Its own Cargo workspace and lock file. |
 | `native/capture/` | What a screen share captures: Windows Graphics Capture and WASAPI loopback, the Linux ScreenCast portal and one app's sound |
 | `native/update/`, `native/setup/`, `native/taskbar/` | Update checks and signature verification; the Windows setup program (install, update, uninstall); the Windows taskbar badge and system-wide hotkey hooks |
-| `native/watch/`, `native/watch-player/` | Watch together's player: YouTube's and SoundCloud's embedded players in a web view, and `invid-watch`, its own window on Linux |
+| `native/watch/`, `native/watch-player/` | The player for Watch together and for links played from the chat: the providers' own players in a web view, and `invid-watch`, its own window on Linux |
 | `native/packaging/` | Building and signing the Windows installer and the Linux .deb, .rpm and AppImage |
 | `native/icons/` | App, installer and tray icons |
 | `scripts/` | Release helpers and test harnesses |

@@ -145,7 +145,8 @@ A link that a provider's own player can play gets **Play**
 chat. It adds nothing to the sealed format and sends nothing to the server.
 
 - `watch::parse` (`native/core/src/watch.rs`) decides from the link's text
-  alone. `Media::together` says whether Watch together takes it as well.
+  alone. `Media::together_on` says whether Watch together takes it as well, on
+  the server the person is on.
 - Play is on the message's card when the card's link plays. Otherwise it is in
   a slim row for the first link in the text that does, looked for where a
   card's link is (`body_links`). The row fetches nothing.
@@ -158,8 +159,8 @@ chat. It adds nothing to the sealed format and sends nothing to the server.
 | --- | --- | --- |
 | YouTube `watch?v=`, `youtu.be`, `shorts`, `live`, `embed` | yes | play, pause, seek, time, volume, speed |
 | SoundCloud track or set | yes | play, pause, seek, time, volume |
-| Twitch channel (`twitch.tv/<channel>`) | no | play, pause, volume |
-| Twitch video (`twitch.tv/videos/<id>`) | no | play, pause, seek, time, volume |
+| Twitch channel (`twitch.tv/<channel>`) | with `watch.twitch` | play, pause, volume |
+| Twitch video (`twitch.tv/videos/<id>`) | with `watch.twitch` | play, pause, seek, time, volume |
 | Twitch clip (`clips.twitch.tv/<slug>`, `twitch.tv/<channel>/clip/<slug>`) | no | mute |
 | Kick channel (`kick.com/<channel>`) | no | mute |
 | Spotify track, episode, album, playlist, show or artist (`open.spotify.com/[intl-xx/]<kind>/<id>`) | no | play, pause, seek, time, mute |
@@ -183,11 +184,13 @@ What the page works around, as seen with WebKitGTK 4.1 and WebView2 159:
   seek it still tells the place before. Its own seeks fire pause and play, so only a change that holds once
   they have settled counts as the person's. A video that isn't there fires
   nothing: after 20 seconds it is the error `twitch-silent`. A channel that
-  isn't live is `twitch-offline`. A clip that is gone, like a Kick channel
+  isn't live is `twitch-offline`; if it played here first, it `ended` before
+  that. A clip that is gone, like a Kick channel
   that isn't live, says so only inside its frame.
 - **Twitch** asks for at least 400 x 300 (`invid_watch::least_size`). The Linux
-  window keeps to that. On Windows the pane or small tile stops the player and
-  says so while its box is smaller.
+  window keeps to that. On Windows the pane gives it the height, hiding the chat
+  where the window is too low for both; where its box is still smaller, as in a
+  small tile, the player waits and says so (`player::measured`).
 - **Spotify** plays previews (about 30 seconds of a track), because nobody is
   signed in to Spotify in the player. The pane says "Spotify preview" and has
   **Open in Spotify**. The API has no volume, and no event for the end: it is
@@ -199,4 +202,4 @@ What the page works around, as seen with WebKitGTK 4.1 and WebView2 159:
 
 Watch together and the personal player each keep a `player::Web`, which holds
 what they share: starting and ending the web view or its window, its volume,
-and its place on screen. Only one of them has something to play at a time.
+its place on screen, and full screen. Only one of them has something to play at a time.
