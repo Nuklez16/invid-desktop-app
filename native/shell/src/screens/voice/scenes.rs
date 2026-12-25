@@ -2503,7 +2503,10 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             "voice-play-clip" => (
                 "https://clips.twitch.tv/BoldCleverOtter",
                 None,
-                Default::default(),
+                invid_watch::Can {
+                    mute: true,
+                    ..Default::default()
+                },
                 None,
             ),
             "voice-play-spotify" => (
@@ -2511,7 +2514,6 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
                 Some("Slow Morning".to_owned()),
                 invid_watch::Can {
                     volume: false,
-                    mute: false,
                     ..all
                 },
                 Some((12_000, 29_700)),

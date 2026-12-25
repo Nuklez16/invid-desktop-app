@@ -192,20 +192,20 @@ load("twitch", "video/123", { startMs: 90_000 });
 await wait();
 assert.deepEqual(can(), on("play seek time volume mute"));
 tw = twitches.at(-1);
-assert.equal(tw.options.video, "123"); assert.equal(tw.options.time, "90s");
+assert.equal(tw.options.video, "123"); assert.equal(tw.options.time, "0h1m30s");
 tw.on.ready();
 clock += 4000;
 tw.on.pause(); tw.on.seek(); // as it loads: nobody's
 assert.deepEqual(step(500), { time: 90_000, playing: true, buffering: true, duration: 3_600_000 });
 await due(5000);
 assert.deepEqual(tw.calls.slice(2), [["seek", 90], ["play"]]);
-tw.now = 0;
+tw.now = 3000; // where it was last watched
 tw.on.playing();
-await due(1500);
+await due(2500);
 assert.deepEqual(tw.calls.slice(4), [["seek", 90]]);
 // Its own seek pauses and plays: not the person.
 tw.on.pause(); tw.on.seek(); tw.on.play(); tw.now = 91; tw.on.playing();
-await due(1500);
+await due(2500);
 assert.equal(tw.calls.length, 5);
 await due(5000); // playing: no more nudges
 assert.equal(tw.calls.length, 5);
@@ -217,12 +217,15 @@ invid.run({ play: 91_200 });
 assert.deepEqual(tw.calls.slice(5), [["play"]]);
 invid.run({ seek: 5000 });
 assert.deepEqual(tw.calls.slice(6), [["seek", 5]]);
+// It still tells the place before for a moment: not a seek of the person's.
+assert.equal(step(500).time, 5000);
+assert(!said.some((m) => m.user));
 // The person pauses in the player just after a seek of the app's: told once
 // that has settled.
 tw.now = 5; tw.on.pause();
 await due(800);
 assert(!said.some((m) => m.user));
-await due(2250);
+await due(1750);
 assert(said.some((m) => m.user === "pause"));
 // The channel's player, replaced, no longer counts.
 said.length = 0; twitches[0].on.ended();
@@ -238,7 +241,7 @@ assert.deepEqual(said.at(-1), { error: "twitch-silent" });
 load("twitch", "clip/Bold-Otter&x=1");
 assert.equal(frame().src,
   "https://clips.twitch.tv/embed?clip=Bold-Otter%26x%3D1&parent=127.0.0.1&autoplay=true");
-assert.deepEqual(can(), on(""));
+assert.deepEqual(can(), on("mute"));
 frame().onload();
 assert(said.some((m) => m.ready));
 said.length = 0; clock += 500; tick();
@@ -250,13 +253,13 @@ assert.deepEqual(said.at(-1), { error: "load" });
 // Kick: the same.
 load("kick", "some-body");
 assert.equal(frame().src, "https://player.kick.com/some-body?autoplay=true&muted=false");
-assert.deepEqual(can(), on(""));
+assert.deepEqual(can(), on("mute"));
 assert.deepEqual(shown(), ["frame"]);
 
 // Spotify: previews, whose end it doesn't tell.
 const spotifies = [];
 load("spotify", "track/abc", { startMs: 2000 });
-assert.deepEqual(can(), on("play seek time"));
+assert.deepEqual(can(), on("play seek time mute"));
 ctx.window.onSpotifyIframeApiReady({
   createController(element, options, got) {
     const c = { element, options, calls: [], on: {},
@@ -276,6 +279,8 @@ const updates = (position, more = {}) => sp.on.playback_update({
   data: { position, duration: 29_700, isPaused: false, isBuffering: false, ...more } });
 sp.on.ready();
 assert.deepEqual(sp.calls, [["seek", 2], ["play"]]);
+updates(2000, { isPaused: true }); // its first reports
+assert(!said.some((m) => m.user));
 updates(3000);
 assert.deepEqual(step(500), { time: 3000, playing: true, buffering: false, duration: 29_700 });
 clock += 4000;

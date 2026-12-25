@@ -4176,6 +4176,8 @@ dependencies = [
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
+ "webview2-com",
+ "windows-core 0.62.2",
  "wry",
 ]
 
@@ -4186,6 +4188,7 @@ dependencies = [
  "invid-watch",
  "serde_json",
  "tao",
+ "webkit2gtk",
  "wry",
 ]
 

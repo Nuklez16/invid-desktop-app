@@ -296,7 +296,14 @@ impl Personal {
     }
 
     fn toggle_mute(&mut self, cx: &mut Context<Self>) {
-        self.web.change_mute();
+        let slider = self.now.as_ref().is_some_and(|now| now.can.volume);
+        if !slider && self.web.volume == 0 {
+            // Turned down to nothing for another player, without a slider
+            // to turn it up on this one.
+            self.web.change_volume(100);
+        } else {
+            self.web.change_mute();
+        }
         cx.notify();
     }
 
@@ -962,11 +969,17 @@ mod tests {
         let link = "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC";
         let can = Can {
             volume: false,
-            mute: false,
             ..ALL
         };
-        let (panes, _, _, cx) = playing(link, can, cx);
-        assert_eq!(shown(cx), [true, true, false]);
+        let (panes, personal, _, cx) = playing(link, can, cx);
+        assert_eq!(shown(cx), [true, true, true]);
+        // Volume at 0 from another player, and no slider here: the button
+        // still brings the sound back.
+        personal.update(cx, |p, cx| {
+            p.web.change_volume(0);
+            p.toggle_mute(cx);
+        });
+        assert_eq!(told(&personal, cx).last(), Some(&Play::Volume(100)));
         click("personal-open", cx);
         assert_eq!(cx.opened_url().as_deref(), Some(link));
         play(&panes, VIDEO, cx);

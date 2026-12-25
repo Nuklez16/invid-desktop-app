@@ -15,7 +15,8 @@ fn main() {
         platform::unix::WindowExtUnix,
         window::WindowBuilder,
     };
-    use wry::{WebViewBuilder, WebViewBuilderExtUnix};
+    use webkit2gtk::WebViewExt;
+    use wry::{WebViewBuilder, WebViewBuilderExtUnix, WebViewExtUnix};
 
     enum Input {
         Command(Command),
@@ -154,6 +155,9 @@ fn main() {
                                 size.height.max(least.height),
                             ));
                         }
+                    }
+                    if let Command::Volume(volume) = command {
+                        view.webview().set_is_muted(volume == 0);
                     }
                     if let Some(script) = command.script() {
                         let _ = view.evaluate_script(&script);

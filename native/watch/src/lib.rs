@@ -47,7 +47,8 @@ pub enum Command {
     /// Pause at this position.
     Pause(u64),
     Seek(u64),
-    /// 0 to 100.
+    /// 0 to 100. At 0 the web view itself is muted too, for the players
+    /// that take no volume.
     Volume(u8),
     /// Play at this speed, in percent (100 is normal), where the player
     /// allows it: Watch together's catch-up.
@@ -86,7 +87,7 @@ pub struct Can {
     pub time: bool,
     /// Volume at any level.
     pub volume: bool,
-    /// Volume 0, and back.
+    /// Volume 0, and back: any player, as the web view does it.
     pub mute: bool,
 }
 
@@ -257,8 +258,10 @@ pub mod windows {
 
     use super::{Command, Event};
     use raw_window_handle::HasWindowHandle;
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
+    use windows_core::Interface;
     use wry::{
-        Rect, WebView, WebViewBuilder,
+        Rect, WebView, WebViewBuilder, WebViewExtWindows,
         dpi::{LogicalPosition, LogicalSize},
     };
 
@@ -298,8 +301,21 @@ pub mod windows {
         }
 
         pub fn run(&self, command: &Command) {
+            if let Command::Volume(volume) = command {
+                self.mute(*volume == 0);
+            }
             if let Some(script) = command.script() {
                 let _ = self.view.evaluate_script(&script);
+            }
+        }
+
+        /// A WebView2 from before 2021 can't: the page still tells the
+        /// players that take a volume.
+        fn mute(&self, muted: bool) {
+            if let Ok(view) = self.view.webview().cast::<ICoreWebView2_8>() {
+                // SAFETY: a call on a live web view, on the UI thread that
+                // made it: `Embedded` isn't `Send`.
+                let _ = unsafe { view.SetIsMuted(muted) };
             }
         }
 

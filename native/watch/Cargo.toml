@@ -3,7 +3,7 @@ name = "invid-watch"
 edition.workspace = true
 publish.workspace = true
 
-# The embedded YouTube and SoundCloud players for Watch together. On Windows
+# The providers' embedded players, for Watch together and Play on links. On Windows
 # the web view lives in the app's window (WebView2). On Linux it runs in
 # invid-watch (watch-player), so the app itself never links WebKitGTK.
 [dependencies]
@@ -13,6 +13,9 @@ serde_json = "1"
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "=0.6.2"
 wry = { version = "=0.58.2", default-features = false, features = ["os-webview"] }
+# Muting the web view, on wry's own handle to it.
+webview2-com = "0.39.1"
+windows-core = "0.62.2"
 
 # Linux: raising the player's window with an xdg-activation token on
 # Wayland, on the toolkits' own connections (as GPUI links them).

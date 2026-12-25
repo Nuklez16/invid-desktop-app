@@ -64,7 +64,8 @@ function api(src, hook) {
 }
 
 const EVERYTHING = { play: true, seek: true, time: true, volume: true, mute: true };
-const NOTHING = { play: false, seek: false, time: false, volume: false, mute: false };
+// The app mutes the web view, whatever the player takes.
+const NOTHING = { play: false, seek: false, time: false, volume: false, mute: true };
 
 // A player: what it can do with an item, load(item, stale) (`stale` says
 // another load has overtaken it), stop, and what `can` says of the rest.
@@ -249,11 +250,13 @@ const twitch = (() => {
   let up = false;         // it has said it is ready
   let started = false;    // it has played; before that a pause isn't one
   let target = null;      // where a video is to be, until it is seen there
-  let playedAt = 0;       // when it last began playing
+  let playedAt = 0;       // when it last began playing, or was seeked
+  let checks = 0;         // counts checks, so only the last one counts
   const parts = (item) => {
     const cut = item.mediaId.indexOf("/");
     return [item.mediaId.slice(0, cut), item.mediaId.slice(cut + 1)];
   };
+  // A live channel's length may be 0 or not a number.
   const seconds = (s) => Number.isFinite(s) && s > 0 ? Math.round(s * 1000) : 0;
   const at = () => seconds(tw.getCurrentTime());
   const loud = (v) => {
@@ -261,7 +264,28 @@ const twitch = (() => {
     tw.setVolume(v / 100);
     tw.setMuted(v === 0);
   };
-  const jump = (ms) => { quiet(); tw.seek(ms / 1000); };
+  const jump = (ms) => { quiet(); playedAt = now(); tw.seek(ms / 1000); };
+  // Where it should be, and whether it is about there. For a second or two
+  // after a seek it still tells the place before.
+  const should = () => target + (playing ? now() - playedAt : 0);
+  const there = () => Math.abs(at() - should()) < 5000;
+  // Its own form: 1h2m3s. Without one it goes on from where this person
+  // last watched.
+  const clock = (ms) => {
+    const s = Math.floor(ms / 1000);
+    return Math.floor(s / 3600) + "h" + Math.floor(s / 60) % 60 + "m" + s % 60 + "s";
+  };
+  // A seek asked for in a stall is lost, and so is the start: once it plays,
+  // asked for again.
+  const check = (left) => {
+    const own = tw, turn = ++checks;
+    setTimeout(() => {
+      if (tw !== own || turn !== checks || target === null || !playing) return;
+      if (left && !there()) { jump(target); check(left - 1); }
+      // From here it tells for itself where it is.
+      else { target = null; quiet(); }
+    }, 2500);
+  };
   const self = player({
     can: (item) => ({
       channel: { ...EVERYTHING, seek: false, time: false },
@@ -287,7 +311,7 @@ const twitch = (() => {
         width: "100%", height: "100%", parent: [location.hostname],
         autoplay: wantPlaying, muted: false,
         ...(live ? { channel: id }
-                 : { video: id, time: Math.floor(item.startMs / 1000) + "s" }),
+                 : { video: id, time: clock(item.startMs) }),
       });
       tw = own;
       const after = (ms, f) => setTimeout(() => { if (tw === own) f(); }, ms);
@@ -310,14 +334,6 @@ const twitch = (() => {
         if (wantPlaying) { jump(target || 0); own.play(); }
         if (left > 1) nudge(left - 1);
       });
-      // A seek asked for in a stall is lost, and so is the start.
-      const check = (left) => after(1500, () => {
-        if (target === null || !playing) return;
-        const should = target + now() - playedAt;
-        if (left && Math.abs(at() - should) > 5000) { jump(target); check(left - 1); }
-        // From here it tells for itself where it is.
-        else { target = null; quiet(); }
-      });
       // It says nothing at all of a video that isn't there.
       after(20000, () => { if (!up) fail("twitch-silent"); });
       on(Twitch.Player.READY, () => {
@@ -336,7 +352,7 @@ const twitch = (() => {
         started = true;
         if (!playing) playedAt = now();
         became(true);
-        check(3);
+        if (target !== null) check(3);
       });
       on(Twitch.Player.PAUSE, () => { if (started) became(false); });
       on(Twitch.Player.SEEK, () => {
@@ -360,11 +376,10 @@ const twitch = (() => {
       // Where it is already: a seek would only make it load again.
       if (started && target === null && Math.abs(at() - ms) < 1000) return;
       target = ms;
-      playedAt = now();
-      if (up) jump(ms);
+      if (up) { jump(ms); check(3); }
     },
     volume: loud,
-    ms: () => !tw || live ? 0 : target ?? at(),
+    ms: () => !tw || live ? 0 : target === null || there() ? at() : target,
     duration: () => tw && up && !live ? seconds(tw.getDuration()) : 0,
     playing: () => playing || (!!tw && !started && wantPlaying),
     // It doesn't tell buffering, but before its first picture it is.
@@ -410,6 +425,8 @@ const spotify = (() => {
         own.addListener("ready", () => {
           if (sp !== own || up) return;
           up = true;
+          // Its first reports say paused though it has started.
+          quiet();
           if (at.ms) own.seek(at.ms / 1000);
           if (wantPlaying) own.play();
           say({ ready: true });

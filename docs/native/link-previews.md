@@ -160,9 +160,9 @@ chat. It adds nothing to the sealed format and sends nothing to the server.
 | SoundCloud track or set | yes | play, pause, seek, time, volume |
 | Twitch channel (`twitch.tv/<channel>`) | no | play, pause, volume |
 | Twitch video (`twitch.tv/videos/<id>`) | no | play, pause, seek, time, volume |
-| Twitch clip (`clips.twitch.tv/<slug>`, `twitch.tv/<channel>/clip/<slug>`) | no | nothing |
-| Kick channel (`kick.com/<channel>`) | no | nothing |
-| Spotify track, episode, album, playlist, show or artist (`open.spotify.com/[intl-xx/]<kind>/<id>`) | no | play, pause, seek, time |
+| Twitch clip (`clips.twitch.tv/<slug>`, `twitch.tv/<channel>/clip/<slug>`) | no | mute |
+| Kick channel (`kick.com/<channel>`) | no | mute |
+| Spotify track, episode, album, playlist, show or artist (`open.spotify.com/[intl-xx/]<kind>/<id>`) | no | play, pause, seek, time, mute |
 
 The page says what it can steer in `{"can": …}` (`invid_watch::Can`) as it
 loads an item, and the pane shows only those controls. A player that gives no
@@ -170,15 +170,21 @@ position is never given one: a live channel reports only whether it plays, and
 a player that takes no commands reports nothing. A provider the page doesn't
 know is the error `provider`.
 
-What the page works around, as seen on Linux (WebKitGTK 4.1):
+Mute (volume 0) is the web view's own (`ICoreWebView2_8::SetIsMuted`,
+`webkit_web_view_set_is_muted`), so it works for players that take no volume.
+
+What the page works around, as seen with WebKitGTK 4.1 and WebView2 159:
 
 - **Twitch** videos may stall before their first picture until they are
   seeked, and lose a seek or start asked for in a stall. The page nudges a
   stalled one every 5 seconds, three times, and checks where it is once it
-  plays. Its own seeks fire pause and play, so only a change that holds once
+  plays. Without a start it goes on from where this
+  person last watched, so it always gets one, and for a second or two after a
+  seek it still tells the place before. Its own seeks fire pause and play, so only a change that holds once
   they have settled counts as the person's. A video that isn't there fires
   nothing: after 20 seconds it is the error `twitch-silent`. A channel that
-  isn't live is `twitch-offline`.
+  isn't live is `twitch-offline`. A clip that is gone, like a Kick channel
+  that isn't live, says so only inside its frame.
 - **Twitch** asks for at least 400 x 300 (`invid_watch::least_size`). The Linux
   window keeps to that. On Windows the pane or small tile stops the player and
   says so while its box is smaller.

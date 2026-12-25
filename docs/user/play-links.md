@@ -23,8 +23,8 @@ The player opens above the chat, like a screen share. It has the link's title, t
 The controls depend on what the service allows:
 - **YouTube, SoundCloud and Twitch videos:** play and pause, the position, the time and volume.
 - **Live Twitch channels:** play and pause, and volume.
-- **Spotify:** play and pause, the position and the time.
-- **Kick and Twitch clips:** none. Use the buttons in the player itself.
+- **Spotify:** play and pause, the position, the time, and mute.
+- **Kick and Twitch clips:** mute. For the rest, use the buttons in the player itself.
 
 Spotify plays a preview, about 30 seconds of a track. To hear all of it, press **Open in Spotify**.
 
