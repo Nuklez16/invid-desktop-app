@@ -28,10 +28,10 @@ use crate::{
     },
 };
 use gpui::{
-    AnyElement, Context, Entity, IntoElement, SharedString, Subscription, Window, canvas, div,
-    prelude::*, px,
+    AnyElement, Context, Entity, IntoElement, SharedString, Subscription, Task, Window, canvas,
+    div, prelude::*, px,
 };
-use invid_core::watch::Media;
+use invid_core::watch::{Media, Provider};
 use invid_watch::{Can, Command as Play, Event, Load};
 use std::{
     cell::Cell,
@@ -42,6 +42,9 @@ use std::{
 /// How long after a change of this app's what the player tells may still be
 /// from before it.
 const SETTLING: Duration = Duration::from_millis(1200);
+
+/// How long YouTube's video may be out of sight before it is paused.
+const UNSEEN: Duration = Duration::from_millis(1000);
 
 /// The least height of the box while it says why it can't play, at 100%.
 const REASON_HEIGHT: f32 = 160.;
@@ -96,6 +99,8 @@ pub struct Personal {
     sight: Rc<Cell<bool>>,
     /// It wasn't in the last one.
     out: bool,
+    /// Checks that a YouTube video is on screen while it plays.
+    _seen: Option<Task<()>>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -111,6 +116,7 @@ impl Personal {
             now: None,
             sight: Default::default(),
             out: false,
+            _seen: None,
             _subscriptions: subscriptions,
         }
     }
@@ -201,6 +207,46 @@ impl Personal {
             self.web.run(Play::Title(self.window_title()));
         }
         self.load(cx);
+        self._seen = self.keep_in_sight(cx);
+        cx.notify();
+    }
+
+    /// YouTube's rules: a video that isn't on screen may not play. Once its
+    /// box has been out of sight, or the window minimised, for a moment, it
+    /// is paused, and stays so until the person presses play. Under a menu
+    /// or dialog it plays on. Nothing to do where the player is a window of
+    /// its own, or for the other services.
+    fn keep_in_sight(&self, cx: &mut Context<Self>) -> Option<Task<()>> {
+        let provider = self.now.as_ref()?.media.provider;
+        (player::embedded() && provider == Provider::YouTube).then(|| {
+            cx.spawn(async move |this, cx| {
+                let mut unseen = 0;
+                loop {
+                    cx.background_executor().timer(UNSEEN / 2).await;
+                    let alive = this.update(cx, |t, cx| {
+                        let seen = t.web.painted(cx).is_some() && !t.web.minimized();
+                        unseen = if seen { 0 } else { unseen + 1 };
+                        if unseen >= 2 {
+                            t.pause(cx);
+                        }
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            })
+        })
+    }
+
+    fn pause(&mut self, cx: &mut Context<Self>) {
+        let Some(now) = self.now.as_mut().filter(|now| now.playing) else {
+            return;
+        };
+        now.playing = false;
+        now.asked = Instant::now();
+        if now.loaded {
+            self.web.run(Play::Pause(now.ms));
+        }
         cx.notify();
     }
 
@@ -259,6 +305,7 @@ impl Personal {
     /// Stop: the player goes, and the card has its picture back.
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.web.end();
+        self._seen = None;
         // Nothing on screen would leave full screen once it is gone.
         player::leave_full_later(self, cx);
         if self.now.take().is_some() {
@@ -295,7 +342,7 @@ impl Personal {
     }
 
     /// Why there is no video to show, if there is none.
-    fn cant_play(&self) -> Option<model::CantPlay> {
+    pub(super) fn cant_play(&self) -> Option<model::CantPlay> {
         let now = self.now.as_ref()?;
         model::personal_cant_play(
             self.web.unavailable.as_deref(),
@@ -333,7 +380,7 @@ impl Personal {
     /// "Paused" where the player tells, and what.
     pub fn out_of_sight(&self) -> Option<(&'static str, SharedString)> {
         let now = self.now.as_ref().filter(|_| self.out)?;
-        let playing = now.playing && self.cant_play().is_none();
+        let playing = now.playing && self.cant_play().is_none() && !self.web.dismissed;
         Some((
             if playing { "Playing" } else { "Paused" },
             now.title.clone(),
@@ -597,7 +644,7 @@ impl Owner for Personal {
             Event::Closed(_) => now.loaded = false,
             // It shows its own play button.
             Event::Blocked => now.playing = false,
-            Event::Loaded | Event::Rates(_) | Event::UserSeek(_) => {}
+            Event::Loaded | Event::Rates(_) | Event::UserSeek(_) | Event::Escape => {}
         }
         // It tells the time twice a second, which nothing here shows.
         if before != (now.can, now.playing) || self.cant_play().is_some() || !self.web.running() {

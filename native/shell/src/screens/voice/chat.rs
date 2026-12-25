@@ -7871,6 +7871,96 @@ mod tests {
         assert!(personal(&chat, cx));
     }
 
+    #[gpui::test]
+    fn a_youtube_video_out_of_sight_is_paused_and_stays_so(cx: &mut TestAppContext) {
+        for (link, stops) in [(VIDEO, true), (TWITCH, false)] {
+            let (chat, cx) = open_sized("voice-server", (1000., 700.), 1., cx);
+            says_among(&chat, link, 60, cx);
+            let scroll = |item: usize, cx: &mut VisualTestContext| {
+                chat.update(cx, |c, cx| c.scroll_to_for_test(item, 0., cx));
+                frame(cx);
+            };
+            let later = |ms: u64, cx: &mut VisualTestContext| {
+                cx.executor()
+                    .advance_clock(std::time::Duration::from_millis(ms));
+                frame(cx);
+            };
+            let hear = |event: invid_watch::Event, cx: &mut VisualTestContext| {
+                chat.update(cx, |c, cx| {
+                    c.personal
+                        .update(cx, |p, cx| super::super::player::Owner::heard(p, event, cx))
+                })
+            };
+            let bar = |cx: &mut VisualTestContext| {
+                chat.read_with(cx, |c, cx| {
+                    c.personal.read(cx).out_of_sight().map(|(s, _)| s)
+                })
+            };
+            let paused = |cx: &mut VisualTestContext| {
+                let told = told_personal(&chat, cx);
+                told.iter()
+                    .filter(|c| matches!(c, invid_watch::Command::Pause(_)))
+                    .count()
+            };
+            scroll(38, cx);
+            press("vplay", cx);
+            hear(invid_watch::Event::Loaded, cx);
+            hear(invid_watch::Event::Ready, cx);
+            // In sight, and under a menu, it plays.
+            later(5_000, cx);
+            assert_eq!(paused(cx), 0);
+            // Past and back at once: no pause.
+            scroll(90, cx);
+            later(500, cx);
+            assert_eq!(bar(cx), Some("Playing"));
+            scroll(38, cx);
+            later(5_000, cx);
+            assert_eq!(paused(cx), 0);
+            scroll(90, cx);
+            later(1_500, cx);
+            assert_eq!(paused(cx), stops as usize, "{link}");
+            assert_eq!(bar(cx), Some(if stops { "Paused" } else { "Playing" }));
+            assert!(cx.debug_bounds("vplayer-bar-jump").is_some());
+            // Back in sight, it is the person's to play.
+            press("vplayer-bar-jump", cx);
+            later(5_000, cx);
+            let told = told_personal(&chat, cx);
+            assert!(
+                !told
+                    .iter()
+                    .any(|c| matches!(c, invid_watch::Command::Play(_)))
+            );
+            hear(invid_watch::Event::UserPlay(0), cx);
+            later(5_000, cx);
+            assert_eq!(paused(cx), stops as usize);
+            // Another screen in the chat's place, which draws no message.
+            cx.update(|_, cx| super::super::player::new_frame(cx));
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(1_500));
+            cx.run_until_parked();
+            assert_eq!(paused(cx), 2 * stops as usize);
+        }
+    }
+
+    /// Play is pressed inside the window's own update, where the window
+    /// can't be had again: the player starts after it.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn a_press_starts_the_player_after_the_click(cx: &mut TestAppContext) {
+        let (chat, cx) = open_sized("voice-server", (1000., 700.), 1., cx);
+        super::super::together::tests::EMBEDDED.set(false);
+        cx.update(|_, cx| cx.remove_global::<super::super::together::NoPlayer>());
+        says(&chat, 950, VIDEO, None, cx);
+        press("vplay", cx);
+        // Its program isn't beside the tests: that far it got.
+        let why = chat.read_with(cx, |c, cx| c.personal.read(cx).cant_play().unwrap().words);
+        assert!(why.contains("isn't installed"), "{why}");
+        // Try again, too.
+        press("personal-retry", cx);
+        let why = chat.read_with(cx, |c, cx| c.personal.read(cx).cant_play().unwrap().words);
+        assert!(why.contains("isn't installed"), "{why}");
+    }
+
     /// On Linux the player has its own window, and the message says so.
     #[cfg(not(windows))]
     #[gpui::test]

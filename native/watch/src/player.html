@@ -88,7 +88,9 @@ const NOTHING = { play: false, seek: false, time: false, volume: false, mute: tr
 const player = (own) => ({
   can: () => NOTHING, load() {}, stop() {}, play() {}, pause() {}, seek() {},
   volume() {}, rate() {}, ms: () => 0, duration: () => 0, playing: () => false,
-  buffering: () => false, speed: () => 1, ...own,
+  buffering: () => false, speed: () => 1,
+  // Whether a jump seen now may be the person seeking.
+  sought: () => own.playing() === wantPlaying, ...own,
 });
 
 // YouTube -----------------------------------------------------------------
@@ -275,6 +277,7 @@ const twitch = (() => {
   let pausedAt = 0;       // when it last said it paused,
   let seekedAt = 0;       // and that it was seeked
   let stalled = false;    // it paused only to load after a seek
+  let plays = 0;          // counts plays asked for, so only the last one counts
   let checks = 0;         // counts checks, so only the last one counts
   const parts = (item) => {
     const cut = item.mediaId.indexOf("/");
@@ -310,6 +313,15 @@ const twitch = (() => {
       else { target = null; quiet(); }
     }, 2500);
   };
+  // It may ignore a play, as just after it was made larger: asked again
+  // until it says that it plays.
+  const insist = (left) => {
+    const own = tw, turn = ++plays;
+    tw.play();
+    setTimeout(() => {
+      if (left && tw === own && turn === plays) insist(left - 1);
+    }, 1500);
+  };
   const self = player({
     can: (item) => ({
       channel: { ...EVERYTHING, seek: false, time: false },
@@ -341,17 +353,11 @@ const twitch = (() => {
       tw = own;
       const after = (ms, f) => setTimeout(() => { if (tw === own) f(); }, ms);
       const on = (event, f) => own.addEventListener(event, () => { if (tw === own) f(); });
-      // Changes that hold once ours have settled are the person's: its own
-      // seeks, and catching up with a live channel, pause it for a moment.
+      // It pauses for its ads and its errors just as for the person, and
+      // doesn't say which: a change is only reported, never called theirs.
       const became = (state) => {
         if (state && !playing) playedAt = now();
         playing = state;
-        const settle = () => {
-          if (playing !== state) return;
-          const left = quietUntil - now();
-          if (left > 0) after(left + 50, settle); else settled(self, state);
-        };
-        after(800, settle);
       };
       // A seek pauses it until it has loaded there, however long that takes.
       const loading = () => {
@@ -388,6 +394,7 @@ const twitch = (() => {
         // Loading held its place.
         if (stalled) playedAt = now();
         stalled = false;
+        plays += 1;
         became(true);
         if (target !== null) check(3);
       });
@@ -419,13 +426,15 @@ const twitch = (() => {
     },
     stop() {
       tw = null;
+      plays += 1;
       up = started = aired = playing = stalled = false;
       pausedAt = seekedAt = 0;
       target = null;
       unmount();
     },
-    play() { if (up) tw.play(); },
+    play() { if (up) insist(3); },
     pause() {
+      plays += 1;
       if (stalled) playing = stalled = false;
       if (up) tw.pause();
     },
@@ -441,6 +450,9 @@ const twitch = (() => {
     ms: () => !tw || live ? 0 : target === null || there() ? at() : target,
     duration: () => tw && up && !live ? seconds(tw.getDuration()) : 0,
     playing: () => playing || (!!tw && !started && wantPlaying),
+    // The person's seeks fire its event. A place that changes without one,
+    // as when it fails, is nobody's.
+    sought: () => stalled || now() - seekedAt < 5000,
     // It doesn't tell buffering, but before its first picture it is.
     buffering: () => !!tw && (stalled || (!started && wantPlaying)),
   });
@@ -620,7 +632,7 @@ setInterval(() => {
   // the app has the player faster or slower, time runs at that speed.
   // Buffering holds the position for at most a report's half second, far
   // under the 2 s that counts, and a seek that buffers is still seen.
-  if (last && at >= quietUntil && playing === wantPlaying && last.playing === playing) {
+  if (last && at >= quietUntil && current.sought() && last.playing === playing) {
     const expected = last.ms + (playing ? (at - last.at) * current.speed() : 0);
     if (Math.abs(ms - expected) > 2000) { quiet(); say({ user: "seek", ms }); }
   }

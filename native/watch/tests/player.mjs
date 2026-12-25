@@ -179,8 +179,30 @@ clock += 4000;
 // Catching up, it pauses for a moment: not the person.
 tw.on.play(); tw.on.pause(); await due(800);
 assert(!said.some((m) => m.user));
-tw.on.play(); await due(800);
-assert.deepEqual(said.at(-1), { user: "play", ms: 0 });
+// Nor is it ever, however long: its ads and errors pause it just so. What it
+// does is reported.
+tw.on.play(); await due(800); clock += 4000; await due(800);
+assert(!said.some((m) => m.user));
+assert.deepEqual(step(500), { playing: true, buffering: false });
+invid.run({ play: 0 }); tw.on.playing();
+clock += 4000; said.length = 0;
+tw.on.pause(); clock += 9000; await due(800);
+assert(!said.some((m) => m.user));
+assert.deepEqual(step(500), { playing: false, buffering: false });
+// It may ignore a play: asked again until it plays, and no longer.
+let tries = tw.calls.length;
+invid.run({ play: 0 });
+await due(1500); await due(1500);
+assert.deepEqual(tw.calls.slice(tries), [["play"], ["play"], ["play"]]);
+tw.on.play(); tw.on.playing();
+await due(1500);
+assert.equal(tw.calls.length, tries + 3);
+// Nor once it is to pause.
+tw.on.pause(); invid.run({ play: 0 }); invid.run({ pause: 0 });
+tries = tw.calls.length;
+await due(1500);
+assert.equal(tw.calls.length, tries);
+invid.run({ play: 0 }); tw.on.playing();
 assert(!said.some((m) => "time" in m));
 // No longer live: it ended, and there is nothing to show.
 tw.on.offline();
@@ -235,13 +257,6 @@ assert.deepEqual(tw.calls.slice(7), [["seek", 5]]);
 // It still tells the place before for a moment: not a seek of the person's.
 assert.equal(step(500).time, 5000);
 assert(!said.some((m) => m.user));
-// The person pauses in the player just after a seek of the app's: told once
-// that has settled.
-tw.now = 5; tw.on.pause();
-await due(800);
-assert(!said.some((m) => m.user));
-await due(1750);
-assert(said.some((m) => m.user === "pause"));
 // The channel's player, replaced, no longer counts.
 said.length = 0; twitches[0].on.ended();
 assert.deepEqual(said, []);
@@ -273,7 +288,21 @@ for (const seekFirst of [false, true]) {
   await due(800);
   assert.deepEqual(users(), [{ user: "seek", ms: 600_000 }]);
 }
-// Paused in the middle of that, it never plays: a pause, in the end.
+// Paused, they seek: still theirs to say.
+tw = await playVideo();
+tw.now = 10; clock += 4000; step(500);
+tw.on.pause(); step(500); clock += 4000; step(500);
+tw.on.seek(); tw.now = 900; step(500);
+assert.deepEqual(users(), [{ user: "seek", ms: 900_000 }]);
+// Failing, it may tell another place: nobody went there.
+tw = await playVideo();
+tw.now = 700; clock += 9000; step(500); step(500);
+said.length = 0;
+tw.on.pause(); tw.now = 0; step(500); step(500); step(500);
+assert.deepEqual(users(), []);
+tw = await playVideo();
+tw.now = 10; clock += 4000;
+// Paused in the middle of a seek, it never plays: reported so, in the end.
 tw.on.pause(); clock += 4000; tw.on.seek(); // too late to be the seek's own
 await due(800);
 said.length = 0;
@@ -281,7 +310,8 @@ invid.run({ play: 600_500 }); tw.on.play(); tw.on.playing();
 clock += 4000;
 tw.on.pause(); tw.on.seek();
 await due(800); await due(10_000); await due(800);
-assert.deepEqual(users(), [{ user: "pause", ms: 600_500 }]);
+assert.deepEqual(users(), []);
+assert.equal(step(500).playing, false);
 // The app seeks while it is paused, and later the person presses play: it
 // isn't taken back to where the app put it.
 tw = await playVideo();

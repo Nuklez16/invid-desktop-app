@@ -192,6 +192,9 @@ pub enum Event {
     UserPlay(u64),
     UserPause(u64),
     UserSeek(u64),
+    /// Windows: the person pressed Escape with the keyboard in the player.
+    /// The web view says so, never its page.
+    Escape,
     /// The player window was closed (Linux), or the player couldn't start.
     Closed(Option<String>),
 }
@@ -274,6 +277,7 @@ impl Event {
             Event::UserPlay(ms) => serde_json::json!({"user":"play","ms":ms}),
             Event::UserPause(ms) => serde_json::json!({"user":"pause","ms":ms}),
             Event::UserSeek(ms) => serde_json::json!({"user":"seek","ms":ms}),
+            Event::Escape => serde_json::json!({"escape":true}),
             Event::Closed(why) => serde_json::json!({"closed":why}),
         };
         value.to_string()
@@ -382,12 +386,21 @@ pub mod windows {
     //! The player inside the app's window, through WebView2.
 
     use super::{Area, Command, Event, cut};
-    use raw_window_handle::HasWindowHandle;
+    use raw_window_handle::{
+        HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
+    };
     use std::cell::RefCell;
-    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
+    use std::rc::Rc;
+    use webview2_com::{
+        AcceleratorKeyPressedEventHandler,
+        Microsoft::Web::WebView2::Win32::{COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, ICoreWebView2_8},
+    };
     use windows::Win32::{
         Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, HRGN, RGN_DIFF, SetWindowRgn},
-        UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos},
+        UI::Input::KeyboardAndMouse::VK_ESCAPE,
+        UI::WindowsAndMessaging::{
+            GA_ROOT, GetAncestor, IsIconic, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+        },
     };
     use windows_core::Interface;
     use wry::{
@@ -398,27 +411,52 @@ pub mod windows {
     /// A web view over part of the app's window, in logical pixels.
     pub struct Embedded {
         view: WebView,
+        /// None while it is off the window ([`Embedded::hide`]).
         placed: RefCell<Option<Placed>>,
+        /// The part of it that shows, as last given to the system.
+        shape: RefCell<Option<Shape>>,
     }
 
-    /// Where the web view is, and what of it shows, in physical pixels:
-    /// none while all of it does.
-    #[derive(PartialEq)]
+    /// In physical pixels: a box of the web view, less others.
+    type Shape = ([i32; 4], Vec<[i32; 4]>);
+
+    /// The app's window, for the web view to be made in while nothing of the
+    /// app is held.
+    #[derive(Clone, Copy)]
+    pub struct Parent(Win32WindowHandle);
+
+    impl Parent {
+        pub fn of(window: &impl HasWindowHandle) -> Option<Self> {
+            match window.window_handle().ok()?.as_raw() {
+                RawWindowHandle::Win32(handle) => Some(Self(handle)),
+                _ => None,
+            }
+        }
+    }
+
+    impl HasWindowHandle for Parent {
+        fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+            // SAFETY: it is only used to make the child window, on the UI
+            // thread, which fails if the window has gone meanwhile.
+            Ok(unsafe { WindowHandle::borrow_raw(self.0.into()) })
+        }
+    }
+
+    /// Where the web view is, in logical pixels.
+    #[derive(Clone, Copy, PartialEq)]
     struct Placed {
         at: Area,
         scale: f32,
-        shape: Option<([i32; 4], Vec<[i32; 4]>)>,
     }
 
     impl Embedded {
-        /// Opens the player as a child of `window`. `sink` runs on the UI
-        /// thread inside the window's message handling: it should only
-        /// queue the event.
-        pub fn new(
-            window: &impl HasWindowHandle,
-            bounds: Area,
-            sink: impl Fn(Event) + 'static,
-        ) -> Result<Self, String> {
+        /// Opens the player as a child of `window`, off it until it is given
+        /// a place. Windows' messages are handled meanwhile, so nothing of
+        /// the app may be borrowed. `sink` runs on the UI thread inside the
+        /// window's message handling: it should only queue the event.
+        pub fn new(window: &Parent, sink: impl Fn(Event) + 'static) -> Result<Self, String> {
+            let sink = Rc::new(sink);
+            let escape = sink.clone();
             let page = super::serve().map_err(|e| e.to_string())?;
             let view = WebViewBuilder::new()
                 .with_url(&page.address)
@@ -433,7 +471,7 @@ pub mod windows {
                 // it opens unless told not to, and the app's text boxes
                 // then get no keys.
                 .with_focused(false)
-                .with_bounds(rect(bounds))
+                .with_bounds(rect((AWAY as f32, 0., 400., 300.)))
                 .with_background_color((0, 0, 0, 255))
                 .with_devtools(false)
                 .with_ipc_handler(move |request| {
@@ -443,9 +481,30 @@ pub mod windows {
                 })
                 .build_as_child(window)
                 .map_err(|e| e.to_string())?;
+            // Escape, wherever in the page the keyboard is: also in a
+            // provider's frame, of which the page sees no keys.
+            let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let (mut kind, mut key) = Default::default();
+                // SAFETY: the event's own arguments, while it is told.
+                unsafe {
+                    args.KeyEventKind(&mut kind)?;
+                    args.VirtualKey(&mut key)?;
+                }
+                if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && key == u32::from(VK_ESCAPE.0) {
+                    escape(Event::Escape);
+                }
+                Ok(())
+            }));
+            // SAFETY: a call on the web view just made, on its thread.
+            // Without it Escape leaves full screen only from the app itself.
+            let _ = unsafe {
+                (view.controller()).add_AcceleratorKeyPressed(&handler, &mut Default::default())
+            };
             Ok(Self {
                 view,
                 placed: RefCell::new(None),
+                shape: RefCell::new(None),
             })
         }
 
@@ -482,41 +541,42 @@ pub mod windows {
                 ];
                 (seen.unwrap_or(all), holes)
             });
-            let next = Placed { at, scale, shape };
-            let mut placed = self.placed.borrow_mut();
-            if placed.as_ref() == Some(&next) {
+            // Before it moves: it never shows outside of its part.
+            if *self.shape.borrow() != shape {
+                self.cut_to(shape.as_ref());
+                *self.shape.borrow_mut() = shape;
+            }
+            let next = Placed { at, scale };
+            let placed = self.placed.replace(Some(next));
+            if placed == Some(next) {
                 return;
             }
-            let same = |f: fn(&Placed) -> (f32, f32, f32)| {
-                placed.as_ref().is_some_and(|p| f(p) == f(&next))
-            };
-            if same(|p| (p.at.2, p.at.3, p.scale)) {
-                // Scrolled: its page isn't laid out again.
-                let (x, y) = ((at.0 * scale).round() as i32, (at.1 * scale).round() as i32);
-                // SAFETY: the web view's own window, on the thread that
-                // made it: `Embedded` isn't `Send`.
-                let _ = unsafe {
-                    SetWindowPos(
-                        self.view.hwnd(),
-                        None,
-                        x,
-                        y,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                    )
-                };
+            // Scrolled: its page isn't laid out again.
+            if placed.is_some_and(|p| (p.at.2, p.at.3, p.scale) == (at.2, at.3, scale)) {
+                self.move_to((at.0 * scale).round() as i32, (at.1 * scale).round() as i32);
             } else {
                 let _ = self.view.set_bounds(rect(at));
             }
-            if placed.as_ref().is_none_or(|p| p.shape != next.shape) {
-                self.shape(next.shape.as_ref());
-            }
-            *placed = Some(next);
+        }
+
+        fn move_to(&self, x: i32, y: i32) {
+            // SAFETY: the web view's own window, on the thread that made it:
+            // `Embedded` isn't `Send`.
+            let _ = unsafe {
+                SetWindowPos(
+                    self.view.hwnd(),
+                    None,
+                    x,
+                    y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            };
         }
 
         /// Shows only `shape` of it: a box less others.
-        fn shape(&self, shape: Option<&([i32; 4], Vec<[i32; 4]>)>) {
+        fn cut_to(&self, shape: Option<&Shape>) {
             // SAFETY: as in `place`. The system owns the region once the
             // window has it; the others are deleted here.
             unsafe {
@@ -538,16 +598,32 @@ pub mod windows {
             }
         }
 
-        /// Hiding it gives the keyboard back to the app's window: a hidden
-        /// player that was clicked would otherwise keep it, and typing
-        /// would reach nothing.
-        pub fn set_visible(&self, visible: bool) {
-            if !visible {
-                let _ = self.view.focus_parent();
+        /// Moves it off the app's window. It isn't hidden, which its page
+        /// would see: Twitch then pauses by itself a few seconds later, and
+        /// stays so. The keyboard goes back to the app's window: a player
+        /// that was clicked would otherwise keep it, and typing would reach
+        /// nothing.
+        pub fn hide(&self) {
+            if self.placed.take().is_some() {
+                self.move_to(AWAY, 0);
+                self.focus_app();
             }
-            let _ = self.view.set_visible(visible);
+        }
+
+        /// Gives the app's window the keyboard.
+        pub fn focus_app(&self) {
+            let _ = self.view.focus_parent();
+        }
+
+        /// Whether the app's window is minimised, and it with it.
+        pub fn minimized(&self) -> bool {
+            // SAFETY: questions about live windows.
+            unsafe { IsIconic(GetAncestor(self.view.hwnd(), GA_ROOT)) }.as_bool()
         }
     }
+
+    /// Far left of any window it could be in.
+    const AWAY: i32 = -20_000;
 
     fn rect((x, y, w, h): Area) -> Rect {
         Rect {
@@ -1070,7 +1146,12 @@ mod tests {
             served.event(&format!("k3y{forged}")),
             Some(Event::UserSeek(5))
         );
-        // Not even the page says that the player closed.
+        // Not even the page says that the player closed, or that Escape was
+        // pressed.
+        assert_eq!(
+            served.event(&format!("k3y{}", Event::Escape.message())),
+            None
+        );
         let closed = Event::Closed(Some("anything".into())).message();
         assert_eq!(served.event(&format!("k3y{closed}")), None);
         assert!(served.allows("http://127.0.0.1:4000/"));

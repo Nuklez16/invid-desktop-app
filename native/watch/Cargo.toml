@@ -18,7 +18,7 @@ wry = { version = "=0.58.2", default-features = false, features = ["os-webview"]
 # Muting the web view, on wry's own handle to it.
 webview2-com = "0.39.1"
 # Cutting the web view to the part of its box in sight.
-windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 windows-core = "0.62.2"
 
 # Linux: raising the player's window with an xdg-activation token on

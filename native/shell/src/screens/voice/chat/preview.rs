@@ -596,6 +596,11 @@ impl Chat {
             )
         });
         let words = SharedString::from(format!("{state} · {title}"));
+        let icon = if state == "Paused" {
+            "pause"
+        } else {
+            "play_arrow"
+        };
         Some(
             div()
                 .id("vplayer-bar")
@@ -614,11 +619,7 @@ impl Chat {
                 .bg(theme::RAISED)
                 .text_size(theme::TEXT_META)
                 .text_color(theme::TEXT_2)
-                .child(
-                    Icon::new("play_arrow")
-                        .size(theme::sp(18.))
-                        .color(theme::ACCENT),
-                )
+                .child(Icon::new(icon).size(theme::sp(18.)).color(theme::ACCENT))
                 .child(div().flex_1().min_w_0().truncate().child(words))
                 .children(mute)
                 .when(there, |d| {

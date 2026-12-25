@@ -1114,6 +1114,9 @@ pub const SETTLE_MS: i64 = 3_000;
 /// A player still in the other state (playing or paused) this long after
 /// it was told is told again.
 const REAPPLY_MS: i64 = 6_000;
+/// How long a player does the other of playing and paused before it is told
+/// again: its page takes most of a second to say that the person did it.
+const THEIRS_MS: i64 = 1_500;
 /// The most a jump is aimed ahead to make up for the player's time to
 /// resume after it.
 const LEAD_MAX_MS: i64 = 2_000;
@@ -1209,6 +1212,8 @@ pub struct Follow {
     buffering: bool,
     /// The buffering began on its own, not after a change of ours.
     stalled: bool,
+    /// Since when it does the other of playing and paused.
+    differs_at: Option<i64>,
     /// Check at the next report without waiting to settle.
     now_please: bool,
 }
@@ -1229,6 +1234,7 @@ impl Follow {
         self.seeked = false;
         self.buffering = false;
         self.stalled = false;
+        self.differs_at = None;
         self.now_please = false;
         self.nudge_until.take().is_some()
     }
@@ -1280,13 +1286,18 @@ impl Follow {
             return Action::None;
         }
         if report.playing != shared_playing {
-            // Still loading; say again if it holds.
-            if now - self.changed_at > REAPPLY_MS {
+            // Still loading; say again if it holds. Long after a change, the
+            // person may have pressed the player's own button: its page says
+            // so within a second, and that is heard first.
+            let since = *self.differs_at.get_or_insert(now);
+            if now - self.changed_at > REAPPLY_MS && now - since >= THEIRS_MS {
+                self.differs_at = None;
                 self.changed_at = now;
                 return Action::Reapply;
             }
             return Action::None;
         }
+        self.differs_at = None;
         let drift = report.ms as i64 - expected as i64;
         if std::mem::take(&mut self.seeked) && drift.unsigned_abs() < NUDGE_MAX_MS {
             // Where the last jump landed says how long the player takes to
@@ -1644,6 +1655,33 @@ mod tests {
         ] {
             assert_eq!((bad.media(), bad.provider()), (None, None), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_press_in_the_player_is_heard_before_it_is_undone() {
+        let report = |playing| Report {
+            ms: 10_000,
+            playing,
+            buffering: false,
+        };
+        let mut follow = Follow::new(0);
+        let mut heard = |now, playing| follow.heard(now, report(playing), true, 10_000, &[], true);
+        assert_eq!(heard(20_000, true), Action::None);
+        // Paused in the player: its page says that the person did it 800 ms
+        // on, and it isn't told to play before.
+        for now in [20_500, 21_000, 21_500] {
+            assert_eq!(heard(now, false), Action::None);
+        }
+        assert_eq!(heard(22_000, false), Action::Reapply);
+        // Told again no sooner than before.
+        for now in [22_500, 25_000, 28_000] {
+            assert_eq!(heard(now, false), Action::None);
+        }
+        assert_eq!(heard(28_500, false), Action::Reapply);
+        // A moment of it isn't added to the last one.
+        assert_eq!(heard(40_000, false), Action::None);
+        assert_eq!(heard(40_500, true), Action::None);
+        assert_eq!(heard(42_500, false), Action::None);
     }
 
     #[test]

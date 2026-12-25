@@ -6,8 +6,12 @@
 //!
 //! On Windows the player is a web view laid over its owner's box; a native
 //! child window draws above everything, so it shows only where the frame on
-//! screen has painted that box, and hides while a menu or dialog is open. On
-//! Linux it is its own window.
+//! screen has painted that box, and goes off the window while a menu or
+//! dialog is open. On Linux it is its own window.
+//!
+//! Making a web view handles Windows' messages until it is there, and a
+//! message that finds the app borrowed ends the app. So a player starts in a
+//! task of its own, with nothing of the app held ([`start`]).
 
 use super::pane::{self, Pane, Video};
 use crate::{
@@ -141,10 +145,13 @@ pub fn enter_full<T: Owner>(owner: &mut T, window: &mut Window, cx: &mut Context
     if made {
         window.toggle_fullscreen();
     }
-    owner.web().full = Full {
+    let web = owner.web();
+    web.full = Full {
         layer: Some(layer),
         made,
     };
+    // For Escape.
+    web.focus_app();
     cx.notify();
 }
 
@@ -278,13 +285,16 @@ pub struct Web {
     /// What the app draws over that part ([`Web::under`]).
     pub(super) over: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     pub(super) full: Full,
-    /// The web view is shown (Windows).
-    #[cfg_attr(not(windows), allow(dead_code))]
-    shown: bool,
+    /// The web view is off the window (Windows).
+    pub(super) away: bool,
     window: Option<AnyWindowHandle>,
     /// What to say on a Windows without WebView2.
     #[cfg_attr(not(windows), allow(dead_code))]
     needs_webview2: &'static str,
+    /// The start under way, if any: what [`start`] made for another has
+    /// come too late.
+    starting: Option<u64>,
+    starts: u64,
     _events: Option<Task<()>>,
     _watch: Option<Task<()>>,
 }
@@ -303,9 +313,11 @@ impl Web {
             seen: Default::default(),
             over: Default::default(),
             full: Full::default(),
-            shown: false,
+            away: false,
             window: None,
             needs_webview2,
+            starting: None,
+            starts: 0,
             _events: None,
             _watch: None,
         }
@@ -328,14 +340,37 @@ impl Web {
         }
     }
 
+    /// Whether the web view is off the window now, as under a menu: nobody
+    /// can press anything in it, whatever its page says they did.
+    pub fn hidden(&self) -> bool {
+        self.away
+    }
+
+    fn focus_app(&self) {
+        #[cfg(windows)]
+        if let Some(Player::Embedded(view)) = self.player.borrow().as_ref() {
+            view.focus_app();
+        }
+    }
+
+    /// Whether the app's window is minimised.
+    pub fn minimized(&self) -> bool {
+        #[cfg(windows)]
+        if let Some(Player::Embedded(view)) = self.player.borrow().as_ref() {
+            return view.minimized();
+        }
+        false
+    }
+
     /// Ends the player, and forgets that its window was closed.
     pub fn end(&mut self) {
         if self.player.borrow_mut().take().is_some() {
             self._events = None;
             self._watch = None;
         }
+        self.starting = None;
         self.page_up = false;
-        self.shown = false;
+        self.away = false;
         self.dismissed = false;
     }
 
@@ -457,95 +492,158 @@ impl Web {
     }
 }
 
-/// Starts `owner`'s player, in a window titled `title` on Linux. Says
-/// whether it did; if not, `Web::unavailable` says why.
-pub fn start<T: Owner>(owner: &mut T, title: String, cx: &mut Context<T>) -> bool {
-    let (send, mut receive) = futures_channel::mpsc::unbounded::<Event>();
-    let started = if cx.has_global::<NoPlayer>() {
-        Ok(Player::Recorded(Vec::new()))
-    } else {
-        open(owner, title, send, cx)
-    };
-    match started {
-        Ok(player) => {
-            let web = owner.web();
-            *web.player.borrow_mut() = Some(player);
-            web.page_up = false;
-            web._events = Some(cx.spawn(async move |this, cx| {
-                use futures_util::StreamExt;
-                while let Some(event) = receive.next().await {
-                    if this.update(cx, |t, cx| t.heard(event, cx)).is_err() {
-                        break;
-                    }
+/// Starts `owner`'s player, in a window titled `title` on Linux, unless it
+/// is starting already. It comes a moment later, or `Web::unavailable` says
+/// why not.
+pub fn start<T: Owner>(owner: &mut T, title: String, cx: &mut Context<T>) {
+    if owner.web().starting.is_some() {
+        return;
+    }
+    let (send, receive) = futures_channel::mpsc::unbounded::<Event>();
+    if cx.has_global::<NoPlayer>() {
+        installed(owner, Player::Recorded(Vec::new()), receive, cx);
+        return;
+    }
+    let web = owner.web();
+    web.starts += 1;
+    let turn = web.starts;
+    web.starting = Some(turn);
+    // Often asked for by a click, while the window is in use, so its part
+    // waits for the task too.
+    cx.spawn(async move |this, cx| {
+        let Ok(place) = this.update(cx, |t, cx| place(t, title, cx)) else {
+            return;
+        };
+        // Nothing of the app is borrowed here.
+        let made = match place {
+            Ok(place) => open(place, send),
+            Err(why) => Err(why),
+        };
+        let _ = this.update(cx, |t, cx| {
+            let web = t.web();
+            if web.starting != Some(turn) {
+                return; // ended meanwhile, and what was made goes with it
+            }
+            web.starting = None;
+            match made {
+                Ok(player) => installed(t, player, receive, cx),
+                Err(why) => {
+                    web.unavailable = Some(why);
+                    cx.notify();
                 }
-            }));
-            true
+            }
+        });
+    })
+    .detach();
+}
+
+/// The player is there: from now on what it says is heard.
+fn installed<T: Owner>(
+    owner: &mut T,
+    player: Player,
+    mut receive: futures_channel::mpsc::UnboundedReceiver<Event>,
+    cx: &mut Context<T>,
+) {
+    let web = owner.web();
+    *web.player.borrow_mut() = Some(player);
+    web.page_up = false;
+    web.away = false;
+    web._events = Some(cx.spawn(async move |this, cx| {
+        use futures_util::StreamExt;
+        while let Some(event) = receive.next().await {
+            let heard = this.update(cx, |t, cx| match event {
+                Event::Escape => leave_full_later(t, cx),
+                event => t.heard(event, cx),
+            });
+            if heard.is_err() {
+                break;
+            }
         }
-        Err(why) => {
-            owner.web().unavailable = Some(why);
-            cx.notify();
-            false
-        }
+    }));
+    #[cfg(windows)]
+    {
+        owner.web()._watch = Some(watch_visibility(cx));
+    }
+    cx.notify();
+}
+
+/// What a player needs of the app's window to open.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+struct Place {
+    #[cfg(not(windows))]
+    title: String,
+    #[cfg(not(windows))]
+    size: (u32, u32),
+    #[cfg(windows)]
+    parent: invid_watch::windows::Parent,
+    #[cfg(windows)]
+    needs_webview2: &'static str,
+    /// Opened beside the app the person is using, KWin would put it behind
+    /// the app without one.
+    #[cfg(not(windows))]
+    token: Option<String>,
+}
+
+fn place<T: Owner>(owner: &mut T, title: String, cx: &mut Context<T>) -> Result<Place, String> {
+    const NOT_READY: &str = "The window isn't ready.";
+    #[cfg(not(windows))]
+    let size = owner.window_size();
+    let web = owner.web();
+    #[cfg(windows)]
+    {
+        let parent = (web.window)
+            .and_then(|window| {
+                cx.update_window(window, |_, window, _| {
+                    invid_watch::windows::Parent::of(window)
+                })
+                .ok()
+            })
+            .flatten()
+            .ok_or(NOT_READY)?;
+        let _ = title; // it has no window of its own
+        Ok(Place {
+            parent,
+            needs_webview2: web.needs_webview2,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let token = match web.window {
+            Some(window) => cx
+                .update_window(window, |_, window, _| raise_token(window))
+                .map_err(|_| NOT_READY)?,
+            None => None,
+        };
+        Ok(Place { title, size, token })
     }
 }
 
 #[cfg(target_os = "linux")]
-fn open<T: Owner>(
-    owner: &mut T,
-    title: String,
+fn open(
+    place: Place,
     send: futures_channel::mpsc::UnboundedSender<Event>,
-    cx: &mut Context<T>,
 ) -> Result<Player, String> {
-    // Opened beside the app the person is using, KWin would put it
-    // behind the app without a token.
-    let token = owner
-        .web()
-        .window
-        .and_then(|window| {
-            cx.update_window(window, |_, window, _| raise_token(window))
-                .ok()
-        })
-        .flatten();
-    let size = owner.window_size();
-    invid_watch::linux::Helper::start(&title, size, token.as_deref(), move |event| {
+    let token = place.token.as_deref();
+    invid_watch::linux::Helper::start(&place.title, place.size, token, move |event| {
         let _ = send.unbounded_send(event);
     })
     .map(Player::Helper)
 }
 
 #[cfg(windows)]
-fn open<T: Owner>(
-    owner: &mut T,
-    _: String,
+fn open(
+    place: Place,
     send: futures_channel::mpsc::UnboundedSender<Event>,
-    cx: &mut Context<T>,
 ) -> Result<Player, String> {
-    let web = owner.web();
-    let window = web.window.ok_or("The window isn't ready.")?;
-    let area = web.area.borrow().map(rect).unwrap_or((0., 0., 1., 1.));
-    let needs_webview2 = web.needs_webview2;
-    let embedded = cx
-        .update_window(window, |_, window, _| {
-            invid_watch::windows::Embedded::new(window, area, move |event| {
-                let _ = send.unbounded_send(event);
-            })
-        })
-        .map_err(|_| "The window isn't ready.".to_string())?
-        .map_err(|_| needs_webview2.to_string())?;
-    embedded.set_visible(false);
-    let web = owner.web();
-    web.shown = false;
-    web._watch = Some(watch_visibility(cx));
-    Ok(Player::Embedded(embedded))
+    invid_watch::windows::Embedded::new(&place.parent, move |event| {
+        let _ = send.unbounded_send(event);
+    })
+    .map(Player::Embedded)
+    .map_err(|_| place.needs_webview2.to_string())
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn open<T: Owner>(
-    _: &mut T,
-    _: String,
-    _: futures_channel::mpsc::UnboundedSender<Event>,
-    _: &mut Context<T>,
-) -> Result<Player, String> {
+fn open(_: Place, _: futures_channel::mpsc::UnboundedSender<Event>) -> Result<Player, String> {
     Err("Links don't play in the app on this system yet.".into())
 }
 
@@ -598,24 +696,25 @@ fn follow_box<T: Owner>(owner: &mut T, window: &mut Window, cx: &mut Context<T>)
         || crate::ui::context_menu::is_open(window, cx);
     let web = owner.web();
     let area = web.painted(cx);
-    let show = !covered && area.is_some();
-    let player = web.player.borrow();
-    let Some(Player::Embedded(view)) = player.as_ref() else {
-        return;
-    };
-    if let Some(area) = area {
-        let over: Vec<_> = web.over.borrow().iter().copied().map(rect).collect();
-        view.place(
-            rect(area),
-            rect(web.seen.get()),
-            &over,
-            window.scale_factor(),
-        );
+    let show = area.filter(|_| !covered);
+    {
+        let player = web.player.borrow();
+        let Some(Player::Embedded(view)) = player.as_ref() else {
+            return;
+        };
+        if let Some(area) = show {
+            let over: Vec<_> = web.over.borrow().iter().copied().map(rect).collect();
+            view.place(
+                rect(area),
+                rect(web.seen.get()),
+                &over,
+                window.scale_factor(),
+            );
+        } else {
+            view.hide();
+        }
     }
-    if show != web.shown {
-        view.set_visible(show);
-        web.shown = show;
-    }
+    web.away = show.is_none();
 }
 
 #[cfg(windows)]

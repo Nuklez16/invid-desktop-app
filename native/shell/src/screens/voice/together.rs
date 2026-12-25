@@ -108,6 +108,8 @@ pub struct Together {
     ended: Option<String>,
     /// The item said to need the person's press to start here.
     blocked: Option<String>,
+    /// How often in a row Twitch was told to play again and hadn't.
+    stopped: u32,
     /// The player's error code for the current item, which doesn't play here.
     error: Option<String>,
     /// The player's box is too small for the item's provider
@@ -147,6 +149,7 @@ impl Together {
             born: Instant::now(),
             ended: None,
             blocked: None,
+            stopped: 0,
             error: None,
             cramped: false,
             stopping: false,
@@ -261,6 +264,7 @@ impl Together {
             self.loaded = Some(item.id.clone());
             self.error = None;
             self.heard = None;
+            self.stopped = 0;
             self.rates.clear();
             self.applied = Some(shape);
             // A new item plays at normal speed.
@@ -286,12 +290,11 @@ impl Together {
 
     fn start_player(&mut self, item: &WatchItem, cx: &mut Context<Self>) {
         let title = format!("{} · Watch together", item.title);
-        if player::start(self, title, cx) {
-            self.loaded = None;
-            self.applied = None;
-            self.follow = Follow::new(self.mono());
-            self.rates.clear();
-        }
+        self.loaded = None;
+        self.applied = None;
+        self.follow = Follow::new(self.mono());
+        self.rates.clear();
+        player::start(self, title, cx);
     }
 
     fn end_player(&mut self) {
@@ -387,6 +390,10 @@ impl Together {
                 self.error = Some(code);
                 cx.notify();
             }
+            // Under a menu nobody can have pressed it: it stopped by
+            // itself. And Twitch pauses for its ads and its errors as it
+            // does for the person: `fix_drift` brings it back for them all.
+            Event::UserPlay(_) | Event::UserPause(_) if self.web.hidden() || self.twitch(cx) => {}
             Event::UserPlay(ms) | Event::UserPause(ms) | Event::UserSeek(ms) if controller => {
                 self.ask(
                     match event {
@@ -403,6 +410,8 @@ impl Together {
                 self.follow(cx);
                 self.tell_control(cx);
             }
+            // `player::start` hears it.
+            Event::Escape => {}
             Event::Closed(why) => {
                 self.web.closed(why.map(|why| couldnt_start(&why)));
                 self.loaded = None;
@@ -411,6 +420,27 @@ impl Together {
                 cx.notify();
             }
         }
+    }
+
+    /// Whether the current item is Twitch's, a stream or a recording.
+    fn twitch(&self, cx: &App) -> bool {
+        self.watched(cx)
+            .is_some_and(|(item, ..)| item.provider() == Some(Provider::Twitch))
+    }
+
+    /// Twitch stopped here though everyone's plays, and is told to play
+    /// again: says what the button for everyone is, as the person in control
+    /// may have pressed Twitch's; and if it won't play, that it doesn't.
+    fn stopped(&mut self, controller: bool, cx: &mut Context<Self>) {
+        self.stopped += 1;
+        let words = match self.stopped {
+            1 if controller => {
+                "Twitch's own pause button is only for you, and it plays on. Use Pause for everyone, under the player."
+            }
+            2 => "Twitch stopped playing here. Press play in the player.",
+            _ => return,
+        };
+        toast::show(Toast::info("Watch together", words), cx);
     }
 
     /// Whether the current item is a live stream.
@@ -438,6 +468,10 @@ impl Together {
         };
         let controller = self.controller(cx);
         let now = self.mono();
+        let playing = report.playing;
+        if playing || !shared_playing {
+            self.stopped = 0;
+        }
         match (self.follow).heard(
             now,
             report,
@@ -450,6 +484,9 @@ impl Together {
             Action::Rate(rate) => self.run(Play::Rate(rate)),
             Action::Seek(to) => self.run(Play::Seek(to)),
             Action::Reapply => {
+                if !playing && self.twitch(cx) {
+                    self.stopped(controller, cx);
+                }
                 self.applied = None;
                 self.follow(cx);
             }
@@ -1035,26 +1072,40 @@ impl Together {
         let has_item = session.current.is_some();
         let mut controls = Vec::new();
         if controller {
+            let press = cx.listener(move |this, _: &ClickEvent, _, cx| {
+                let at = this
+                    .view(cx)
+                    .and_then(|v| v.voice.watch.position_now(now_ms()))
+                    .unwrap_or(0);
+                this.ask(if playing { Op::Pause(at) } else { Op::Play(at) }, cx);
+            });
+            let (icon, label, says) = if playing {
+                ("pause", "Pause", "Pause for everyone")
+            } else {
+                ("play_arrow", "Play", "Play for everyone")
+            };
+            // Twitch's own button is for one person: this one says that it
+            // isn't, where there is room.
+            let button = if self.twitch(cx) && width >= model::SLIDER_FROM {
+                Button::new("watch-play", says)
+                    .small()
+                    .icon(icon)
+                    .icon_size(theme::sp(16.))
+                    .on_click(press)
+                    .into_any_element()
+            } else {
+                IconButton::new("watch-play", icon, label)
+                    .disabled(!has_item)
+                    .title(says)
+                    .on_click(press)
+                    .into_any_element()
+            };
             controls.push(
-                IconButton::new(
-                    "watch-play",
-                    if playing { "pause" } else { "play_arrow" },
-                    if playing { "Pause" } else { "Play" },
-                )
-                .disabled(!has_item)
-                .title(if playing {
-                    "Pause for everyone"
-                } else {
-                    "Play for everyone"
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let at = this
-                        .view(cx)
-                        .and_then(|v| v.voice.watch.position_now(now_ms()))
-                        .unwrap_or(0);
-                    this.ask(if playing { Op::Pause(at) } else { Op::Play(at) }, cx);
-                }))
-                .into_any_element(),
+                div()
+                    .flex_none()
+                    .debug_selector(|| "watch-play".into())
+                    .child(button)
+                    .into_any_element(),
             );
             controls.push(
                 IconButton::new("watch-skip", "skip_next", "Skip")
@@ -1730,11 +1781,8 @@ pub(super) mod tests {
         assert_eq!(told(&together, cx).len(), count);
         assert!(asked(&session, cx).is_empty());
         // Not playing though it should: told again, not moved.
-        says(&together, state(false), cx);
+        holds(&together, state(false), cx);
         assert_eq!(told(&together, cx)[count..], [Play::Play(0)]);
-        // Pausing it in the player pauses it for everyone.
-        says(&together, Event::UserPause(0), cx);
-        assert_eq!(asked(&session, cx), [Op::Pause(0)]);
         change(&session, cx, |s| s.playing = false);
         assert_eq!(told(&together, cx).last(), Some(&Play::Pause(0)));
         // A recording is moved, by jumps: it offers no speeds.
@@ -1751,6 +1799,94 @@ pub(super) mod tests {
             cx,
         );
         assert!(matches!(told(&together, cx).last(), Some(Play::Seek(_))));
+    }
+
+    /// What the player says for longer than a press in it takes to be told.
+    fn holds(together: &Entity<Together>, event: Event, cx: &mut gpui::VisualTestContext) {
+        says(together, event.clone(), cx);
+        together.update(cx, |t, cx| {
+            t.born -= Duration::from_secs(2);
+            t.heard(event, cx);
+        });
+        frame(cx);
+    }
+
+    fn toasted(cx: &mut gpui::VisualTestContext) -> Option<String> {
+        cx.update(|_, cx| toast::showing(cx))
+            .map(|t| t.message.to_string())
+    }
+
+    #[gpui::test]
+    fn twitchs_own_pause_is_nobody_elses(cx: &mut gpui::TestAppContext) {
+        EMBEDDED.set(true);
+        for media in ["channel/some_body", "video/2345678901"] {
+            let (together, session, cx) = open("voice-watch", cx);
+            widen(948., cx);
+            twitch(media, &session, cx);
+            page_up(&together, cx);
+            // The person in control: their button, an ad or an error, which
+            // Twitch doesn't tell apart. Whatever its page calls it.
+            assert!(together.read_with(cx, |t, cx| t.controller(cx)));
+            says(&together, Event::UserPause(0), cx);
+            let stopped = || match media {
+                "channel/some_body" => state(false),
+                _ => Event::Time {
+                    ms: 0,
+                    playing: false,
+                    buffering: false,
+                    duration: 900_000,
+                },
+            };
+            let count = told(&together, cx).len();
+            holds(&together, stopped(), cx);
+            assert!(asked(&session, cx).is_empty());
+            // It plays on here, and is told what the button for all is.
+            assert!(matches!(told(&together, cx)[count..], [Play::Play(_)]));
+            assert!(toasted(cx).unwrap().contains("Pause for everyone"));
+            // It won't: said here, once, and still nobody else's.
+            holds(&together, stopped(), cx);
+            assert!(toasted(cx).unwrap().contains("Twitch stopped playing here"));
+            cx.update(|_, cx| toast::show(Toast::info("Something", "else"), cx));
+            holds(&together, stopped(), cx);
+            assert_eq!(toasted(cx).as_deref(), Some("else"));
+            says(&together, Event::UserPlay(0), cx);
+            assert!(asked(&session, cx).is_empty());
+            // The app's own button is for everyone.
+            click("watch-play", cx);
+            assert!(matches!(asked(&session, cx)[..], [Op::Pause(_)]));
+        }
+        // Its seek bar is followed, in a recording.
+        let (together, session, cx) = open("voice-watch", cx);
+        twitch("video/2345678901", &session, cx);
+        page_up(&together, cx);
+        says(&together, Event::UserSeek(600_000), cx);
+        assert_eq!(asked(&session, cx), [Op::Seek(600_000)]);
+    }
+
+    #[gpui::test]
+    fn the_other_players_own_pause_is_everyones(cx: &mut gpui::TestAppContext) {
+        EMBEDDED.set(true);
+        let (together, session, cx) = open("voice-watch", cx);
+        page_up(&together, cx);
+        change(&session, cx, |s| s.playing = true);
+        let count = told(&together, cx).len();
+        // The report comes before the page is sure that the person did it.
+        let paused = Event::Time {
+            ms: 5_000,
+            playing: false,
+            buffering: false,
+            duration: 900_000,
+        };
+        says(&together, paused, cx);
+        assert_eq!(told(&together, cx).len(), count);
+        says(&together, Event::UserPause(5_000), cx);
+        assert_eq!(asked(&session, cx), [Op::Pause(5_000)]);
+        // Under a menu nobody pressed it, nor is anyone told off for it.
+        together.update(cx, |t, _| t.web.away = true);
+        cx.update(|_, cx| toast::show(Toast::info("Something", "else"), cx));
+        says(&together, Event::UserPause(6_000), cx);
+        assert_eq!(asked(&session, cx).len(), 1);
+        assert_eq!(toasted(cx).as_deref(), Some("else"));
     }
 
     #[gpui::test]
