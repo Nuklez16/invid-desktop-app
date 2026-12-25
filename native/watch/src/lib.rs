@@ -11,6 +11,7 @@
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::sync::Mutex;
 
 /// The player page.
 pub const PAGE: &str = include_str!("player.html");
@@ -37,6 +38,64 @@ pub fn least_size(provider: &str) -> (f32, f32) {
     }
 }
 
+/// How large the player's window opens on Linux, in logical pixels.
+pub const WINDOW: (u32, u32) = (960, 540);
+
+/// Whether `provider`'s player is for sound: made for one height, whatever
+/// its width.
+pub fn sound_only(provider: &str) -> bool {
+    matches!(provider, "soundcloud" | "spotify")
+}
+
+/// The size of the player inside a message, as wide as a card's picture
+/// where the provider allows. The sound players' heights are the ones those
+/// providers make them for; Twitch's is the least it may have, in the shape
+/// of a video.
+pub fn inline_size(provider: &str, media_id: &str) -> (f32, f32) {
+    match provider {
+        "twitch" => (534., 300.),
+        // Without the picture behind it.
+        "soundcloud" => (400., 166.),
+        "spotify" if media_id.starts_with("track/") || media_id.starts_with("episode/") => {
+            (400., 152.)
+        }
+        // With a list of what is in it.
+        "spotify" => (400., 352.),
+        _ => (400., 225.),
+    }
+}
+
+/// How large the window on Linux is for one item that is played with the
+/// provider's own controls: no higher than a sound player is.
+pub fn window_size(provider: &str, media_id: &str) -> (u32, u32) {
+    if sound_only(provider) {
+        (480, inline_size(provider, media_id).1 as u32)
+    } else {
+        WINDOW
+    }
+}
+
+/// A box in a window, in logical pixels: left, top, width and height.
+pub type Area = (f32, f32, f32, f32);
+
+/// `part` of `whole` in physical pixels from the whole's corner: left, top,
+/// right and bottom. None where it is all of it.
+#[cfg(any(windows, test))]
+fn cut(whole: Area, part: Area, scale: f32) -> Option<[i32; 4]> {
+    let px = |v: f32| (f64::from(v) * f64::from(scale)).round() as i32;
+    let (x, y) = (px(whole.0), px(whole.1));
+    let edges = |a: Area| {
+        [
+            px(a.0) - x,
+            px(a.1) - y,
+            px(a.0 + a.2) - x,
+            px(a.1 + a.3) - y,
+        ]
+    };
+    let (all, some) = (edges(whole), edges(part));
+    (all != some).then_some(some)
+}
+
 /// A command to the player.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,6 +113,11 @@ pub enum Command {
     /// allows it: Watch together's catch-up.
     Rate(u16),
     Stop(bool),
+    /// The person uses the players' own controls, as inside a message:
+    /// before the first item. Each then keeps the volume it was left at,
+    /// SoundCloud's is its small one, and on Linux the window is as large as
+    /// the item's player ([`window_size`]).
+    OwnControls(bool),
     /// Linux: the window's title.
     Title(String),
     /// Linux: bring the window forward, with the app's xdg-activation
@@ -119,6 +183,9 @@ pub enum Event {
     /// change speed (SoundCloud).
     Rates(Vec<u16>),
     Ended,
+    /// The web view won't start it by itself: it waits for a press in the
+    /// player.
+    Blocked,
     /// The item can't be played here (embedding off, removed, region).
     Error(String),
     /// The person pressed play, pause or seeked in the provider's controls.
@@ -140,6 +207,8 @@ impl Event {
             Some(Event::Ready)
         } else if value["ended"] == true {
             Some(Event::Ended)
+        } else if value["blocked"] == true {
+            Some(Event::Blocked)
         } else if let Some(time) = value["time"].as_f64() {
             Some(Event::Time {
                 ms: time.max(0.0) as u64,
@@ -200,6 +269,7 @@ impl Event {
                 "rates": rates.iter().map(|r| f64::from(*r) / 100.0).collect::<Vec<_>>()
             }),
             Event::Ended => serde_json::json!({"ended":true}),
+            Event::Blocked => serde_json::json!({"blocked":true}),
             Event::Error(e) => serde_json::json!({"error":e}),
             Event::UserPlay(ms) => serde_json::json!({"user":"play","ms":ms}),
             Event::UserPause(ms) => serde_json::json!({"user":"pause","ms":ms}),
@@ -210,11 +280,78 @@ impl Event {
     }
 }
 
-/// Serves [`PAGE`] on 127.0.0.1 for the life of the process; the page's
-/// address. Anything but `GET /` is refused.
-pub fn serve() -> std::io::Result<String> {
+/// [`PAGE`] as served on 127.0.0.1 for the life of the process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Served {
+    pub address: String,
+    /// What its messages begin with. The web views let every frame post to
+    /// the app, and don't say which did; only the page itself has this, as
+    /// no frame of another site can read it.
+    key: String,
+}
+
+impl Served {
+    /// A message a web view passed on, if this page sent it. The page
+    /// can't say the player closed: only what holds the web view can.
+    pub fn event(&self, message: &str) -> Option<Event> {
+        Event::parse(message.strip_prefix(&self.key)?)
+            .filter(|event| !matches!(event, Event::Closed(_)))
+    }
+
+    /// Whether the web view may go to `uri`: nowhere but the page.
+    pub fn allows(&self, uri: &str) -> bool {
+        uri == self.address
+    }
+
+    /// The page with its key.
+    fn body(&self) -> String {
+        const EMPTY: &str = "const KEY = \"\";";
+        debug_assert!(PAGE.contains(EMPTY));
+        PAGE.replacen(EMPTY, &format!("const KEY = \"{}\";", self.key), 1)
+    }
+
+    /// The answer to a request with this `head`. Anything but `GET /` at
+    /// this address is refused, whatever name led here.
+    fn answer(&self, head: &str) -> String {
+        let host = self.address.trim_start_matches("http://");
+        let host = host.trim_end_matches('/');
+        let here = head.lines().skip(1).any(|line| {
+            line.split_once(':').is_some_and(|(name, value)| {
+                name.eq_ignore_ascii_case("host") && value.trim() == host
+            })
+        });
+        let page = here && (head.starts_with("GET / ") || head.starts_with("GET /? "));
+        let (status, body) = if page {
+            ("200 OK", self.body())
+        } else {
+            ("404 Not Found", String::new())
+        };
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n\
+             Content-Length: {}\r\nCache-Control: no-store\r\n\
+             Referrer-Policy: strict-origin-when-cross-origin\r\n\
+             Content-Security-Policy: frame-ancestors 'none'\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+}
+
+/// Serves [`PAGE`], once: every player of this process uses the same one.
+pub fn serve() -> std::io::Result<Served> {
+    static SERVED: Mutex<Option<Served>> = Mutex::new(None);
+    let mut served = SERVED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(served) = served.as_ref() {
+        return Ok(served.clone());
+    }
+    let mut key = [0u8; 16];
+    getrandom::fill(&mut key).map_err(|e| std::io::Error::other(e.to_string()))?;
     let listener = TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
+    let page = Served {
+        address: format!("http://127.0.0.1:{}/", listener.local_addr()?.port()),
+        key: key.iter().map(|b| format!("{b:02x}")).collect(),
+    };
+    let own = page.clone();
     std::thread::Builder::new()
         .name("watch-page".into())
         .spawn(move || {
@@ -230,44 +367,47 @@ pub fn serve() -> std::io::Result<String> {
                         Ok(n) => head.extend_from_slice(&chunk[..n]),
                     }
                 }
-                let request = String::from_utf8_lossy(&head);
-                let page = request.starts_with("GET / ") || request.starts_with("GET /? ");
-                let (status, body) = if page {
-                    ("200 OK", PAGE)
-                } else {
-                    ("404 Not Found", "")
-                };
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n\
-                     Content-Length: {}\r\nCache-Control: no-store\r\n\
-                     Referrer-Policy: strict-origin-when-cross-origin\r\n\
-                     Connection: close\r\n\r\n{body}",
-                    body.len()
-                );
+                let answer = own.answer(&String::from_utf8_lossy(&head));
+                let _ = stream.write_all(answer.as_bytes());
                 // Close after the answer is out, not with a reset.
                 let _ = stream.shutdown(std::net::Shutdown::Write);
             }
         })?;
-    Ok(format!("http://127.0.0.1:{port}/"))
+    *served = Some(page.clone());
+    Ok(page)
 }
 
 #[cfg(windows)]
 pub mod windows {
     //! The player inside the app's window, through WebView2.
 
-    use super::{Command, Event};
+    use super::{Area, Command, Event, cut};
     use raw_window_handle::HasWindowHandle;
+    use std::cell::RefCell;
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
+    use windows::Win32::{
+        Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, HRGN, RGN_DIFF, SetWindowRgn},
+        UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos},
+    };
     use windows_core::Interface;
     use wry::{
-        Rect, WebView, WebViewBuilder, WebViewExtWindows,
+        NewWindowResponse, Rect, WebView, WebViewBuilder, WebViewExtWindows,
         dpi::{LogicalPosition, LogicalSize},
     };
 
     /// A web view over part of the app's window, in logical pixels.
     pub struct Embedded {
         view: WebView,
+        placed: RefCell<Option<Placed>>,
+    }
+
+    /// Where the web view is, and what of it shows, in physical pixels:
+    /// none while all of it does.
+    #[derive(PartialEq)]
+    struct Placed {
+        at: Area,
+        scale: f32,
+        shape: Option<([i32; 4], Vec<[i32; 4]>)>,
     }
 
     impl Embedded {
@@ -276,13 +416,19 @@ pub mod windows {
         /// queue the event.
         pub fn new(
             window: &impl HasWindowHandle,
-            bounds: (f32, f32, f32, f32),
+            bounds: Area,
             sink: impl Fn(Event) + 'static,
         ) -> Result<Self, String> {
             let page = super::serve().map_err(|e| e.to_string())?;
             let view = WebViewBuilder::new()
-                .with_url(page)
+                .with_url(&page.address)
                 .with_autoplay(true)
+                // Only the page itself is asked about, not its frames.
+                .with_navigation_handler({
+                    let page = page.clone();
+                    move |uri| page.allows(&uri)
+                })
+                .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
                 // The keyboard stays with the app: a web view takes it when
                 // it opens unless told not to, and the app's text boxes
                 // then get no keys.
@@ -291,13 +437,16 @@ pub mod windows {
                 .with_background_color((0, 0, 0, 255))
                 .with_devtools(false)
                 .with_ipc_handler(move |request| {
-                    if let Some(event) = Event::parse(request.body()) {
+                    if let Some(event) = page.event(request.body()) {
                         sink(event);
                     }
                 })
                 .build_as_child(window)
                 .map_err(|e| e.to_string())?;
-            Ok(Self { view })
+            Ok(Self {
+                view,
+                placed: RefCell::new(None),
+            })
         }
 
         pub fn run(&self, command: &Command) {
@@ -319,8 +468,74 @@ pub mod windows {
             }
         }
 
-        pub fn set_bounds(&self, bounds: (f32, f32, f32, f32)) {
-            let _ = self.view.set_bounds(rect(bounds));
+        /// Puts it `at` a box of the window at `scale`, showing only the
+        /// part `seen`, and not where the app draws `over` it.
+        pub fn place(&self, at: Area, seen: Area, over: &[Area], scale: f32) {
+            let holes: Vec<[i32; 4]> = over.iter().filter_map(|o| cut(at, *o, scale)).collect();
+            let seen = cut(at, seen, scale);
+            let shape = (seen.is_some() || !holes.is_empty()).then(|| {
+                let all = [
+                    0,
+                    0,
+                    (at.2 * scale).ceil() as i32,
+                    (at.3 * scale).ceil() as i32,
+                ];
+                (seen.unwrap_or(all), holes)
+            });
+            let next = Placed { at, scale, shape };
+            let mut placed = self.placed.borrow_mut();
+            if placed.as_ref() == Some(&next) {
+                return;
+            }
+            let same = |f: fn(&Placed) -> (f32, f32, f32)| {
+                placed.as_ref().is_some_and(|p| f(p) == f(&next))
+            };
+            if same(|p| (p.at.2, p.at.3, p.scale)) {
+                // Scrolled: its page isn't laid out again.
+                let (x, y) = ((at.0 * scale).round() as i32, (at.1 * scale).round() as i32);
+                // SAFETY: the web view's own window, on the thread that
+                // made it: `Embedded` isn't `Send`.
+                let _ = unsafe {
+                    SetWindowPos(
+                        self.view.hwnd(),
+                        None,
+                        x,
+                        y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                };
+            } else {
+                let _ = self.view.set_bounds(rect(at));
+            }
+            if placed.as_ref().is_none_or(|p| p.shape != next.shape) {
+                self.shape(next.shape.as_ref());
+            }
+            *placed = Some(next);
+        }
+
+        /// Shows only `shape` of it: a box less others.
+        fn shape(&self, shape: Option<&([i32; 4], Vec<[i32; 4]>)>) {
+            // SAFETY: as in `place`. The system owns the region once the
+            // window has it; the others are deleted here.
+            unsafe {
+                let region = |[l, t, r, b]: [i32; 4]| CreateRectRgn(l, t, r, b);
+                let whole = shape.map(|(seen, holes)| {
+                    let whole = region(*seen);
+                    for hole in holes {
+                        let hole = region(*hole);
+                        CombineRgn(Some(whole), Some(whole), Some(hole), RGN_DIFF);
+                        let _ = DeleteObject(hole.into());
+                    }
+                    whole
+                });
+                if SetWindowRgn(self.view.hwnd(), whole, true) == 0
+                    && let Some(whole) = whole
+                {
+                    let _ = DeleteObject(HRGN::into(whole));
+                }
+            }
         }
 
         /// Hiding it gives the keyboard back to the app's window: a hidden
@@ -334,7 +549,7 @@ pub mod windows {
         }
     }
 
-    fn rect((x, y, w, h): (f32, f32, f32, f32)) -> Rect {
+    fn rect((x, y, w, h): Area) -> Rect {
         Rect {
             position: LogicalPosition::new(x as f64, y as f64).into(),
             size: LogicalSize::new(w.max(1.0) as f64, h.max(1.0) as f64).into(),
@@ -361,6 +576,10 @@ pub mod linux {
     /// Why the player went, when it ended before its page was up and the
     /// system couldn't load WebKitGTK (or said nothing at all).
     pub const NEEDS_WEBKIT: &str = "It needs WebKitGTK 4.1 (libwebkit2gtk-4.1).";
+
+    /// Why there is no player, when its program isn't beside the app's: for
+    /// Watch together and Play alike.
+    const NOT_INSTALLED: &str = "Its program (invid-watch) isn't installed.";
 
     /// The most of the player's error output kept, from its end.
     const KEPT: usize = 4096;
@@ -448,40 +667,43 @@ pub mod linux {
     /// closes with a Wayland protocol error. The player run through
     /// XWayland there (GDK_BACKEND=x11) needs it off too: under KWin its
     /// video stays black, buffering forever. Whatever the person set stays.
-    fn environment(get: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, &'static str)> {
+    fn environment(get: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, String)> {
         let wayland = get("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty())
             || get("XDG_SESSION_TYPE").is_some_and(|t| t == "wayland");
         let mut env = Vec::new();
         if wayland && get("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
-            env.push(("WEBKIT_DISABLE_DMABUF_RENDERER", "1"));
+            env.push(("WEBKIT_DISABLE_DMABUF_RENDERER", "1".into()));
         }
-        // WebKitGTK takes a page's language from the locale, and "C.UTF-8"
-        // is none: Spotify's player stops at the invalid language. Plain
-        // "C" it knows for English. A system without en_US falls back to
-        // that one.
-        let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
-            .into_iter()
-            .find_map(|key| get(key).filter(|v| !v.is_empty()));
-        let bare = |v: &str| {
-            let name = v.split(['.', '@']).next().unwrap_or(v);
-            name.eq_ignore_ascii_case("C") || name.eq_ignore_ascii_case("POSIX")
-        };
-        if locale.is_some_and(|v| bare(&v)) {
-            env.push(("LC_ALL", "en_US.UTF-8"));
+        // WebKitGTK gives its pages the language of the locale's LC_CTYPE
+        // (not LC_MESSAGES), and of "C.UTF-8" makes "C", which is none:
+        // Spotify's player stops at it. Plain "C" and "POSIX" it knows for
+        // English. The person's language is then in what names one, if
+        // anything does. A system without that locale falls back to "C".
+        let set = |key: &str| get(key).filter(|v| !v.is_empty());
+        let language = |v: &str| v.split(['.', '@']).next().unwrap_or(v).to_ascii_uppercase();
+        let none = |v: &str| matches!(language(v).as_str(), "C" | "POSIX");
+        let all = set("LC_ALL");
+        let ruling = if all.is_some() { "LC_ALL" } else { "LC_CTYPE" };
+        let locale = all.or_else(|| set("LC_CTYPE")).or_else(|| set("LANG"));
+        if locale.is_some_and(|v| none(&v) && !matches!(v.as_str(), "C" | "POSIX")) {
+            let named = ["LC_MESSAGES", "LANG"].into_iter().filter_map(set);
+            let named = named.into_iter().find(|v| !none(v));
+            env.push((ruling, named.unwrap_or_else(|| "en_US.UTF-8".into())));
         }
         env
     }
 
     impl Helper {
-        /// Starts the player window titled `title`, brought forward with
+        /// Starts the player window titled `title`, `size` large, brought forward with
         /// `token` on Wayland (see [`activation`]). `sink` gets its events
         /// on a reader thread, ending with `Closed`.
         pub fn start(
             title: &str,
+            size: (u32, u32),
             token: Option<&str>,
             sink: impl Fn(Event) + Send + 'static,
         ) -> Result<Self, String> {
-            let started = Self::spawn(title, token, sink);
+            let started = Self::spawn(title, size, token, sink);
             if let Err(why) = &started {
                 remember(why);
             }
@@ -490,10 +712,11 @@ pub mod linux {
 
         fn spawn(
             title: &str,
+            size: (u32, u32),
             token: Option<&str>,
             sink: impl Fn(Event) + Send + 'static,
         ) -> Result<Self, String> {
-            let program = program().ok_or("The Watch together player isn't installed.")?;
+            let program = program().ok_or(NOT_INSTALLED)?;
             let mut command = std::process::Command::new(program);
             if let Some(token) = token {
                 command.arg("--activation-token").arg(token);
@@ -501,6 +724,8 @@ pub mod linux {
             command
                 .arg("--title")
                 .arg(title)
+                .arg("--size")
+                .arg(format!("{}x{}", size.0, size.1))
                 .envs(environment(|key| std::env::var(key).ok()))
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -629,34 +854,58 @@ pub mod linux {
 
         #[test]
         fn the_environment_changes_only_where_webkit_needs_it() {
-            let env = |pairs: &'static [(&'static str, &'static str)]| {
-                move |key: &str| {
-                    pairs
-                        .iter()
-                        .find(|(k, _)| *k == key)
-                        .map(|(_, v)| v.to_string())
+            fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> {
+                move |key| {
+                    let set = pairs.iter().find(|(k, _)| *k == key);
+                    set.map(|(_, v)| v.to_string())
                 }
-            };
+            }
             assert_eq!(
                 environment(env(&[("WAYLAND_DISPLAY", "wayland-0")])),
-                [("WEBKIT_DISABLE_DMABUF_RENDERER", "1")]
+                [("WEBKIT_DISABLE_DMABUF_RENDERER", "1".to_owned())]
             );
             // A Wayland session whose WAYLAND_DISPLAY didn't reach the app
             // (the player then uses XWayland).
             assert_eq!(
                 environment(env(&[("XDG_SESSION_TYPE", "wayland"), ("DISPLAY", ":0")])),
-                [("WEBKIT_DISABLE_DMABUF_RENDERER", "1")]
+                [("WEBKIT_DISABLE_DMABUF_RENDERER", "1".to_owned())]
             );
-            // A locale without a language gets one; any other stays.
-            for bare in [
-                env(&[("LC_ALL", "C.UTF-8"), ("LANG", "de_DE.UTF-8")]),
-                env(&[("LC_CTYPE", "POSIX")]),
-                env(&[("LC_ALL", ""), ("LANG", "C.utf8")]),
+            // A locale whose name has no language gets the person's, or
+            // English; any other stays.
+            for (given, set) in [
+                (vec![("LANG", "C.UTF-8")], ("LC_CTYPE", "en_US.UTF-8")),
+                (
+                    vec![("LC_ALL", ""), ("LANG", "C.utf8")],
+                    ("LC_CTYPE", "en_US.UTF-8"),
+                ),
+                (vec![("LC_ALL", "C.UTF-8")], ("LC_ALL", "en_US.UTF-8")),
+                (
+                    vec![("LC_ALL", "C.UTF-8"), ("LANG", "de_DE.UTF-8")],
+                    ("LC_ALL", "de_DE.UTF-8"),
+                ),
+                (
+                    vec![("LC_CTYPE", "C.UTF-8"), ("LANG", "de_DE.UTF-8")],
+                    ("LC_CTYPE", "de_DE.UTF-8"),
+                ),
+                (
+                    vec![("LANG", "C.UTF-8"), ("LC_MESSAGES", "ca_ES@valencia")],
+                    ("LC_CTYPE", "ca_ES@valencia"),
+                ),
             ] {
-                assert_eq!(environment(bare), [("LC_ALL", "en_US.UTF-8")]);
+                let made = environment(env(&given));
+                assert_eq!(made, [(set.0, set.1.to_owned())], "{given:?}");
             }
-            assert!(environment(env(&[("LANG", "de_DE.UTF-8")])).is_empty());
-            assert!(environment(env(&[("LC_ALL", "ca_ES@valencia"), ("LANG", "C")])).is_empty());
+            for fine in [
+                vec![("LANG", "de_DE.UTF-8")],
+                vec![("LC_ALL", "ca_ES@valencia"), ("LANG", "C.UTF-8")],
+                vec![("LC_CTYPE", "de_DE.UTF-8"), ("LC_MESSAGES", "C.UTF-8")],
+                // These it takes for English.
+                vec![("LC_ALL", "C"), ("LANG", "de_DE.UTF-8")],
+                vec![("LC_CTYPE", "POSIX"), ("LANG", "C.UTF-8")],
+                vec![],
+            ] {
+                assert!(environment(env(&fine)).is_empty(), "{fine:?}");
+            }
             // X11 sessions are left as they were.
             assert!(environment(env(&[("DISPLAY", ":0")])).is_empty());
             assert!(environment(env(&[("XDG_SESSION_TYPE", "x11"), ("DISPLAY", ":0")])).is_empty());
@@ -748,6 +997,7 @@ mod tests {
             Event::Rates(vec![25, 50, 75, 100, 125, 150, 175, 200]),
             Event::Rates(vec![]),
             Event::Ended,
+            Event::Blocked,
             Event::Error("youtube-150".into()),
             Event::UserPlay(5),
             Event::UserPause(6),
@@ -784,17 +1034,78 @@ mod tests {
 
     #[test]
     fn the_page_is_served_and_nothing_else() {
-        let address = serve().unwrap();
-        let get = |path: &str| {
-            let host = address.trim_start_matches("http://").trim_end_matches('/');
-            let mut stream = std::net::TcpStream::connect(host).unwrap();
+        let served = serve().unwrap();
+        // One listener for every player of the process.
+        assert_eq!(serve().unwrap(), served);
+        let own = served.address.trim_start_matches("http://");
+        let own = own.trim_end_matches('/');
+        let get = |path: &str, host: &str| {
+            let mut stream = std::net::TcpStream::connect(own).unwrap();
             write!(stream, "GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
             let mut answer = String::new();
             stream.read_to_string(&mut answer).unwrap();
             answer
         };
-        let page = get("/");
+        let page = get("/", own);
         assert!(page.starts_with("HTTP/1.1 200 OK") && page.contains("Watch together"));
-        assert!(get("/etc/passwd").starts_with("HTTP/1.1 404"));
+        // Its key is in it, and no other page may hold it in a frame.
+        assert_eq!(served.key.len(), 32);
+        assert!(page.contains(&format!("const KEY = \"{}\";", served.key)));
+        assert!(page.contains("frame-ancestors 'none'"));
+        for (path, host) in [("/etc/passwd", own), ("/", "evil.example"), ("/", "")] {
+            assert!(get(path, host).starts_with("HTTP/1.1 404"), "{path} {host}");
+        }
+    }
+
+    #[test]
+    fn only_the_page_itself_is_heard() {
+        let served = Served {
+            address: "http://127.0.0.1:4000/".into(),
+            key: "k3y".into(),
+        };
+        let forged = Event::UserSeek(5).message();
+        assert_eq!(served.event(&forged), None);
+        assert_eq!(served.event(&format!("k3{forged}")), None);
+        assert_eq!(
+            served.event(&format!("k3y{forged}")),
+            Some(Event::UserSeek(5))
+        );
+        // Not even the page says that the player closed.
+        let closed = Event::Closed(Some("anything".into())).message();
+        assert_eq!(served.event(&format!("k3y{closed}")), None);
+        assert!(served.allows("http://127.0.0.1:4000/"));
+        for uri in ["https://evil.example/", "http://127.0.0.1:4001/", ""] {
+            assert!(!served.allows(uri), "{uri}");
+        }
+    }
+
+    #[test]
+    fn a_part_of_the_web_view_is_cut_out_in_whole_pixels() {
+        let whole = (100.3, 50., 400., 225.);
+        assert_eq!(cut(whole, whole, 1.5), None);
+        // Its top 100 are scrolled out: from there to its end, to the pixel
+        // the window itself ends at.
+        let part = (100.3, 150., 400., 125.);
+        assert_eq!(cut(whole, part, 1.), Some([0, 100, 400, 225]));
+        assert_eq!(cut(whole, part, 1.5), Some([0, 150, 600, 338]));
+        // Something drawn over it may reach past it.
+        assert_eq!(
+            cut(whole, (90.3, 260., 50., 40.), 1.),
+            Some([-10, 210, 40, 250])
+        );
+    }
+
+    #[test]
+    fn players_in_a_message_have_the_size_they_are_made_for() {
+        for provider in ["youtube", "twitch", "kick"] {
+            let (w, h) = inline_size(provider, "x");
+            let least = least_size(provider);
+            assert!(w >= least.0 && h >= least.1, "{provider}");
+            assert!((w / h - 16. / 9.).abs() < 0.01, "{provider}");
+            assert_eq!(window_size(provider, "x"), WINDOW);
+        }
+        assert_eq!(inline_size("spotify", "episode/a").1, 152.);
+        assert_eq!(inline_size("spotify", "playlist/a").1, 352.);
+        assert_eq!(window_size("soundcloud", "a/b"), (480, 166));
     }
 }

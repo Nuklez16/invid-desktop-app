@@ -210,8 +210,14 @@ tw.now = 3000; // where it was last watched
 tw.on.playing();
 await due(2500);
 assert.deepEqual(tw.calls.slice(4), [["seek", 90]]);
-// Its own seek pauses and plays: not the person.
-tw.on.pause(); tw.on.seek(); tw.on.play(); tw.now = 91; tw.on.playing();
+// Its own seek pauses it while it loads: not the person, however long. It
+// means to play all the while.
+tw.on.pause(); tw.on.seek();
+await due(800);
+for (let i = 0; i < 6; i++) {
+  assert.deepEqual(step(500), { time: 90_000, playing: true, buffering: true, duration: 3_600_000 });
+}
+tw.now = 91; tw.on.play(); tw.on.playing();
 await due(2500);
 assert.equal(tw.calls.length, 5);
 await due(5000); // playing: no more nudges
@@ -219,11 +225,13 @@ assert.equal(tw.calls.length, 5);
 assert(!said.some((m) => m.user), JSON.stringify(said));
 assert.deepEqual(step(500), { time: 91_000, playing: true, buffering: false, duration: 3_600_000 });
 said.length = 0; // no reports came while the clock jumped
-// Where it is already isn't sought.
+// Where it is already isn't sought, but a correction under a second is.
 invid.run({ play: 91_200 });
 assert.deepEqual(tw.calls.slice(5), [["play"]]);
+invid.run({ seek: 91_800 });
+assert.deepEqual(tw.calls.slice(6), [["seek", 91.8]]);
 invid.run({ seek: 5000 });
-assert.deepEqual(tw.calls.slice(6), [["seek", 5]]);
+assert.deepEqual(tw.calls.slice(7), [["seek", 5]]);
 // It still tells the place before for a moment: not a seek of the person's.
 assert.equal(step(500).time, 5000);
 assert(!said.some((m) => m.user));
@@ -244,11 +252,91 @@ load("twitch", "video/404");
 await wait();
 await due(20_000);
 assert.deepEqual(said.at(-1), { error: "twitch-silent" });
+// The person seeks in its own bar and it loads for longer than a pause has to
+// hold: a seek, and nothing else.
+const playVideo = async (more = {}) => {
+  load("twitch", "video/123", more);
+  await wait();
+  const own = twitches.at(-1);
+  own.on.ready();
+  if (more.playing !== false) { own.on.play(); own.on.playing(); }
+  return own;
+};
+const users = () => said.filter((m) => m.user);
+for (const seekFirst of [false, true]) {
+  tw = await playVideo();
+  tw.now = 10; clock += 4000; tick();
+  if (seekFirst) { tw.on.seek(); tw.on.pause(); } else { tw.on.pause(); tw.on.seek(); }
+  await due(800);
+  tw.now = 600; step(500); step(500); step(500);
+  tw.on.play(); tw.on.playing(); tw.now = 600.5; step(500);
+  await due(800);
+  assert.deepEqual(users(), [{ user: "seek", ms: 600_000 }]);
+}
+// Paused in the middle of that, it never plays: a pause, in the end.
+tw.on.pause(); clock += 4000; tw.on.seek(); // too late to be the seek's own
+await due(800);
+said.length = 0;
+invid.run({ play: 600_500 }); tw.on.play(); tw.on.playing();
+clock += 4000;
+tw.on.pause(); tw.on.seek();
+await due(800); await due(10_000); await due(800);
+assert.deepEqual(users(), [{ user: "pause", ms: 600_500 }]);
+// The app seeks while it is paused, and later the person presses play: it
+// isn't taken back to where the app put it.
+tw = await playVideo();
+clock += 4000;
+invid.run({ pause: 10_000 }); tw.on.pause();
+clock += 4000;
+invid.run({ seek: 300_000 }); tw.now = 300;
+clock += 60_000;
+const asked = tw.calls.length;
+tw.on.play(); clock += 300; tw.on.playing();
+tw.now = 302.5; await due(2500);
+assert.deepEqual(tw.calls.slice(asked), []);
+// Loaded paused, and played before it is ready: it starts.
+load("twitch", "channel/some_body", { playing: false });
+await wait();
+tw = twitches.at(-1);
+assert.equal(tw.options.autoplay, false);
+invid.run({ play: 0 });
+assert(!tw.calls.some(([name]) => name === "play"));
+tw.on.ready();
+assert.deepEqual(tw.calls.at(-1), ["play"]);
+// Loaded paused, it stays so.
+tw = await playVideo({ playing: false, startMs: 90_000 });
+assert.deepEqual(tw.calls.at(-1), ["pause"]);
+assert.equal(step(500).playing, false);
+// Failing there, it is at 0: nobody went there.
+clock += 4000; tick();
+load("twitch", "video/404", { playing: false, startMs: 90_000 });
+await wait();
+clock += 4000; tick(); step(500);
+await due(20_000);
+assert.deepEqual(said.at(-1), { error: "twitch-silent" });
+step(500); step(500);
+assert.deepEqual(users(), []);
+assert.deepEqual(said.at(-1), { error: "twitch-silent" });
+// The browser won't start it by itself: said, and no one's pause.
+load("twitch", "channel/some_body");
+await wait();
+tw = twitches.at(-1);
+tw.on.ready(); tw.on.blocked(); tw.on.pause();
+assert(said.some((m) => m.blocked));
+clock += 4000; await due(800);
+assert.deepEqual(users(), []);
+assert.deepEqual(step(500), { playing: true, buffering: true });
+tw.on.play(); tw.on.playing(); await due(800);
+assert.deepEqual(users(), []);
+assert.deepEqual(step(500), { playing: true, buffering: false });
 // A clip is a frame that takes no commands and reports nothing.
 load("twitch", "clip/Bold-Otter&x=1");
 assert.equal(frame().src,
   "https://clips.twitch.tv/embed?clip=Bold-Otter%26x%3D1&parent=127.0.0.1&autoplay=true");
 assert.deepEqual(can(), on("mute"));
+// It may not take the page elsewhere.
+assert.match(frame().sandbox, /^allow-scripts allow-same-origin/);
+assert.doesNotMatch(frame().sandbox, /top-navigation/);
 frame().onload();
 assert(said.some((m) => m.ready));
 said.length = 0; clock += 500; tick();
@@ -339,6 +427,33 @@ assert.equal(frame(), undefined);
 assert.deepEqual(shown(), []);
 console.log("player.html: buffering, speeds and seek detection OK");
 console.log("player.html: every provider's commands and reports, and unknown ones refused, OK");
+
+// Inside a message the players' own controls are used: SoundCloud's small
+// player, and the volume each was left at.
+{
+  const own = { ...ctx, window: { ipc: ctx.window.ipc } };
+  own.window.window = own.window;
+  for (const id of Object.keys(byId)) delete byId[id];
+  vm.createContext(own);
+  vm.runInContext(script, own);
+  const run = (command) => own.window.invid.run(command);
+  const from = scripts.length, calls = scCalls.length;
+  run({ ownControls: true });
+  const item = { provider: "soundcloud", mediaId: "a/b", url: "https://x/a/b", startMs: 0, playing: true };
+  run({ load: item });
+  scripts[from].onload();
+  await wait();
+  assert.match(get("soundcloud").src, /visual=false/);
+  scEvents.r();
+  run({ volume: 0 }); // the web view is muted instead
+  run({ load: { ...item, provider: "twitch", mediaId: "video/1" } });
+  scripts[from + 1].onload();
+  await wait();
+  twitches.at(-1).on.ready();
+  assert.deepEqual(twitches.at(-1).calls, []);
+  assert(!scCalls.slice(calls).some(([name]) => name === "volume"));
+}
+console.log("player.html: in a message each player keeps its own volume, OK");
 
 // A script that couldn't be fetched is fetched again on the next try.
 {

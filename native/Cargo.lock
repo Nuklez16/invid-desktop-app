@@ -4170,6 +4170,7 @@ dependencies = [
 name = "invid-watch"
 version = "0.0.0"
 dependencies = [
+ "getrandom 0.3.4",
  "raw-window-handle",
  "serde",
  "serde_json",
@@ -4177,6 +4178,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "webview2-com",
+ "windows 0.62.2",
  "windows-core 0.62.2",
  "wry",
 ]
