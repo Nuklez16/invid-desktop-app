@@ -1,29 +1,37 @@
-//! What is open above the chat: the screen shares watched and Watch
-//! together, laid out as one pane. Exactly one is large, with the full
+//! What is open above the chat: the screen shares watched, Watch together
+//! and the personal player, laid out as one pane. Exactly one is large, with the full
 //! pane; the others are small tiles in its side column. This is the one
-//! owner of that layout (`model::Layout`): it asks `Stage` or `Together`
-//! for the large one's pane and hands it the others' tiles. They keep their
+//! owner of that layout (`model::Layout`): it asks `Stage`, `Together` or
+//! `Personal` for the large one's pane and hands it the others' tiles. They keep their
 //! own state and media, so nothing restarts when the two change places,
 //! and the server isn't told.
 use super::{
     model::{self, ChatPart, ColumnPart, Holds, Live, Room},
     pane::{self, Others, Swap},
+    personal::Personal,
     session::VoiceSession,
     stage::Stage,
     together::{self, Together},
 };
-use crate::{theme, ui::IconButton};
+use crate::{
+    theme,
+    ui::{
+        IconButton,
+        toast::{self, Toast},
+    },
+};
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, FocusHandle, IntoElement, Pixels, Render,
     ScrollHandle, Subscription, Window, div, prelude::*,
 };
-use invid_core::session::View;
+use invid_core::{session::View, watch::Media};
 use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 pub struct Panes {
     session: Entity<VoiceSession>,
     pub stage: Entity<Stage>,
     pub together: Entity<Together>,
+    pub personal: Entity<Personal>,
     layout: model::Layout,
     /// Where the column doesn't fit beside the video, the person opened it
     /// for the small tiles.
@@ -46,26 +54,17 @@ pub struct Panes {
     above: Rc<Cell<f32>>,
     /// The width inside the pane, in 100% pixels, when last laid out.
     content: Rc<Cell<Option<f32>>>,
-    _observe: [Subscription; 2],
-}
-
-/// What is open on this device: the shares it watches, and Watch together
-/// while it is one of its viewers.
-fn open_now(view: &View, stage: &Stage) -> Vec<Live> {
-    if view.voice.channel.is_none() {
-        return Vec::new();
-    }
-    let shares = stage.watched(view).into_iter().map(Live::Share);
-    let together = together::watching(view).then_some(Live::Together);
-    shares.chain(together).collect()
+    _observe: [Subscription; 3],
 }
 
 impl Panes {
     pub fn new(session: Entity<VoiceSession>, cx: &mut Context<Self>) -> Self {
         let stage = cx.new(|cx| Stage::new(session.clone(), cx));
         let together = cx.new(|cx| Together::new(session.clone(), cx));
-        // Both follow the session, so this redraws with it too.
+        let personal = cx.new(|cx| Personal::new(session.clone(), cx));
+        // They follow the session, so this redraws with it too.
         let observe = [
+            cx.observe(&personal, |_, _, cx| cx.notify()),
             cx.observe(&stage, |_, _, cx| cx.notify()),
             cx.observe(&together, |_, _, cx| cx.notify()),
         ];
@@ -73,6 +72,7 @@ impl Panes {
             session,
             stage,
             together,
+            personal,
             layout: Default::default(),
             others_open: false,
             others_focus: cx.focus_handle().tab_stop(true),
@@ -90,11 +90,49 @@ impl Panes {
         }
     }
 
+    /// What is open on this device: in a voice channel, the shares it
+    /// watches and Watch together while it is one of its viewers; and the
+    /// personal player, wherever the person is.
+    fn open_now(&self, view: &View, cx: &App) -> Vec<Live> {
+        let mut open = Vec::new();
+        if view.voice.channel.is_some() {
+            open.extend(
+                (self.stage.read(cx).watched(view))
+                    .into_iter()
+                    .map(Live::Share),
+            );
+            open.extend(together::watching(view).then_some(Live::Together));
+        }
+        open.extend(self.personal.read(cx).is_open().then_some(Live::Personal));
+        open
+    }
+
+    /// Play on a link in the chat, for this person alone, in place of what
+    /// the personal player had. Watch together has the one player there is
+    /// while it is open, so it has to be left first.
+    pub fn play(&mut self, media: Media, title: Option<String>, cx: &mut Context<Self>) {
+        let Some(view) = self.session.read(cx).connected_view() else {
+            return;
+        };
+        if together::watching(view) {
+            toast::show(
+                Toast::info(
+                    "Watch together is open",
+                    "Leave Watch together, then press Play again.",
+                ),
+                cx,
+            );
+            return;
+        }
+        self.personal.update(cx, |p, cx| p.play(media, title, cx));
+        self.make_large(Live::Personal, cx);
+    }
+
     /// Takes in what is open now. What was opened or ended may have come
     /// from anywhere: a card, the chat's commands, the server.
     fn follow(&mut self, view: &View, cx: &App) {
         // Another became large: its video shows, not the column over it.
-        if self.layout.follow(&open_now(view, self.stage.read(cx))) {
+        if self.layout.follow(&self.open_now(view, cx)) {
             self.others_open = false;
             self.uncover();
         }
@@ -120,12 +158,14 @@ impl Panes {
         let Some(view) = self.session.read(cx).connected_view() else {
             return;
         };
-        if open_now(view, self.stage.read(cx)).contains(&live) {
+        if self.open_now(view, cx).contains(&live) {
             return self.make_large(live, cx);
         }
         match live {
             Live::Share(user) => self.stage.update(cx, |s, cx| s.open(user, cx)),
             Live::Together => self.together.update(cx, |t, cx| t.join(cx)),
+            // Only Play opens it, with a link.
+            Live::Personal => {}
         }
     }
 
@@ -199,6 +239,7 @@ impl Panes {
                     together.queue_panel(width, cx).open(),
                 )
             }
+            Live::Personal => (self.personal.read(cx).in_own_window(), false),
         };
         let holds = match (note && !tiles, queue) {
             (false, _) => Holds::Video,
@@ -321,6 +362,7 @@ impl Panes {
                     Live::Together => {
                         (self.together).update(cx, |t, cx| t.small_tile(view, swap, cx))
                     }
+                    Live::Personal => (self.personal).update(cx, |p, cx| p.small_tile(swap, cx)),
                 });
             }
         }
@@ -396,6 +438,7 @@ impl Render for Panes {
         self.together.update(cx, |t, cx| {
             t.prepare(large == Some(Live::Together), window, cx)
         });
+        self.personal.update(cx, |p, cx| p.prepare(window, cx));
         let (Some(view), Some(large)) = (view, large) else {
             return div().into_any_element();
         };
@@ -417,6 +460,10 @@ impl Render for Panes {
                 let pane = t.pane(&view, others, width, window, cx);
                 (pane, t.question(&view, cx))
             }),
+            Live::Personal => {
+                let pane = (self.personal).update(cx, |p, cx| p.pane(others, width, cx));
+                (pane, None)
+            }
         };
         let Some(pane) = pane else {
             return div().into_any_element();

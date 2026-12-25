@@ -1,12 +1,14 @@
 //! Link previews in channel chat (docs/user/link-previews.md): the card
 //! made while a link is typed, shown above the message box with an × to
 //! send without it; the card a pending message waits for (two seconds at
-//! most); and the card under a message's text, before its attachments.
-//! The setting off (`crate::link_previews`) stops all three.
+//! most); and the card under a message's text, before its attachments, with
+//! Play on a link a provider's player can play (docs/user/play-links.md).
+//! The setting off (`crate::link_previews`) stops all of it.
 use super::*;
 use invid_core::{
     link_preview::{self, Card},
     text::{LinkPreview, PREVIEW},
+    watch::{self, Media},
 };
 
 /// How long after the last change to the box a card is fetched.
@@ -359,17 +361,31 @@ impl Chat {
         cx.notify();
     }
 
-    /// A message's card, under its text: its picture fetched and decrypted
-    /// as attachments are.
+    /// What goes under a message's text for its links: its card, and Play
+    /// for a link that plays, on the card if that is the card's link, else
+    /// in a slim row. Nothing is fetched for the row.
     pub(super) fn message_card(
         &mut self,
         m: &Message,
+        view: &View,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let p = m
-            .preview
-            .as_ref()
-            .filter(|_| crate::link_previews::enabled(cx))?;
+        if !crate::link_previews::enabled(cx) {
+            return None;
+        }
+        let plays = playable(m);
+        let Some(p) = m.preview.as_ref() else {
+            return plays.map(|media| self.play_row(m.id, media, view, cx));
+        };
+        let on_card = plays.is_some() && watch::parse(&p.url) == plays;
+        let (actions, row) = match plays {
+            Some(media) if on_card => {
+                let title = Some(p.title.clone());
+                (Some(self.play_buttons(m.id, media, title, view, cx)), None)
+            }
+            Some(media) => (None, Some(self.play_row(m.id, media, view, cx))),
+            None => (None, None),
+        };
         let key = (m.id, PREVIEW);
         let picture = p.image.and_then(|_| self.picture(key, "image/jpeg", cx));
         let failed = matches!(self.pictures.get(&key), Some(Picture::Failed));
@@ -384,9 +400,92 @@ impl Chat {
         Some(
             div()
                 .mt(theme::sp(6.))
-                .child(card("vcard", m.id as usize, &shown, picture, false, false))
+                .child(
+                    card("vcard", m.id as usize, &shown, picture, false, false).children(actions),
+                )
+                .children(row)
                 .into_any_element(),
         )
+    }
+
+    /// A message's link that plays, without a card: the service's name and
+    /// Play, from the link's text alone.
+    fn play_row(&self, id: u64, media: Media, view: &View, cx: &mut Context<Self>) -> AnyElement {
+        let service = media.provider.label();
+        div()
+            .id(("vplay-row", id as usize))
+            .debug_selector(|| "vplay-row".into())
+            .role(gpui::Role::Group)
+            .aria_label(SharedString::from(format!("{service} link")))
+            .flex()
+            .items_center()
+            .gap(theme::sp(12.))
+            .mt(theme::sp(6.))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(theme::TEXT_META)
+                    .text_color(theme::TEXT_3)
+                    .child(service),
+            )
+            .child(self.play_buttons(id, media, None, view, cx))
+            .into_any_element()
+    }
+
+    /// Play, for this person alone, and Watch together where `/watch` with
+    /// the link would be taken up. `title` is the card's.
+    fn play_buttons(
+        &self,
+        id: u64,
+        media: Media,
+        title: Option<String>,
+        view: &View,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let together = media.together()
+            && view.voice.channel.is_some()
+            && view.community.server.has("watch")
+            && view.voice.watch.can_start;
+        let what =
+            (title.clone()).unwrap_or_else(|| format!("this {} link", media.provider.label()));
+        let url = media.url.clone();
+        let button = |key: &'static str, icon, label, says: String| {
+            (
+                div().flex_none().debug_selector(move || key.into()),
+                Button::new((key, id as usize), label)
+                    .small()
+                    .icon(icon)
+                    .icon_size(theme::sp(16.))
+                    .title(says),
+            )
+        };
+        let (play_at, play) = button(
+            "vplay",
+            "play_arrow",
+            "Play",
+            format!("Play {what}, only for you"),
+        );
+        let play = play.on_click(cx.listener(move |this, _, _, cx| {
+            let (media, title) = (media.clone(), title.clone());
+            this.panes.update(cx, |p, cx| p.play(media, title, cx));
+        }));
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(theme::sp(8.))
+            .child(play_at.child(play))
+            .when(together, |d| {
+                let (at, watch) = button(
+                    "vplay-together",
+                    "smart_display",
+                    "Watch together",
+                    format!("Watch {what} together with your voice channel"),
+                );
+                d.child(at.child(watch.on_click(cx.listener(move |this, _, _, cx| {
+                    this.watch(&url, cx);
+                }))))
+            })
+            .into_any_element()
     }
 
     /// A pending message's card, as its sent one will look.
@@ -420,6 +519,20 @@ impl Chat {
             body: body.clone(),
         });
     }
+}
+
+/// The link of `m` that Play is for: its card's if that plays, else the
+/// first in its text that does, where a card's link would be looked for.
+pub(super) fn playable(m: &Message) -> Option<Media> {
+    let (Content::Text { body, .. } | Content::Unencrypted(body)) = &m.content else {
+        return None;
+    };
+    let carded = m.preview.as_ref().and_then(|p| watch::parse(&p.url));
+    carded.or_else(|| {
+        // Most messages have no link: not taken apart for one each frame.
+        let links = body.contains('.').then(|| link_preview::body_links(body));
+        links?.iter().find_map(|link| watch::parse(link))
+    })
 }
 
 /// The largest wide picture, and the small one beside the text.

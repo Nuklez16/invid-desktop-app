@@ -23,6 +23,7 @@ mod overlay_linux;
 pub mod pane;
 pub mod panels;
 pub mod panes;
+pub mod personal;
 pub mod pictures;
 pub mod pip;
 pub mod player;

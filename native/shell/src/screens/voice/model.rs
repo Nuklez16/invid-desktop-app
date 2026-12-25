@@ -2807,6 +2807,9 @@ pub enum Live {
     /// A person's screen share.
     Share(u64),
     Together,
+    /// The personal player. This device's own: it has no card or line in
+    /// the chat and nobody else's app knows of it.
+    Personal,
 }
 
 /// How a card's first line starts.
@@ -2947,6 +2950,7 @@ impl LiveMemory {
             .filter(|live| match live {
                 Live::Share(user) => !now.sharers.contains(user),
                 Live::Together => now.session().is_none(),
+                Live::Personal => false,
             })
             .collect();
         gone.sort_by_key(|live| self.order[live]);
@@ -2961,6 +2965,7 @@ impl LiveMemory {
                         title: self.title.take(),
                     }
                 }
+                Live::Personal => continue,
             };
             self.ends += 1;
             self.ended.push((self.ends, line));
@@ -3728,6 +3733,10 @@ pub fn stop_question(people: usize, queued: usize, ends: bool) -> String {
 #[cfg_attr(not(any(windows, test, feature = "preview")), allow(dead_code))]
 pub const NEEDS_WEBVIEW2: &str = "Install Microsoft Edge WebView2 to watch together.";
 
+/// Why Play can't, on the same Windows.
+#[cfg_attr(not(any(windows, test, feature = "preview")), allow(dead_code))]
+pub const PLAY_NEEDS_WEBVIEW2: &str = "Install Microsoft Edge WebView2 to play links here.";
+
 /// What the button under the words does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Remedy {
@@ -3735,7 +3744,7 @@ pub enum Remedy {
     Skip,
     /// `/watch ` in the message box, as + › Watch together.
     AddLink,
-    /// Start the player, or the share, again.
+    /// Start the player, or the share, again; or load the link again.
     TryAgain,
 }
 
@@ -3793,6 +3802,34 @@ pub fn together_cant_play(now: TogetherNow) -> Option<CantPlay> {
     })
 }
 
+/// Why the personal player shows no video, if it can't: the player
+/// couldn't start (`unavailable`, in words), gave an `error` code, or has
+/// too little room for the service named by `cramped`. Trying again helps
+/// unless the video itself or the room is the reason.
+pub fn personal_cant_play(
+    unavailable: Option<&str>,
+    error: Option<&str>,
+    cramped: Option<&str>,
+) -> Option<CantPlay> {
+    if let (None, None, Some(service)) = (unavailable, error, cramped) {
+        return Some(CantPlay {
+            icon: "open_in_full",
+            words: format!("{service} needs a larger player. Give it more room to go on."),
+            remedy: None,
+        });
+    }
+    let (words, again) = match (unavailable, error) {
+        (Some(why), _) => (why, true),
+        (None, Some(code)) => (error_words(code), !blocked(code) && !gone(code)),
+        (None, None) => return None,
+    };
+    Some(CantPlay {
+        icon: "warning",
+        words: words.to_owned(),
+        remedy: again.then_some(Remedy::TryAgain),
+    })
+}
+
 /// What a share without a picture says: that it waits for the first, or
 /// why it can't be shown.
 pub fn share_cant_show(name: &str, failure: Option<&str>) -> CantPlay {
@@ -3815,12 +3852,20 @@ fn blocked(code: &str) -> bool {
     matches!(code, "youtube-101" | "youtube-150" | "youtube-153")
 }
 
+/// The providers' codes for a video that isn't there.
+fn gone(code: &str) -> bool {
+    code == "youtube-100"
+}
+
 /// The player's error, in words.
 fn error_words(code: &str) -> &'static str {
     match code {
         code if blocked(code) => "Its owner doesn't allow it to play outside YouTube.",
-        "youtube-100" => "This video was removed or made private.",
+        code if gone(code) => "This video was removed or made private.",
         "youtube-2" | "youtube-5" => "YouTube couldn't play this video.",
+        "twitch-offline" => "This channel isn't live right now.",
+        "twitch-silent" => "Twitch didn't play this. It may have been removed.",
+        "spotify-silent" => "Spotify didn't play this. It may have been removed.",
         "unreachable" => "The player couldn't reach the site.",
         _ => "This can't be played here.",
     }
@@ -3891,6 +3936,43 @@ mod cant_play_tests {
                 expected(Some(Remedy::Skip))
             );
             assert_eq!(says(TogetherNow { error, ..BENS }), expected(None));
+        }
+    }
+
+    #[test]
+    fn the_personal_player_tries_again_unless_the_video_is_the_reason() {
+        assert_eq!(personal_cant_play(None, None, None), None);
+        let cramped = personal_cant_play(None, None, Some("Twitch")).expect("a reason");
+        assert_eq!(
+            cramped.words,
+            "Twitch needs a larger player. Give it more room to go on."
+        );
+        assert_eq!(cramped.remedy, None);
+        let says = |unavailable, error| {
+            let state = personal_cant_play(unavailable, error, Some("Twitch")).expect("a reason");
+            (state.words, state.remedy)
+        };
+        assert_eq!(
+            says(Some(PLAY_NEEDS_WEBVIEW2), Some("unreachable")),
+            (PLAY_NEEDS_WEBVIEW2.into(), Some(Remedy::TryAgain))
+        );
+        for (code, words, again) in [
+            ("unreachable", "The player couldn't reach the site.", true),
+            ("provider", "This can't be played here.", true),
+            ("twitch-offline", "This channel isn't live right now.", true),
+            (
+                "youtube-100",
+                "This video was removed or made private.",
+                false,
+            ),
+            (
+                "youtube-150",
+                "Its owner doesn't allow it to play outside YouTube.",
+                false,
+            ),
+        ] {
+            let remedy = again.then_some(Remedy::TryAgain);
+            assert_eq!(says(None, Some(code)), (words.into(), remedy), "{code}");
         }
     }
 

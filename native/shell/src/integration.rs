@@ -238,8 +238,9 @@ pub fn open_on_launch<V: Render>(
                         let _ = cx.update(|app| {
                             app.set_global(MainWindow(handle.into()));
                             handle.update(app, |_, win, cx| {
-                                win.on_window_should_close(cx, move |win, _| {
+                                win.on_window_should_close(cx, move |win, cx| {
                                     if available.get() {
+                                        cx.set_global(invid_shell::state::ClosedToTray);
                                         #[cfg(windows)]
                                         {
                                             use raw_window_handle::HasWindowHandle;

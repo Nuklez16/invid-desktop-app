@@ -1258,6 +1258,16 @@ impl Chat {
                 cx,
             );
         };
+        if !media.together() {
+            // It plays, but only for one person: Play on it in the chat.
+            return refuse(
+                format!(
+                    "{} can't be watched together. Use a YouTube or SoundCloud link.",
+                    media.kind()
+                ),
+                cx,
+            );
+        }
         self.session.update(cx, |s, cx| s.watch_add(media, cx));
         true
     }
@@ -2582,7 +2592,7 @@ impl Chat {
                         .child(words),
                 )
         });
-        let link_card = self.message_card(m, cx);
+        let link_card = self.message_card(m, &view, cx);
         let attachments = self.attachments(m, cx);
         let poll = m.poll.as_ref().map(|p| self.poll_card(m, p, &view, cx));
         let reactions = self.reactions(m, &view, cx);
@@ -5002,6 +5012,8 @@ impl Chat {
                     third,
                 )
             }
+            // It never has a card (`model::LiveMemory::cards`).
+            model::Live::Personal => return div().into_any_element(),
         };
         let (lead, highlights) =
             runs_text(&[(Run::Strong, who.clone()), (Run::Plain, first.into())]);
@@ -7242,5 +7254,230 @@ mod tests {
         // Right-click's Remove preview.
         chat.update(cx, |c, cx| c.remove_preview(&m, cx));
         assert_eq!(removed(cx), [951, 951]);
+    }
+
+    // ---- Play on links -------------------------------------------------------
+
+    /// A message from ana with `body`, and a card for `carded` if given.
+    fn says(
+        chat: &Entity<Chat>,
+        id: u64,
+        body: &str,
+        carded: Option<&str>,
+        cx: &mut VisualTestContext,
+    ) {
+        use super::super::fixtures::{ANA, message};
+        change(chat, cx, |v| {
+            let mut m = message(id, (ANA, "ana"), body, 0, false);
+            m.preview = carded.map(|url| invid_core::text::LinkPreview {
+                url: url.into(),
+                title: "Somebody plays something".into(),
+                description: None,
+                site: None,
+                image: None,
+            });
+            v.text.messages = Arc::new(vec![m]);
+        });
+    }
+
+    fn personal(chat: &Entity<Chat>, cx: &mut VisualTestContext) -> bool {
+        chat.read_with(cx, |c, cx| c.panes.read(cx).personal.read(cx).is_open())
+    }
+
+    const TWITCH: &str = "https://www.twitch.tv/some_body";
+    const VIDEO: &str = "https://youtu.be/M7lc1UVf-VE";
+
+    #[gpui::test]
+    fn a_card_for_a_link_that_plays_has_play_and_a_link_without_one_a_row(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(super::super::together::NoPlayer));
+        let (chat, cx) = open(cx);
+        let shows = |cx: &mut VisualTestContext| {
+            ["vcard", "vplay-row", "vplay"].map(|at| cx.debug_bounds(at).is_some())
+        };
+        // On the card, inside it.
+        says(&chat, 950, TWITCH, Some(TWITCH), cx);
+        assert_eq!(shows(cx), [true, false, true]);
+        let (card, play) = (
+            cx.debug_bounds("vcard").unwrap(),
+            cx.debug_bounds("vplay").unwrap(),
+        );
+        assert!(card.contains(&play.origin) && card.contains(&play.bottom_right()));
+        // Without a card: the slim row.
+        says(&chat, 951, &format!("live now {TWITCH}"), None, cx);
+        assert_eq!(shows(cx), [false, true, true]);
+        // A card for a page that doesn't play: the row under it is for the
+        // link that does.
+        let page = "https://example.com/a";
+        says(&chat, 952, &format!("{page} {TWITCH}"), Some(page), cx);
+        assert_eq!(shows(cx), [true, true, true]);
+        // Nothing that plays, or not where a card's link is looked for.
+        says(&chat, 953, page, Some(page), cx);
+        assert_eq!(shows(cx), [true, false, false]);
+        for body in [
+            page.to_owned(),
+            format!("`{TWITCH}`"),
+            format!("||{TWITCH}||"),
+            "no link here.".into(),
+        ] {
+            says(&chat, 954, &body, None, cx);
+            assert_eq!(shows(cx), [false; 3], "{body}");
+        }
+    }
+
+    #[gpui::test]
+    fn neither_play_nor_its_row_shows_with_link_previews_off(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        cx.update(|_, cx| crate::link_previews::set(false, cx));
+        for card in [Some(TWITCH), None] {
+            says(&chat, 950, TWITCH, card, cx);
+            for at in ["vcard", "vplay-row", "vplay"] {
+                assert!(cx.debug_bounds(at).is_none(), "{at}");
+            }
+        }
+        cx.update(|_, cx| crate::link_previews::set(true, cx));
+        frame(cx);
+        assert!(cx.debug_bounds("vplay-row").is_some());
+    }
+
+    #[gpui::test]
+    fn play_is_for_the_first_link_that_plays(_: &mut TestAppContext) {
+        let plays = |body: &str, card: Option<&str>| {
+            let mut m = super::super::fixtures::message(1, (1, "ana"), body, 0, false);
+            m.preview = card.map(|url| invid_core::text::LinkPreview {
+                url: url.into(),
+                title: "T".into(),
+                description: None,
+                site: None,
+                image: None,
+            });
+            preview::playable(&m).map(|media| media.url)
+        };
+        let both = format!("https://example.com {TWITCH} {VIDEO}");
+        assert_eq!(plays(&both, None).as_deref(), Some(TWITCH));
+        // The first sent without its card: the card there is keeps Play.
+        let full = "https://www.youtube.com/watch?v=M7lc1UVf-VE";
+        assert_eq!(plays(&both, Some(VIDEO)).as_deref(), Some(full));
+    }
+
+    #[gpui::test]
+    fn play_opens_the_player_above_the_chat_and_close_ends_it(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(super::super::together::NoPlayer));
+        let (chat, cx) = open(cx);
+        // In no voice channel, on a server without Watch together.
+        change(&chat, cx, |v| {
+            v.voice.channel = None;
+            v.community.server.features.retain(|f| f != "watch");
+        });
+        says(&chat, 950, TWITCH, Some(TWITCH), cx);
+        assert!(!personal(&chat, cx));
+        press("vplay", cx);
+        assert!(personal(&chat, cx));
+        assert!(cx.debug_bounds("personal-close").is_some());
+        press("personal-close", cx);
+        assert!(!personal(&chat, cx));
+        assert!(cx.debug_bounds("personal-close").is_none());
+        // Nothing went to the server.
+        assert!(sent(&chat, cx).is_empty());
+        assert!(chat.read_with(cx, |c, cx| c.session.read(cx).together.borrow().is_empty()));
+    }
+
+    #[gpui::test]
+    fn play_answers_the_keyboard(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(super::super::together::NoPlayer));
+        let (chat, cx) = open(cx);
+        says(&chat, 950, TWITCH, None, cx);
+        // Back from the message box, past nothing but the message's own.
+        for _ in 0..40 {
+            // Shift+Tab, as the root does it.
+            cx.update(|window, cx| window.focus_prev(cx));
+            super::super::together::tests::press_enter(cx);
+            if personal(&chat, cx) {
+                return;
+            }
+        }
+        panic!("Play can't be reached");
+    }
+
+    #[gpui::test]
+    fn watch_together_is_offered_only_where_slash_watch_works(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(super::super::together::NoPlayer));
+        let (chat, cx) = open(cx);
+        let offered = |cx: &mut VisualTestContext| cx.debug_bounds("vplay-together").is_some();
+        says(&chat, 950, VIDEO, None, cx);
+        assert!(!offered(cx)); // the server doesn't have it
+        has_watch(&chat, cx);
+        change(&chat, cx, |v| v.voice.watch.can_start = true);
+        assert!(offered(cx));
+        press("vplay-together", cx);
+        let links = chat.read_with(cx, |c, cx| c.session.read(cx).watch_links.borrow().clone());
+        assert_eq!(links, [invid_core::watch::parse(VIDEO).unwrap()]);
+        assert!(!personal(&chat, cx));
+        // Not a link it takes.
+        says(&chat, 951, TWITCH, None, cx);
+        assert!(cx.debug_bounds("vplay").is_some() && !offered(cx));
+        // Not allowed, or in no voice channel.
+        says(&chat, 952, VIDEO, Some(VIDEO), cx);
+        assert!(offered(cx));
+        change(&chat, cx, |v| v.voice.watch.can_start = false);
+        assert!(!offered(cx));
+        change(&chat, cx, |v| {
+            v.voice.watch.can_start = true;
+            v.voice.channel = None;
+        });
+        assert!(!offered(cx));
+    }
+
+    #[gpui::test]
+    fn slash_watch_refuses_links_only_one_person_can_play(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        has_watch(&chat, cx);
+        change(&chat, cx, |v| v.voice.watch.can_start = true);
+        for (link, kind) in [
+            (TWITCH, "Twitch links"),
+            ("https://clips.twitch.tv/BoldOtter", "Twitch clips"),
+            ("https://kick.com/some-body", "Kick links"),
+            (
+                "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC",
+                "Spotify links",
+            ),
+        ] {
+            let taken = chat.update(cx, |c, cx| c.watch(link, cx));
+            assert!(!taken, "{link}");
+            let toast = cx.update(|_, cx| toast::showing(cx)).expect("a refusal");
+            assert_eq!(
+                toast.message.as_ref(),
+                format!("{kind} can't be watched together. Use a YouTube or SoundCloud link.")
+            );
+        }
+        let links = |cx: &mut VisualTestContext| {
+            chat.read_with(cx, |c, cx| c.session.read(cx).watch_links.borrow().len())
+        };
+        assert_eq!(links(cx), 0);
+        assert!(chat.update(cx, |c, cx| c.watch(VIDEO, cx)));
+        assert_eq!(links(cx), 1);
+    }
+
+    #[gpui::test]
+    fn play_waits_for_watch_together_to_be_left(cx: &mut TestAppContext) {
+        use super::super::fixtures::ANA;
+        cx.update(|cx| cx.set_global(super::super::together::NoPlayer));
+        let (chat, cx) = open_in("voice-watch", cx);
+        says(&chat, 950, TWITCH, None, cx);
+        press("vplay", cx);
+        assert!(!personal(&chat, cx));
+        let toast = cx.update(|_, cx| toast::showing(cx)).expect("why not");
+        assert!(toast.message.contains("Leave Watch together"));
+        // Left: Play works. Joined again: the personal player goes.
+        change(&chat, cx, |v| {
+            let session = v.voice.watch.session.as_mut().unwrap();
+            session.viewers.retain(|u| *u != ANA);
+        });
+        press("vplay", cx);
+        assert!(personal(&chat, cx));
+        change(&chat, cx, |v| {
+            v.voice.watch.session.as_mut().unwrap().viewers.push(ANA);
+        });
+        assert!(!personal(&chat, cx));
+        assert!(cx.debug_bounds("watch-leave").is_some());
     }
 }

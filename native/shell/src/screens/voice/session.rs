@@ -264,6 +264,9 @@ pub struct VoiceSession {
     /// Watch together requests asked for, for tests.
     #[cfg(test)]
     pub together: std::cell::RefCell<Vec<invid_core::watch::Op>>,
+    /// Links taken for Watch together (`watch_add`), for tests.
+    #[cfg(test)]
+    pub watch_links: std::cell::RefCell<Vec<invid_core::watch::Media>>,
     /// Shares asked to be shown or no longer, for tests: whose, whether
     /// as a tile (`Command::Tile`) rather than the first (`Command::Watch`),
     /// and whether shown.
@@ -368,6 +371,8 @@ impl VoiceSession {
             deletes: Default::default(),
             #[cfg(test)]
             together: Default::default(),
+            #[cfg(test)]
+            watch_links: Default::default(),
             #[cfg(test)]
             shown_asked: Default::default(),
             #[cfg(test)]
@@ -1505,13 +1510,27 @@ impl VoiceSession {
         }
     }
 
+    /// What a playable link is called, read from its provider; for some
+    /// providers there is no answer. Nothing without a backend.
+    pub fn media_title(
+        &self,
+        media: invid_core::watch::Media,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Option<String>>>> {
+        match self.backend.as_ref() {
+            Some(backend) => Box::pin(backend.discovery.watch_title(media)),
+            None => Box::pin(std::future::ready(None)),
+        }
+    }
+
     /// Adds a Watch together link in this device's voice channel: reads
     /// its title from the provider, then asks the server.
     pub fn watch_add(&mut self, media: invid_core::watch::Media, cx: &mut Context<Self>) {
-        let Some(backend) = self.backend.as_ref() else {
+        #[cfg(test)]
+        self.watch_links.borrow_mut().push(media.clone());
+        if self.backend.is_none() {
             return;
-        };
-        let title = backend.discovery.watch_title(media.clone());
+        }
+        let title = self.media_title(media.clone());
         cx.spawn(async move |this, cx| {
             let title = title.await.unwrap_or_else(|| media.url.clone());
             let _ = this.update(cx, |s, _| {

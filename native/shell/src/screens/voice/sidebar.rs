@@ -1825,6 +1825,8 @@ impl VoiceScreen {
         let key = match live {
             model::Live::Share(_) => "live",
             model::Live::Together => "watch",
+            // Nobody's row has it: it is this device's own.
+            model::Live::Personal => "personal",
         };
         let id = format!("vmember-{key}-{member}");
         let debug = id.clone();
