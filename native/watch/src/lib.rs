@@ -397,9 +397,10 @@ pub mod windows {
     };
     use windows::Win32::{
         Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, HRGN, RGN_DIFF, SetWindowRgn},
-        UI::Input::KeyboardAndMouse::VK_ESCAPE,
+        UI::Input::KeyboardAndMouse::{GetFocus, VK_ESCAPE},
         UI::WindowsAndMessaging::{
-            GA_ROOT, GetAncestor, IsIconic, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+            GA_ROOT, GetAncestor, IsChild, IsIconic, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+            SetWindowPos,
         },
     };
     use windows_core::Interface;
@@ -610,9 +611,17 @@ pub mod windows {
             }
         }
 
-        /// Gives the app's window the keyboard.
+        /// Gives the app's window the keyboard, unless another window of the
+        /// app has it, such as a screen share's own.
         pub fn focus_app(&self) {
-            let _ = self.view.focus_parent();
+            // SAFETY: questions about live windows.
+            let elsewhere = unsafe {
+                let (focus, view) = (GetFocus(), self.view.hwnd());
+                !focus.is_invalid() && focus != view && !IsChild(view, focus).as_bool()
+            };
+            if !elsewhere {
+                let _ = self.view.focus_parent();
+            }
         }
 
         /// Whether the app's window is minimised, and it with it.

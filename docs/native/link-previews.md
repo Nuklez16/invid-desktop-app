@@ -236,9 +236,11 @@ view's top page can only be that page, and it opens no windows.
 - On Windows the web view is a child window above everything the app draws. The
   box's paint records where it is and which part is in sight, and right after
   that frame the view is moved there and cut to that part with `SetWindowRgn`,
-  less what the app draws over the messages (`Web::under`: "Jump to present",
-  the message buttons, the pickers). It shows only while the last frame painted
-  its box (`player::new_frame`). A poll every 150 ms sees to menus and dialogs.
+  less what the app draws over it (`ui::cover`: "Jump to present", the message
+  buttons, the pickers, toasts, tooltips). Anything new that is drawn over the
+  messages needs a `cover()` in it. It shows only while the last frame of its
+  own window painted its box (`player::new_frame`). A poll every 150 ms sees to
+  menus and dialogs.
 - Where it may not show it is moved off the window, not hidden: hidden, its
   page is told, and Twitch pauses some seconds later and stays so.
 - Making a web view handles Windows' messages until it is there, so

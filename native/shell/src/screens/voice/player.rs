@@ -20,34 +20,47 @@ use crate::{
 };
 use gpui::{
     AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, Context, Global, IntoElement, Pixels,
-    SharedString, Task, Window, anchored, canvas, deferred, div, point, prelude::*, px,
+    SharedString, Task, Window, WindowId, anchored, canvas, deferred, div, point, prelude::*, px,
 };
 use invid_watch::{Command as Play, Event, least_size};
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     rc::Rc,
 };
 
-/// Counts the frames of the app's window. A web view shows only while the
-/// last one painted its box, whatever else is on screen instead.
-#[derive(Clone, Copy, Default)]
-struct Frames(u64);
+/// Counts the frames of each window. A web view shows only while the last
+/// one of its own window painted its box, whatever else is on screen
+/// instead; other windows, such as the update card, draw their own.
+#[derive(Default)]
+struct Frames(HashMap<WindowId, u64>);
 
 impl Global for Frames {}
 
-/// The app's window is drawing another frame, before anything in it.
-pub fn new_frame(cx: &mut App) {
-    cx.default_global::<Frames>().0 += 1;
+/// `window` is drawing another frame, before anything in it.
+pub fn new_frame(window: &Window, cx: &mut App) {
+    let frames = &mut cx.default_global::<Frames>().0;
+    *frames
+        .entry(window.window_handle().window_id())
+        .or_default() += 1;
 }
 
-fn frame_now(cx: &App) -> u64 {
-    cx.try_global::<Frames>().map_or(0, |frames| frames.0)
+fn frame_now(window: WindowId, cx: &App) -> u64 {
+    let frames = cx.try_global::<Frames>();
+    (frames.and_then(|frames| frames.0.get(&window)).copied()).unwrap_or(0)
 }
 
 /// Set by previews and tests: sessions follow, but nothing plays.
 pub struct NoPlayer;
 
 impl Global for NoPlayer {}
+
+/// Tests: each start waits until its sender is used.
+#[cfg(test)]
+pub struct SlowPlayer(pub Rc<RefCell<Vec<futures_channel::oneshot::Sender<()>>>>);
+
+#[cfg(test)]
+impl Global for SlowPlayer {}
 
 /// Whether the player shows in the app, as on Windows (a web view laid
 /// over its box), rather than in a window of its own.
@@ -282,8 +295,6 @@ pub struct Web {
     painted: Rc<Cell<u64>>,
     /// The part of it in sight, when it is partly scrolled away.
     pub(super) seen: Rc<Cell<Bounds<Pixels>>>,
-    /// What the app draws over that part ([`Web::under`]).
-    pub(super) over: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     pub(super) full: Full,
     /// The web view is off the window (Windows).
     pub(super) away: bool,
@@ -311,7 +322,6 @@ impl Web {
             area: Default::default(),
             painted: Default::default(),
             seen: Default::default(),
-            over: Default::default(),
             full: Full::default(),
             away: false,
             window: None,
@@ -364,6 +374,9 @@ impl Web {
 
     /// Ends the player, and forgets that its window was closed.
     pub fn end(&mut self) {
+        // A player that was clicked has the keyboard, and would take it
+        // along.
+        self.focus_app();
         if self.player.borrow_mut().take().is_some() {
             self._events = None;
             self._watch = None;
@@ -419,14 +432,14 @@ impl Web {
     /// window becomes known and the player can start on Windows.
     pub fn prepare(&mut self, window: &Window) -> bool {
         *self.area.borrow_mut() = None;
-        self.over.borrow_mut().clear();
         self.window.replace(window.window_handle()).is_none()
     }
 
     /// Where its box is in the frame on screen, if that has it.
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub fn painted(&self, cx: &App) -> Option<Bounds<Pixels>> {
-        (*self.area.borrow()).filter(|_| self.painted.get() == frame_now(cx))
+        let window = self.window?.window_id();
+        (*self.area.borrow()).filter(|_| self.painted.get() == frame_now(window, cx))
     }
 
     /// What goes in the pane's box while it plays: the web view's place on
@@ -445,7 +458,7 @@ impl Web {
             return Video::Frame(
                 canvas(
                     move |bounds, window, cx| {
-                        painted.set(frame_now(cx));
+                        painted.set(frame_now(window.window_handle().window_id(), cx));
                         let mask = window.content_mask().bounds;
                         let part = mask.intersect(&bounds);
                         let shows = if small {
@@ -478,18 +491,6 @@ impl Web {
             .into_any_element();
         Video::Note(pane::own_window("open_in_new", text, [button]))
     }
-
-    /// Goes in something the app draws over the player's box, which the
-    /// web view would cover: it leaves that place free.
-    pub fn under(&self) -> impl IntoElement + use<> {
-        let over = self.over.clone();
-        canvas(
-            move |bounds, _, _| over.borrow_mut().push(bounds),
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .inset_0()
-    }
 }
 
 /// Starts `owner`'s player, in a window titled `title` on Linux, unless it
@@ -500,7 +501,17 @@ pub fn start<T: Owner>(owner: &mut T, title: String, cx: &mut Context<T>) {
         return;
     }
     let (send, receive) = futures_channel::mpsc::unbounded::<Event>();
-    if cx.has_global::<NoPlayer>() {
+    #[cfg(test)]
+    let slow = cx.try_global::<SlowPlayer>().map(|slow| {
+        let (made, wait) = futures_channel::oneshot::channel();
+        slow.0.borrow_mut().push(made);
+        wait
+    });
+    #[cfg(test)]
+    let at_once = slow.is_none() && cx.has_global::<NoPlayer>();
+    #[cfg(not(test))]
+    let at_once = cx.has_global::<NoPlayer>();
+    if at_once {
         installed(owner, Player::Recorded(Vec::new()), receive, cx);
         return;
     }
@@ -515,26 +526,43 @@ pub fn start<T: Owner>(owner: &mut T, title: String, cx: &mut Context<T>) {
             return;
         };
         // Nothing of the app is borrowed here.
+        #[cfg(test)]
+        if let Some(slow) = slow {
+            let _ = slow.await;
+            let _ = this.update(cx, |t, cx| {
+                come(t, turn, Ok(Player::Recorded(Vec::new())), receive, cx)
+            });
+            return;
+        }
         let made = match place {
             Ok(place) => open(place, send),
             Err(why) => Err(why),
         };
-        let _ = this.update(cx, |t, cx| {
-            let web = t.web();
-            if web.starting != Some(turn) {
-                return; // ended meanwhile, and what was made goes with it
-            }
-            web.starting = None;
-            match made {
-                Ok(player) => installed(t, player, receive, cx),
-                Err(why) => {
-                    web.unavailable = Some(why);
-                    cx.notify();
-                }
-            }
-        });
+        let _ = this.update(cx, |t, cx| come(t, turn, made, receive, cx));
     })
     .detach();
+}
+
+/// What start `turn` made has come, or why it didn't.
+fn come<T: Owner>(
+    owner: &mut T,
+    turn: u64,
+    made: Result<Player, String>,
+    receive: futures_channel::mpsc::UnboundedReceiver<Event>,
+    cx: &mut Context<T>,
+) {
+    let web = owner.web();
+    if web.starting != Some(turn) {
+        return; // ended meanwhile, and what was made goes with it
+    }
+    web.starting = None;
+    match made {
+        Ok(player) => installed(owner, player, receive, cx),
+        Err(why) => {
+            web.unavailable = Some(why);
+            cx.notify();
+        }
+    }
 }
 
 /// The player is there: from now on what it says is heard.
@@ -703,7 +731,11 @@ fn follow_box<T: Owner>(owner: &mut T, window: &mut Window, cx: &mut Context<T>)
             return;
         };
         if let Some(area) = show {
-            let over: Vec<_> = web.over.borrow().iter().copied().map(rect).collect();
+            let over = crate::ui::cover::covers(window.window_handle().window_id(), cx);
+            let over: Vec<_> = (over.iter().copied())
+                .filter(|cover| cover.intersects(&area))
+                .map(rect)
+                .collect();
             view.place(
                 rect(area),
                 rect(web.seen.get()),

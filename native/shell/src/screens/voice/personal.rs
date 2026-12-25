@@ -101,7 +101,7 @@ pub struct Personal {
     out: bool,
     /// Checks that a YouTube video is on screen while it plays.
     _seen: Option<Task<()>>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl Personal {
@@ -109,6 +109,12 @@ impl Personal {
         let subscriptions = [
             cx.observe(&session, |this: &mut Self, _, cx| this.follow(cx)),
             cx.observe_global::<crate::state::ClosedToTray>(|this, cx| this.close(cx)),
+            // Turned off, there is no Play either.
+            cx.observe_global::<crate::link_previews::LinkPreviews>(|this, cx| {
+                if !crate::link_previews::enabled(cx) {
+                    this.close(cx);
+                }
+            }),
         ];
         Self {
             session,
@@ -224,7 +230,10 @@ impl Personal {
                 loop {
                     cx.background_executor().timer(UNSEEN / 2).await;
                     let alive = this.update(cx, |t, cx| {
-                        let seen = t.web.painted(cx).is_some() && !t.web.minimized();
+                        // While there is no player, or why it can't play
+                        // is in its place, nothing plays unseen.
+                        let plays = t.web.running() && t.cant_play().is_none();
+                        let seen = !plays || t.web.painted(cx).is_some() && !t.web.minimized();
                         unseen = if seen { 0 } else { unseen + 1 };
                         if unseen >= 2 {
                             t.pause(cx);
@@ -385,11 +394,6 @@ impl Personal {
             if playing { "Playing" } else { "Paused" },
             now.title.clone(),
         ))
-    }
-
-    /// Goes in something drawn over the messages (see [`Web::under`]).
-    pub fn under(&self) -> impl IntoElement + use<> {
-        self.web.under()
     }
 
     /// How wide its message's card is with it, inside the card's padding,
@@ -571,9 +575,12 @@ impl Personal {
         self.web.seen.get()
     }
 
+    /// As if this app's last change were long ago.
     #[cfg(test)]
-    pub fn over_for_test(&self) -> Vec<gpui::Bounds<gpui::Pixels>> {
-        self.web.over.borrow().clone()
+    pub fn settle_for_test(&mut self) {
+        if let Some(now) = self.now.as_mut() {
+            now.asked = Instant::now() - SETTLING;
+        }
     }
 
     #[cfg(test)]
@@ -615,6 +622,9 @@ impl Owner for Personal {
         if event == Event::Loaded {
             self.web.page_up = true;
             self.web.run(Play::OwnControls(true));
+            if self.web.muted {
+                self.web.run(Play::Volume(0));
+            }
             self.load(cx);
             return;
         }
@@ -845,6 +855,78 @@ mod tests {
         tell(&personal, Event::Closed(Some("no display".into())), cx);
         let words = personal.read_with(cx, |p, _| p.cant_play().unwrap().words);
         assert_eq!(words, "The player couldn't start: no display");
+    }
+
+    #[gpui::test]
+    fn a_player_that_comes_late_is_for_who_still_wants_it(cx: &mut TestAppContext) {
+        use super::super::player::SlowPlayer;
+        cx.update(crate::ui::init);
+        let made = Rc::new(std::cell::RefCell::new(Vec::new()));
+        cx.update(|cx| cx.set_global(SlowPlayer(made.clone())));
+        let session = cx.update(|cx| super::super::fixtures::session("voice-server", cx));
+        let personal = cx.new(|cx| Personal::new(session.clone(), cx));
+        let press = |link: &str, cx: &mut TestAppContext| {
+            play(&personal, link, cx);
+            if cfg!(windows) {
+                personal.update(cx, |p, cx| player::start(p, String::new(), cx));
+            }
+            cx.run_until_parked();
+        };
+        let come = |cx: &mut TestAppContext| {
+            let next: futures_channel::oneshot::Sender<()> = made.borrow_mut().remove(0);
+            next.send(()).unwrap();
+            cx.run_until_parked();
+        };
+        let running = |cx: &mut TestAppContext| personal.read_with(cx, |p, _| p.web.running());
+        // Play on another link meanwhile: one player, for the last.
+        press(VIDEO, cx);
+        press(LIVE, cx);
+        assert_eq!(made.borrow().len(), 1);
+        assert!(!running(cx));
+        come(cx);
+        assert!(running(cx));
+        tell(&personal, Event::Loaded, cx);
+        assert_eq!(loaded(&personal, cx).0, "twitch");
+        // Stopped meanwhile, and played again: the late one isn't it.
+        personal.update(cx, |p, cx| p.close(cx));
+        press(VIDEO, cx);
+        personal.update(cx, |p, cx| p.close(cx));
+        press(SPOTIFY, cx);
+        assert_eq!(made.borrow().len(), 2);
+        come(cx);
+        assert!(!running(cx));
+        come(cx);
+        assert!(running(cx));
+        tell(&personal, Event::Loaded, cx);
+        assert_eq!(loaded(&personal, cx).0, "spotify");
+        // The server left meanwhile: nothing starts.
+        personal.update(cx, |p, cx| p.close(cx));
+        press(VIDEO, cx);
+        session.update(cx, |s, cx| {
+            s.live = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        come(cx);
+        assert!(!running(cx) && personal.read_with(cx, |p, _| p.plays().is_none()));
+    }
+
+    #[gpui::test]
+    fn a_new_player_is_as_muted_as_the_one_before(cx: &mut TestAppContext) {
+        let (personal, _) = playing(
+            SPOTIFY,
+            Can {
+                volume: false,
+                ..ALL
+            },
+            cx,
+        );
+        personal.update(cx, |p, cx| p.toggle_mute(cx));
+        tell(&personal, Event::Closed(None), cx);
+        personal.update(cx, |p, cx| p.show_player(None, cx));
+        tell(&personal, Event::Loaded, cx);
+        let told = told(&personal, cx);
+        assert!(told.contains(&Play::Volume(0)), "{told:?}");
     }
 
     #[gpui::test]

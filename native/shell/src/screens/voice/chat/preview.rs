@@ -631,6 +631,9 @@ impl Chat {
                                 Button::new("vplayer-bar-jump", "Jump to message")
                                     .small()
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.chat_hidden {
+                                            this.panes.update(cx, |p, cx| p.choose_chat(true, cx));
+                                        }
                                         if let Some(ix) = this.item_of(id) {
                                             // At the top: rows below that were
                                             // never drawn have no height yet.

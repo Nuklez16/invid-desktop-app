@@ -26,7 +26,7 @@ Use the buttons in the player itself to pause, move and change the volume. Under
 - **Mute**, for Spotify, whose player has no volume. Kick and Twitch clips have it too.
 - **Open in Spotify**. Spotify plays a preview, about 30 seconds of a track; this goes to all of it.
 
-You can scroll on and read while it plays. When its message is out of sight, a bar above the message box says what is playing. It has **Jump to message** and **Stop**.
+You can scroll on and read while it plays. When its message is out of sight, a bar above the message box says what is playing. It has **Jump to message** and **Stop**. The bar is there too while a screen share has taken the chat's place in a low window.
 
 A YouTube video pauses once it is out of sight for a moment, because YouTube doesn't allow it to play unseen. The bar then says "Paused". Go back to the message and press play in the player to go on. The other services play on. On Linux, where the player has its own window, YouTube plays on too.
 

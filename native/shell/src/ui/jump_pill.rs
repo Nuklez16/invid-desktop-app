@@ -5,8 +5,8 @@ use crate::theme;
 use crate::theme::sp;
 use crate::ui::focus::Keyboard;
 use gpui::{
-    AnyElement, App, ClickEvent, ElementId, FontWeight, IntoElement, ListState, RenderOnce,
-    SharedString, Window, div, prelude::*,
+    App, ClickEvent, ElementId, FontWeight, IntoElement, ListState, RenderOnce, SharedString,
+    Window, div, prelude::*,
 };
 
 /// How far (px) from the newest message the list must be before the pill
@@ -32,7 +32,6 @@ pub struct JumpPill {
     id: ElementId,
     unseen: usize,
     on_click: Option<Click>,
-    over: Option<AnyElement>,
 }
 
 impl JumpPill {
@@ -41,18 +40,11 @@ impl JumpPill {
             id: id.into(),
             unseen,
             on_click: None,
-            over: None,
         }
     }
 
     pub fn on_click(mut self, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
         self.on_click = Some(Box::new(f));
-        self
-    }
-
-    /// Drawn behind it, as large as it is.
-    pub fn over(mut self, element: impl IntoElement) -> Self {
-        self.over = Some(element.into_any_element());
         self
     }
 
@@ -95,7 +87,7 @@ impl RenderOnce for JumpPill {
                     .text_color(theme::TEXT_2)
                     .whitespace_nowrap()
                     .relative()
-                    .children(self.over)
+                    .child(super::cover::cover())
                     .child(text)
                     .child(
                         div()
