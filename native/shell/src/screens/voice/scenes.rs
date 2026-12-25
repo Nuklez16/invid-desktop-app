@@ -131,15 +131,16 @@ pub const SCENES: &[&str] = &[
     "voice-link-preview",
     "voice-link-preview-composer",
     // After desktop 1.10: Play on links in the chat, on a card and in the
-    // slim row; and the personal player it opens, for a video the app
-    // steers, a live channel, a clip it can't, a preview, and beside ben's share.
+    // slim row; and the player in its message, for each service, for one
+    // that can't play, half scrolled out, and out of sight with its bar.
     "voice-play-links",
     "voice-play-video",
     "voice-play-live",
-    "voice-play-clip",
     "voice-play-spotify",
+    "voice-play-soundcloud",
     "voice-play-error",
-    "voice-play-tile",
+    "voice-play-half",
+    "voice-play-away",
     // Streams and Watch together: the cards over the message box (C1, C4,
     // C3 in docs/local/streams-watch-together/screens).
     "share-card",
@@ -410,36 +411,50 @@ fn link_preview_view(state: &str) -> View {
 /// The message whose card has Play in the voice-play scenes.
 const PLAY_CARD: u64 = 74;
 
-/// Lobby's chat with links that play: a video's card and a live channel
-/// without one, which Watch together takes too, and a clip it doesn't. Ben's share is
-/// open too in voice-play-tile.
+/// Lobby's chat with a link that plays in a card, and two in slim rows:
+/// Watch together takes a live channel too, but no clip. The card is the
+/// scene's service's; where the chat is scrolled there is more to scroll.
 fn play_links_view(state: &str) -> View {
     use invid_core::text::LinkPreview;
-    let mut view = if state == "voice-play-tile" {
-        let mut view = share_view();
-        as_me(&mut view, ANA);
-        view
-    } else {
-        let mut view = link_preview_view("");
-        as_me(&mut view, ANA);
-        view
-    };
+    let mut view = link_preview_view("");
+    as_me(&mut view, ANA);
     let features = &mut view.community.server.features;
     features.extend(["watch".into(), invid_core::watch::TWITCH.into()]);
     view.voice.channel = Some("lobby".into());
     view.voice.watch.can_start = true;
-    let mut card = message(
-        PLAY_CARD,
-        (BEN, "ben"),
-        "that match from last night https://www.youtube.com/watch?v=M7lc1UVf-VE",
-        9,
-        false,
-    );
+    let (url, title, by, site) = match state {
+        "voice-play-spotify" => (
+            "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC",
+            "Slow Morning",
+            "The Early Trains",
+            "Spotify",
+        ),
+        "voice-play-soundcloud" => (
+            "https://soundcloud.com/early-trains/night-bus",
+            "Night Bus",
+            "The Early Trains",
+            "SoundCloud",
+        ),
+        "voice-play-live" => (
+            "https://www.twitch.tv/some_body",
+            "some_body - Twitch",
+            "Ranked all evening",
+            "Twitch",
+        ),
+        _ => (
+            "https://www.youtube.com/watch?v=M7lc1UVf-VE",
+            "Ranked scrim highlights — week 12",
+            "Modes Server",
+            "YouTube",
+        ),
+    };
+    let body = format!("have a look {url}");
+    let mut card = message(PLAY_CARD, (BEN, "ben"), &body, 9, false);
     card.preview = Some(LinkPreview {
-        url: "https://www.youtube.com/watch?v=M7lc1UVf-VE".into(),
-        title: "Ranked scrim highlights — week 12".into(),
-        description: Some("Modes Server".into()),
-        site: Some("YouTube".into()),
+        url: url.into(),
+        title: title.into(),
+        description: Some(by.into()),
+        site: Some(site.into()),
         image: Some((480, 270)),
     });
     let live = message(
@@ -456,7 +471,20 @@ fn play_links_view(state: &str) -> View {
         2,
         false,
     );
-    view.text.messages = Arc::new(vec![card, live, clip]);
+    view.text.messages = Arc::new(match state {
+        "voice-play-links" => vec![card, live, clip],
+        "voice-play-half" | "voice-play-away" => {
+            let line = |id: u64| {
+                let who = [(ANA, "ana"), (CARA, "cara")][(id % 2) as usize];
+                let what = ["the second round though", "that last hold was unreal"];
+                message(id, who, what[(id / 2 % 2) as usize], 8, false)
+            };
+            let before = (44..PLAY_CARD).map(line);
+            let after = (PLAY_CARD + 1..120).map(line);
+            before.chain([card]).chain(after).collect()
+        }
+        _ => vec![card, clip],
+    });
     view
 }
 
@@ -527,7 +555,7 @@ fn formatting_view() -> View {
 }
 
 /// Ben in Lobby with a long, fully read conversation (voice-jump); the
-/// preview scrolls it back, see `Chat::scroll_back_for_test`.
+/// preview scrolls it back, see `Chat::scroll_to_for_test`.
 fn jump_view() -> View {
     let mut view = server_view();
     view.members = Arc::new(vec![
@@ -2281,7 +2309,7 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         || state.starts_with("both-")
         || matches!(
             state,
-            "voice-play-tile" | "voice-share-reduced" | "voice-watching-lossy" | "voice-unstable"
+            "voice-share-reduced" | "voice-watching-lossy" | "voice-unstable"
         )
     {
         if matches!(
@@ -2477,7 +2505,7 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
     }
     if state == "voice-jump" {
         let chat = screen.read(cx).chat().clone();
-        chat.update(cx, |c, cx| c.scroll_back_for_test(cx));
+        chat.update(cx, |c, cx| c.scroll_to_for_test(20, 0., cx));
     }
     if matches!(state, "voice-image-sending" | "voice-image-failed") {
         // Ben's picture, read from his computer, going up or refused.
@@ -2523,53 +2551,30 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             volume: true,
             mute: true,
         };
-        let (link, title, can, place) = match state {
-            "voice-play-live" => (
-                "https://www.twitch.tv/some_body",
-                None,
-                invid_watch::Can {
-                    seek: false,
-                    time: false,
-                    ..all
-                },
-                None,
-            ),
-            "voice-play-clip" => (
-                "https://clips.twitch.tv/BoldCleverOtter",
-                None,
-                invid_watch::Can {
-                    mute: true,
-                    ..Default::default()
-                },
-                None,
-            ),
-            "voice-play-spotify" => (
-                "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC",
-                Some("Slow Morning".to_owned()),
-                invid_watch::Can {
-                    volume: false,
-                    ..all
-                },
-                Some((12_000, 29_700)),
-            ),
-            _ => (
-                "https://youtu.be/M7lc1UVf-VE",
-                Some("Ranked scrim highlights — week 12".to_owned()),
-                all,
-                Some((83_000, 600_000)),
-            ),
+        let can = match state {
+            "voice-play-live" => invid_watch::Can {
+                seek: false,
+                time: false,
+                ..all
+            },
+            "voice-play-spotify" => invid_watch::Can {
+                volume: false,
+                ..all
+            },
+            _ => all,
         };
-        if state != "voice-play-links"
-            && let Some(media) = invid_core::watch::parse(link)
-        {
-            let panes = chat.read(cx).panes.clone();
-            panes.update(cx, |p, cx| p.play(media, title, cx));
-            let error = (state == "voice-play-error").then_some("unreachable");
-            let personal = panes.read(cx).personal.clone();
-            personal.update(cx, |p, cx| p.heard_for_preview(can, place, error, cx));
-            if state == "voice-play-tile" {
-                panes.update(cx, |p, cx| p.make_large(super::model::Live::Share(BEN), cx));
-            }
+        if state != "voice-play-links" {
+            chat.update(cx, |c, cx| {
+                c.play_for_test(PLAY_CARD, cx);
+                let error = (state == "voice-play-error").then_some("unreachable");
+                (c.personal).update(cx, |p, cx| p.heard_for_preview(can, error, cx));
+                match state {
+                    // Its message is item 31.
+                    "voice-play-half" => c.scroll_to_for_test(31, 190., cx),
+                    "voice-play-away" => c.scroll_to_for_test(50, 0., cx),
+                    _ => {}
+                }
+            });
         }
     }
     if state == "voice-link-preview-composer" {
@@ -3016,7 +3021,7 @@ fn stress_scroll(screen: Entity<VoiceScreen>, window: &mut Window) {
 
 /// A picture of one colour (BGRA), for fixtures.
 /// A picture with a gradient, as a photo might be.
-fn gradient(width: u32, height: u32) -> Option<Arc<gpui::RenderImage>> {
+pub(super) fn gradient(width: u32, height: u32) -> Option<Arc<gpui::RenderImage>> {
     let picture = image::RgbaImage::from_fn(width, height, |x, y| {
         // BGRA, as the window draws it.
         image::Rgba([

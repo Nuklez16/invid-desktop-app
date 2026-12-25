@@ -1,60 +1,72 @@
 //! The personal player: a link from the chat, played with Play for this
-//! person alone. It is a pane above the chat like a screen share or Watch
-//! together, in the provider's own player (`player.rs`), but follows nobody:
-//! nothing of it goes to the voice server, so it works on every server and
-//! in text channels.
+//! person alone, in the provider's own player (`player.rs`). It plays
+//! inside its message, where the card's picture was, with the provider's
+//! own controls. It follows nobody and nothing of it goes to the voice
+//! server, so it works on every server and in text channels.
 //!
-//! There is one player. Play on another link replaces what plays, joining
-//! Watch together closes it, and so do leaving the server and closing the
-//! window to the tray.
+//! The chat's list drops a message that scrolls away, so the player isn't
+//! the message's: the chat keeps this one, which knows the message it plays
+//! in, and draws it there while that message is on screen. Out of sight it
+//! plays on, and the chat shows a bar for it ([`Personal::out_of_sight`]).
+//!
+//! There is one player. Play on another link replaces what plays. Joining
+//! Watch together closes it, and so do another channel, leaving the server
+//! and closing the window to the tray.
 
 use super::{
     model::{self, Remedy},
-    pane::{self, Others, Pane, SmallTile, Swap, Video},
-    player::{self, Owner, Web, embedded, raise_token},
+    pane::{self, Pane, Video},
+    player::{self, Owner, Web, raise_token},
     session::VoiceSession,
-    together::{self, clock},
+    together,
 };
 use crate::{
     theme,
-    ui::{Button, IconButton, slider::Slider},
+    ui::{
+        Button, IconButton,
+        toast::{self, Toast},
+    },
 };
 use gpui::{
-    AnyElement, App, Context, Entity, IntoElement, ScrollHandle, SharedString, Subscription,
-    Window, div, prelude::*,
+    AnyElement, Context, Entity, IntoElement, SharedString, Subscription, Window, canvas, div,
+    prelude::*, px,
 };
 use invid_core::watch::Media;
 use invid_watch::{Can, Command as Play, Event, Load};
-use std::time::{Duration, Instant};
-
-/// The height of the small tile's player, as Watch together's.
-const SMALL_PLAYER: f32 = 200.;
+use std::{
+    cell::Cell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 /// How long after a change of this app's what the player tells may still be
 /// from before it.
 const SETTLING: Duration = Duration::from_millis(1200);
 
-/// Where the player last said it was.
-#[derive(Clone, Copy, Debug)]
-struct Heard {
-    ms: u64,
-    duration: u64,
-    at: Instant,
+/// The least height of the box while it says why it can't play, at 100%.
+const REASON_HEIGHT: f32 = 160.;
+
+/// The message a link plays in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Place {
+    server: Option<String>,
+    channel: String,
+    message: u64,
 }
 
 /// What plays, and what is known of it.
 struct Now {
     media: Media,
     title: SharedString,
+    place: Place,
     /// The player has it.
     loaded: bool,
     /// The player has it up. Before that it says it isn't playing.
     ready: bool,
     can: Can,
     playing: bool,
-    buffering: bool,
-    ended: bool,
-    heard: Option<Heard>,
+    /// Where it last said it was, to go on from there.
+    ms: u64,
     /// When this app last told the player to do something.
     asked: Instant,
     /// The player's box is too small for this provider: it is stopped and
@@ -65,39 +77,14 @@ struct Now {
 }
 
 impl Now {
-    /// Where playback is, or none from a player that doesn't tell.
-    fn position(&self) -> Option<u64> {
-        let heard = self.heard?;
-        let on = if self.playing && !self.buffering && !self.cramped {
-            heard.at.elapsed().as_millis() as u64
-        } else {
-            0
-        };
-        let at = heard.ms + on;
-        Some(if heard.duration > 0 {
-            at.min(heard.duration)
-        } else {
-            at
-        })
-    }
-
     /// What the player says of itself, unless it may be from before this
     /// app's last change.
-    fn told(&mut self, playing: bool, buffering: bool, place: Option<(u64, u64)>) {
+    fn told(&mut self, playing: bool, ms: Option<u64>) {
         if !self.ready || self.cramped || self.asked.elapsed() < SETTLING {
             return;
         }
-        // Played again from its end in the player itself.
-        self.ended &= !playing;
         self.playing = playing;
-        self.buffering = buffering;
-        if let Some((ms, duration)) = place {
-            self.heard = Some(Heard {
-                ms,
-                duration,
-                at: Instant::now(),
-            });
-        }
+        self.ms = ms.unwrap_or(self.ms);
     }
 }
 
@@ -105,8 +92,10 @@ pub struct Personal {
     session: Entity<VoiceSession>,
     web: Web,
     now: Option<Now>,
-    /// The server whose chat the link was in.
-    server: Option<String>,
+    /// Its box was in sight in the frame being drawn.
+    sight: Rc<Cell<bool>>,
+    /// It wasn't in the last one.
+    out: bool,
     _subscriptions: [Subscription; 2],
 }
 
@@ -120,33 +109,67 @@ impl Personal {
             session,
             web: Web::new(model::PLAY_NEEDS_WEBVIEW2),
             now: None,
-            server: None,
+            sight: Default::default(),
+            out: false,
             _subscriptions: subscriptions,
         }
     }
 
-    /// Whether it has something, playing or not.
-    pub fn is_open(&self) -> bool {
-        self.now.is_some()
+    /// The message it plays in, and what.
+    pub fn plays(&self) -> Option<(u64, &Media)> {
+        (self.now.as_ref()).map(|now| (now.place.message, &now.media))
     }
 
-    /// Closes it when the server was left, or Watch together was joined. A
-    /// server that can't be reached for a moment changes nothing.
+    /// Whether it is message `id`'s.
+    pub fn plays_in(&self, id: u64) -> bool {
+        self.plays().is_some_and(|(message, _)| message == id)
+    }
+
+    /// Closes it when its channel isn't the one on screen any more, the
+    /// server was left, or Watch together was joined. A server that can't
+    /// be reached for a moment changes nothing.
     fn follow(&mut self, cx: &mut Context<Self>) {
-        if self.now.is_none() {
-            return;
-        }
+        let Some(now) = &self.now else { return };
         let session = self.session.read(cx);
-        let left = session.live.is_none() || session.live_address() != self.server;
-        if left || session.connected_view().is_some_and(together::watching) {
+        let left = session.live.is_none() || session.live_address() != now.place.server;
+        let elsewhere = session.connected_view().is_some_and(|view| {
+            together::watching(view) || session.shown().as_ref() != Some(&now.place.channel)
+        });
+        if left || elsewhere {
             self.close(cx);
         }
     }
 
-    /// Plays `media`, in place of anything it had. `title` is the link's as
-    /// far as the chat knows it; without one the provider is asked.
-    pub fn play(&mut self, media: Media, title: Option<String>, cx: &mut Context<Self>) {
-        self.server = self.session.read(cx).live_address();
+    /// Plays `media` in `message` of the channel on screen, in place of
+    /// anything it had. `title` is the link's as far as the chat knows it;
+    /// without one the provider is asked. Watch together has the one player
+    /// there is while it is open, so it has to be left first.
+    pub fn play(
+        &mut self,
+        media: Media,
+        title: Option<String>,
+        message: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let session = self.session.read(cx);
+        let (Some(view), Some(channel)) = (session.connected_view(), session.shown()) else {
+            return;
+        };
+        if together::watching(view) {
+            toast::show(
+                Toast::info(
+                    "Watch together is open",
+                    "Leave Watch together, then press Play again.",
+                ),
+                cx,
+            );
+            return;
+        }
+        let place = Place {
+            server: session.live_address(),
+            channel,
+            message,
+        };
         if title.is_none() {
             self.read_title(media.clone(), cx);
         }
@@ -154,19 +177,26 @@ impl Personal {
         self.now = Some(Now {
             media,
             title: title.into(),
+            place,
             loaded: false,
             ready: false,
             can: Can::default(),
             playing: true,
-            buffering: false,
-            ended: false,
-            heard: None,
+            ms: 0,
             asked: Instant::now(),
             cramped: false,
             error: None,
         });
+        // The next frame says whether it is.
+        self.sight.set(true);
+        self.out = false;
         self.web.dismissed = false;
         self.web.unavailable = None;
+        if self.web.muted {
+            // Most players have a volume of their own, and so no button
+            // here that would bring the sound back.
+            self.web.change_mute();
+        }
         if self.web.running() {
             self.web.run(Play::Title(self.window_title()));
         }
@@ -189,9 +219,14 @@ impl Personal {
         .detach();
     }
 
+    /// The title of what plays.
+    pub fn title(&self) -> SharedString {
+        (self.now.as_ref()).map_or_else(Default::default, |now| now.title.clone())
+    }
+
     /// Linux: the player window's title.
     fn window_title(&self) -> String {
-        (self.now.as_ref()).map_or_else(String::new, |now| format!("{} · Invid", now.title))
+        format!("{} · Invid", self.title())
     }
 
     /// Gives the player what is to play, from where it was; starts the
@@ -216,18 +251,15 @@ impl Personal {
             provider: now.media.provider.key().into(),
             media_id: now.media.media_id.clone(),
             url: now.media.url.clone(),
-            start_ms: now.position().unwrap_or(0),
+            start_ms: now.ms,
             playing: now.playing,
         }));
-        self.web.run(Play::Volume(self.web.heard_volume()));
     }
 
-    /// Close: the player goes.
+    /// Stop: the player goes, and the card has its picture back.
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.web.end();
-        // Its pane goes with it, so nothing on screen would leave full
-        // screen: from the tray or a server that was left, neither would
-        // the panes.
+        // Nothing on screen would leave full screen once it is gone.
         player::leave_full_later(self, cx);
         if self.now.take().is_some() {
             cx.notify();
@@ -239,65 +271,16 @@ impl Personal {
         self.web.full.on()
     }
 
-    /// Back above the chat, and the window as it was before.
-    pub fn leave_full(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        player::leave_full(self, window, cx);
-    }
-
-    /// The least height of the player's box, in logical pixels, where its
-    /// provider asks for more than most.
-    pub fn least_height(&self) -> f32 {
-        (self.now.as_ref())
-            .and_then(|now| player::needs(now.media.provider.key()))
-            .map_or(0., |(_, height)| height)
-    }
-
-    fn toggle_play(&mut self, cx: &mut Context<Self>) {
-        let Some(now) = self.now.as_mut() else { return };
-        let at = if std::mem::take(&mut now.ended) {
-            0
-        } else {
-            now.position().unwrap_or(0)
-        };
-        now.playing = !now.playing;
-        self.moved(at);
-        let playing = self.now.as_ref().is_some_and(|n| n.playing);
-        self.web.run(if playing {
-            Play::Play(at)
-        } else {
-            Play::Pause(at)
-        });
-        cx.notify();
-    }
-
-    fn seek(&mut self, ms: u64, cx: &mut Context<Self>) {
-        if let Some(now) = self.now.as_mut() {
-            now.ended = false;
-        }
-        self.moved(ms);
-        self.web.run(Play::Seek(ms));
-        cx.notify();
-    }
-
-    /// This app is telling the player to be at `ms`.
-    fn moved(&mut self, ms: u64) {
-        let Some(now) = self.now.as_mut() else { return };
-        now.asked = Instant::now();
-        if let Some(heard) = now.heard.as_mut() {
-            heard.ms = ms;
-            heard.at = Instant::now();
-        }
+    /// Whether the app has a mute for it: not where the provider's player
+    /// has a volume of its own to use.
+    fn mutes(&self) -> bool {
+        (self.now.as_ref()).is_some_and(|now| now.can.mute && !now.can.volume)
+            && self.web.running()
+            && self.cant_play().is_none()
     }
 
     fn toggle_mute(&mut self, cx: &mut Context<Self>) {
-        let slider = self.now.as_ref().is_some_and(|now| now.can.volume);
-        if !slider && self.web.volume == 0 {
-            // Turned down to nothing for another player, without a slider
-            // to turn it up on this one.
-            self.web.change_volume(100);
-        } else {
-            self.web.change_mute();
-        }
+        self.web.change_mute();
         cx.notify();
     }
 
@@ -321,115 +304,132 @@ impl Personal {
         )
     }
 
-    /// The player has a window of its own, so its pane holds only the box
-    /// that says so.
-    pub fn in_own_window(&self) -> bool {
-        !embedded() && self.is_open() && self.cant_play().is_none()
-    }
-
     /// Readies the player's place for a frame, before anything is drawn.
     pub fn prepare(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.out = !self.sight.replace(false);
         if self.web.prepare(window) {
             let this = cx.entity().downgrade();
             cx.defer(move |cx| {
                 let _ = this.update(cx, |t, cx| t.load(cx));
             });
         }
+        if self.now.is_none() {
+            return;
+        }
+        player::follow_frame(window, cx);
+        // It scrolled out of sight or back in this frame: the bar comes or
+        // goes in the next.
+        let this = cx.entity().downgrade();
+        window.defer(cx, move |_, cx| {
+            let _ = this.update(cx, |t, cx| {
+                if t.now.is_some() && t.out == t.sight.get() {
+                    cx.notify();
+                }
+            });
+        });
     }
 
-    /// Its pane, `width` wide inside, in 100% pixels, with `others` in its
-    /// side column.
-    pub fn pane(&mut self, mut others: Others, width: f32, cx: &mut Context<Self>) -> Option<Pane> {
-        let now = self.now.as_ref()?;
-        let title = now.title.clone();
-        let service = now.media.provider.label();
-        let part = if now.media.preview_only() {
-            " preview"
-        } else {
-            ""
-        };
-        let subtitle = format!("{service}{part} · Only for you");
-        // The whole of it is at the service.
-        let whole = now.media.preview_only().then(|| now.media.url.clone());
-        let mut video = self.player_area(false, cx);
-        let buttons = [others.button.take(), others.chat.take()];
-        let side = others.side(None, &ScrollHandle::new());
-        if matches!(side, Some((pane::Side::Instead, _))) {
-            // Nothing is laid out for the web view to follow, so it hides;
-            // it is kept, and its sound carries on.
-            video = Video::Frame(div().into_any_element());
-        }
-        let controls = self.controls(width, buttons, cx);
-        let mut pane = Pane::new(
+    /// While it plays in a message that isn't in sight: "Playing", or
+    /// "Paused" where the player tells, and what.
+    pub fn out_of_sight(&self) -> Option<(&'static str, SharedString)> {
+        let now = self.now.as_ref().filter(|_| self.out)?;
+        let playing = now.playing && self.cant_play().is_none();
+        Some((
+            if playing { "Playing" } else { "Paused" },
+            now.title.clone(),
+        ))
+    }
+
+    /// Goes in something drawn over the messages (see [`Web::under`]).
+    pub fn under(&self) -> impl IntoElement + use<> {
+        self.web.under()
+    }
+
+    /// How wide its message's card is with it, inside the card's padding,
+    /// at 100%.
+    pub fn width(&self) -> f32 {
+        self.shape().0
+    }
+
+    fn shape(&self) -> (f32, f32) {
+        let media = self.now.as_ref().map(|now| &now.media);
+        media.map_or((0., 0.), |media| {
+            invid_watch::inline_size(media.provider.key(), &media.media_id)
+        })
+    }
+
+    /// The player in its message, as wide as its shape or the card. A
+    /// video keeps its shape in a narrower one. The sound players are as
+    /// high as they are made, whatever the interface scale, and Twitch's
+    /// is never lower than it asks for.
+    pub fn inline(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let provider = self.now.as_ref()?.media.provider.key();
+        let (width, height) = self.shape();
+        let least = invid_watch::least_size(provider).1;
+        let reason = self.cant_play().is_some();
+        let video = self.player_area(cx);
+        let note = matches!(video, Video::Note(_));
+        let (Video::Frame(video) | Video::Note(video)) = video;
+        let sight = self.sight.clone();
+        let watch = canvas(
+            move |bounds, window, _| {
+                if !window.content_mask().bounds.intersect(&bounds).is_empty() {
+                    sight.set(true);
+                }
+            },
+            |_, _, _, _| {},
+        );
+        Some(
+            div()
+                .debug_selector(|| "vplayer".into())
+                .relative()
+                .w(theme::sp(width))
+                .max_w_full()
+                .map(|d| {
+                    if note {
+                        d.h(theme::sp(model::NOTE_HEIGHT))
+                    } else if invid_watch::sound_only(provider) {
+                        d.h(px(height))
+                    } else {
+                        let shape = div().w_full().aspect_ratio(width / height);
+                        d.child(shape)
+                            .when(least > invid_watch::least_size("").1, |d| {
+                                d.min_h(px(least))
+                            })
+                    }
+                })
+                .when(reason, |d| d.min_h(theme::sp(REASON_HEIGHT)))
+                .rounded(theme::RADIUS_CONTROL)
+                .overflow_hidden()
+                .bg(theme::VIDEO_BACKDROP)
+                .child(watch.absolute().inset_0())
+                .child(div().absolute().inset_0().child(video))
+                .into_any_element(),
+        )
+    }
+
+    /// Filling the window: a pane over everything, with the title and the
+    /// Stop its message has otherwise.
+    pub fn full_view(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let now = self.now.as_ref().filter(|_| self.full())?;
+        let (title, service) = (now.title.clone(), now.media.provider.label());
+        let video = self.player_area(cx);
+        let pane = Pane::new(
             "personal-player",
             "Player",
             "play_arrow",
             title,
-            subtitle,
+            format!("{service} · Only for you"),
             video,
         )
-        .side(side)
-        .controls(controls)
-        .full(self.full());
-        if let Some(url) = whole {
-            let label = format!("Open in {service}");
-            pane = pane.action(
-                div().debug_selector(|| "personal-open".into()).child(
-                    Button::new("personal-open", label)
-                        .small()
-                        .icon("open_in_new")
-                        .icon_size(theme::sp(16.))
-                        .on_click(move |_, _, cx| cx.open_url(&url)),
-                ),
-            );
-        }
-        Some(
-            pane.action(
-                div().debug_selector(|| "personal-close".into()).child(
-                    Button::new("personal-close", "Close")
-                        .small()
-                        .title("Close the player")
-                        .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
-                ),
-            ),
-        )
+        .full(true)
+        .control(div().flex_1())
+        .controls(self.controls(cx))
+        .action(self.stop_button("personal-stop", cx));
+        Some(player::full_view(pane, window))
     }
 
-    /// It as a small tile, as Watch together's is.
-    pub fn small_tile(&mut self, swap: Swap, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let now = self.now.as_ref()?;
-        let (name, tip) = (now.media.provider.label(), now.title.clone());
-        let mutes = now.can.mute;
-        let (video, extra) = if embedded() || self.cant_play().is_some() {
-            let (Video::Frame(player) | Video::Note(player)) = self.player_area(true, cx);
-            (Some((SMALL_PLAYER, player)), None)
-        } else {
-            let show = IconButton::new("tile-show-personal", "open_in_new", "Show player")
-                .icon_size(theme::sp(18.))
-                .on_click(
-                    cx.listener(|this, _, window, cx| this.show_player(raise_token(window), cx)),
-                );
-            (None, Some(show.into_any_element()))
-        };
-        let tile = SmallTile {
-            key: "personal".into(),
-            icon: "play_arrow",
-            name: name.into(),
-            tip: Some(tip),
-            video,
-            extra,
-            muted: self.web.muted,
-            swap,
-            on_mute: mutes.then(|| -> pane::Press {
-                Box::new(cx.listener(|this, _, _, cx| this.toggle_mute(cx)))
-            }),
-            leave: "Close the player".into(),
-            on_leave: Box::new(cx.listener(|this, _, _, cx| this.close(cx))),
-        };
-        Some(tile.build())
-    }
-
-    fn player_area(&mut self, small: bool, cx: &mut Context<Self>) -> Video {
+    fn player_area(&mut self, cx: &mut Context<Self>) -> Video {
         let show = cx
             .listener(|this, _, window: &mut Window, cx| this.show_player(raise_token(window), cx));
         let provider = (self.now.as_ref()).map_or("", |now| now.media.provider.key());
@@ -442,144 +442,117 @@ impl Personal {
                     show,
                 )
             });
-            Video::Frame(pane::notice(&state, small, button))
+            Video::Frame(pane::notice(&state, true, button))
         } else {
-            self.web.place(small, "personal-show", show)
+            self.web.place(false, "personal-show", show)
         };
         player::measured(video, provider, cx)
     }
 
-    /// The controls row: only what this provider's player lets the app do.
-    /// The rest the person does in the player itself.
-    fn controls(
-        &self,
-        width: f32,
-        buttons: [Option<AnyElement>; 2],
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let Some(now) = self.now.as_ref() else {
-            return Vec::new();
-        };
-        // None while there is no player to tell, or it couldn't load this.
-        let works = self.web.running() && self.cant_play().is_none();
-        let can = if works { now.can } else { Can::default() };
+    /// What the provider's own controls don't do: the whole of a preview
+    /// in the service, mute where the player has no volume, and full screen.
+    pub fn controls(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut controls = Vec::new();
-        if can.play {
-            let (icon, label) = if now.playing {
-                ("pause", "Pause")
-            } else {
-                ("play_arrow", "Play")
-            };
+        let Some(now) = &self.now else {
+            return controls;
+        };
+        if now.media.preview_only() {
+            let url = now.media.url.clone();
+            let label = format!("Open in {}", now.media.provider.label());
             controls.push(
                 div()
                     .flex_none()
-                    .debug_selector(|| "personal-play".into())
+                    .debug_selector(|| "personal-open".into())
                     .child(
-                        IconButton::new("personal-play", icon, label)
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx))),
+                        Button::new("personal-open", label)
+                            .small()
+                            .icon("open_in_new")
+                            .icon_size(theme::sp(16.))
+                            .on_click(move |_, _, cx| cx.open_url(&url)),
                     )
                     .into_any_element(),
             );
         }
-        let duration = now.heard.map_or(0, |h| h.duration);
-        let position = now.position().unwrap_or(0);
-        if can.time {
-            // Live streams and items still loading have no length to seek in.
-            let (at, end) = if duration == 0 {
-                (0., 1.)
-            } else {
-                (position as f32 / 1000., duration as f32 / 1000.)
-            };
-            let this = cx.entity().downgrade();
-            let seek = Slider::new("personal-seek", at, 0., end)
-                .label("Position")
-                .disabled(!can.seek || duration == 0)
-                .on_change(move |seconds, _, cx| {
-                    let _ = this.update(cx, |t, cx| t.seek((seconds * 1000.) as u64, cx));
-                });
-            controls.push(
-                div()
-                    .debug_selector(|| "personal-seek".into())
-                    .flex_1()
-                    .min_w(theme::sp(if width < model::SLIDER_FROM {
-                        20.
-                    } else {
-                        40.
-                    }))
-                    .child(seek)
-                    .into_any_element(),
-            );
-            if width >= model::TIME_FROM {
-                let end = if duration == 0 {
-                    "–".into()
-                } else {
-                    clock(duration)
-                };
-                controls
-                    .push(pane::words(format!("{} / {end}", clock(position))).into_any_element());
-            }
-        } else {
-            // Why there is little or nothing to press here.
-            let words = if !now.ready || !works {
-                ""
-            } else if can.play {
-                "Live"
-            } else {
-                "Use the player's own controls"
-            };
-            controls.push(pane::words(words).flex_1().into_any_element());
-        }
-        if can.mute {
-            let (toggled, changed) = (cx.entity().downgrade(), cx.entity().downgrade());
-            controls.push(
-                div()
-                    .flex_none()
-                    .debug_selector(|| "personal-volume".into())
-                    .child(
-                        pane::Volume::new(
-                            "personal-volume",
-                            self.web.muted,
-                            self.web.volume as f32,
-                            100.,
-                        )
-                        .slider(can.volume && width >= model::SLIDER_FROM)
-                        .on_toggle(move |_, cx| {
-                            let _ = toggled.update(cx, |t, cx| t.toggle_mute(cx));
-                        })
-                        .on_change(move |value, _, cx| {
-                            let _ = changed.update(cx, |t, cx| {
-                                t.web.change_volume(value.round() as u8);
-                                cx.notify();
-                            });
-                        }),
-                    )
-                    .into_any_element(),
-            );
-        }
-        controls.extend(buttons.into_iter().flatten());
+        controls.extend(self.mute_button("personal-mute", cx));
         controls.extend(player::full_button("personal-full", self.full(), cx));
         controls
     }
 
-    /// As if the player had said what it can do and where it is, or an
-    /// error, for previews.
+    /// Stop.
+    pub fn stop_button(&self, id: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex_none()
+            .debug_selector(move || id.into())
+            .child(
+                Button::new(id, "Stop")
+                    .small()
+                    .icon("stop")
+                    .icon_size(theme::sp(16.))
+                    .title("Stop the player")
+                    .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+            )
+            .into_any_element()
+    }
+
+    /// Mute, where the app has it ([`Personal::mutes`]).
+    pub fn mute_button(&self, id: &'static str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (icon, label) = if self.web.muted {
+            ("volume_off", "Unmute the player")
+        } else {
+            ("volume_up", "Mute the player")
+        };
+        self.mutes().then(|| {
+            div()
+                .flex_none()
+                .debug_selector(move || id.into())
+                .child(
+                    IconButton::new(id, icon, label)
+                        .pressed(self.web.muted)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx))),
+                )
+                .into_any_element()
+        })
+    }
+
+    #[cfg(test)]
+    pub fn area_for_test(&self, cx: &gpui::App) -> Option<gpui::Bounds<gpui::Pixels>> {
+        self.web.painted(cx)
+    }
+
+    #[cfg(test)]
+    pub fn seen_for_test(&self) -> gpui::Bounds<gpui::Pixels> {
+        self.web.seen.get()
+    }
+
+    #[cfg(test)]
+    pub fn over_for_test(&self) -> Vec<gpui::Bounds<gpui::Pixels>> {
+        self.web.over.borrow().clone()
+    }
+
+    #[cfg(test)]
+    pub fn running_for_test(&self) -> bool {
+        self.web.running()
+    }
+
+    #[cfg(test)]
+    pub fn layer_for_test(&self) -> Option<&crate::ui::layers::Layer> {
+        self.web.full.layer()
+    }
+
+    #[cfg(test)]
+    pub fn told_for_test(&self) -> Vec<Play> {
+        match self.web.player.borrow().as_ref() {
+            Some(player::Player::Recorded(sent)) => sent.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// As if the player had said what it can do, or an error, for previews.
     #[cfg(any(test, feature = "preview"))]
-    pub fn heard_for_preview(
-        &mut self,
-        can: Can,
-        place: Option<(u64, u64)>,
-        error: Option<&str>,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn heard_for_preview(&mut self, can: Can, error: Option<&str>, cx: &mut Context<Self>) {
         if let Some(now) = self.now.as_mut() {
             now.can = can;
             now.ready = true;
-            now.playing = false;
-            now.heard = place.map(|(ms, duration)| Heard {
-                ms,
-                duration,
-                at: Instant::now(),
-            });
             now.error = error.map(Into::into);
         }
         cx.notify();
@@ -594,6 +567,7 @@ impl Owner for Personal {
     fn heard(&mut self, event: Event, cx: &mut Context<Self>) {
         if event == Event::Loaded {
             self.web.page_up = true;
+            self.web.run(Play::OwnControls(true));
             self.load(cx);
             return;
         }
@@ -606,6 +580,7 @@ impl Owner for Personal {
             cx.notify();
             return;
         };
+        let before = (now.can, now.playing);
         match event {
             // Stopped by this app for want of room, not by the person.
             Event::UserPlay(_) | Event::UserPause(_) if now.cramped => {}
@@ -614,35 +589,26 @@ impl Owner for Personal {
                 now.ready = true;
                 now.asked = Instant::now();
             }
-            Event::Time {
-                ms,
-                playing,
-                buffering,
-                duration,
-            } => now.told(playing, buffering, Some((ms, duration))),
-            Event::State { playing, buffering } => now.told(playing, buffering, None),
-            Event::UserPlay(_) => {
-                now.playing = true;
-                now.ended = false;
-            }
-            Event::UserPause(_) => now.playing = false,
-            Event::Ended => {
-                now.playing = false;
-                now.ended = true;
-            }
-            Event::Error(code) => {
-                now.error = Some(code);
-            }
+            Event::Time { ms, playing, .. } => now.told(playing, Some(ms)),
+            Event::State { playing, .. } => now.told(playing, None),
+            Event::UserPlay(_) => now.playing = true,
+            Event::UserPause(_) | Event::Ended => now.playing = false,
+            Event::Error(code) => now.error = Some(code),
             Event::Closed(_) => now.loaded = false,
+            // It shows its own play button.
+            Event::Blocked => now.playing = false,
             Event::Loaded | Event::Rates(_) | Event::UserSeek(_) => {}
         }
-        cx.notify();
+        // It tells the time twice a second, which nothing here shows.
+        if before != (now.can, now.playing) || self.cant_play().is_some() || !self.web.running() {
+            cx.notify();
+        }
     }
 
-    fn showing(&self, cx: &App) -> bool {
-        // While its server isn't the one on screen, or can't be reached,
-        // its pane isn't drawn.
-        self.is_open() && self.session.read(cx).connected_view().is_some()
+    fn window_size(&self) -> (u32, u32) {
+        (self.now.as_ref()).map_or(invid_watch::WINDOW, |now| {
+            invid_watch::window_size(now.media.provider.key(), &now.media.media_id)
+        })
     }
 
     /// A player that takes no commands is emptied, and loads again.
@@ -650,15 +616,14 @@ impl Owner for Personal {
         let Some(now) = self.now.as_mut().filter(|now| now.cramped != cramped) else {
             return;
         };
-        let at = now.position().unwrap_or(0);
         now.cramped = cramped;
         if now.loaded && now.can.play {
             if now.playing {
-                self.moved(at);
+                now.asked = Instant::now();
                 self.web.run(if cramped {
-                    Play::Pause(at)
+                    Play::Pause(now.ms)
                 } else {
-                    Play::Play(at)
+                    Play::Play(now.ms)
                 });
             }
         } else if cramped {
@@ -674,20 +639,14 @@ impl Owner for Personal {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{
-        fixtures::BEN,
-        model::Live,
-        panes::Panes,
-        player::Player,
-        together::tests::{EMBEDDED, click, frame, open_panes, widen},
-    };
+    use super::super::{model::Phase, player::Player, together::NoPlayer};
     use super::*;
-    use gpui::{TestAppContext, VisualTestContext, px, size};
+    use gpui::TestAppContext;
     use invid_core::watch::parse;
 
     const LIVE: &str = "https://www.twitch.tv/some_body";
     const VIDEO: &str = "https://youtu.be/M7lc1UVf-VE";
-    const CLIP: &str = "https://clips.twitch.tv/BoldOtter";
+    const SPOTIFY: &str = "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC";
 
     const ALL: Can = Can {
         play: true,
@@ -697,57 +656,66 @@ mod tests {
         mute: true,
     };
 
-    fn play(panes: &Entity<Panes>, link: &str, cx: &mut VisualTestContext) {
+    fn play(personal: &Entity<Personal>, link: &str, cx: &mut TestAppContext) {
         let media = parse(link).unwrap();
-        panes.update(cx, |p, cx| p.play(media, Some("A title".into()), cx));
-        frame(cx);
+        personal.update(cx, |p, cx| p.play(media, Some("A title".into()), 7, cx));
     }
 
-    /// The player with `link` open in a wide pane as on Windows, its page
-    /// up and `can` told.
-    fn playing<'a>(
+    /// The player with `link` loaded, its page up and `can` told.
+    fn playing(
         link: &str,
         can: Can,
-        cx: &'a mut TestAppContext,
-    ) -> (
-        Entity<Panes>,
-        Entity<Personal>,
-        Entity<VoiceSession>,
-        &'a mut VisualTestContext,
-    ) {
-        EMBEDDED.set(true);
-        let (panes, session, cx) = open_panes("voice-server", cx);
-        let personal = panes.read_with(cx, |p, _| p.personal.clone());
-        play(&panes, link, cx);
-        widen(948., cx);
+        cx: &mut TestAppContext,
+    ) -> (Entity<Personal>, Entity<VoiceSession>) {
+        cx.update(crate::ui::init);
+        cx.update(|cx| cx.set_global(NoPlayer));
+        let session = cx.update(|cx| super::super::fixtures::session("voice-server", cx));
+        let personal = cx.new(|cx| Personal::new(session.clone(), cx));
+        // Windows waits for the app's window.
+        if cfg!(windows) {
+            personal.update(cx, |p, cx| {
+                player::start(p, String::new(), cx);
+            });
+        }
+        play(&personal, link, cx);
         for event in [Event::Loaded, Event::Can(can), Event::Ready] {
             tell(&personal, event, cx);
         }
-        (panes, personal, session, cx)
+        (personal, session)
     }
 
-    fn tell(personal: &Entity<Personal>, event: Event, cx: &mut VisualTestContext) {
+    fn tell(personal: &Entity<Personal>, event: Event, cx: &mut TestAppContext) {
         personal.update(cx, |p, cx| p.heard(event, cx));
-        frame(cx);
     }
 
     /// As if this app's last change were long ago.
-    fn settle(personal: &Entity<Personal>, cx: &mut VisualTestContext) {
+    fn settle(personal: &Entity<Personal>, cx: &mut TestAppContext) {
         personal.update(cx, |p, _| {
             p.now.as_mut().unwrap().asked = Instant::now() - SETTLING;
         });
     }
 
-    fn told(personal: &Entity<Personal>, cx: &mut VisualTestContext) -> Vec<Play> {
+    fn told(personal: &Entity<Personal>, cx: &mut TestAppContext) -> Vec<Play> {
         personal.read_with(cx, |p, _| match p.web.player.borrow().as_ref() {
             Some(Player::Recorded(sent)) => sent.clone(),
             _ => panic!("no player"),
         })
     }
 
-    fn shown(cx: &mut VisualTestContext) -> [bool; 3] {
-        ["personal-play", "personal-seek", "personal-volume"]
-            .map(|at| cx.debug_bounds(at).is_some())
+    /// The last item given to the player: its provider, start and state.
+    fn loaded(personal: &Entity<Personal>, cx: &mut TestAppContext) -> (String, u64, bool) {
+        let sent = told(personal, cx);
+        let load = sent.iter().rev().find_map(|command| match command {
+            Play::Load(load) => Some((load.provider.clone(), load.start_ms, load.playing)),
+            _ => None,
+        });
+        load.expect("an item")
+    }
+
+    fn is_open(personal: &Entity<Personal>, cx: &mut TestAppContext) -> bool {
+        let (open, running) = personal.read_with(cx, |p, _| (p.plays().is_some(), p.web.running()));
+        assert_eq!(open, running);
+        open
     }
 
     fn time(ms: u64, playing: bool) -> Event {
@@ -761,10 +729,11 @@ mod tests {
 
     #[gpui::test]
     fn the_link_goes_to_the_player_once_its_page_is_up(cx: &mut TestAppContext) {
-        let (_, personal, _, cx) = playing(LIVE, ALL, cx);
+        let (personal, _) = playing(LIVE, ALL, cx);
         assert_eq!(
             told(&personal, cx),
             [
+                Play::OwnControls(true),
                 Play::Load(Load {
                     provider: "twitch".into(),
                     media_id: "channel/some_body".into(),
@@ -772,33 +741,69 @@ mod tests {
                     start_ms: 0,
                     playing: true,
                 }),
-                Play::Volume(100),
             ]
         );
-        // Its box has a place for the web view.
-        let area = personal.read_with(cx, |p, _| *p.web.area.borrow());
-        assert_eq!(area.expect("the video").size.width, px(948.));
     }
 
     #[gpui::test]
-    fn only_what_the_player_can_do_has_a_control(cx: &mut TestAppContext) {
-        let (_, personal, _, cx) = playing(CLIP, Can::default(), cx);
-        assert_eq!(shown(cx), [false, false, false]);
-        let live = Can {
-            seek: false,
-            time: false,
-            ..ALL
-        };
-        tell(&personal, Event::Can(live), cx);
-        assert_eq!(shown(cx), [true, false, true]);
-        tell(&personal, Event::Can(ALL), cx);
-        assert_eq!(shown(cx), [true, true, true]);
+    fn play_on_another_link_replaces_it_in_the_same_player(cx: &mut TestAppContext) {
+        let (personal, _) = playing(
+            SPOTIFY,
+            Can {
+                volume: false,
+                ..ALL
+            },
+            cx,
+        );
+        // Muted here, where the next player has a volume of its own.
+        personal.update(cx, |p, cx| p.toggle_mute(cx));
+        tell(&personal, Event::Error("load".into()), cx);
+        assert!(personal.read_with(cx, |p, _| p.cant_play().is_some()));
+        play(&personal, VIDEO, cx);
+        assert!(personal.read_with(cx, |p, _| p.cant_play().is_none()));
+        let sent = told(&personal, cx);
+        assert_eq!(
+            sent[2..5],
+            [
+                Play::Volume(0),
+                Play::Volume(100),
+                Play::Title("A title · Invid".into())
+            ]
+        );
+        assert_eq!(loaded(&personal, cx), ("youtube".into(), 0, true));
     }
 
     #[gpui::test]
-    fn play_pause_and_seek_go_to_the_player(cx: &mut TestAppContext) {
-        let (_, personal, _, cx) = playing(VIDEO, ALL, cx);
-        let is_playing = |cx: &mut VisualTestContext| {
+    fn it_goes_on_from_where_it_was_after_an_error_or_a_closed_window(cx: &mut TestAppContext) {
+        let (personal, _) = playing(VIDEO, ALL, cx);
+        settle(&personal, cx);
+        tell(&personal, time(30_000, true), cx);
+        // Nothing plays while there is an error, or no player: the place
+        // stays, however long that is.
+        tell(&personal, Event::Error("unreachable".into()), cx);
+        settle(&personal, cx);
+        std::thread::sleep(Duration::from_millis(30));
+        personal.update(cx, |p, cx| p.show_player(None, cx));
+        assert_eq!(loaded(&personal, cx), ("youtube".into(), 30_000, true));
+        tell(&personal, Event::Ready, cx);
+        settle(&personal, cx);
+        tell(&personal, time(45_000, true), cx);
+        tell(&personal, Event::Closed(None), cx);
+        assert!(personal.read_with(cx, |p, _| p.plays().is_some() && !p.web.running()));
+        std::thread::sleep(Duration::from_millis(30));
+        personal.update(cx, |p, cx| p.show_player(None, cx));
+        tell(&personal, Event::Loaded, cx);
+        assert_eq!(loaded(&personal, cx), ("youtube".into(), 45_000, true));
+        // One that couldn't start says why, and plays no louder for it.
+        tell(&personal, Event::Closed(Some("no display".into())), cx);
+        let words = personal.read_with(cx, |p, _| p.cant_play().unwrap().words);
+        assert_eq!(words, "The player couldn't start: no display");
+    }
+
+    #[gpui::test]
+    fn what_is_playing_is_the_players_to_say(cx: &mut TestAppContext) {
+        let (personal, _) = playing(VIDEO, ALL, cx);
+        let is_playing = |cx: &mut TestAppContext| {
             personal.read_with(cx, |p, _| p.now.as_ref().unwrap().playing)
         };
         // Starting up, it isn't playing yet: that isn't a pause.
@@ -807,220 +812,102 @@ mod tests {
         settle(&personal, cx);
         tell(&personal, time(20_000, false), cx);
         assert!(!is_playing(cx));
-        click("personal-play", cx);
-        assert_eq!(told(&personal, cx).last(), Some(&Play::Play(20_000)));
+        tell(&personal, Event::UserPlay(20_000), cx);
         assert!(is_playing(cx));
-        // What it said just before the press doesn't undo it.
-        tell(&personal, time(20_000, false), cx);
-        assert!(is_playing(cx));
-        personal.update(cx, |p, cx| p.seek(5_000, cx));
-        assert_eq!(told(&personal, cx).last(), Some(&Play::Seek(5_000)));
-        // Ended: Play starts it again.
         tell(&personal, Event::Ended, cx);
         assert!(!is_playing(cx));
-        click("personal-play", cx);
-        assert_eq!(told(&personal, cx).last(), Some(&Play::Play(0)));
+        tell(&personal, Event::UserPlay(0), cx);
+        tell(&personal, Event::Blocked, cx);
+        assert!(!is_playing(cx));
+    }
+
+    #[gpui::test]
+    fn the_app_mutes_only_what_has_no_volume_of_its_own(cx: &mut TestAppContext) {
+        let (personal, _) = playing(
+            SPOTIFY,
+            Can {
+                volume: false,
+                ..ALL
+            },
+            cx,
+        );
+        let mutes = |cx: &mut TestAppContext| personal.read_with(cx, |p, _| p.mutes());
+        assert!(mutes(cx));
         personal.update(cx, |p, cx| p.toggle_mute(cx));
         assert_eq!(told(&personal, cx).last(), Some(&Play::Volume(0)));
+        personal.update(cx, |p, cx| p.toggle_mute(cx));
+        assert_eq!(told(&personal, cx).last(), Some(&Play::Volume(100)));
+        tell(&personal, Event::Can(ALL), cx);
+        assert!(!mutes(cx));
+        tell(&personal, Event::Can(Can::default()), cx);
+        assert!(!mutes(cx));
     }
 
     #[gpui::test]
-    fn play_on_another_link_replaces_it_in_the_same_player(cx: &mut TestAppContext) {
-        let (panes, personal, _, cx) = playing(LIVE, ALL, cx);
-        tell(&personal, Event::Error("load".into()), cx);
-        assert!(cx.debug_bounds("pane-notice").is_some());
-        play(&panes, VIDEO, cx);
-        assert!(cx.debug_bounds("pane-notice").is_none());
-        let sent = told(&personal, cx);
-        assert_eq!(sent[2], Play::Title("A title · Invid".into()));
-        assert!(matches!(&sent[3], Play::Load(l) if l.provider == "youtube"));
-    }
-
-    #[gpui::test]
-    fn an_error_is_said_and_tried_again(cx: &mut TestAppContext) {
-        let (_, personal, _, cx) = playing(VIDEO, ALL, cx);
+    fn too_little_room_stops_it_and_room_starts_it_again(cx: &mut TestAppContext) {
+        let (personal, _) = playing(LIVE, ALL, cx);
+        let last = |cx: &mut TestAppContext| told(&personal, cx).last().cloned();
         settle(&personal, cx);
-        tell(&personal, time(30_000, false), cx);
-        tell(&personal, Event::Error("unreachable".into()), cx);
-        // No place for the web view, which would cover the words.
-        assert!(personal.read_with(cx, |p, _| p.web.area.borrow().is_none()));
-        assert_eq!(shown(cx), [false; 3]);
-        click("personal-retry", cx);
-        assert!(cx.debug_bounds("pane-notice").is_none());
-        // From where it was.
-        let sent = told(&personal, cx);
-        assert!(matches!(&sent[sent.len() - 2], Play::Load(l) if l.start_ms == 30_000));
-    }
-
-    #[gpui::test]
-    fn a_closed_window_offers_show_player(cx: &mut TestAppContext) {
-        let (_, personal, _, cx) = playing(VIDEO, ALL, cx);
-        EMBEDDED.set(false);
-        if embedded() {
-            return;
-        }
-        frame(cx);
-        assert!(personal.read_with(cx, |p, _| p.in_own_window()));
-        tell(&personal, Event::Closed(None), cx);
-        assert!(personal.read_with(cx, |p, _| p.is_open() && !p.web.running()));
-        assert_eq!(shown(cx), [false; 3]);
-        personal.update(cx, |p, cx| p.show_player(None, cx));
-        assert!(personal.read_with(cx, |p, _| p.web.running()));
-        // One that couldn't start says why.
-        tell(&personal, Event::Closed(Some("no display".into())), cx);
-        assert_eq!(
-            personal
-                .read_with(cx, |p, _| p.web.unavailable.clone())
-                .as_deref(),
-            Some("The player couldn't start: no display")
-        );
-        assert!(cx.debug_bounds("personal-retry").is_some());
-    }
-
-    #[gpui::test]
-    fn it_is_a_small_tile_beside_a_share(cx: &mut TestAppContext) {
-        EMBEDDED.set(true);
-        let (panes, _, cx) = open_panes("both-share-large", cx);
-        // Watch together left, ben's share still open.
-        let personal = panes.read_with(cx, |p, _| p.personal.clone());
-        let session = personal.read_with(cx, |p, _| p.session.clone());
-        session.update(cx, |s, cx| {
-            let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
-            view.voice.watch.session = None;
-            cx.notify();
-        });
-        frame(cx);
-        play(&panes, VIDEO, cx);
-        widen(948., cx);
-        assert!(cx.debug_bounds("personal-close").is_some());
-        assert!(cx.debug_bounds("tile-share-2").is_some());
-        click("tile-swap-share-2", cx);
-        let tile = cx.debug_bounds("tile-personal").expect("the small one");
-        assert_eq!(tile.size, size(px(300.), px(238.)));
-        // Until the player says it can be muted: no button for it.
-        assert!(cx.debug_bounds("tile-mute-personal").is_none());
-        for event in [Event::Loaded, Event::Can(ALL)] {
-            tell(&personal, event, cx);
-        }
-        click("tile-mute-personal", cx);
-        assert_eq!(told(&personal, cx).last(), Some(&Play::Volume(0)));
-        click("tile-swap-personal", cx);
-        assert!(cx.debug_bounds("personal-close").is_some());
-        click("tile-swap-share-2", cx);
-        click("tile-leave-personal", cx);
-        assert!(personal.read_with(cx, |p, _| !p.is_open() && !p.web.running()));
-        panes.update(cx, |p, cx| p.open(Live::Share(BEN), cx));
-    }
-
-    #[gpui::test]
-    fn twitch_waits_while_its_box_is_too_small(cx: &mut TestAppContext) {
-        let (_, personal, _, cx) = playing(LIVE, ALL, cx);
-        let last = |cx: &mut VisualTestContext| told(&personal, cx).last().cloned();
-        // The pane gives it the height, so only a narrow one is too small.
-        let window = |width: f32, cx: &mut VisualTestContext| {
-            cx.simulate_resize(size(px(width), px(800.)));
-            frame(cx);
-            frame(cx);
-        };
-        assert!(personal.read_with(cx, |p, _| !p.now.as_ref().unwrap().cramped));
-        window(420., cx);
-        assert_eq!(last(cx), Some(Play::Pause(0)));
-        assert!(cx.debug_bounds("pane-notice").is_some());
-        assert!(cx.debug_bounds("personal-retry").is_none());
-        assert_eq!(shown(cx), [false; 3]);
+        tell(&personal, time(9_000, true), cx);
+        personal.update(cx, |p, cx| p.cramp(true, cx));
+        assert_eq!(last(cx), Some(Play::Pause(9_000)));
         // The pause is the app's: it goes on by itself.
-        tell(&personal, Event::UserPause(0), cx);
-        window(1280., cx);
-        assert_eq!(last(cx), Some(Play::Play(0)));
-        assert!(cx.debug_bounds("pane-notice").is_none());
+        tell(&personal, Event::UserPause(9_000), cx);
+        personal.update(cx, |p, cx| p.cramp(false, cx));
+        assert_eq!(last(cx), Some(Play::Play(9_000)));
         // A clip can't be paused: it goes, and comes back.
         tell(&personal, Event::Can(Can::default()), cx);
-        window(420., cx);
+        personal.update(cx, |p, cx| p.cramp(true, cx));
         assert_eq!(last(cx), Some(Play::Stop(true)));
-        window(1280., cx);
-        let sent = told(&personal, cx);
-        assert!(matches!(&sent[sent.len() - 2], Play::Load(l) if l.playing));
+        personal.update(cx, |p, cx| p.cramp(false, cx));
+        assert!(matches!(last(cx), Some(Play::Load(load)) if load.playing));
     }
 
     #[gpui::test]
-    fn it_fills_the_window_and_leaves_it(cx: &mut TestAppContext) {
-        let (panes, personal, _, cx) = playing(LIVE, ALL, cx);
-        let full = |cx: &mut VisualTestContext| personal.read_with(cx, |p, _| p.full());
-        let shown = |cx: &mut VisualTestContext| {
-            frame(cx);
-            personal.read_with(cx, |p, _| p.web.area.borrow().unwrap().size)
-        };
-        let before = shown(cx);
-        let count = told(&personal, cx).len();
-        click("personal-full", cx);
-        assert!(full(cx) && panes.read_with(cx, |p, cx| p.covered(cx)));
-        assert!(shown(cx).height > before.height);
-        // Its own layer doesn't hide the player.
-        cx.update(|window, cx| {
-            let own = personal.read(cx).web.full.layer();
-            assert!(!crate::ui::layers::others_open(window, cx, own));
-        });
-        cx.update(|window, cx| assert!(crate::ui::layers::escape(window, cx)));
-        assert!(!full(cx));
-        assert_eq!(shown(cx), before);
-        click("personal-full", cx);
-        click("personal-full", cx);
-        assert!(!full(cx));
-        // The player was told nothing of it.
-        assert_eq!(told(&personal, cx).len(), count);
-        // Closed while full, as to the tray, it takes full screen with it.
-        click("personal-full", cx);
-        cx.update(|_, cx| cx.set_global(crate::state::ClosedToTray));
-        frame(cx);
-        assert!(personal.read_with(cx, |p, _| !p.is_open() && !p.full()));
-        cx.update(|window, cx| {
-            assert!(!window.is_fullscreen());
-            assert!(!crate::ui::layers::others_open(window, cx, None));
-        });
-    }
-
-    #[gpui::test]
-    fn a_spotify_preview_opens_whole_in_spotify(cx: &mut TestAppContext) {
-        let link = "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC";
-        let can = Can {
-            volume: false,
-            ..ALL
-        };
-        let (panes, personal, _, cx) = playing(link, can, cx);
-        assert_eq!(shown(cx), [true, true, true]);
-        // Volume at 0 from another player, and no slider here: the button
-        // still brings the sound back.
-        personal.update(cx, |p, cx| {
-            p.web.change_volume(0);
-            p.toggle_mute(cx);
-        });
-        assert_eq!(told(&personal, cx).last(), Some(&Play::Volume(100)));
-        click("personal-open", cx);
-        assert_eq!(cx.opened_url().as_deref(), Some(link));
-        play(&panes, VIDEO, cx);
-        assert!(cx.debug_bounds("personal-open").is_none());
-    }
-
-    #[gpui::test]
-    fn leaving_the_server_or_closing_to_the_tray_ends_it(cx: &mut TestAppContext) {
-        use super::super::model::Phase;
-        let (panes, personal, session, cx) = playing(VIDEO, ALL, cx);
-        cx.update(|_, cx| cx.set_global(crate::state::ClosedToTray));
-        frame(cx);
-        assert!(personal.read_with(cx, |p, _| !p.is_open() && !p.web.running()));
-        play(&panes, VIDEO, cx);
+    fn leaving_the_channel_or_the_server_or_closing_to_the_tray_ends_it(cx: &mut TestAppContext) {
+        let (personal, session) = playing(VIDEO, ALL, cx);
+        cx.update(|cx| cx.set_global(crate::state::ClosedToTray));
+        assert!(!is_open(&personal, cx));
+        play(&personal, VIDEO, cx);
         // Won back after a moment: it plays on.
+        let phase = |phase: Option<Phase>, cx: &mut TestAppContext| {
+            session.update(cx, |s, cx| {
+                let live = s.live.as_mut().unwrap();
+                let before = std::mem::replace(&mut live.phase, phase);
+                cx.notify();
+                before
+            })
+        };
+        let connected = phase(Some(Phase::Reconnecting(Default::default())), cx);
+        assert!(is_open(&personal, cx));
+        phase(connected, cx);
+        assert!(is_open(&personal, cx));
+        // Another channel.
+        let other = session.read_with(cx, |s, _| {
+            let shown = s.shown();
+            let view = s.connected_view().unwrap();
+            let mut ids = view.channels.iter().filter_map(model::channel);
+            ids.find(|c| Some(c.id) != shown.as_deref())
+                .map(|c| c.id.to_owned())
+        });
+        session.update(cx, |s, cx| s.select(other.expect("another channel"), cx));
+        assert!(!is_open(&personal, cx));
+        // Another server, in the same frame.
+        play(&personal, VIDEO, cx);
         session.update(cx, |s, cx| {
-            s.live.as_mut().unwrap().phase = Some(Phase::Reconnecting(Default::default()));
+            let index = s.live.as_ref().unwrap().index;
+            let other = (0..s.saved.len())
+                .find(|i| *i != index)
+                .expect("another server");
+            s.live.as_mut().unwrap().index = other;
             cx.notify();
         });
-        frame(cx);
-        assert!(personal.read_with(cx, |p, cx| p.is_open() && !p.showing(cx)));
+        assert!(!is_open(&personal, cx));
+        play(&personal, VIDEO, cx);
         session.update(cx, |s, cx| {
             s.live = None;
             cx.notify();
         });
-        frame(cx);
-        assert!(personal.read_with(cx, |p, _| !p.is_open() && !p.web.running()));
+        assert!(!is_open(&personal, cx));
     }
 }

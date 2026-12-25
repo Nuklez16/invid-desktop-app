@@ -48,9 +48,9 @@ use std::{
 /// least 200 × 200.
 const SMALL_PLAYER: f32 = 200.;
 
+pub use super::player::NoPlayer;
 #[cfg(test)]
 use super::player::Player;
-pub use super::player::{AppMode, NoPlayer};
 
 /// Add a link was pressed: the chat puts `/watch ` in the message box.
 pub struct AddLink;
@@ -106,6 +106,8 @@ pub struct Together {
     born: Instant,
     /// The item whose end this device told.
     ended: Option<String>,
+    /// The item said to need the person's press to start here.
+    blocked: Option<String>,
     /// The player's error code for the current item, which doesn't play here.
     error: Option<String>,
     /// The player's box is too small for the item's provider
@@ -144,6 +146,7 @@ impl Together {
             rates: Vec::new(),
             born: Instant::now(),
             ended: None,
+            blocked: None,
             error: None,
             cramped: false,
             stopping: false,
@@ -241,12 +244,16 @@ impl Together {
             shape(&item.id, playing, position, at)
         };
         if self.loaded.as_deref() != Some(&item.id) {
+            // One this app doesn't play in step, or doesn't find in its own
+            // link, is none to the page, which says so and stops what
+            // played before.
+            let media = item.media();
+            let media = media.map(|m| (m.provider.key().to_owned(), m.media_id, m.url));
+            let (provider, media_id, url) = media.unwrap_or_default();
             self.run(Play::Load(Load {
-                // One this app doesn't play in step is none to the page,
-                // which says so and stops what played before.
-                provider: item.provider().map_or_else(String::new, |p| p.key().into()),
-                media_id: item.media_id.clone(),
-                url: item.url.clone(),
+                provider,
+                media_id,
+                url,
                 start_ms: now,
                 playing,
             }));
@@ -354,6 +361,20 @@ impl Together {
                 cx.notify();
             }
             Event::Rates(rates) => self.rates = rates,
+            // Each time it is told to play, until the person presses play
+            // in it: said once, and no pause for the others.
+            Event::Blocked => {
+                if self.blocked != self.loaded {
+                    self.blocked = self.loaded.clone();
+                    toast::show(
+                        Toast::info(
+                            "Watch together",
+                            "Press play in the player to start it here.",
+                        ),
+                        cx,
+                    );
+                }
+            }
             Event::Ended => {
                 if let Some((item, ..)) = self.watched(cx)
                     && self.ended.as_deref() != Some(&item.id)
@@ -742,10 +763,6 @@ impl player::Owner for Together {
         Together::heard(self, event, cx);
     }
 
-    fn showing(&self, cx: &App) -> bool {
-        self.watched(cx).is_some()
-    }
-
     fn cramp(&mut self, cramped: bool, cx: &mut Context<Self>) {
         if self.cramped == cramped {
             return;
@@ -795,6 +812,7 @@ impl Together {
                 });
             });
         }
+        player::follow_frame(window, cx);
         if !large || !self.controller(cx) {
             self.stopping = false;
         }
@@ -965,7 +983,7 @@ impl Together {
             extra,
             muted: self.web.muted,
             swap,
-            on_mute: Some(Box::new(cx.listener(|this, _, _, cx| this.toggle_mute(cx)))),
+            on_mute: Box::new(cx.listener(|this, _, _, cx| this.toggle_mute(cx))),
             leave: "Leave Watch together".into(),
             on_leave: Box::new(cx.listener(|this, _, window, cx| this.leave(window, cx))),
         };
@@ -1659,6 +1677,8 @@ pub(super) mod tests {
             item.id = format!("w-{media}");
             item.provider = "twitch".into();
             item.media_id = media.into();
+            let path = media.replace("channel/", "").replace("video/", "videos/");
+            item.url = format!("https://www.twitch.tv/{path}");
             (s.playing, s.position_ms, s.at_ms) = (true, 0, now_ms());
         });
     }
@@ -1734,6 +1754,43 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
+    fn a_player_that_may_not_start_asks_once_and_pauses_nobody(cx: &mut gpui::TestAppContext) {
+        EMBEDDED.set(true);
+        let (together, session, cx) = open("voice-watch", cx);
+        page_up(&together, cx);
+        says(&together, Event::Blocked, cx);
+        let toast = cx.update(|_, cx| toast::showing(cx)).expect("what to do");
+        assert!(toast.message.contains("Press play in the player"));
+        cx.update(|_, cx| toast::show(Toast::info("Something", "else"), cx));
+        says(&together, Event::Blocked, cx);
+        let toast = cx.update(|_, cx| toast::showing(cx)).unwrap();
+        assert_eq!(toast.message, "else");
+        assert!(asked(&session, cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn an_item_that_isnt_its_links_never_reaches_a_player(cx: &mut gpui::TestAppContext) {
+        EMBEDDED.set(true);
+        let (together, session, cx) = open("voice-watch", cx);
+        page_up(&together, cx);
+        change(&session, cx, |s| {
+            let item = s.current.as_mut().unwrap();
+            item.id = "w9".into();
+            item.url = "https://evil.example/".into();
+        });
+        let sent = told(&together, cx);
+        let load = sent.iter().rev().find_map(|c| match c {
+            Play::Load(load) => Some(load.clone()),
+            _ => None,
+        });
+        // None to the page, which stops what played and says so.
+        let load = load.expect("the next item");
+        assert_eq!((load.provider, load.media_id, load.url), Default::default());
+        says(&together, Event::Error("provider".into()), cx);
+        assert!(cx.debug_bounds("pane-notice").is_some());
+    }
+
+    #[gpui::test]
     fn a_stream_ends_only_for_who_saw_it_play(cx: &mut gpui::TestAppContext) {
         EMBEDDED.set(true);
         let (together, session, cx) = open("voice-watch", cx);
@@ -1793,6 +1850,8 @@ pub(super) mod tests {
         change(&session, cx, |s| {
             let item = s.current.as_mut().unwrap();
             (item.id, item.provider) = ("w9".into(), "youtube".into());
+            item.media_id = "M7lc1UVf-VE".into();
+            item.url = "https://www.youtube.com/watch?v=M7lc1UVf-VE".into();
         });
         frame(cx);
         assert!(area(&together, cx).is_some());

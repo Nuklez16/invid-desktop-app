@@ -2807,9 +2807,6 @@ pub enum Live {
     /// A person's screen share.
     Share(u64),
     Together,
-    /// The personal player. This device's own: it has no card or line in
-    /// the chat and nobody else's app knows of it.
-    Personal,
 }
 
 /// How a card's first line starts.
@@ -2950,7 +2947,6 @@ impl LiveMemory {
             .filter(|live| match live {
                 Live::Share(user) => !now.sharers.contains(user),
                 Live::Together => now.session().is_none(),
-                Live::Personal => false,
             })
             .collect();
         gone.sort_by_key(|live| self.order[live]);
@@ -2965,7 +2961,6 @@ impl LiveMemory {
                         title: self.title.take(),
                     }
                 }
-                Live::Personal => continue,
             };
             self.ends += 1;
             self.ended.push((self.ends, line));

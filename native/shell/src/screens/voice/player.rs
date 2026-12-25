@@ -5,31 +5,39 @@
 //! only one of the two has anything to play at a time.
 //!
 //! On Windows the player is a web view laid over its owner's box; a native
-//! child window draws above everything, so it hides while a menu or dialog
-//! is open or the voice screen isn't showing. On Linux it is its own window.
+//! child window draws above everything, so it shows only where the frame on
+//! screen has painted that box, and hides while a menu or dialog is open. On
+//! Linux it is its own window.
 
 use super::pane::{self, Pane, Video};
 use crate::{
-    state::AppState,
     theme::{self, Z},
     ui::{Button, IconButton, layers::Layer},
 };
 use gpui::{
-    AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, Context, Entity, Global, IntoElement,
-    Pixels, SharedString, Task, Window, anchored, canvas, deferred, div, point, prelude::*, px,
+    AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, Context, Global, IntoElement, Pixels,
+    SharedString, Task, Window, anchored, canvas, deferred, div, point, prelude::*, px,
 };
 use invid_watch::{Command as Play, Event, least_size};
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
-/// The app's state, for whether the voice screen is the one showing.
-pub struct AppMode(pub Entity<AppState>);
+/// Counts the frames of the app's window. A web view shows only while the
+/// last one painted its box, whatever else is on screen instead.
+#[derive(Clone, Copy, Default)]
+struct Frames(u64);
 
-impl Global for AppMode {}
+impl Global for Frames {}
 
-#[cfg(windows)]
-fn voice_shown(cx: &App) -> bool {
-    cx.try_global::<AppMode>()
-        .is_none_or(|m| m.0.read(cx).mode == crate::state::Mode::Voice)
+/// The app's window is drawing another frame, before anything in it.
+pub fn new_frame(cx: &mut App) {
+    cx.default_global::<Frames>().0 += 1;
+}
+
+fn frame_now(cx: &App) -> u64 {
+    cx.try_global::<Frames>().map_or(0, |frames| frames.0)
 }
 
 /// Set by previews and tests: sessions follow, but nothing plays.
@@ -37,8 +45,8 @@ pub struct NoPlayer;
 
 impl Global for NoPlayer {}
 
-/// Whether the player shows in the pane, as on Windows (a web view laid
-/// over the video box), rather than in a window of its own.
+/// Whether the player shows in the app, as on Windows (a web view laid
+/// over its box), rather than in a window of its own.
 #[cfg(not(any(test, feature = "preview")))]
 pub const fn embedded() -> bool {
     cfg!(windows)
@@ -87,10 +95,11 @@ pub trait Owner: Sized + 'static {
     /// What the player said.
     fn heard(&mut self, event: Event, cx: &mut Context<Self>);
 
-    /// Windows: whether there is anything of its to show now, on the
-    /// voice screen.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    fn showing(&self, cx: &App) -> bool;
+    /// Linux: how large its player's window opens.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn window_size(&self) -> (u32, u32) {
+        invid_watch::WINDOW
+    }
 
     /// Its box became too small for the provider, or large enough again
     /// ([`measured`]): what plays waits meanwhile.
@@ -262,6 +271,12 @@ pub struct Web {
     pub(super) muted: bool,
     /// Where the player's box was last laid out, for the web view.
     pub(super) area: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    /// The frame that did ([`Frames`]).
+    painted: Rc<Cell<u64>>,
+    /// The part of it in sight, when it is partly scrolled away.
+    pub(super) seen: Rc<Cell<Bounds<Pixels>>>,
+    /// What the app draws over that part ([`Web::under`]).
+    pub(super) over: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     pub(super) full: Full,
     /// The web view is shown (Windows).
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -283,7 +298,10 @@ impl Web {
             unavailable: None,
             volume: 100,
             muted: false,
-            area: Rc::new(RefCell::new(None)),
+            area: Default::default(),
+            painted: Default::default(),
+            seen: Default::default(),
+            over: Default::default(),
             full: Full::default(),
             shown: false,
             window: None,
@@ -366,14 +384,20 @@ impl Web {
     /// window becomes known and the player can start on Windows.
     pub fn prepare(&mut self, window: &Window) -> bool {
         *self.area.borrow_mut() = None;
+        self.over.borrow_mut().clear();
         self.window.replace(window.window_handle()).is_none()
+    }
+
+    /// Where its box is in the frame on screen, if that has it.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub fn painted(&self, cx: &App) -> Option<Bounds<Pixels>> {
+        (*self.area.borrow()).filter(|_| self.painted.get() == frame_now(cx))
     }
 
     /// What goes in the pane's box while it plays: the web view's place on
     /// Windows, a box with Show player on Linux, which `show` answers. In a
-    /// `small` tile the column may scroll the box partly out of sight; the
-    /// web view isn't clipped to the column, so it hides until all of its
-    /// box shows.
+    /// `small` tile the column may scroll the box partly out of sight: it
+    /// hides until all of its box shows. Elsewhere the part in sight shows.
     pub fn place(
         &self,
         small: bool,
@@ -381,18 +405,24 @@ impl Web {
         show: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Video {
         if embedded() {
-            let area = self.area.clone();
+            let (area, seen) = (self.area.clone(), self.seen.clone());
+            let painted = self.painted.clone();
             return Video::Frame(
                 canvas(
-                    move |bounds, window, _| {
-                        let whole = !small || {
-                            let seen = window.content_mask().bounds;
+                    move |bounds, window, cx| {
+                        painted.set(frame_now(cx));
+                        let mask = window.content_mask().bounds;
+                        let part = mask.intersect(&bounds);
+                        let shows = if small {
                             // The box's border may be at the column's edge.
                             let edge = theme::scaled(2., window);
-                            seen.top() <= bounds.top() + edge
-                                && seen.bottom() + edge >= bounds.bottom()
+                            mask.top() <= bounds.top() + edge
+                                && mask.bottom() + edge >= bounds.bottom()
+                        } else {
+                            !part.is_empty()
                         };
-                        *area.borrow_mut() = whole.then_some(bounds);
+                        seen.set(part);
+                        *area.borrow_mut() = shows.then_some(bounds);
                     },
                     |_, _, _, _| {},
                 )
@@ -405,11 +435,25 @@ impl Web {
         } else {
             "Playing in its own window."
         };
-        let button: AnyElement = Button::new(id.into(), "Show player")
-            .small()
-            .on_click(show)
+        let id = id.into();
+        let selector = id.to_string();
+        let button = div()
+            .debug_selector(move || selector)
+            .child(Button::new(id, "Show player").small().on_click(show))
             .into_any_element();
         Video::Note(pane::own_window("open_in_new", text, [button]))
+    }
+
+    /// Goes in something the app draws over the player's box, which the
+    /// web view would cover: it leaves that place free.
+    pub fn under(&self) -> impl IntoElement + use<> {
+        let over = self.over.clone();
+        canvas(
+            move |bounds, _, _| over.borrow_mut().push(bounds),
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
     }
 }
 
@@ -462,7 +506,8 @@ fn open<T: Owner>(
                 .ok()
         })
         .flatten();
-    invid_watch::linux::Helper::start(&title, token.as_deref(), move |event| {
+    let size = owner.window_size();
+    invid_watch::linux::Helper::start(&title, size, token.as_deref(), move |event| {
         let _ = send.unbounded_send(event);
     })
     .map(Player::Helper)
@@ -504,8 +549,23 @@ fn open<T: Owner>(
     Err("Links don't play in the app on this system yet.".into())
 }
 
+/// Windows: moves the web view to where the frame now being drawn has its
+/// box, once that frame is on screen, so it goes along as the chat scrolls.
+pub fn follow_frame<T: Owner>(window: &Window, cx: &mut Context<T>) {
+    #[cfg(windows)]
+    {
+        let this = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            let _ = this.update(cx, |t, cx| follow_box(t, window, cx));
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = (window, cx);
+}
+
 /// Windows: shows the web view only while its box is on screen and nothing
-/// is open above it.
+/// is open above it. Frames move it ([`follow_frame`]); this sees what
+/// opens and closes without one.
 #[cfg(windows)]
 fn watch_visibility<T: Owner>(cx: &mut Context<T>) -> Task<()> {
     cx.spawn(async move |this, cx| {
@@ -513,7 +573,15 @@ fn watch_visibility<T: Owner>(cx: &mut Context<T>) -> Task<()> {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(150))
                 .await;
-            let alive = this.update(cx, |t, cx| follow_box(t, cx));
+            let alive = this.update(cx, |t, cx| {
+                let Some(window) = t.web().window else { return };
+                let this = cx.entity().downgrade();
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |_, window, cx| {
+                        this.update(cx, |t, cx| follow_box(t, window, cx))
+                    });
+                });
+            });
             if alive.is_err() {
                 break;
             }
@@ -522,29 +590,27 @@ fn watch_visibility<T: Owner>(cx: &mut Context<T>) -> Task<()> {
 }
 
 #[cfg(windows)]
-fn follow_box<T: Owner>(owner: &mut T, cx: &mut Context<T>) {
-    let Some(window) = owner.web().window else {
-        return;
-    };
+fn follow_box<T: Owner>(owner: &mut T, window: &mut Window, cx: &mut Context<T>) {
     // Its own full screen's layer doesn't cover it; a menu or dialog
     // opened over full screen does.
     let own = owner.web().full.layer();
-    let covered = cx
-        .update_window(window, |_, window, cx| {
-            crate::ui::layers::others_open(window, cx, own)
-                || crate::ui::context_menu::is_open(window, cx)
-        })
-        .unwrap_or(true);
-    let showing = owner.showing(cx);
+    let covered = crate::ui::layers::others_open(window, cx, own)
+        || crate::ui::context_menu::is_open(window, cx);
     let web = owner.web();
-    let area = *web.area.borrow();
-    let show = !covered && area.is_some() && voice_shown(cx) && showing;
+    let area = web.painted(cx);
+    let show = !covered && area.is_some();
     let player = web.player.borrow();
     let Some(Player::Embedded(view)) = player.as_ref() else {
         return;
     };
     if let Some(area) = area {
-        view.set_bounds(rect(area));
+        let over: Vec<_> = web.over.borrow().iter().copied().map(rect).collect();
+        view.place(
+            rect(area),
+            rect(web.seen.get()),
+            &over,
+            window.scale_factor(),
+        );
     }
     if show != web.shown {
         view.set_visible(show);

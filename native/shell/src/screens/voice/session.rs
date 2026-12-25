@@ -283,6 +283,19 @@ pub struct VoiceSession {
 
 impl EventEmitter<SessionEvent> for VoiceSession {}
 
+/// What a link is called in Watch together's queue, for everyone: what its
+/// provider said, else its card's title as the server would keep it, else
+/// the link.
+fn watch_title(
+    provider: Option<String>,
+    card: Option<String>,
+    media: &invid_core::watch::Media,
+) -> String {
+    provider
+        .or_else(|| invid_core::watch::clean_title(&card?))
+        .unwrap_or_else(|| media.short_url().to_owned())
+}
+
 impl VoiceSession {
     pub fn new(
         profile: Arc<NativeProfile>,
@@ -1522,12 +1535,13 @@ impl VoiceSession {
         }
     }
 
-    /// Adds a Watch together link in this device's voice channel. Without a
-    /// `title` it is read from the provider first.
+    /// Adds a Watch together link in this device's voice channel, under the
+    /// title its provider gives. `card` is its card's, which whoever posted
+    /// the link chose: only where the provider gives none.
     pub fn watch_add(
         &mut self,
         media: invid_core::watch::Media,
-        title: Option<String>,
+        card: Option<String>,
         cx: &mut Context<Self>,
     ) {
         #[cfg(test)]
@@ -1535,13 +1549,9 @@ impl VoiceSession {
         if self.backend.is_none() {
             return;
         }
-        let asked = title.is_none().then(|| self.media_title(media.clone()));
+        let asked = self.media_title(media.clone());
         cx.spawn(async move |this, cx| {
-            let title = match asked {
-                Some(asked) => asked.await,
-                None => title,
-            };
-            let title = title.unwrap_or_else(|| media.short_url().to_owned());
+            let title = watch_title(asked.await, card, &media);
             let _ = this.update(cx, |s, _| {
                 s.send(Command::Together(invid_core::watch::Op::Add {
                     url: media.url,
@@ -2559,5 +2569,20 @@ mod tests {
             assert_eq!(*s.priorities.borrow(), [true, false]);
             assert_eq!(*s.push_mutes.borrow(), [true, false]);
         });
+    }
+
+    #[test]
+    fn everyones_queue_gets_the_providers_title() {
+        let media = invid_core::watch::parse("https://youtu.be/M7lc1UVf-VE").unwrap();
+        let title = |provider: Option<&str>, card: Option<&str>| {
+            watch_title(provider.map(Into::into), card.map(Into::into), &media)
+        };
+        // Whoever posts a link can put any words on its card.
+        assert_eq!(title(Some("The video"), Some("Free gifts")), "The video");
+        assert_eq!(title(None, Some(" A\n card\n ")), "A card");
+        assert_eq!(title(None, Some(&"a".repeat(999))).chars().count(), 200);
+        for card in [None, Some(" \n")] {
+            assert_eq!(title(None, card), media.short_url());
+        }
     }
 }

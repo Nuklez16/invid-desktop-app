@@ -334,6 +334,7 @@ impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_rem_size(gpui::px(theme::REM * crate::state::UiScale::get(cx)));
         ui::layers::sweep(window, cx);
+        crate::screens::voice::player::new_frame(cx);
         if window.focused(cx).is_none() {
             let body = self.focus.clone();
             window.defer(cx, move |window, cx| {

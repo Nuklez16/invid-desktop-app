@@ -7,6 +7,7 @@ use super::{
     media,
     model::{self, Mark},
     panes::Panes,
+    personal::Personal,
     screen::Panel,
     session::VoiceSession,
     style,
@@ -58,6 +59,16 @@ fn forget_old_pastes() {
             let _ = std::fs::remove_dir_all(run.path());
         }
     }
+}
+
+/// Whether this person may add a link to Watch together: in a voice channel
+/// they may start it in, unless someone else is in control of it there.
+fn can_watch(view: &View) -> bool {
+    let watch = &view.voice.watch;
+    let me = view.board.standing.me;
+    view.voice.channel.is_some()
+        && watch.can_start
+        && (watch.session.as_ref()).is_none_or(|s| s.controller_id == me)
 }
 
 /// Saves a pasted picture as `image.png` (or its own format's extension),
@@ -259,6 +270,10 @@ pub struct Chat {
     unseen: usize,
     /// The screen shares and Watch together open here, above the messages.
     pub panes: Entity<Panes>,
+    /// The link playing in one of the messages, for this person alone.
+    pub personal: Entity<Personal>,
+    /// The message it was last drawn in, whose row it makes higher.
+    played_in: Option<u64>,
     /// Shares and Watch together as the chat follows them, for its cards
     /// and lines.
     live: model::LiveMemory,
@@ -352,9 +367,11 @@ impl Chat {
             let _ = weak.update(cx, |chat, cx| chat.scrolled(top, bottom, cx));
         });
         let panes = cx.new(|cx| Panes::new(session.clone(), cx));
+        let personal = cx.new(|cx| Personal::new(session.clone(), cx));
         let together = panes.read(cx).together.clone();
         let subscriptions = vec![
             cx.observe(&session, |this: &mut Self, _, cx| this.sync(cx)),
+            cx.observe(&personal, |this: &mut Self, _, cx| this.player_changed(cx)),
             cx.subscribe_in(
                 &together,
                 window,
@@ -429,6 +446,8 @@ impl Chat {
             restored: None,
             unseen: 0,
             panes,
+            personal,
+            played_in: None,
             live: Default::default(),
             lines_seen: Default::default(),
             live_scroll: Default::default(),
@@ -593,6 +612,7 @@ impl Chat {
             }
         }
         self.messages = messages;
+        self.keep_player(cx);
         if switched {
             let session = self.session.clone();
             let messages = self.messages.clone();
@@ -1198,14 +1218,10 @@ impl Chat {
         };
         let allowed = model::find_channel(&view.channels, self.shown.as_deref().unwrap_or(""))
             .is_some_and(|c| c.allowed);
-        let watch = &view.voice.watch;
-        let me = view.board.standing.me;
         (
             allowed && view.text.can_attach,
             allowed && view.text.can_poll,
-            view.voice.channel.is_some()
-                && watch.can_start
-                && watch.session.as_ref().is_none_or(|s| s.controller_id == me),
+            can_watch(view),
         )
     }
 
@@ -3786,6 +3802,7 @@ impl Chat {
     /// The tools on a hovered message (`MessageTools`).
     fn tools(&mut self, m: &Message, view: &View, cx: &mut Context<Self>) -> AnyElement {
         let mut bar = crate::ui::context_menu::message_toolbar();
+        bar = bar.child(self.personal.read(cx).under());
         let id = m.id as usize;
         if view.text.can_react {
             for (i, emoji) in lines::QUICK_REACTIONS.iter().enumerate() {
@@ -3889,14 +3906,27 @@ impl Chat {
         cx.notify();
     }
 
-    /// Scrolls the list back from its newest message (previews: voice-jump).
+    /// Puts the list's item `item` at its top, less `offset` (previews).
     #[cfg(any(test, feature = "preview"))]
-    pub(super) fn scroll_back_for_test(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn scroll_to_for_test(&mut self, item: usize, offset: f32, cx: &mut Context<Self>) {
         self.list.scroll_to(gpui::ListOffset {
-            item_ix: 20,
-            offset_in_item: gpui::px(0.),
+            item_ix: item,
+            offset_in_item: gpui::px(offset),
         });
         cx.notify();
+    }
+
+    /// Plays the link in message `id`, as Play on its card (previews).
+    #[cfg(any(test, feature = "preview"))]
+    pub(super) fn play_for_test(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(m) = self.messages.iter().find(|m| m.id == id) else {
+            return;
+        };
+        let title = m.preview.as_ref().map(|p| p.title.clone());
+        if let Some(media) = preview::playable(m) {
+            self.personal
+                .update(cx, |p, cx| p.play(media, title, id, cx));
+        }
     }
 
     /// Puts `text` in the message box as if typed, opening any picker
@@ -4004,6 +4034,7 @@ impl Chat {
         let picker = self.picker.clone().map(|(found, chosen)| {
             // Just above the message box, over the typing line.
             let mut list = popover_surface()
+                .child(self.personal.read(cx).under())
                 .absolute()
                 .bottom(gpui::relative(1.))
                 .mb(theme::sp(8.))
@@ -4398,6 +4429,7 @@ impl DisabledIf for IconButton {
 
 impl Render for Chat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.personal.update(cx, |p, cx| p.prepare(window, cx));
         self.shift.apply(&self.list, window);
         // Link previews turned on or off: every message is measured again.
         let previews = crate::link_previews::enabled(cx);
@@ -4406,6 +4438,9 @@ impl Render for Chat {
             let n = self.messages.len();
             self.list.splice(1..n + 1, n);
             self.composing = Default::default();
+            if !previews {
+                self.personal.update(cx, |p, cx| p.close(cx));
+            }
         }
         let room = self.panes.update(cx, |p, cx| p.arrange(window, cx));
         let hidden = room.is_some_and(|r| r.chat == model::ChatPart::Hidden);
@@ -4449,7 +4484,8 @@ impl Render for Chat {
         self.panes.update(cx, |p, _| p.set_chat_news(news));
         let column = self.panes.read(cx).column_measure();
         // A player fills the window, or the pane the column.
-        let covered = hidden || self.panes.read(cx).covered(cx);
+        let full_player = (self.personal).update(cx, |p, cx| p.full_view(window, cx));
+        let covered = hidden || full_player.is_some() || self.panes.read(cx).covered(cx);
         let empty = self.messages.is_empty()
             && !view.text.loading
             && view.text.channel.as_deref() == Some(shown.as_str());
@@ -4463,13 +4499,16 @@ impl Render for Chat {
         let unseen = self.unseen;
         let jump = (!self.messages.is_empty() && crate::ui::jump_pill::wanted(&self.list, unseen))
             .then(|| {
-                crate::ui::JumpPill::new("vjump", unseen).on_click(cx.listener(|this, _, _, cx| {
-                    this.list.set_follow_mode(gpui::FollowMode::Tail);
-                    this.list.scroll_to_end();
-                    this.unseen = 0;
-                    cx.notify();
-                }))
+                crate::ui::JumpPill::new("vjump", unseen)
+                    .over(self.personal.read(cx).under())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.list.set_follow_mode(gpui::FollowMode::Tail);
+                        this.list.scroll_to_end();
+                        this.unseen = 0;
+                        cx.notify();
+                    }))
             });
+        let player_bar = (!covered).then(|| self.player_bar(cx)).flatten();
         let composer =
             (!covered).then(|| self.composer_box(&view, room.map(|r| r.chat_height), window, cx));
         let panel = self
@@ -4693,10 +4732,12 @@ impl Render for Chat {
                             .child(Scrollbar::list("vmessages-scroll", &self.list))
                             .children(jump),
                     ))
+                    .children(player_bar)
                     .children(composer),
                     )
                     .children(panel),
             )
+            .children(full_player)
             .children(lightbox)
             .children(poll_dialog)
             .children(self.kept_log_dialog(cx))
@@ -5035,8 +5076,6 @@ impl Chat {
                     third,
                 )
             }
-            // It never has a card (`model::LiveMemory::cards`).
-            model::Live::Personal => return div().into_any_element(),
         };
         let (lead, highlights) =
             runs_text(&[(Run::Strong, who.clone()), (Run::Plain, first.into())]);
@@ -5656,7 +5695,22 @@ mod tests {
         (chat.unwrap(), cx)
     }
 
+    #[track_caller]
     fn press(at: &'static str, cx: &mut VisualTestContext) {
+        if cx.debug_bounds(at).is_none() {
+            for w in [
+                "vcard",
+                "vplay-row",
+                "vplayer",
+                "vplayer-bar",
+                "vbox",
+                "vcard-picture",
+                "vplay",
+                "vplay-stop",
+            ] {
+                eprintln!("DBG {w} {:?}", cx.debug_bounds(w));
+            }
+        }
         let bounds = (cx.debug_bounds(at)).unwrap_or_else(|| panic!("{at} on screen"));
         cx.simulate_click(bounds.center(), gpui::Modifiers::none());
         frame(cx);
@@ -5750,6 +5804,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[gpui::test]
+    fn the_next_item_never_takes_the_chat_away(cx: &mut TestAppContext) {
+        use super::super::together::tests::twitch;
+        let (chat, cx) = open_sized("voice-watch-small", (940., 600.), 1., cx);
+        let session = chat.read_with(cx, |c, _| c.session.clone());
+        let field = chat.read_with(cx, |c, _| c.composer.clone());
+        cx.update(|window, cx| window.focus(&field.focus_handle(cx), cx));
+        cx.simulate_input("half a mess");
+        // The queue goes on to a channel on Twitch, which asks for more
+        // than there is beside the chat: it says so, and the chat stays.
+        twitch("channel/some_body", &session, cx);
+        frame(cx);
+        assert!(!hidden(&chat, cx));
+        assert!(cx.debug_bounds("pane-notice").is_some() && player(&chat, cx).is_none());
+        cx.simulate_input("age");
+        assert_eq!(text(&chat, cx), "half a message");
+        // The person gives it the room, and has the chat back with what
+        // was written.
+        press("pane-chat", cx);
+        assert!(hidden(&chat, cx));
+        assert!(player(&chat, cx).unwrap() >= 300.);
+        press("pane-chat", cx);
+        assert!(!hidden(&chat, cx));
+        assert_eq!(text(&chat, cx), "half a message");
+        press("vbox", cx);
+        cx.simulate_input("!");
+        assert_eq!(text(&chat, cx), "half a message!");
     }
 
     #[gpui::test]
@@ -7345,10 +7428,11 @@ mod tests {
             });
             v.text.messages = Arc::new(vec![m]);
         });
+        frame(cx);
     }
 
     fn personal(chat: &Entity<Chat>, cx: &mut VisualTestContext) -> bool {
-        chat.read_with(cx, |c, cx| c.panes.read(cx).personal.read(cx).is_open())
+        chat.read_with(cx, |c, cx| c.personal.read(cx).plays().is_some())
     }
 
     const TWITCH: &str = "https://www.twitch.tv/some_body";
@@ -7426,26 +7510,400 @@ mod tests {
         assert_eq!(plays(&both, Some(VIDEO)).as_deref(), Some(full));
     }
 
+    /// The box of the player in its message, and the web view's place in it.
+    #[track_caller]
+    fn inline(
+        chat: &Entity<Chat>,
+        cx: &mut VisualTestContext,
+    ) -> (
+        gpui::Bounds<gpui::Pixels>,
+        Option<gpui::Bounds<gpui::Pixels>>,
+    ) {
+        let area = chat.read_with(cx, |c, cx| c.personal.read(cx).area_for_test(cx));
+        (cx.debug_bounds("vplayer").expect("the player"), area)
+    }
+
+    /// Many messages, the player's `link` with a card in the first of
+    /// `after` before the newest.
+    fn says_among(chat: &Entity<Chat>, link: &str, after: u64, cx: &mut VisualTestContext) {
+        use super::super::fixtures::{ANA, message};
+        change(chat, cx, |v| {
+            let one = |id: u64| {
+                let mut m = message(id, (ANA, "ana"), &format!("line {id}"), 0, false);
+                if id == PLAYS_IN {
+                    m.content = message(id, (ANA, "ana"), link, 0, false).content;
+                }
+                m
+            };
+            v.text.messages = Arc::new((PLAYS_IN - 40..=PLAYS_IN + after).map(one).collect());
+        });
+        frame(cx);
+    }
+
+    const PLAYS_IN: u64 = 2000;
+
     #[gpui::test]
-    fn play_opens_the_player_above_the_chat_and_close_ends_it(cx: &mut TestAppContext) {
-        cx.update(|cx| cx.set_global(super::super::together::NoPlayer));
-        let (chat, cx) = open(cx);
+    fn play_plays_in_the_message_and_stop_gives_its_picture_back(cx: &mut TestAppContext) {
+        let (chat, cx) = open_sized("voice-server", (1280., 800.), 1., cx);
         // In no voice channel, on a server without Watch together.
         change(&chat, cx, |v| {
             v.voice.channel = None;
             v.community.server.features.retain(|f| f != "watch");
         });
-        says(&chat, 950, TWITCH, Some(TWITCH), cx);
+        says(&chat, 950, VIDEO, Some(VIDEO), cx);
+        change(&chat, cx, |v| {
+            let m = &mut Arc::make_mut(&mut v.text.messages)[0];
+            m.preview.as_mut().unwrap().image = Some((480, 270));
+        });
+        chat.update(cx, |c, cx| {
+            let picture = super::super::scenes::gradient(480, 270).unwrap();
+            c.fixture_picture(950, invid_core::text::PREVIEW, picture);
+            cx.notify();
+        });
+        frame(cx);
+        // Its picture plays too.
+        let picture = cx.debug_bounds("vcard-picture").expect("the picture");
+        press("vcard-picture", cx);
+        assert!(personal(&chat, cx) && cx.opened_url().is_none());
+        let (player, area) = inline(&chat, cx);
+        assert!(cx.debug_bounds("vcard-picture").is_none());
+        assert_eq!(player, picture);
+        assert_eq!(area, Some(player));
+        assert!(cx.debug_bounds("vplay").is_none());
+        press("vplay-stop", cx);
         assert!(!personal(&chat, cx));
+        assert_eq!(cx.debug_bounds("vcard-picture"), Some(picture));
         press("vplay", cx);
         assert!(personal(&chat, cx));
-        assert!(cx.debug_bounds("personal-close").is_some());
-        press("personal-close", cx);
-        assert!(!personal(&chat, cx));
-        assert!(cx.debug_bounds("personal-close").is_none());
+        // Played in another message, it moves there.
+        says_among(&chat, TWITCH, 0, cx);
+        assert!(!personal(&chat, cx)); // the message has gone
+        press("vplay", cx);
+        assert!(chat.read_with(cx, |c, cx| c.personal.read(cx).plays_in(PLAYS_IN)));
         // Nothing went to the server.
         assert!(sent(&chat, cx).is_empty());
         assert!(chat.read_with(cx, |c, cx| c.session.read(cx).together.borrow().is_empty()));
+    }
+
+    #[gpui::test]
+    fn each_service_has_its_players_size(cx: &mut TestAppContext) {
+        const ID: &str = "4uLU6hMCjMI75M1A2tKUQC";
+        for scale in [0.8, 1., 1.5] {
+            let (chat, cx) = open_sized("voice-server", (1800., 900.), scale, cx);
+            for (link, width, height) in [
+                (VIDEO, 400. * scale, 225. * scale),
+                ("https://kick.com/some-body", 400. * scale, 225. * scale),
+                // Never under the 400 x 300 Twitch asks for.
+                (TWITCH, 534. * scale, (300. * scale).max(300.)),
+                // Made for one height.
+                ("https://soundcloud.com/a/b", 400. * scale, 166.),
+                (
+                    &format!("https://open.spotify.com/track/{ID}"),
+                    400. * scale,
+                    152.,
+                ),
+                (
+                    &format!("https://open.spotify.com/album/{ID}"),
+                    400. * scale,
+                    352.,
+                ),
+            ] {
+                for card in [Some(link), None] {
+                    says(&chat, 950, link, card, cx);
+                    press("vplay", cx);
+                    let size = inline(&chat, cx).0.size;
+                    // The card's edge keeps its width at every scale.
+                    let near = |a: gpui::Pixels, b: f32| (a.as_f32() - b).abs() < 2.5;
+                    assert!(
+                        near(size.width, width) && near(size.height, height),
+                        "{link} at {scale}: {size:?}"
+                    );
+                    press("vplay-stop", cx);
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn a_narrow_chat_scales_a_video_down_and_twitch_waits_for_room(cx: &mut TestAppContext) {
+        let (chat, cx) = open_sized("voice-server", (700., 800.), 1., cx);
+        says(&chat, 950, VIDEO, None, cx);
+        press("vplay", cx);
+        let size = inline(&chat, cx).0.size;
+        assert!(size.width < gpui::px(400.));
+        assert!((size.width.as_f32() / size.height.as_f32() - 16. / 9.).abs() < 0.02);
+        press("vplay-stop", cx);
+        says(&chat, 950, TWITCH, None, cx);
+        press("vplay", cx);
+        frame(cx);
+        // Why, in its place, and no web view over the words.
+        assert!(cx.debug_bounds("pane-notice").is_some());
+        assert_eq!(inline(&chat, cx).1, None);
+        cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(800.)));
+        frame(cx);
+        assert!(cx.debug_bounds("pane-notice").is_none());
+        let area = inline(&chat, cx).1.expect("room again");
+        assert_eq!(area.size, gpui::size(gpui::px(534.), gpui::px(300.)));
+        // Low, but as wide: its own size, partly out of sight.
+        cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(300.)));
+        frame(cx);
+        assert!(cx.debug_bounds("pane-notice").is_none());
+        assert_eq!(inline(&chat, cx).0.size.height, gpui::px(300.));
+    }
+
+    #[gpui::test]
+    fn scrolled_away_it_plays_on_with_a_bar_to_go_back(cx: &mut TestAppContext) {
+        let (chat, cx) = open_sized("voice-server", (1000., 700.), 1., cx);
+        says_among(&chat, VIDEO, 60, cx);
+        let bar = |cx: &mut VisualTestContext| cx.debug_bounds("vplayer-bar").is_some();
+        let scroll = |to: gpui::ListOffset, cx: &mut VisualTestContext| {
+            chat.update(cx, |c, cx| {
+                c.list.scroll_to(to);
+                cx.notify();
+            });
+            frame(cx);
+        };
+        let at = |item: usize, offset: f32| gpui::ListOffset {
+            item_ix: item,
+            offset_in_item: gpui::px(offset),
+        };
+        // Its message is item 41.
+        scroll(at(38, 0.), cx);
+        press("vplay", cx);
+        let (player, area) = inline(&chat, cx);
+        assert_eq!(area, Some(player));
+        assert_eq!(seen(&chat, cx), player);
+        assert!(!bar(cx));
+        // Half of it scrolled out above: only the rest shows.
+        scroll(at(41, 150.), cx);
+        let list = cx.update(|_, cx| chat.read(cx).list.viewport_bounds());
+        let (player, area) = inline(&chat, cx);
+        assert_eq!(area, Some(player));
+        assert!(player.top() < list.top() && player.bottom() > list.top());
+        let part = seen(&chat, cx);
+        assert_eq!((part.top(), part.bottom()), (list.top(), player.bottom()));
+        assert!(!bar(cx));
+        // Far away its message isn't even laid out.
+        let given = told_personal(&chat, cx);
+        for to in [at(90, 0.), at(1, 0.)] {
+            scroll(to, cx);
+            assert!(bar(cx) && personal(&chat, cx));
+            assert!(cx.debug_bounds("vplayer").is_none());
+            assert!(chat.read_with(cx, |c, cx| c.personal.read(cx).area_for_test(cx).is_none()));
+            press("vplayer-bar-jump", cx);
+            assert!(!bar(cx));
+            assert!(inline(&chat, cx).1.is_some());
+        }
+        // The player was told nothing of all this.
+        assert_eq!(told_personal(&chat, cx), given);
+        scroll(at(90, 0.), cx);
+        let row = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| chat.read(cx).list.max_offset_for_scrollbar().y)
+        };
+        let before = row(cx);
+        press("vplayer-bar-stop", cx);
+        assert!(!personal(&chat, cx) && !bar(cx));
+        // Its row, though out of sight, is as low as it was.
+        assert!(row(cx) < before, "{before:?}");
+        scroll(at(38, 0.), cx);
+        assert!(cx.debug_bounds("vplay").is_some());
+    }
+
+    /// The part of the player in sight.
+    fn seen(chat: &Entity<Chat>, cx: &mut VisualTestContext) -> gpui::Bounds<gpui::Pixels> {
+        chat.read_with(cx, |c, cx| c.personal.read(cx).seen_for_test())
+    }
+
+    fn told_personal(chat: &Entity<Chat>, cx: &mut VisualTestContext) -> Vec<invid_watch::Command> {
+        chat.read_with(cx, |c, cx| c.personal.read(cx).told_for_test())
+    }
+
+    #[gpui::test]
+    fn what_the_chat_draws_over_the_player_stays_free_of_it(cx: &mut TestAppContext) {
+        let (chat, cx) = open_sized("voice-server", (1000., 700.), 1., cx);
+        says_among(&chat, VIDEO, 60, cx);
+        chat.update(cx, |c, cx| {
+            c.list.scroll_to(gpui::ListOffset {
+                item_ix: 38,
+                offset_in_item: gpui::px(0.),
+            });
+            cx.notify();
+        });
+        frame(cx);
+        press("vplay", cx);
+        // "Jump to present" is there; then the `@` picker too.
+        let over = |cx: &mut VisualTestContext| {
+            chat.read_with(cx, |c, cx| c.personal.read(cx).over_for_test())
+        };
+        let pill = over(cx);
+        assert!(!pill.is_empty());
+        chat.update(cx, |c, cx| {
+            c.picker = Some((vec![Pick::plain("ana".into(), "@ana".into())], 0));
+            cx.notify();
+        });
+        frame(cx);
+        assert_eq!(over(cx).len(), pill.len() + 1);
+    }
+
+    #[gpui::test]
+    fn the_player_shows_only_where_the_last_frame_painted_it(cx: &mut TestAppContext) {
+        let (chat, cx) = open_sized("voice-server", (1000., 700.), 1., cx);
+        says(&chat, 950, VIDEO, None, cx);
+        press("vplay", cx);
+        let area = |cx: &mut VisualTestContext| {
+            chat.read_with(cx, |c, cx| c.personal.read(cx).area_for_test(cx))
+        };
+        assert!(area(cx).is_some());
+        // The window draws a frame that has the chat no more, as with the
+        // messages or "No channels yet" in its place.
+        cx.update(|_, cx| super::super::player::new_frame(cx));
+        assert_eq!(area(cx), None);
+        frame(cx);
+        assert!(area(cx).is_some());
+        // The server can't be reached: the chat draws nothing.
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, cx| {
+                s.live.as_mut().unwrap().phase =
+                    Some(model::Phase::Reconnecting(Default::default()));
+                cx.notify();
+            })
+        });
+        frame(cx);
+        assert!(personal(&chat, cx));
+        assert_eq!(area(cx), None);
+    }
+
+    #[gpui::test]
+    fn the_player_goes_with_its_message_or_its_link(cx: &mut TestAppContext) {
+        let (chat, cx) = open_sized("voice-server", (1000., 700.), 1., cx);
+        let start = |cx: &mut VisualTestContext| {
+            says(&chat, 950, VIDEO, Some(VIDEO), cx);
+            press("vplay", cx);
+            assert!(personal(&chat, cx));
+        };
+        // Its card taken off: it plays on, in the slim row.
+        start(cx);
+        says(&chat, 950, VIDEO, None, cx);
+        assert!(personal(&chat, cx) && cx.debug_bounds("vplayer").is_some());
+        press("vplay-stop", cx);
+        // Edited to another link, deleted, or out of what is loaded with
+        // nothing before it.
+        for body in [Some(TWITCH), None] {
+            start(cx);
+            match body {
+                Some(body) => says(&chat, 950, body, None, cx),
+                None => change(&chat, cx, |v| {
+                    Arc::make_mut(&mut v.text.messages)[0].content = Content::Deleted;
+                    Arc::make_mut(&mut v.text.messages)[0].preview = None;
+                }),
+            }
+            assert!(!personal(&chat, cx));
+        }
+        start(cx);
+        says(&chat, 951, "newer", None, cx);
+        assert!(!personal(&chat, cx));
+        // Further back than what is loaded: it plays on, and there is
+        // nowhere to jump to.
+        start(cx);
+        change(&chat, cx, |v| v.text.has_before = true);
+        says(&chat, 951, "newer", None, cx);
+        assert!(personal(&chat, cx));
+        assert!(cx.debug_bounds("vplayer-bar").is_some());
+        assert!(cx.debug_bounds("vplayer-bar-jump").is_none());
+        cx.update(|_, cx| crate::link_previews::set(false, cx));
+        frame(cx);
+        assert!(!personal(&chat, cx));
+        cx.update(|_, cx| crate::link_previews::set(true, cx));
+    }
+
+    #[gpui::test]
+    fn the_player_fills_the_window_and_leaves_it(cx: &mut TestAppContext) {
+        let (chat, cx) = open_sized("voice-server", (1000., 700.), 1., cx);
+        says(&chat, 950, TWITCH, None, cx);
+        press("vplay", cx);
+        let full =
+            |cx: &mut VisualTestContext| chat.read_with(cx, |c, cx| c.personal.read(cx).full());
+        let area = |cx: &mut VisualTestContext| {
+            chat.read_with(cx, |c, cx| c.personal.read(cx).area_for_test(cx).unwrap())
+        };
+        let (before, given) = (area(cx), told_personal(&chat, cx));
+        press("personal-full", cx);
+        assert!(full(cx) && cx.debug_bounds("vbox").is_none());
+        assert!(area(cx).size.height > before.size.height);
+        assert!(area(cx).size.width > gpui::px(900.));
+        // Its own layer doesn't hide the player.
+        cx.update(|window, cx| {
+            let personal = chat.read(cx).personal.read(cx);
+            assert!(!crate::ui::layers::others_open(
+                window,
+                cx,
+                personal.layer_for_test()
+            ));
+        });
+        cx.update(|window, cx| assert!(crate::ui::layers::escape(window, cx)));
+        frame(cx);
+        assert!(!full(cx) && cx.debug_bounds("vbox").is_some());
+        assert_eq!(area(cx), before);
+        press("personal-full", cx);
+        press("personal-full", cx);
+        assert!(!full(cx));
+        assert_eq!(told_personal(&chat, cx), given);
+        // Closed while full, as to the tray, it takes full screen with it.
+        press("personal-full", cx);
+        cx.update(|_, cx| cx.set_global(crate::state::ClosedToTray));
+        frame(cx);
+        assert!(!full(cx) && !personal(&chat, cx));
+        cx.update(|window, cx| {
+            assert!(!window.is_fullscreen());
+            assert!(!crate::ui::layers::any_open(window, cx));
+        });
+    }
+
+    #[gpui::test]
+    fn a_spotify_preview_opens_whole_in_spotify(cx: &mut TestAppContext) {
+        let link = "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC";
+        let (chat, cx) = open_sized("voice-server", (1000., 700.), 1., cx);
+        says(&chat, 950, link, Some(link), cx);
+        assert!(cx.debug_bounds("personal-open").is_none());
+        press("vplay", cx);
+        press("personal-open", cx);
+        assert_eq!(cx.opened_url().as_deref(), Some(link));
+        assert!(personal(&chat, cx));
+    }
+
+    /// On Linux the player has its own window, and the message says so.
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn with_a_window_of_its_own_the_message_offers_to_show_it(cx: &mut TestAppContext) {
+        let (chat, cx) = open_sized("voice-server", (1000., 700.), 1., cx);
+        super::super::together::tests::EMBEDDED.set(false);
+        says(&chat, 950, TWITCH, None, cx);
+        press("vplay", cx);
+        let (player, area) = inline(&chat, cx);
+        assert_eq!(player.size.height.as_f32(), model::NOTE_HEIGHT);
+        assert_eq!(area, None);
+        assert!(cx.debug_bounds("personal-full").is_none());
+        let running = |cx: &mut VisualTestContext| {
+            chat.read_with(cx, |c, cx| c.personal.read(cx).running_for_test())
+        };
+        // Its window closed by the person.
+        let close = |why: Option<String>, cx: &mut VisualTestContext| {
+            chat.update(cx, |c, cx| {
+                c.personal.update(cx, |p, cx| {
+                    super::super::player::Owner::heard(p, invid_watch::Event::Closed(why), cx)
+                })
+            });
+            frame(cx);
+        };
+        close(None, cx);
+        assert!(personal(&chat, cx) && !running(cx));
+        press("personal-show", cx);
+        assert!(running(cx));
+        // One that couldn't start says why.
+        close(Some("no display".into()), cx);
+        assert!(cx.debug_bounds("pane-notice").is_some());
+        press("personal-retry", cx);
+        assert!(running(cx) && cx.debug_bounds("pane-notice").is_none());
     }
 
     #[gpui::test]
@@ -7453,12 +7911,22 @@ mod tests {
         cx.update(|cx| cx.set_global(super::super::together::NoPlayer));
         let (chat, cx) = open(cx);
         says(&chat, 950, TWITCH, None, cx);
-        // Back from the message box, past nothing but the message's own.
+        // Shift+Tab, as the root does it, back from the message box.
         for _ in 0..40 {
-            // Shift+Tab, as the root does it.
             cx.update(|window, cx| window.focus_prev(cx));
             super::super::together::tests::press_enter(cx);
+            let menu = cx.update(crate::ui::layers::escape);
+            frame(cx);
             if personal(&chat, cx) {
+                assert!(chat.read_with(cx, |c, cx| c.personal.read(cx).plays_in(950)));
+                // Play alone, not what opens the link or Watch together.
+                assert!(!menu && cx.opened_url().is_none());
+                assert!(chat.read_with(cx, |c, cx| {
+                    c.session.read(cx).watch_links.borrow().is_empty()
+                }));
+                // The same button is Stop now, and has the keyboard still.
+                super::super::together::tests::press_enter(cx);
+                assert!(!personal(&chat, cx));
                 return;
             }
         }
@@ -7479,6 +7947,22 @@ mod tests {
         let links = chat.read_with(cx, |c, cx| c.session.read(cx).watch_links.borrow().clone());
         assert_eq!(links, [invid_core::watch::parse(VIDEO).unwrap()]);
         assert!(!personal(&chat, cx));
+        // Someone else is in control: it could only be refused.
+        change(&chat, cx, |v| {
+            let other = v.board.standing.me + 1;
+            v.voice.watch.session = Some(invid_core::watch::Session {
+                controller_id: other,
+                viewers: vec![other],
+                ..Default::default()
+            });
+        });
+        assert!(cx.debug_bounds("vplay").is_some() && !offered(cx));
+        change(&chat, cx, |v| {
+            let me = v.board.standing.me;
+            v.voice.watch.session.as_mut().unwrap().controller_id = me;
+        });
+        assert!(offered(cx));
+        change(&chat, cx, |v| v.voice.watch.session = None);
         // Not a link it takes: not on this server, then not at all.
         says(&chat, 951, TWITCH, None, cx);
         assert!(cx.debug_bounds("vplay").is_some() && !offered(cx));
