@@ -165,6 +165,11 @@ pub const SCENES: &[&str] = &[
     "voice-watch-empty",
     "voice-watch-empty-viewer",
     "voice-watch-webview2",
+    // After desktop 1.10: a live Twitch channel in it, one that wasn't
+    // live, and a tile too small for Twitch's player.
+    "voice-watch-live",
+    "voice-watch-offline",
+    "both-share-twitch",
     "share-waiting",
     "share-failed",
     // The same in a share's own window's box, and in small tiles.
@@ -405,8 +410,8 @@ fn link_preview_view(state: &str) -> View {
 /// The message whose card has Play in the voice-play scenes.
 const PLAY_CARD: u64 = 74;
 
-/// Lobby's chat with links that play: a video's card, which Watch together
-/// takes too, and a live channel and a clip without cards. Ben's share is
+/// Lobby's chat with links that play: a video's card and a live channel
+/// without one, which Watch together takes too, and a clip it doesn't. Ben's share is
 /// open too in voice-play-tile.
 fn play_links_view(state: &str) -> View {
     use invid_core::text::LinkPreview;
@@ -419,7 +424,8 @@ fn play_links_view(state: &str) -> View {
         as_me(&mut view, ANA);
         view
     };
-    view.community.server.features.push("watch".into());
+    let features = &mut view.community.server.features;
+    features.extend(["watch".into(), invid_core::watch::TWITCH.into()]);
     view.voice.channel = Some("lobby".into());
     view.voice.watch.can_start = true;
     let mut card = message(
@@ -792,6 +798,22 @@ fn watch_scene_view(state: &str) -> View {
             title: "Flickermood by Forss".into(),
             item: "w3".into(),
         });
+    }
+    let twitch = [
+        "voice-watch-live",
+        "voice-watch-offline",
+        "both-share-twitch",
+    ];
+    if twitch.contains(&state) {
+        let features = &mut view.community.server.features;
+        features.push(invid_core::watch::TWITCH.into());
+        let session = watch.session.as_mut().unwrap();
+        (session.playing, session.position_ms) = (true, 0);
+        let item = session.current.as_mut().unwrap();
+        item.provider = "twitch".into();
+        item.media_id = "channel/some_body".into();
+        item.url = "https://www.twitch.tv/some_body".into();
+        item.title = "twitch.tv/some_body".into();
     }
     view.voice.watch = Box::new(watch);
     view
@@ -1313,6 +1335,9 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         | "voice-watch-empty"
         | "voice-watch-empty-viewer"
         | "voice-watch-webview2"
+        | "voice-watch-live"
+        | "voice-watch-offline"
+        | "both-share-twitch"
         | "both-watch-blocked"
         | "both-share-failed" => (fns(), Some(live(watch_scene_view(state), None)), None),
         "share-viewers"
@@ -2344,13 +2369,19 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         | "voice-watch-empty"
         | "voice-watch-empty-viewer"
         | "voice-watch-webview2"
+        | "voice-watch-live"
+        | "voice-watch-offline"
+        | "both-share-twitch"
         | "both-watch-blocked"
         | "both-share-failed" => {
             let panes = screen.read(cx).chat().read(cx).panes.clone();
             if state == "voice-watch-small-no-chat" {
                 panes.update(cx, |p, cx| p.choose_chat(false, cx));
             }
-            if matches!(state, "both-share-large" | "both-watch-blocked") {
+            if matches!(
+                state,
+                "both-share-large" | "both-watch-blocked" | "both-share-twitch"
+            ) {
                 panes.update(cx, |p, cx| p.make_large(super::model::Live::Share(BEN), cx));
             }
             let together = panes.read(cx).together.clone();
@@ -2361,6 +2392,9 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
                     }
                     "voice-watch-webview2" => {
                         t.cant_play_for_preview(Some(super::model::NEEDS_WEBVIEW2), None, cx)
+                    }
+                    "voice-watch-offline" => {
+                        t.cant_play_for_preview(None, Some("twitch-offline"), cx)
                     }
                     "voice-watch-empty" | "voice-watch-empty-viewer" => {}
                     // The preview has no player to say how long the item is.
