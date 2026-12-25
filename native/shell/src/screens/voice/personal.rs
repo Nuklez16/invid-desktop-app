@@ -437,19 +437,23 @@ impl Personal {
                 .w(theme::sp(width))
                 .max_w_full()
                 .map(|d| {
+                    // A reason in its place needs some room of its own.
+                    let reason =
+                        |d: gpui::Div| d.when(reason, |d| d.min_h(theme::sp(REASON_HEIGHT)));
                     if note {
                         d.h(theme::sp(model::NOTE_HEIGHT))
                     } else if invid_watch::sound_only(provider) {
-                        d.h(px(height))
+                        reason(d.h(px(height)))
                     } else {
                         let shape = div().w_full().aspect_ratio(width / height);
-                        d.child(shape)
+                        // With a reason too it is as high as the player asks
+                        // for: whether there is room again is told from it.
+                        d.child(reason(div().w_full()).child(shape))
                             .when(least > invid_watch::least_size("").1, |d| {
                                 d.min_h(px(least))
                             })
                     }
                 })
-                .when(reason, |d| d.min_h(theme::sp(REASON_HEIGHT)))
                 .rounded(theme::RADIUS_CONTROL)
                 .overflow_hidden()
                 .bg(theme::VIDEO_BACKDROP)

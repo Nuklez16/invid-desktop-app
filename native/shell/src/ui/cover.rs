@@ -14,6 +14,8 @@ use std::collections::HashMap;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cover {
     pub bounds: Bounds<Pixels>,
+    /// What of it is drawn: a message's buttons end where the messages do.
+    pub seen: Bounds<Pixels>,
     pub radius: Pixels,
 }
 
@@ -46,6 +48,10 @@ pub fn covers(window: WindowId, cx: &App) -> &[Cover] {
 pub fn cover(radius: Rems) -> impl IntoElement {
     canvas(
         move |bounds, window, cx| {
+            let seen = window.content_mask().bounds.intersect(&bounds);
+            if seen.is_empty() {
+                return;
+            }
             let round = radius.to_pixels(window.rem_size());
             let window = window.window_handle().window_id();
             // Other windows draw some of these too, and nobody asks there.
@@ -55,6 +61,7 @@ pub fn cover(radius: Rems) -> impl IntoElement {
                 let half = bounds.size.width.min(bounds.size.height) / 2.;
                 covers.push(Cover {
                     bounds,
+                    seen,
                     radius: round.min(half),
                 });
             }

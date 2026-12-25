@@ -96,22 +96,42 @@ fn cut(whole: Area, part: Area, scale: f32) -> Option<[i32; 4]> {
     (all != some).then_some(some)
 }
 
-/// The place of something drawn over a player, with the width
-/// and height of the ellipse that rounds its corners (0 for none). In
-/// physical pixels from the player's corner.
-#[cfg(any(windows, test))]
-type Hole = ([i32; 4], i32);
+/// Something the app draws over a player: its box, the part of that which is
+/// in sight, and the radius of its corners.
+#[derive(Clone, Copy, Debug)]
+pub struct Over {
+    pub at: Area,
+    pub seen: Area,
+    pub radius: f32,
+}
 
-/// The hole in `whole` for a box `over` it with corners of this radius.
+/// Its place in a player, in physical pixels from the player's corner.
 #[cfg(any(windows, test))]
-fn hole(whole: Area, (over, radius): (Area, f32), scale: f32) -> Hole {
-    let edges = cut(whole, over, scale).unwrap_or([
-        0,
-        0,
-        (whole.2 * scale).ceil() as i32,
-        (whole.3 * scale).ceil() as i32,
-    ]);
-    (edges, (2. * radius * scale).round() as i32)
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Hole {
+    at: [i32; 4],
+    seen: [i32; 4],
+    /// The width and height of the ellipse that rounds its corners (0 for
+    /// none).
+    corner: i32,
+}
+
+/// The hole in `whole` for what is `over` it.
+#[cfg(any(windows, test))]
+fn hole(whole: Area, over: &Over, scale: f32) -> Hole {
+    let edges = |part| cut(whole, part, scale).unwrap_or_else(|| all_of(whole, scale));
+    Hole {
+        at: edges(over.at),
+        seen: edges(over.seen),
+        corner: (2. * over.radius * scale).round() as i32,
+    }
+}
+
+/// All of a box, in physical pixels from its corner.
+#[cfg(any(windows, test))]
+fn all_of(whole: Area, scale: f32) -> [i32; 4] {
+    let far = |v: f32| (v * scale).ceil() as i32;
+    [0, 0, far(whole.2), far(whole.3)]
 }
 
 /// A command to the player.
@@ -416,7 +436,7 @@ pub mod windows {
     use windows::Win32::{
         Foundation::HWND,
         Graphics::Gdi::{
-            CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, HRGN, RGN_DIFF,
+            CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, HRGN, RGN_AND, RGN_DIFF,
             SetWindowRgn,
         },
         UI::Input::KeyboardAndMouse::{GetFocus, VK_ESCAPE},
@@ -600,20 +620,12 @@ pub mod windows {
         }
 
         /// Puts it `at` a box of the window at `scale`, showing only the
-        /// part `seen`, and not where the app draws `over` it: boxes, each
-        /// with the radius of its corners.
-        pub fn place(&self, at: Area, seen: Area, over: &[(Area, f32)], scale: f32) {
-            let holes: Vec<_> = over.iter().map(|o| super::hole(at, *o, scale)).collect();
+        /// part `seen`, and not where the app draws `over` it.
+        pub fn place(&self, at: Area, seen: Area, over: &[super::Over], scale: f32) {
+            let holes: Vec<_> = over.iter().map(|o| super::hole(at, o, scale)).collect();
             let seen = cut(at, seen, scale);
-            let shape = (seen.is_some() || !holes.is_empty()).then(|| {
-                let all = [
-                    0,
-                    0,
-                    (at.2 * scale).ceil() as i32,
-                    (at.3 * scale).ceil() as i32,
-                ];
-                (seen.unwrap_or(all), holes)
-            });
+            let shape = (seen.is_some() || !holes.is_empty())
+                .then(|| (seen.unwrap_or_else(|| super::all_of(at, scale)), holes));
             // Before it moves: it never shows outside of its part.
             if *self.shape.borrow() != shape {
                 self.cut_to(shape.as_ref());
@@ -656,15 +668,18 @@ pub mod windows {
                 let region = |[l, t, r, b]: [i32; 4]| CreateRectRgn(l, t, r, b);
                 let whole = shape.map(|(seen, holes)| {
                     let whole = region(*seen);
-                    for (hole, corner) in holes {
-                        let hole = match (*hole, *corner) {
-                            (hole, 0) => region(hole),
+                    for hole in holes {
+                        let part = region(hole.seen);
+                        let hole = match (hole.at, hole.corner) {
+                            (at, 0) => region(at),
                             // It leaves out the last row and column.
                             ([l, t, r, b], corner) => {
                                 CreateRoundRectRgn(l, t, r + 1, b + 1, corner, corner)
                             }
                         };
+                        CombineRgn(Some(hole), Some(hole), Some(part), RGN_AND);
                         CombineRgn(Some(whole), Some(whole), Some(hole), RGN_DIFF);
+                        let _ = DeleteObject(part.into());
                         let _ = DeleteObject(hole.into());
                     }
                     whole
@@ -1251,11 +1266,25 @@ mod tests {
     fn a_part_of_the_web_view_is_cut_out_in_whole_pixels() {
         let whole = (100.3, 50., 400., 225.);
         assert_eq!(cut(whole, whole, 1.5), None);
-        // Something over all of it leaves nothing.
-        assert_eq!(hole(whole, (whole, 4.), 1.5).1, 12);
+        // Something over all of it leaves nothing; of something partly out of
+        // sight only the rest is cut, with its corners where they are.
+        let over = |at, seen, radius| Over { at, seen, radius };
         assert_eq!(
-            hole(whole, (whole, 0.), 1.).0,
-            [0, 0, whole.2 as i32, whole.3 as i32]
+            hole(whole, &over(whole, whole, 4.), 1.5),
+            Hole {
+                at: [0, 0, 600, 338],
+                seen: [0, 0, 600, 338],
+                corner: 12
+            }
+        );
+        let (at, seen) = ((110.3, 60., 50., 40.), (110.3, 80., 50., 20.));
+        assert_eq!(
+            hole(whole, &over(at, seen, 0.), 1.),
+            Hole {
+                at: [10, 10, 60, 50],
+                seen: [10, 30, 60, 50],
+                corner: 0
+            }
         );
         // Its top 100 are scrolled out: from there to its end, to the pixel
         // the window itself ends at.

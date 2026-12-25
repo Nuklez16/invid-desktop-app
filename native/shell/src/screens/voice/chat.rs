@@ -7650,6 +7650,82 @@ mod tests {
     }
 
     #[gpui::test]
+    fn twitch_comes_back_as_soon_as_there_is_room_at_a_large_scale(cx: &mut TestAppContext) {
+        let (chat, cx) = open_sized("voice-server", (1100., 1000.), 1.5, cx);
+        says(&chat, 950, TWITCH, None, cx);
+        press("vplay", cx);
+        let plays = |width: f32, cx: &mut VisualTestContext| {
+            cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(1000.)));
+            frame(cx);
+            let (player, area) = inline(&chat, cx);
+            assert_eq!(area.is_some(), cx.debug_bounds("pane-notice").is_none());
+            // As high as it asks for, also while it waits.
+            assert!(player.size.height >= gpui::px(300.), "{player:?}");
+            area.is_some()
+        };
+        // Narrower and wider again: the same widths have room either way.
+        let widths = || (0..14).map(|n| 900. + 20. * n as f32);
+        let wider: Vec<bool> = widths().map(|w| plays(w, cx)).collect();
+        let mut narrower: Vec<bool> = widths().rev().map(|w| plays(w, cx)).collect();
+        narrower.reverse();
+        assert_eq!(wider, narrower);
+        assert!(!wider[0] && wider[13]);
+        assert!(wider.is_sorted());
+    }
+
+    #[gpui::test]
+    fn message_buttons_scrolled_out_cover_nothing(cx: &mut TestAppContext) {
+        let (chat, cx) = open_sized("voice-server", (1000., 700.), 1., cx);
+        says_among(&chat, VIDEO, 60, cx);
+        let scroll = |offset: f32, cx: &mut VisualTestContext| {
+            chat.update(cx, |c, cx| {
+                c.list.scroll_to(gpui::ListOffset {
+                    item_ix: 41,
+                    offset_in_item: gpui::px(offset),
+                });
+                cx.notify();
+            });
+            frame(cx);
+        };
+        scroll(0., cx);
+        press("vplay", cx);
+        let list = cx.update(|_, cx| chat.read(cx).list.viewport_bounds());
+        // The buttons of its message, which end where the list does.
+        let buttons = |cx: &mut VisualTestContext| {
+            cx.simulate_mouse_move(
+                gpui::point(list.center().x, list.top() + gpui::px(3.)),
+                None,
+                gpui::Modifiers::none(),
+            );
+            frame(cx);
+            assert!(chat.read_with(cx, |c, _| {
+                c.messages.iter().any(|m| c.hovered.contains(&m.id))
+            }));
+            cx.update(|window, cx| {
+                let covers = crate::ui::cover::covers(window.window_handle().window_id(), cx);
+                assert!(
+                    covers.iter().all(|c| c.seen.top() >= list.top()),
+                    "{covers:?}"
+                );
+                let few = covers.iter().filter(|c| c.bounds.top() < list.center().y);
+                few.copied().collect::<Vec<_>>()
+            })
+        };
+        let whole = buttons(cx);
+        assert_eq!(whole.len(), 1);
+        // Partly out of sight above, then all of it.
+        let top = whole[0].bounds.top() - list.top();
+        scroll(f32::from(top) + 10., cx);
+        let part = buttons(cx);
+        assert_eq!(part.len(), 1);
+        assert_eq!(part[0].bounds.size, whole[0].bounds.size);
+        assert_eq!(part[0].seen.top(), list.top());
+        assert_eq!(part[0].seen.bottom(), part[0].bounds.bottom());
+        scroll(100., cx);
+        assert_eq!(buttons(cx), []);
+    }
+
+    #[gpui::test]
     fn scrolled_away_it_plays_on_with_a_bar_to_go_back(cx: &mut TestAppContext) {
         let (chat, cx) = open_sized("voice-server", (1000., 700.), 1., cx);
         says_among(&chat, VIDEO, 60, cx);

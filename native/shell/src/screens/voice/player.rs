@@ -733,8 +733,12 @@ fn follow_box<T: Owner>(owner: &mut T, window: &mut Window, cx: &mut Context<T>)
         if let Some(area) = show {
             let over = crate::ui::cover::covers(window.window_handle().window_id(), cx);
             let over: Vec<_> = (over.iter().copied())
-                .filter(|cover| cover.bounds.intersects(&area))
-                .map(|cover| (rect(cover.bounds), f32::from(cover.radius)))
+                .filter(|cover| cover.seen.intersects(&area))
+                .map(|cover| invid_watch::Over {
+                    at: rect(cover.bounds),
+                    seen: rect(cover.seen),
+                    radius: f32::from(cover.radius),
+                })
                 .collect();
             view.place(
                 rect(area),
