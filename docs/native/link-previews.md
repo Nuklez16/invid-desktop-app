@@ -197,6 +197,9 @@ What the page works around, as seen with WebKitGTK 4.1 and WebView2 159:
   queue while someone has the chat open.
 - **Twitch** gives no reason for a stop: a stream that fails after an ad, as
   WebKitGTK's sometimes does ("Error #4000"), looks like the person pausing.
+  The page reports whether it plays, and never says that the person did it. It
+  may also ignore a play, so the page asks again every 1.5 seconds, three
+  times, until it says that it plays.
 - **Spotify** plays previews (about 30 seconds of a track), because nobody is
   signed in to Spotify in the player; **Open in Spotify** has the whole. The
   API has no volume, and no event for the end: it is over when the position
@@ -225,13 +228,27 @@ view's top page can only be that page, and it opens no windows.
 - The chat's list drops rows that are out of sight, so the chat keeps the
   player, not the row. Out of sight it plays on, and `Chat::player_bar` shows.
   A deleted message ends it, and so does opening another channel.
+- YouTube's developer policies forbid playing a video that isn't displayed. So
+  where the player is in the app, a YouTube video whose box no frame has
+  painted for a second, or whose window is minimised, is paused, and only the
+  person starts it again (`Personal::keep_in_sight`). A menu or dialog over it
+  doesn't count.
 - On Windows the web view is a child window above everything the app draws. The
   box's paint records where it is and which part is in sight, and right after
   that frame the view is moved there and cut to that part with `SetWindowRgn`,
   less what the app draws over the messages (`Web::under`: "Jump to present",
   the message buttons, the pickers). It shows only while the last frame painted
-  its box (`player::new_frame`). A poll every 150 ms hides it under menus and
-  dialogs.
+  its box (`player::new_frame`). A poll every 150 ms sees to menus and dialogs.
+- Where it may not show it is moved off the window, not hidden: hidden, its
+  page is told, and Twitch pauses some seconds later and stays so.
+- Making a web view handles Windows' messages until it is there, so
+  `player::start` does it in a task of its own with nothing of the app
+  borrowed. Never make one from a click, a draw or `cx.defer`.
+- Escape comes from the web view itself (`AcceleratorKeyPressed`), as the page
+  sees no keys pressed in a provider's frame.
+- To test two copies of the app on one computer, start each with its own
+  `WEBVIEW2_USER_DATA_FOLDER`. In a shared one, two SoundCloud players pause
+  each other.
 
 Watch together and the personal player each keep a `player::Web`, which holds
 what they share: starting and ending the web view or its window, its volume,

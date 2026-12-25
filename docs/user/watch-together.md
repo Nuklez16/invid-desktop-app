@@ -77,6 +77,8 @@ The person who started it is in control. Only they can:
 
 They can also use the player's own buttons. If you're not in control and press play, pause or seek in the player, it goes back to where everyone else is.
 
+Twitch's own pause button pauses only for you, and only for a moment, whoever is in control: Twitch also pauses by itself, for an ad or an error, and doesn't say which it was. Invid starts it again. To pause Twitch for everyone, the person in control uses **Pause for everyone** under the player. Moving a past video in Twitch's own bar does move it for everyone. If Twitch won't start again, a message says "Twitch stopped playing here"; the others carry on.
+
 If the person in control leaves, control passes to whoever has been watching longest.
 
 While you're watching, the chat says when control changes. For example: "You're in control. ben handed over to you, so you can pause, skip and seek for everyone." or "cara is in control now." These lines go after two minutes.

@@ -28,6 +28,8 @@ Use the buttons in the player itself to pause, move and change the volume. Under
 
 You can scroll on and read while it plays. When its message is out of sight, a bar above the message box says what is playing. It has **Jump to message** and **Stop**.
 
+A YouTube video pauses once it is out of sight for a moment, because YouTube doesn't allow it to play unseen. The bar then says "Paused". Go back to the message and press play in the player to go on. The other services play on. On Linux, where the player has its own window, YouTube plays on too.
+
 One link plays at a time. Pressing **Play** on another one moves the player there. It also stops when:
 - you open another channel or leave the server
 - you close Invid's window
@@ -35,7 +37,7 @@ One link plays at a time. Pressing **Play** on another one moves the player ther
 - the message is deleted
 
 What else to know on each system:
-- **Windows.** The player hides for a moment while a menu or dialog is open, or while you're on another screen; the sound carries on. To scroll the chat, point beside the player, not at it. Twitch needs a larger player than the others: in a narrow window it waits, and goes on when there is room. The player needs Microsoft Edge WebView2, which comes with Windows 10 and 11.
+- **Windows.** The player hides for a moment while a menu or dialog is open, or while you're on another screen. The sound carries on, except YouTube's when you go to another screen or minimise Invid. To scroll the chat, point beside the player, not at it. Twitch needs a larger player than the others: in a narrow window it waits, and goes on when there is room. The player needs Microsoft Edge WebView2, which comes with Windows 10 and 11.
 - **Linux.** The player opens in a window of its own, and its message says so. **Show player** brings that window to the front, or opens it again if you closed it. It needs WebKitGTK 4.1, as Watch together does.
 
 ## Play or Watch together
