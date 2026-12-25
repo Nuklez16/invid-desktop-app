@@ -9,7 +9,8 @@ it is next updated.
 ## Who makes it
 
 Only the sender's app reads the linked page (`native/core/src/link_preview.rs`).
-Readers never contact the site: they show what the sender sealed.
+Readers never contact the site: they show what the sender sealed. Only
+pressing Play does ("Play on links" below).
 
 - The link is the first web address in the message's text, as
   `text::markup::links` finds it, outside code spans, code blocks and
@@ -42,8 +43,9 @@ Readers never contact the site: they show what the sender sealed.
   (description) and 40 (site) characters.
 - A link that is itself a picture becomes a card with the picture and the
   file's name as its title.
-- YouTube and SoundCloud links take their title, author and picture from the
-  providers' oEmbed answers, as Watch together reads titles.
+- YouTube, SoundCloud and Spotify links that `watch::parse` recognises take
+  their title, author and picture from the providers' oEmbed answers, as Watch
+  together reads titles. Twitch and Kick links are read like any page.
 - The picture is fetched under the same rules, up to 5 MiB, and must be
   `image/jpeg`, `image/png`, `image/webp` or `image/gif` both by its type and
   by its first bytes. It is decoded with bounds (at most 4096 pixels a side),
@@ -135,3 +137,60 @@ still in the text; the server keeps the picture. An edit whose text no
 longer has the link, or that the person made to remove the card, leaves the
 card out and sends `previewIds: []`, which deletes the picture. An edit never
 adds a card.
+
+## Play on links
+
+A link that a provider's own player can play gets **Play**
+(`chat/preview.rs`), which opens the personal player (`personal.rs`) above the
+chat. It adds nothing to the sealed format and sends nothing to the server.
+
+- `watch::parse` (`native/core/src/watch.rs`) decides from the link's text
+  alone. `Media::together` says whether Watch together takes it as well.
+- Play is on the message's card when the card's link plays. Otherwise it is in
+  a slim row for the first link in the text that does, looked for where a
+  card's link is (`body_links`). The row fetches nothing.
+- With Link previews off there is no card, no row and no Play.
+- Until Play is pressed, nothing contacts the provider. Then the page of
+  `native/watch` loads the provider's player, and a link without a card has its
+  title read from the provider's oEmbed answer, where there is one.
+
+| Link | Watch together | Steered by the app |
+| --- | --- | --- |
+| YouTube `watch?v=`, `youtu.be`, `shorts`, `live`, `embed` | yes | play, pause, seek, time, volume, speed |
+| SoundCloud track or set | yes | play, pause, seek, time, volume |
+| Twitch channel (`twitch.tv/<channel>`) | no | play, pause, volume |
+| Twitch video (`twitch.tv/videos/<id>`) | no | play, pause, seek, time, volume |
+| Twitch clip (`clips.twitch.tv/<slug>`, `twitch.tv/<channel>/clip/<slug>`) | no | nothing |
+| Kick channel (`kick.com/<channel>`) | no | nothing |
+| Spotify track, episode, album, playlist, show or artist (`open.spotify.com/[intl-xx/]<kind>/<id>`) | no | play, pause, seek, time |
+
+The page says what it can steer in `{"can": …}` (`invid_watch::Can`) as it
+loads an item, and the pane shows only those controls. A player that gives no
+position is never given one: a live channel reports only whether it plays, and
+a player that takes no commands reports nothing. A provider the page doesn't
+know is the error `provider`.
+
+What the page works around, as seen on Linux (WebKitGTK 4.1):
+
+- **Twitch** videos may stall before their first picture until they are
+  seeked, and lose a seek or start asked for in a stall. The page nudges a
+  stalled one every 5 seconds, three times, and checks where it is once it
+  plays. Its own seeks fire pause and play, so only a change that holds once
+  they have settled counts as the person's. A video that isn't there fires
+  nothing: after 20 seconds it is the error `twitch-silent`. A channel that
+  isn't live is `twitch-offline`.
+- **Twitch** asks for at least 400 x 300 (`invid_watch::least_size`). The Linux
+  window keeps to that. On Windows the pane or small tile stops the player and
+  says so while its box is smaller.
+- **Spotify** plays previews (about 30 seconds of a track), because nobody is
+  signed in to Spotify in the player. The pane says "Spotify preview" and has
+  **Open in Spotify**. The API has no volume, and no event for the end: it is
+  over when the position has been at the length for 2 seconds.
+- **Spotify** doesn't start when the page's language is invalid, which it is
+  with a locale such as `C.UTF-8`. The Linux player is then started with
+  `LC_ALL=en_US.UTF-8`.
+- **Kick** has no public API. Nothing is put into its frame.
+
+Watch together and the personal player each keep a `player::Web`, which holds
+what they share: starting and ending the web view or its window, its volume,
+and its place on screen. Only one of them has something to play at a time.

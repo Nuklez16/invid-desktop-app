@@ -77,7 +77,7 @@ Words in a channel message between `||` marks, drawn as a solid block until the 
 _Avoid_: Hidden text, blur
 
 **Link preview**:
-A card under a channel message that has a link: the linked page's site, title, a few lines of its description and its picture. The sender's app makes it as they type, fetching the page itself, and it goes sealed with the message, so the people who read the message never contact the linked site. The sender can send without it, or remove it later; anyone can turn **Link previews** off in Settings, which also hides other people's. Needs the `link.preview` **Feature** to send one.
+A card under a channel message that has a link: the linked page's site, title, a few lines of its description and its picture. The sender's app makes it as they type, fetching the page itself, and it goes sealed with the message, so the people who read the message never contact the linked site. The sender can send without it, or remove it later; anyone can turn **Link previews** off in Settings, which also hides other people's. On a link a provider's player can play, it has **Play**, which opens the **Personal player**; only pressing that contacts the site. Needs the `link.preview` **Feature** to send one.
 _Avoid_: Embed, unfurl, link card
 
 **Unread line**:
@@ -167,6 +167,10 @@ _Avoid_: Group, category (a category groups **Channels**)
 **Watch together**:
 A YouTube or SoundCloud link played in step for the people in a voice **Channel** who join it, each in the provider's own player. One person at a time is in control of play, pause, seeking and the queue; they can hand control to another viewer, and it passes to the earliest viewer when they leave. Only the queue and the playback position are shared, through the **Voice server**, and nothing of it is stored.
 _Avoid_: Watch party, stream (a stream is a screen share), listen along
+
+**Personal player**:
+The pane above the chat where a link plays for one person alone, in the provider's own player, after they press **Play** on it in a **Channel**'s chat: YouTube, SoundCloud, Twitch, Kick, or a preview from Spotify. Nothing of it goes to the **Voice server** and nobody else sees it, so it needs no **Feature**. There is one player: **Play** on another link replaces what it has, and joining **Watch together** closes it. In the app it is called "the player".
+_Avoid_: Embed, embedded player, media player, mini player
 
 **Admin**:
 A person who may manage a **Voice server** from the app: its **Channels**, and moving, muting, kicking and banning people. The top role: it holds every permission.

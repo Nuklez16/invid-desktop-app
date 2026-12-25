@@ -38,6 +38,8 @@ Every other link is `invalid`. The server returns the canonical `url`.
 
 **SoundCloud.** Hosts: `soundcloud.com`, `www.soundcloud.com`, `m.soundcloud.com`. The path is `/<user>/<track>` or `/<user>/sets/<set>`, and each segment matches `[A-Za-z0-9_-]{1,100}`. `mediaId` is the path without its leading slash. The canonical URL is `https://soundcloud.com/<path>`. Short links (`on.soundcloud.com`) are refused, because resolving them would mean fetching them.
 
+The desktop recognises more links than these for its personal player ([link-previews.md](link-previews.md#play-on-links)). It never sends them here: `/watch` refuses them first (`Media::together`).
+
 Only `https` and `http` schemes are accepted. Fragments are ignored.
 
 ## Requests (control stream, with `id`; reply `ok` or the usual error codes)

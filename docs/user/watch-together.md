@@ -18,6 +18,10 @@ These links work:
 - YouTube: `youtube.com/watch?v=…`, `youtu.be/…`, Shorts and live streams.
 - SoundCloud: tracks and sets (`soundcloud.com/artist/track`). Shortened `on.soundcloud.com` links don't work; open them and copy the full address.
 
+A YouTube or SoundCloud link in the chat also has a **Watch together** button, which does the same.
+
+Twitch, Kick and Spotify links can't be watched together. You can [play them for yourself](play-links.md).
+
 ## Join and leave
 
 When someone in your voice channel shares their screen or starts Watch together, a card appears above the message box, whichever text channel you're reading. Choose **Open**.
