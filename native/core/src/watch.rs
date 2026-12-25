@@ -340,7 +340,7 @@ fn twitch(host: &str, path: &str) -> Option<Media> {
     let segments = segments(path);
     let channel = |name: &str| {
         let name = name.to_ascii_lowercase();
-        (made_of(&name, 4..=25, b"_") && !TWITCH_PAGES.contains(&name.as_str())).then_some(name)
+        (made_of(&name, 3..=25, b"_") && !TWITCH_PAGES.contains(&name.as_str())).then_some(name)
     };
     let slug = |slug: &str| made_of(slug, 1..=100, b"_-");
     let (media_id, url) = match (host, segments.as_slice()) {
@@ -1429,6 +1429,12 @@ mod tests {
             let url = "https://www.twitch.tv/videos/2345678901";
             plays(link, Provider::Twitch, "video/2345678901", url);
         }
+        // The oldest channels have three characters; a video's id is text.
+        let url = "https://www.twitch.tv/xqc";
+        plays("twitch.tv/XQC", Provider::Twitch, "channel/xqc", url);
+        let url = "https://www.twitch.tv/videos/00000000001234567890";
+        let id = "video/00000000001234567890";
+        plays(url, Provider::Twitch, id, url);
         for link in [
             "https://clips.twitch.tv/BoldCleverOtter-a_B1",
             "https://www.twitch.tv/some_body/clip/BoldCleverOtter-a_B1?filter=clips",
@@ -1439,7 +1445,7 @@ mod tests {
         }
         for link in [
             "https://www.twitch.tv/",
-            "https://www.twitch.tv/abc",
+            "https://www.twitch.tv/ab",
             "https://www.twitch.tv/abcdefghijklmnopqrstuvwxyz",
             "https://www.twitch.tv/some-body",
             "https://www.twitch.tv/directory",

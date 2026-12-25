@@ -40,7 +40,7 @@ Every other link is `invalid`. The server returns the canonical `url`.
 **SoundCloud.** Hosts: `soundcloud.com`, `www.soundcloud.com`, `m.soundcloud.com`. The path is `/<user>/<track>` or `/<user>/sets/<set>`, and each segment matches `[A-Za-z0-9_-]{1,100}`. `mediaId` is the path without its leading slash. The canonical URL is `https://soundcloud.com/<path>`. Short links (`on.soundcloud.com`) are refused, because resolving them would mean fetching them.
 
 **Twitch** (feature `watch.twitch`). Hosts: `twitch.tv`, `www.twitch.tv`, `m.twitch.tv`. Forms:
-- `/<channel>`, a live stream: 4 to 25 of `[A-Za-z0-9_]`, made lower case, and not a page of the site such as `/directory`. `mediaId` is `channel/<name>`.
+- `/<channel>`, a live stream: 3 to 25 of `[A-Za-z0-9_]`, made lower case, and not a page of the site such as `/directory`. `mediaId` is `channel/<name>`.
 - `/videos/<id>`, a recording: 1 to 20 digits. `mediaId` is `video/<id>`.
 
 The canonical URLs are `https://www.twitch.tv/<channel>` and `https://www.twitch.tv/videos/<id>`. Clips are refused, because Twitch's clip player takes no commands.
