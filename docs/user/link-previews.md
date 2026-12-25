@@ -11,7 +11,7 @@ The card is made by the app of the person who sends the link, while they type it
 
 Only the first link in a message gets a card. Links inside code or a spoiler never do.
 
-If the link is a video, a track or a live channel the app can play, the card has a **Play** button. See [Play links in the chat](play-links.md).
+If the link is a video, a track or a live channel the app can play, the card has a **Play** button, and plays it in the message. See [Play links in the chat](play-links.md).
 
 ## Privacy
 

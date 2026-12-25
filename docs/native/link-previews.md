@@ -141,8 +141,9 @@ adds a card.
 ## Play on links
 
 A link that a provider's own player can play gets **Play**
-(`chat/preview.rs`), which opens the personal player (`personal.rs`) above the
-chat. It adds nothing to the sealed format and sends nothing to the server.
+(`chat/preview.rs`), which plays it in its message with the personal player
+(`personal.rs`). It adds nothing to the sealed format and sends nothing to the
+server.
 
 - `watch::parse` (`native/core/src/watch.rs`) decides from the link's text
   alone. `Media::together_on` says whether Watch together takes it as well, on
@@ -166,7 +167,8 @@ chat. It adds nothing to the sealed format and sends nothing to the server.
 | Spotify track, episode, album, playlist, show or artist (`open.spotify.com/[intl-xx/]<kind>/<id>`) | no | play, pause, seek, time, mute |
 
 The page says what it can steer in `{"can": …}` (`invid_watch::Can`) as it
-loads an item, and the pane shows only those controls. A player that gives no
+loads an item. A message has the provider's own controls, and the app adds
+mute where there is no volume. A player that gives no
 position is never given one: a live channel reports only whether it plays, and
 a player that takes no commands reports nothing. A provider the page doesn't
 know is the error `provider`.
@@ -188,17 +190,48 @@ What the page works around, as seen with WebKitGTK 4.1 and WebView2 159:
   that. A clip that is gone, like a Kick channel
   that isn't live, says so only inside its frame.
 - **Twitch** asks for at least 400 x 300 (`invid_watch::least_size`). The Linux
-  window keeps to that. On Windows the pane gives it the height, hiding the chat
-  where the window is too low for both; where its box is still smaller, as in a
-  small tile, the player waits and says so (`player::measured`).
+  window keeps to that. In a message its player is 534 x 300, and never lower
+  than 300 pixels; where the chat is narrower than 400 it waits and says so
+  (`player::measured`). Watch together's pane gives it the height, hiding the
+  chat where the window is too low for both, but not for the next item in the
+  queue while someone has the chat open.
+- **Twitch** gives no reason for a stop: a stream that fails after an ad, as
+  WebKitGTK's sometimes does ("Error #4000"), looks like the person pausing.
 - **Spotify** plays previews (about 30 seconds of a track), because nobody is
-  signed in to Spotify in the player. The pane says "Spotify preview" and has
-  **Open in Spotify**. The API has no volume, and no event for the end: it is
-  over when the position has been at the length for 2 seconds.
+  signed in to Spotify in the player; **Open in Spotify** has the whole. The
+  API has no volume, and no event for the end: it is over when the position
+  has been at the length for 2 seconds.
 - **Spotify** doesn't start when the page's language is invalid, which it is
-  with a locale such as `C.UTF-8`. The Linux player is then started with
-  `LC_ALL=en_US.UTF-8`.
-- **Kick** has no public API. Nothing is put into its frame.
+  with a locale such as `C.UTF-8`. WebKitGTK takes the language from `LC_ALL`,
+  `LC_CTYPE` or `LANG`, not from `LC_MESSAGES`. The Linux player is then
+  started with the language of `LC_MESSAGES` or `LANG` if one names one, else
+  with `en_US.UTF-8`; any other locale is left alone.
+- **Kick** has no public API. Nothing is put into its frame. That frame and a
+  Twitch clip's are sandboxed: they can't take the page elsewhere.
+- **Blocked starts.** YouTube may refuse to start by itself. The page then says
+  `blocked`, which nobody takes for a pause.
+
+The page is served on `127.0.0.1`, once per process, with a random key in it.
+The app hears only messages that start with that key, so a provider's frame
+can't speak for the page; `closed` is never heard from a page at all. The web
+view's top page can only be that page, and it opens no windows.
+
+### In the message
+
+- `invid_watch::inline_size` has each player's size at 100%. Videos keep their
+  shape in a narrower chat. The sound players are 152, 352 or 166 pixels high
+  at every interface scale, as they are made. `window_size` gives the Linux
+  window the same shape.
+- The chat's list drops rows that are out of sight, so the chat keeps the
+  player, not the row. Out of sight it plays on, and `Chat::player_bar` shows.
+  A deleted message ends it, and so does opening another channel.
+- On Windows the web view is a child window above everything the app draws. The
+  box's paint records where it is and which part is in sight, and right after
+  that frame the view is moved there and cut to that part with `SetWindowRgn`,
+  less what the app draws over the messages (`Web::under`: "Jump to present",
+  the message buttons, the pickers). It shows only while the last frame painted
+  its box (`player::new_frame`). A poll every 150 ms hides it under menus and
+  dialogs.
 
 Watch together and the personal player each keep a `player::Web`, which holds
 what they share: starting and ending the web view or its window, its volume,

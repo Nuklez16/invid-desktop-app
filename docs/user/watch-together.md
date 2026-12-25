@@ -101,7 +101,7 @@ The queue button shows only while Watch together is the large one.
 
 ## Small windows
 
-In a low window, the controls have a chat button: **Hide the chat** or **Show the chat**. With the chat hidden, the video fills the space. In a very low window the chat starts hidden. With Twitch, which needs a larger player, that happens a little sooner. A dot on the button means something new has arrived in the chat.
+In a low window, the controls have a chat button: **Hide the chat** or **Show the chat**. With the chat hidden, the video fills the space. In a very low window the chat starts hidden. With Twitch, which needs a larger player, that happens a little sooner. If the queue moves on to Twitch while the chat shows, the chat stays, and the player says that it needs more room: choose **Hide the chat** to give it that. A dot on the button means something new has arrived in the chat.
 
 ## When it can't play
 
@@ -112,7 +112,7 @@ The video area says why.
 | Its owner doesn't allow it to play outside YouTube. | The person in control presses **Skip**. |
 | This video was removed or made private. (and other player errors) | The person in control presses **Skip**. |
 | This channel isn't live right now. | The person in control presses **Skip**. |
-| Twitch needs a larger player. | Make it the large one, or give the window more room. The others carry on, and you rejoin them where they are. |
+| Twitch needs a larger player. | Make it the large one, hide the chat, or give the window more room. The others carry on, and you rejoin them where they are. |
 | The queue is empty. | The person in control presses **Add a link**, which puts `/watch ` in the message box. |
 | Install Microsoft Edge WebView2 to watch together. | Install it, then press **Try again**. |
 | Waiting for ben's screen… | Wait for the picture. |
