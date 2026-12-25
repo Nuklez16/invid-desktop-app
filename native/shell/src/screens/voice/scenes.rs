@@ -130,6 +130,16 @@ pub const SCENES: &[&str] = &[
     // while a link is typed.
     "voice-link-preview",
     "voice-link-preview-composer",
+    // After desktop 1.10: Play on links in the chat, on a card and in the
+    // slim row; and the personal player it opens, for a video the app
+    // steers, a live channel, a clip it can't, a preview, and beside ben's share.
+    "voice-play-links",
+    "voice-play-video",
+    "voice-play-live",
+    "voice-play-clip",
+    "voice-play-spotify",
+    "voice-play-error",
+    "voice-play-tile",
     // Streams and Watch together: the cards over the message box (C1, C4,
     // C3 in docs/local/streams-watch-together/screens).
     "share-card",
@@ -389,6 +399,58 @@ fn link_preview_view(state: &str) -> View {
     });
     view.text.messages = Arc::new(vec![wide, small, text_only]);
     as_me(&mut view, BEN);
+    view
+}
+
+/// The message whose card has Play in the voice-play scenes.
+const PLAY_CARD: u64 = 74;
+
+/// Lobby's chat with links that play: a video's card, which Watch together
+/// takes too, and a live channel and a clip without cards. Ben's share is
+/// open too in voice-play-tile.
+fn play_links_view(state: &str) -> View {
+    use invid_core::text::LinkPreview;
+    let mut view = if state == "voice-play-tile" {
+        let mut view = share_view();
+        as_me(&mut view, ANA);
+        view
+    } else {
+        let mut view = link_preview_view("");
+        as_me(&mut view, ANA);
+        view
+    };
+    view.community.server.features.push("watch".into());
+    view.voice.channel = Some("lobby".into());
+    view.voice.watch.can_start = true;
+    let mut card = message(
+        PLAY_CARD,
+        (BEN, "ben"),
+        "that match from last night https://www.youtube.com/watch?v=M7lc1UVf-VE",
+        9,
+        false,
+    );
+    card.preview = Some(LinkPreview {
+        url: "https://www.youtube.com/watch?v=M7lc1UVf-VE".into(),
+        title: "Ranked scrim highlights — week 12".into(),
+        description: Some("Modes Server".into()),
+        site: Some("YouTube".into()),
+        image: Some((480, 270)),
+    });
+    let live = message(
+        75,
+        (CARA, "cara"),
+        "she's live now: https://www.twitch.tv/some_body",
+        5,
+        false,
+    );
+    let clip = message(
+        76,
+        (BEN, "ben"),
+        "this one https://clips.twitch.tv/BoldCleverOtter",
+        2,
+        false,
+    );
+    view.text.messages = Arc::new(vec![card, live, clip]);
     view
 }
 
@@ -1947,6 +2009,9 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         "voice-link-preview" | "voice-link-preview-composer" => {
             (fns(), Some(live(link_preview_view(state), None)), None)
         }
+        s if s.starts_with("voice-play-") => {
+            (fns(), Some(live(play_links_view(state), None)), None)
+        }
         "voice-jump" => (fns(), Some(live(jump_view(), None)), None),
         "voice-image-sending" | "voice-image-failed" => (
             fns(),
@@ -2191,7 +2256,7 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         || state.starts_with("both-")
         || matches!(
             state,
-            "voice-share-reduced" | "voice-watching-lossy" | "voice-unstable"
+            "voice-play-tile" | "voice-share-reduced" | "voice-watching-lossy" | "voice-unstable"
         )
     {
         if matches!(
@@ -2409,6 +2474,67 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
                 c.fixture_picture(LINK_SMALL, invid_core::text::PREVIEW, square);
             }
         });
+    }
+    if state.starts_with("voice-play-") {
+        let chat = screen.read(cx).chat().clone();
+        chat.update(cx, |c, _| {
+            if let Some(wide) = gradient(480, 270) {
+                c.fixture_picture(PLAY_CARD, invid_core::text::PREVIEW, wide);
+            }
+        });
+        let all = invid_watch::Can {
+            play: true,
+            seek: true,
+            time: true,
+            volume: true,
+            mute: true,
+        };
+        let (link, title, can, place) = match state {
+            "voice-play-live" => (
+                "https://www.twitch.tv/some_body",
+                None,
+                invid_watch::Can {
+                    seek: false,
+                    time: false,
+                    ..all
+                },
+                None,
+            ),
+            "voice-play-clip" => (
+                "https://clips.twitch.tv/BoldCleverOtter",
+                None,
+                Default::default(),
+                None,
+            ),
+            "voice-play-spotify" => (
+                "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC",
+                Some("Slow Morning".to_owned()),
+                invid_watch::Can {
+                    volume: false,
+                    mute: false,
+                    ..all
+                },
+                Some((12_000, 29_700)),
+            ),
+            _ => (
+                "https://youtu.be/M7lc1UVf-VE",
+                Some("Ranked scrim highlights — week 12".to_owned()),
+                all,
+                Some((83_000, 600_000)),
+            ),
+        };
+        if state != "voice-play-links"
+            && let Some(media) = invid_core::watch::parse(link)
+        {
+            let panes = chat.read(cx).panes.clone();
+            panes.update(cx, |p, cx| p.play(media, title, cx));
+            let error = (state == "voice-play-error").then_some("unreachable");
+            let personal = panes.read(cx).personal.clone();
+            personal.update(cx, |p, cx| p.heard_for_preview(can, place, error, cx));
+            if state == "voice-play-tile" {
+                panes.update(cx, |p, cx| p.make_large(super::model::Live::Share(BEN), cx));
+            }
+        }
     }
     if state == "voice-link-preview-composer" {
         // A link typed: its card above the box, ready to go with it.
