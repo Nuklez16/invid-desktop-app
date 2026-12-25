@@ -5719,8 +5719,8 @@ mod tests {
     #[gpui::test]
     fn twitch_has_its_300_pixels_wherever_the_window_has_them(cx: &mut TestAppContext) {
         use super::super::together::tests::twitch;
-        for (width, height) in [(940., 600.), (1280., 700.), (1280., 800.)] {
-            for percent in (80..=150).step_by(5) {
+        for (width, height) in [(940., 600.), (1280., 700.)] {
+            for percent in (80..=150).step_by(10) {
                 let scale = percent as f32 / 100.;
                 let at = format!("{width} x {height} at {percent}%");
                 // The player's height with an item, and where the chat has

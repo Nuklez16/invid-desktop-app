@@ -4142,7 +4142,8 @@ mod pane_tests {
         // The least window: the chat gives way, and the pane fills it.
         let room = at(600., None);
         assert_eq!((room.chat, room.small), (ChatPart::Hidden, true));
-        assert!(600. - ABOVE - PANE_ROWS >= 300.);
+        let filled = 600. - ABOVE - PANE_ROWS;
+        assert!(filled >= 300., "{filled}");
         // From 657 both fit.
         let room = at(657., None);
         assert_eq!(room.chat, ChatPart::Shown);
