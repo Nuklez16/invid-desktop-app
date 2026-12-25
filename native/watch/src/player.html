@@ -6,193 +6,564 @@
 <title>Watch together</title>
 <style>
   html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
-  #youtube, #soundcloud, #youtube iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+  #youtube, #soundcloud, #frame, #youtube iframe, #frame > *, #frame iframe {
+    position: absolute; inset: 0; width: 100%; height: 100%; border: 0;
+  }
   .hidden { display: none; }
 </style>
 </head>
 <body>
 <div id="youtube" class="hidden"><div id="yt"></div></div>
 <iframe id="soundcloud" class="hidden" allow="autoplay; encrypted-media"></iframe>
+<div id="frame" class="hidden"></div>
 <script>
 "use strict";
-// Watch together's player: the app sends commands through invid.run(), the
-// page answers through window.ipc. Changes the person makes in the
-// provider's own controls are told as {"user": ...}; the app decides what
-// they mean (only the person in control steers the session). Reports say
-// whether the player is buffering, and which speeds it offers ({"rates"}),
-// so the app can let a stall pass and catch up by speed ({"rate": 125}).
-const say = (m) => window.ipc.postMessage(JSON.stringify(m));
+// The providers' own players, steered by the app: Watch together's, and the
+// one a person plays a link from the chat in. The app sends commands through
+// invid.run(), the page answers through window.ipc. Changes the person makes
+// in the provider's own controls are told as {"user": ...}; the app decides
+// what they mean (in Watch together, only the person in control steers the
+// session). Reports say whether the player is buffering, and which speeds it
+// offers ({"rates"}), so the app can let a stall pass and catch up by speed
+// ({"rate": 125}). {"can"} says what of an item can be steered and told: the
+// page never makes up a position a player doesn't give.
+//
+// The web view gives every frame the way to the app, the providers' too. The
+// app put a key in this page as it served it and takes only what begins with
+// it: other frames can't read this page.
+const KEY = "";
+const say = (m) => window.ipc.postMessage(KEY + JSON.stringify(m));
 const now = () => Date.now();
 
-let kind = null;          // "youtube" | "soundcloud"
-let yt = null, ytReady = null;
-let sc = null;
-let pending = null;       // a load waiting for its player
+let current = null;       // the player with the item, one of `players`
+let can = null;           // what it can do with it
+let loads = 0;            // counts loads, so one overtaken gives up
 let quietUntil = 0;       // seeks just after our own changes aren't the person's
 let last = null;          // {ms, at, playing} at the last report
 let volume = 100;
+// The person uses the players' own controls, as inside a message in the chat:
+// SoundCloud's is its small one, and each has the volume it was left at.
+let ownControls = false;
 // Whether the app last asked to play. A player that settles in the other
 // state was changed by the person; buffering and loading are not.
 let wantPlaying = false;
 
 function quiet() { quietUntil = now() + 3000; }
-function settled(playing, ms) {
-  if (playing === wantPlaying) return;
+function settled(player, playing) {
+  if (player !== current || playing === wantPlaying) return;
   wantPlaying = playing;
   quiet();
-  say({ user: playing ? "play" : "pause", ms });
+  say({ user: playing ? "play" : "pause", ms: player.ms() });
 }
+
+// The item doesn't play: nothing more is reported or steered, until the next.
+function failed(error) {
+  const own = current;
+  stop();
+  if (own) own.stop();
+  say({ error });
+}
+
+const UNREACHABLE = "unreachable";
+// A provider's script, fetched once: `hook(up)` where it calls back when it
+// is ready, which may be after it has loaded. One that couldn't be fetched
+// is fetched again for the next load.
+function api(src, hook) {
+  let got = null;
+  return () => got ??= new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = src;
+    if (hook) hook(resolve); else s.onload = () => resolve();
+    s.onerror = () => { got = null; reject(UNREACHABLE); };
+    document.head.appendChild(s);
+  });
+}
+
+const EVERYTHING = { play: true, seek: true, time: true, volume: true, mute: true };
+// The app mutes the web view, whatever the player takes.
+const NOTHING = { play: false, seek: false, time: false, volume: false, mute: true };
+
+// A player: what it can do with an item, load(item, stale) (`stale` says
+// another load has overtaken it), stop, and what `can` says of the rest.
+const player = (own) => ({
+  can: () => NOTHING, load() {}, stop() {}, play() {}, pause() {}, seek() {},
+  volume() {}, rate() {}, ms: () => 0, duration: () => 0, playing: () => false,
+  buffering: () => false, speed: () => 1,
+  // Whether a jump seen now may be the person seeking.
+  sought: () => own.playing() === wantPlaying, ...own,
+});
 
 // YouTube -----------------------------------------------------------------
-function youtubeApi() {
-  if (ytReady) return ytReady;
-  ytReady = new Promise((resolve) => {
-    window.onYouTubeIframeAPIReady = () => resolve();
-    const s = document.createElement("script");
-    s.src = "https://www.youtube.com/iframe_api";
-    s.onerror = () => say({ error: "unreachable" });
-    document.head.appendChild(s);
-  });
-  return ytReady;
-}
-
-async function loadYoutube(item) {
-  await youtubeApi();
-  const start = Math.floor(item.startMs / 1000);
-  if (!yt) {
-    await new Promise((resolve) => {
-      yt = new YT.Player("yt", {
-        videoId: item.mediaId,
-        playerVars: { autoplay: item.playing ? 1 : 0, playsinline: 1, start,
-                      origin: location.origin, enablejsapi: 1, rel: 0 },
-        events: {
-          onReady: () => resolve(),
-          onStateChange: (e) => youtubeState(e.data),
-          onError: (e) => say({ error: "youtube-" + e.data }),
-        },
-      });
-    });
-  } else {
-    if (item.playing) yt.loadVideoById({ videoId: item.mediaId, startSeconds: start });
-    else yt.cueVideoById({ videoId: item.mediaId, startSeconds: start });
+const youtube = (() => {
+  let yt = null, up = null;
+  const loadApi = api("https://www.youtube.com/iframe_api",
+    (up) => { window.onYouTubeIframeAPIReady = () => up(); });
+  // The speeds this video offers: usually 0.25 to 2.
+  function rates() {
+    const rates = yt && yt.getAvailablePlaybackRates ? yt.getAvailablePlaybackRates() : [];
+    say({ rates: Array.isArray(rates) ? rates : [] });
   }
-  yt.setVolume(volume);
-  if (yt.setPlaybackRate) yt.setPlaybackRate(1);
-  if (item.startMs % 1000) yt.seekTo(item.startMs / 1000, true);
-  if (item.playing) yt.playVideo(); else yt.pauseVideo();
-  say({ ready: true });
-  youtubeRates();
-}
-
-// The speeds this video offers: usually 0.25 to 2.
-function youtubeRates() {
-  const rates = yt && yt.getAvailablePlaybackRates ? yt.getAvailablePlaybackRates() : [];
-  say({ rates: Array.isArray(rates) ? rates : [] });
-}
-
-function youtubeState(state) {
-  if (state === YT.PlayerState.ENDED) { say({ ended: true }); return; }
-  if (state === YT.PlayerState.PLAYING) youtubeRates();
-  if (state === YT.PlayerState.PLAYING) settled(true, youtubeMs());
-  if (state === YT.PlayerState.PAUSED) settled(false, youtubeMs());
-}
-const youtubeMs = () => Math.round((yt && yt.getCurrentTime ? yt.getCurrentTime() : 0) * 1000);
+  function changed(state) {
+    if (current !== self) return;
+    if (state === YT.PlayerState.ENDED) { say({ ended: true }); return; }
+    if (state === YT.PlayerState.PLAYING) rates();
+    if (state === YT.PlayerState.PLAYING) settled(self, true);
+    if (state === YT.PlayerState.PAUSED) settled(self, false);
+  }
+  // Whether it is in one of these states, by name; not before it is up.
+  const is = (...states) => !!(yt && yt.getPlayerState) &&
+    states.some((state) => YT.PlayerState[state] === yt.getPlayerState());
+  const self = player({
+    can: () => EVERYTHING,
+    async load(item, stale) {
+      await loadApi();
+      if (stale()) return;
+      const start = Math.floor(item.startMs / 1000);
+      const first = !yt;
+      if (first) {
+        up = new Promise((resolve) => {
+          yt = new YT.Player("yt", {
+            videoId: item.mediaId,
+            playerVars: { autoplay: wantPlaying ? 1 : 0, playsinline: 1, start,
+                          origin: location.origin, enablejsapi: 1, rel: 0 },
+            events: {
+              onReady: () => resolve(),
+              onStateChange: (e) => changed(e.data),
+              onError: (e) => { if (current === self) failed("youtube-" + e.data); },
+            },
+          });
+        });
+      }
+      await up;
+      if (stale()) {
+        if (current !== self) self.stop();
+        return;
+      }
+      // What was asked last: it may have been paused while this loaded.
+      if (!first) {
+        if (wantPlaying) yt.loadVideoById({ videoId: item.mediaId, startSeconds: start });
+        else yt.cueVideoById({ videoId: item.mediaId, startSeconds: start });
+      }
+      if (!ownControls) yt.setVolume(volume);
+      if (yt.setPlaybackRate) yt.setPlaybackRate(1);
+      if (item.startMs % 1000) yt.seekTo(item.startMs / 1000, true);
+      if (wantPlaying) yt.playVideo(); else yt.pauseVideo();
+      say({ ready: true });
+      rates();
+    },
+    stop() { if (yt && yt.stopVideo) yt.stopVideo(); },
+    play() { if (yt && yt.playVideo) yt.playVideo(); },
+    pause() { if (yt && yt.pauseVideo) yt.pauseVideo(); },
+    seek(ms) { if (yt && yt.seekTo) yt.seekTo(ms / 1000, true); },
+    volume(v) { if (yt && yt.setVolume) yt.setVolume(v); },
+    rate(r) { if (yt && yt.setPlaybackRate) yt.setPlaybackRate(r); },
+    ms: () => Math.round((yt && yt.getCurrentTime ? yt.getCurrentTime() : 0) * 1000),
+    duration: () => Math.round((yt && yt.getDuration ? yt.getDuration() : 0) * 1000),
+    playing: () => is("PLAYING", "BUFFERING"),
+    // Meaning to play but waiting for data.
+    buffering: () => is("BUFFERING"),
+    speed: () => (yt && yt.getPlaybackRate ? yt.getPlaybackRate() : 1) || 1,
+  });
+  return self;
+})();
 
 // SoundCloud ----------------------------------------------------------------
-let scApi = null;
-function soundcloudApi() {
-  if (scApi) return scApi;
-  scApi = new Promise((resolve) => {
-    const s = document.createElement("script");
-    s.src = "https://w.soundcloud.com/player/api.js";
-    s.onload = () => resolve();
-    s.onerror = () => say({ error: "unreachable" });
-    document.head.appendChild(s);
+const soundcloud = (() => {
+  let sc = null;
+  const loadApi = api("https://w.soundcloud.com/player/api.js");
+  let at = { playing: false, ms: 0, duration: 0, progressAt: 0 };
+  let loading = false;    // the widget plays and pauses as it loads
+  const self = player({
+    can: () => EVERYTHING,
+    async load(item, stale) {
+      await loadApi();
+      if (stale()) return;
+      const frame = document.getElementById("soundcloud");
+      const src = "https://w.soundcloud.com/player/?visual=" + !ownControls +
+        "&show_comments=false&url=" +
+        encodeURIComponent(item.url);
+      loading = true;
+      const start = () => {
+        if (stale()) {
+          if (current !== self) sc.pause();
+          return;
+        }
+        sc.getDuration((ms) => { at.duration = Math.round(ms || 0); });
+        if (!ownControls) sc.setVolume(volume);
+        sc.seekTo(item.startMs);
+        at.ms = item.startMs;
+        // As asked last: it may have been paused while this loaded.
+        if (wantPlaying) sc.play(); else sc.pause();
+        setTimeout(() => { loading = false; }, 1500);
+        say({ ready: true });
+        // The widget has no speed control: the app jumps instead.
+        say({ rates: [] });
+      };
+      if (!sc) {
+        frame.src = src + "&auto_play=" + (wantPlaying ? "true" : "false");
+        sc = SC.Widget(frame);
+        sc.bind(SC.Widget.Events.READY, start);
+        sc.bind(SC.Widget.Events.FINISH, () => { if (current === self) say({ ended: true }); });
+        sc.bind(SC.Widget.Events.ERROR, () => {
+          if (current === self) failed("soundcloud");
+        });
+        // The widget pauses for a moment as it buffers: a state counts once
+        // it has held for most of a second.
+        const held = (playing) => setTimeout(() => {
+          if (!loading && at.playing === playing) settled(self, playing);
+        }, 800);
+        sc.bind(SC.Widget.Events.PLAY, () => {
+          if (!at.playing) at.progressAt = now();
+          at.playing = true;
+          held(true);
+        });
+        sc.bind(SC.Widget.Events.PAUSE, () => { at.playing = false; held(false); });
+        sc.bind(SC.Widget.Events.PLAY_PROGRESS, (e) => {
+          at.ms = Math.round(e.currentPosition);
+          at.progressAt = now();
+        });
+      } else {
+        sc.load(item.url, { auto_play: wantPlaying, visual: !ownControls,
+                            show_comments: false, callback: start });
+      }
+    },
+    stop() { if (sc) sc.pause(); },
+    play() { if (sc) sc.play(); },
+    pause() { if (sc) sc.pause(); },
+    seek(ms) { if (sc) { sc.seekTo(ms); at.ms = ms; } },
+    volume(v) { if (sc) sc.setVolume(v); },
+    ms: () => at.ms,
+    duration: () => at.duration,
+    playing: () => at.playing,
+    // The widget doesn't say: playing without progress for a second is
+    // taken as buffering.
+    buffering: () => at.playing && now() - at.progressAt > 1000,
   });
-  return scApi;
+  return self;
+})();
+
+// What the players below share: one place, emptied when they stop, which
+// ends their sound whatever they can be told.
+function mount(element) { document.getElementById("frame").replaceChildren(element); }
+function unmount() { document.getElementById("frame").replaceChildren(); }
+function iframe(src, loaded) {
+  const frame = document.createElement("iframe");
+  frame.allow = "autoplay; encrypted-media; fullscreen; picture-in-picture";
+  frame.allowFullscreen = true;
+  // What is in it can't take this page elsewhere.
+  frame.sandbox = "allow-scripts allow-same-origin allow-popups allow-presentation";
+  frame.onload = loaded;
+  frame.src = src;
+  mount(frame);
+  return frame;
+}
+// A frame that takes no commands and says nothing: up once it has loaded,
+// whatever is in it.
+function deaf(src) {
+  const turn = loads;
+  iframe(src, () => { if (turn === loads) { say({ ready: true }); say({ rates: [] }); } });
 }
 
-let scState = { playing: false, ms: 0, duration: 0, progressAt: 0 };
-let scLoading = false;    // the widget plays and pauses as it loads
-async function loadSoundcloud(item) {
-  await soundcloudApi();
-  const frame = document.getElementById("soundcloud");
-  const src = "https://w.soundcloud.com/player/?visual=true&show_comments=false&url=" +
-    encodeURIComponent(item.url);
-  scLoading = true;
-  const start = () => {
-    sc.getDuration((ms) => { scState.duration = Math.round(ms || 0); });
-    sc.setVolume(volume);
-    sc.seekTo(item.startMs);
-    scState.ms = item.startMs;
-    if (item.playing) sc.play(); else sc.pause();
-    setTimeout(() => { scLoading = false; }, 1500);
-    say({ ready: true });
-    // The widget has no speed control: the app jumps instead.
-    say({ rates: [] });
+// Twitch ----------------------------------------------------------------------
+// Its JS API: play, pause and volume for all but clips; seeking and the
+// position for videos only. Clips have a player of their own that takes no
+// commands.
+const twitch = (() => {
+  const loadApi = api("https://player.twitch.tv/js/embed/v1.js");
+  let tw = null, live = false, playing = false;
+  let up = false;         // it has said it is ready
+  let started = false;    // it has played; before that a pause isn't one
+  let aired = false;      // its picture was seen here, not only asked for
+  let target = null;      // where a video is to be, until it is seen there
+  let playedAt = 0;       // when it last began playing, or was seeked
+  let pausedAt = 0;       // when it last said it paused,
+  let seekedAt = 0;       // and that it was seeked
+  let stalled = false;    // it paused only to load after a seek
+  let plays = 0;          // counts plays asked for, so only the last one counts
+  let checks = 0;         // counts checks, so only the last one counts
+  const parts = (item) => {
+    const cut = item.mediaId.indexOf("/");
+    return [item.mediaId.slice(0, cut), item.mediaId.slice(cut + 1)];
   };
-  if (!sc) {
-    frame.src = src + "&auto_play=" + (item.playing ? "true" : "false");
-    sc = SC.Widget(frame);
-    sc.bind(SC.Widget.Events.READY, start);
-    sc.bind(SC.Widget.Events.FINISH, () => say({ ended: true }));
-    sc.bind(SC.Widget.Events.ERROR, () => say({ error: "soundcloud" }));
-    // The widget pauses for a moment as it buffers: a state counts once
-    // it has held for most of a second.
-    const held = (playing) => setTimeout(() => {
-      if (!scLoading && scState.playing === playing) settled(playing, scState.ms);
-    }, 800);
-    sc.bind(SC.Widget.Events.PLAY, () => {
-      if (!scState.playing) scState.progressAt = now();
-      scState.playing = true;
-      held(true);
-    });
-    sc.bind(SC.Widget.Events.PAUSE, () => { scState.playing = false; held(false); });
-    sc.bind(SC.Widget.Events.PLAY_PROGRESS, (e) => {
-      scState.ms = Math.round(e.currentPosition);
-      scState.progressAt = now();
-    });
-  } else {
-    sc.load(item.url, { auto_play: item.playing, visual: true, show_comments: false, callback: start });
-  }
-}
+  // A live channel's length may be 0 or not a number.
+  const seconds = (s) => Number.isFinite(s) && s > 0 ? Math.round(s * 1000) : 0;
+  const at = () => seconds(tw.getCurrentTime());
+  const loud = (v) => {
+    if (!tw || !up || ownControls) return;
+    tw.setVolume(v / 100);
+    tw.setMuted(v === 0);
+  };
+  const jump = (ms) => { quiet(); playedAt = now(); tw.seek(ms / 1000); };
+  // Where it should be, and whether it is about there. For a second or two
+  // after a seek it still tells the place before.
+  const should = () => target + (playing ? now() - playedAt : 0);
+  const there = () => Math.abs(at() - should()) < 5000;
+  // Its own form: 1h2m3s. Without one it goes on from where this person
+  // last watched.
+  const clock = (ms) => {
+    const s = Math.floor(ms / 1000);
+    return Math.floor(s / 3600) + "h" + Math.floor(s / 60) % 60 + "m" + s % 60 + "s";
+  };
+  // A seek asked for in a stall is lost, and so is the start: once it plays,
+  // asked for again.
+  const check = (left) => {
+    const own = tw, turn = ++checks;
+    setTimeout(() => {
+      if (tw !== own || turn !== checks || target === null || !playing) return;
+      if (left && !there()) { jump(target); check(left - 1); }
+      // From here it tells for itself where it is.
+      else { target = null; quiet(); }
+    }, 2500);
+  };
+  // It may ignore a play, as just after it was made larger: asked again
+  // until it says that it plays.
+  const insist = (left) => {
+    const own = tw, turn = ++plays;
+    tw.play();
+    setTimeout(() => {
+      if (left && tw === own && turn === plays) insist(left - 1);
+    }, 1500);
+  };
+  const self = player({
+    can: (item) => ({
+      channel: { ...EVERYTHING, seek: false, time: false },
+      video: EVERYTHING,
+    })[parts(item)[0]] || NOTHING,
+    async load(item, stale) {
+      const [what, id] = parts(item);
+      self.stop();
+      if (what === "clip") {
+        deaf("https://clips.twitch.tv/embed?clip=" + encodeURIComponent(id) +
+          "&parent=" + encodeURIComponent(location.hostname) + "&autoplay=" + !!item.playing);
+        return;
+      }
+      if (what !== "channel" && what !== "video") { failed("load"); return; }
+      await loadApi();
+      if (stale()) return;
+      live = what === "channel";
+      target = live ? null : item.startMs;
+      const box = document.createElement("div");
+      box.id = "twitch";
+      mount(box);
+      const autoplay = wantPlaying;
+      const own = new Twitch.Player("twitch", {
+        width: "100%", height: "100%", parent: [location.hostname],
+        autoplay, muted: false,
+        ...(live ? { channel: id }
+                 : { video: id, time: clock(item.startMs) }),
+      });
+      tw = own;
+      const after = (ms, f) => setTimeout(() => { if (tw === own) f(); }, ms);
+      const on = (event, f) => own.addEventListener(event, () => { if (tw === own) f(); });
+      // It pauses for its ads and its errors just as for the person, and
+      // doesn't say which: a change is only reported, never called theirs.
+      const became = (state) => {
+        if (state && !playing) playedAt = now();
+        playing = state;
+      };
+      // A seek pauses it until it has loaded there, however long that takes.
+      const loading = () => {
+        if (!wantPlaying) return;
+        const own = seekedAt;
+        playing = stalled = true;
+        after(10000, () => {
+          if (stalled && own === seekedAt) { stalled = false; became(false); }
+        });
+      };
+      // A video may stall before its first picture, until it is seeked.
+      const nudge = (left) => after(5000, () => {
+        if (started) return;
+        if (wantPlaying) { jump(target || 0); own.play(); }
+        if (left > 1) nudge(left - 1);
+      });
+      // It says nothing at all of a video that isn't there.
+      after(20000, () => { if (!up) failed("twitch-silent"); });
+      on(Twitch.Player.READY, () => {
+        up = true;
+        loud(volume);
+        say({ ready: true });
+        say({ rates: [] });
+        // The app may have asked for the other while it loaded.
+        if (!wantPlaying) own.pause();
+        else if (!autoplay) own.play();
+        if (!live) nudge(3);
+      });
+      on(Twitch.Player.PLAY, () => { if (started) became(true); });
+      on(Twitch.Player.PLAYING, () => {
+        // Its start is no one's seek.
+        if (!started) quiet();
+        started = aired = true;
+        // Loading held its place.
+        if (stalled) playedAt = now();
+        stalled = false;
+        plays += 1;
+        became(true);
+        if (target !== null) check(3);
+      });
+      on(Twitch.Player.PAUSE, () => {
+        if (!started || stalled) return;
+        pausedAt = now();
+        became(false);
+        if (now() - seekedAt < 800) loading();
+      });
+      on(Twitch.Player.SEEK, () => {
+        if (!started) return;
+        if (now() >= quietUntil) target = null;
+        seekedAt = now();
+        if (!playing && now() - pausedAt < 800) loading();
+      });
+      // It waits for a press in the player itself, as before its start.
+      on(Twitch.Player.PLAYBACK_BLOCKED, () => {
+        started = playing = stalled = false;
+        say({ blocked: true });
+      });
+      on(Twitch.Player.ENDED, () => { playing = false; say({ ended: true }); });
+      // A stream that played here and goes offline is over. One that
+      // wasn't live to begin with never started, so it didn't end.
+      on(Twitch.Player.OFFLINE, () => {
+        if (!live) return;
+        if (aired) say({ ended: true });
+        failed("twitch-offline");
+      });
+    },
+    stop() {
+      tw = null;
+      plays += 1;
+      up = started = aired = playing = stalled = false;
+      pausedAt = seekedAt = 0;
+      target = null;
+      unmount();
+    },
+    play() { if (up) insist(3); },
+    pause() {
+      plays += 1;
+      if (stalled) playing = stalled = false;
+      if (up) tw.pause();
+    },
+    seek(ms, moved) {
+      if (!tw || live) return;
+      // Played or paused where it is already: a seek would only make it
+      // load again. A move is one however short: the app corrects drift.
+      if (!moved && started && target === null && Math.abs(at() - ms) < 1000) return;
+      target = ms;
+      if (up) { jump(ms); check(3); }
+    },
+    volume: loud,
+    ms: () => !tw || live ? 0 : target === null || there() ? at() : target,
+    duration: () => tw && up && !live ? seconds(tw.getDuration()) : 0,
+    playing: () => playing || (!!tw && !started && wantPlaying),
+    // The person's seeks fire its event. A place that changes without one,
+    // as when it fails, is nobody's.
+    sought: () => stalled || now() - seekedAt < 5000,
+    // It doesn't tell buffering, but before its first picture it is.
+    buffering: () => !!tw && (stalled || (!started && wantPlaying)),
+  });
+  return self;
+})();
+
+// Kick --------------------------------------------------------------------------
+// A frame with no API: the person uses the player's own controls.
+const kick = player({
+  load(item) {
+    deaf("https://player.kick.com/" + encodeURIComponent(item.mediaId) +
+      "?autoplay=" + !!item.playing + "&muted=false");
+  },
+  stop: unmount,
+});
+
+// Spotify -----------------------------------------------------------------------
+// Its iFrame API. Nobody is signed in to Spotify in it, so it plays previews,
+// and their length is what it tells. No volume.
+const spotify = (() => {
+  const loadApi = api("https://open.spotify.com/embed/iframe-api/v1",
+    (up) => { window.onSpotifyIframeApiReady = (api) => up(api); });
+  let sp = null, up = false, over = false;
+  let at = { ms: 0, duration: 0, playing: false, buffering: false };
+  const self = player({
+    can: () => ({ ...NOTHING, play: true, seek: true, time: true }),
+    async load(item, stale) {
+      self.stop();
+      const iframes = await loadApi();
+      if (stale()) return;
+      at = { ms: item.startMs, duration: 0, playing: false, buffering: false };
+      const box = document.createElement("div");
+      mount(box);
+      const turn = loads;
+      setTimeout(() => { if (turn === loads && !up) failed("spotify-silent"); }, 20000);
+      iframes.createController(box, {
+        uri: "spotify:" + item.mediaId.replace("/", ":"), width: "100%", height: "100%",
+      }, (own) => {
+        if (stale()) { own.destroy(); return; }
+        sp = own;
+        own.addListener("ready", () => {
+          if (sp !== own || up) return;
+          up = true;
+          // Its first reports say paused though it has started.
+          quiet();
+          if (at.ms) own.seek(at.ms / 1000);
+          if (wantPlaying) own.play();
+          say({ ready: true });
+          say({ rates: [] });
+        });
+        own.addListener("playback_update", (e) => {
+          if (sp !== own || !e || !e.data) return;
+          const { position, duration, isPaused, isBuffering } = e.data;
+          // It has no event for the end: it stays there, still "playing".
+          // In a list the next track follows, so only if it stays.
+          const end = duration > 0 && position >= duration;
+          at = { ms: Math.round(position || 0), duration: Math.round(duration || 0),
+                 playing: !isPaused && !end, buffering: !!isBuffering };
+          if (!end) over = false;
+          else if (!over) {
+            over = true;
+            setTimeout(() => {
+              if (sp !== own || !over) return;
+              wantPlaying = false;
+              say({ ended: true });
+            }, 2000);
+          }
+          // The end isn't a pause, nor is loading.
+          if (!end && !isBuffering && now() >= quietUntil) settled(self, at.playing);
+        });
+      });
+    },
+    stop() {
+      if (sp) sp.destroy();
+      sp = null;
+      up = over = false;
+      unmount();
+    },
+    play() { if (up) sp.resume(); },
+    pause() { if (up) sp.pause(); },
+    // While paused it says nothing of a seek, so the place is kept here.
+    seek(ms) {
+      if (up && Math.abs(at.ms - ms) >= 1000) sp.seek(ms / 1000);
+      at.ms = ms;
+      over = false;
+    },
+    ms: () => at.ms,
+    duration: () => at.duration,
+    playing: () => at.playing || at.buffering,
+    buffering: () => at.buffering,
+  });
+  return self;
+})();
 
 // Commands ------------------------------------------------------------------
-function show(which) {
-  document.getElementById("youtube").classList.toggle("hidden", which !== "youtube");
-  document.getElementById("soundcloud").classList.toggle("hidden", which !== "soundcloud");
+const players = new Map(Object.entries({ youtube, soundcloud, twitch, kick, spotify }));
+
+function show() {
+  const own = current === youtube || current === soundcloud;
+  document.getElementById("youtube").classList.toggle("hidden", current !== youtube);
+  document.getElementById("soundcloud").classList.toggle("hidden", current !== soundcloud);
+  document.getElementById("frame").classList.toggle("hidden", !current || own);
 }
 
-function position() {
-  if (kind === "youtube" && yt && yt.getCurrentTime) return youtubeMs();
-  if (kind === "soundcloud") return scState.ms;
-  return 0;
-}
-function duration() {
-  if (kind === "youtube" && yt && yt.getDuration) return Math.round(yt.getDuration() * 1000);
-  if (kind === "soundcloud") return scState.duration;
-  return 0;
-}
-function isPlaying() {
-  if (kind === "youtube" && yt && yt.getPlayerState) {
-    const s = yt.getPlayerState();
-    return s === YT.PlayerState.PLAYING || s === YT.PlayerState.BUFFERING;
-  }
-  if (kind === "soundcloud") return scState.playing;
-  return false;
-}
-// Meaning to play but waiting for data. SoundCloud's widget doesn't say:
-// playing without progress for a second is taken as buffering.
-function isBuffering() {
-  if (kind === "youtube" && yt && yt.getPlayerState) {
-    return yt.getPlayerState() === YT.PlayerState.BUFFERING;
-  }
-  if (kind === "soundcloud") return scState.playing && now() - scState.progressAt > 1000;
-  return false;
-}
-function rate() {
-  if (kind === "youtube" && yt && yt.getPlaybackRate) return yt.getPlaybackRate() || 1;
-  return 1;
+function stop() {
+  loads += 1;
+  current = null;
+  can = null;
+  last = null;
 }
 
 const invid = {
@@ -202,68 +573,73 @@ const invid = {
     try {
       if (command.load) {
         const item = command.load;
-        if (kind && kind !== item.provider) {
-          if (kind === "youtube" && yt) yt.stopVideo();
-          if (kind === "soundcloud" && sc) sc.pause();
-        }
-        kind = item.provider;
+        const next = players.get(item.provider) || null;
+        const before = current;
+        stop();
+        if (before && before !== next) before.stop();
+        current = next;
         wantPlaying = item.playing;
-        show(kind);
-        last = null;
-        (kind === "youtube" ? loadYoutube(item) : loadSoundcloud(item))
-          .catch(() => say({ error: "load" }));
+        show();
+        if (!next) { failed("provider"); return; }
+        can = next.can(item);
+        say({ can });
+        const turn = loads;
+        const stale = () => turn !== loads;
+        Promise.resolve(next.load(item, stale))
+          .catch((e) => {
+            if (!stale()) failed(e === UNREACHABLE ? UNREACHABLE : "load");
+          });
       } else if ("play" in command) {
         wantPlaying = true;
         invid.seek(command.play);
-        if (kind === "youtube" && yt) yt.playVideo();
-        if (kind === "soundcloud" && sc) sc.play();
+        if (current) current.play();
       } else if ("pause" in command) {
         wantPlaying = false;
-        if (kind === "youtube" && yt) yt.pauseVideo();
-        if (kind === "soundcloud" && sc) sc.pause();
+        if (current) current.pause();
         invid.seek(command.pause);
       } else if ("seek" in command) {
-        invid.seek(command.seek);
+        invid.seek(command.seek, true);
       } else if ("rate" in command) {
-        const r = Math.max(25, Math.min(200, command.rate)) / 100;
-        if (kind === "youtube" && yt && yt.setPlaybackRate) yt.setPlaybackRate(r);
+        if (current) current.rate(Math.max(25, Math.min(200, command.rate)) / 100);
+      } else if ("ownControls" in command) {
+        ownControls = command.ownControls;
       } else if ("volume" in command) {
         volume = Math.max(0, Math.min(100, command.volume));
-        if (yt && yt.setVolume) yt.setVolume(volume);
-        if (sc) sc.setVolume(volume);
+        if (!ownControls) for (const each of players.values()) each.volume(volume);
       } else if (command.stop) {
-        if (yt && yt.stopVideo) yt.stopVideo();
-        if (sc) sc.pause();
-        kind = null;
+        stop();
+        for (const each of players.values()) each.stop();
         wantPlaying = false;
-        show(null);
+        show();
       }
     } catch (e) {
       say({ error: "command" });
     }
   },
-  seek(ms) {
-    if (kind === "youtube" && yt && yt.seekTo) yt.seekTo(ms / 1000, true);
-    if (kind === "soundcloud" && sc) { sc.seekTo(ms); scState.ms = ms; }
+  seek(ms, moved) {
+    if (current) current.seek(ms, moved);
     last = null;
   },
 };
 window.invid = invid;
 
-// Reports: where playback is, twice a second; and the person's seeks.
+// Reports: where playback is, twice a second, or only whether it plays
+// where the player gives no position; and the person's seeks.
 setInterval(() => {
-  if (!kind) return;
-  const ms = position(), playing = isPlaying(), buffering = isBuffering(), at = now();
+  if (!current || !(can.time || can.play)) return;
+  const playing = current.playing(), buffering = current.buffering(), at = now();
+  if (!can.time) { say({ playing, buffering }); return; }
+  const ms = current.ms();
   // A jump while nothing of ours is settling is the person seeking. While
   // the app has the player faster or slower, time runs at that speed.
   // Buffering holds the position for at most a report's half second, far
   // under the 2 s that counts, and a seek that buffers is still seen.
-  if (last && at >= quietUntil && playing === wantPlaying && last.playing === playing) {
-    const expected = last.ms + (playing ? (at - last.at) * rate() : 0);
+  if (last && at >= quietUntil && current.sought() && last.playing === playing) {
+    const expected = last.ms + (playing ? (at - last.at) * current.speed() : 0);
     if (Math.abs(ms - expected) > 2000) { quiet(); say({ user: "seek", ms }); }
   }
   last = { ms, at, playing };
-  say({ time: ms, playing, buffering, duration: duration() });
+  say({ time: ms, playing, buffering, duration: current.duration() });
 }, 500);
 
 say({ loaded: true });

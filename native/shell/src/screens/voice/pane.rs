@@ -1,7 +1,8 @@
 //! The pane a watched screen share or Watch together shows in, above the
 //! chat: a title row (icon, title, a line under it, buttons), the video,
 //! and a row of controls. `Stage` and `Together` keep their own state and
-//! media and describe themselves to it, so both are laid out alike.
+//! media and describe themselves to it, so both are laid out alike. The
+//! personal player is one only while it fills the window.
 //!
 //! The pane knows nothing of shares or players: it takes a description and
 //! returns the element, which its owner may decorate (full screen's keys)
@@ -458,6 +459,16 @@ pub fn figures(id: impl Into<ElementId>, figures: &str, poor: bool) -> AnyElemen
         .into_any_element()
 }
 
+/// Small grey words in the controls row: the time, or "Live".
+pub fn words(words: impl Into<SharedString>) -> Div {
+    div()
+        .min_w_0()
+        .truncate()
+        .text_size(theme::TEXT_META)
+        .text_color(theme::TEXT_3)
+        .child(words.into())
+}
+
 /// A 28px control that opens and closes the pane's side column: an icon
 /// and how many are in it, lit while open. `label` says what pressing it
 /// does ("Show the queue") and is its tooltip; `name` says it to screen
@@ -604,7 +615,7 @@ impl Others {
     }
 }
 
-type Press = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+pub type Press = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 /// What a small tile's swap button does, and the focus it keeps while the
 /// two change places.

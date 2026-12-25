@@ -1,12 +1,15 @@
 //! Link previews in channel chat (docs/user/link-previews.md): the card
 //! made while a link is typed, shown above the message box with an × to
 //! send without it; the card a pending message waits for (two seconds at
-//! most); and the card under a message's text, before its attachments.
-//! The setting off (`crate::link_previews`) stops all three.
+//! most); and the card under a message's text, before its attachments, with
+//! Play on a link a provider's player can play (docs/user/play-links.md).
+//! The setting off (`crate::link_previews`) stops all of it.
+use super::super::pane::Press;
 use super::*;
 use invid_core::{
     link_preview::{self, Card},
     text::{LinkPreview, PREVIEW},
+    watch::{self, Media},
 };
 
 /// How long after the last change to the box a card is fetched.
@@ -299,7 +302,7 @@ impl Chat {
                 _ => return None,
             },
         };
-        let card = card("vcompose-card", 0, &shown, picture, true, true);
+        let card = card("vcompose-card", 0, &shown, picture, true, true, None);
         Some(
             div()
                 .flex()
@@ -359,32 +362,292 @@ impl Chat {
         cx.notify();
     }
 
-    /// A message's card, under its text: its picture fetched and decrypted
-    /// as attachments are.
+    /// What goes under a message's text for its links: its card, and Play
+    /// for a link that plays, on the card if that is the card's link, else
+    /// in a slim row. Nothing is fetched for the row. While the link plays
+    /// here, its player is where the card's picture was, or under the row.
     pub(super) fn message_card(
         &mut self,
         m: &Message,
+        view: &View,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let p = m
-            .preview
-            .as_ref()
-            .filter(|_| crate::link_previews::enabled(cx))?;
+        if !crate::link_previews::enabled(cx) {
+            return None;
+        }
+        let plays = playable(m);
+        let Some(p) = m.preview.as_ref() else {
+            return plays.map(|media| self.play_row(m.id, media, view, cx));
+        };
+        let on_card = plays.is_some() && watch::parse(&p.url) == plays;
+        let (carded, row) = if on_card {
+            (plays, None)
+        } else {
+            (
+                None,
+                plays.map(|media| self.play_row(m.id, media, view, cx)),
+            )
+        };
+        let mut shown = p.clone();
+        let playing = carded.is_some() && self.personal.read(cx).plays_in(m.id);
         let key = (m.id, PREVIEW);
         let picture = p.image.and_then(|_| self.picture(key, "image/jpeg", cx));
-        let failed = matches!(self.pictures.get(&key), Some(Picture::Failed));
-        let shown = if failed {
-            LinkPreview {
-                image: None,
-                ..p.clone()
-            }
-        } else {
-            p.clone()
-        };
+        if playing || matches!(self.pictures.get(&key), Some(Picture::Failed)) {
+            shown.image = None;
+        }
+        let title = Some(p.title.clone());
+        let press = (carded.clone()).map(|media| self.play_press(m.id, media, title.clone(), cx));
+        let buttons = carded.map(|media| self.play_buttons(m.id, media, title, view, cx));
+        let player = (playing)
+            .then(|| self.personal.update(cx, |p, cx| p.inline(cx)))
+            .flatten();
+        let wide = self.personal.read(cx).width().max(WIDE.0) - WIDE.0;
         Some(
             div()
                 .mt(theme::sp(6.))
-                .child(card("vcard", m.id as usize, &shown, picture, false, false))
+                .child(
+                    card("vcard", m.id as usize, &shown, picture, false, false, press)
+                        // Twitch's player is wider than a picture.
+                        .when(playing, |d| d.max_w(theme::sp(CARD_WIDTH + wide)))
+                        .children(player)
+                        .children(buttons),
+                )
+                .children(row)
+                .into_any_element(),
+        )
+    }
+
+    /// A message's link that plays, without a card: the service's name and
+    /// Play, from the link's text alone. While it plays here its title is
+    /// known, and its player is between the two.
+    fn play_row(&self, id: u64, media: Media, view: &View, cx: &mut Context<Self>) -> AnyElement {
+        let service = media.provider.label();
+        let playing = self.personal.read(cx).plays_in(id);
+        let title = playing.then(|| self.personal.read(cx).title());
+        let player = (playing)
+            .then(|| self.personal.update(cx, |p, cx| p.inline(cx)))
+            .flatten();
+        div()
+            .id(("vplay-row", id as usize))
+            .debug_selector(|| "vplay-row".into())
+            .role(gpui::Role::Group)
+            .aria_label(SharedString::from(format!("{service} link")))
+            .flex()
+            .mt(theme::sp(6.))
+            .map(|d| {
+                if playing {
+                    d.flex_col().gap(theme::sp(8.))
+                } else {
+                    d.items_center().gap(theme::sp(12.))
+                }
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .max_w_full()
+                    .gap(theme::sp(8.))
+                    .text_size(theme::TEXT_META)
+                    .text_color(theme::TEXT_3)
+                    .child(div().flex_none().child(service))
+                    .children(title.map(|title| {
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme::TEXT_2)
+                            .child(title)
+                    })),
+            )
+            .children(player)
+            .child(self.play_buttons(id, media, None, view, cx))
+            .into_any_element()
+    }
+
+    /// Plays `media` in message `id`, for this person alone.
+    fn play_press(
+        &self,
+        id: u64,
+        media: Media,
+        title: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> (SharedString, Press) {
+        let says = format!("Play {}, only for you", called(&media, &title));
+        let press = cx.listener(move |this, _: &ClickEvent, _, cx| {
+            let (media, title) = (media.clone(), title.clone());
+            this.personal
+                .update(cx, |p, cx| p.play(media, title, id, cx));
+        });
+        (says.into(), Box::new(press))
+    }
+
+    /// Play, or while it plays in this message Stop and what the player's
+    /// own controls don't do; and Watch together where `/watch` with the
+    /// link would be taken up. `title` is the card's.
+    fn play_buttons(
+        &self,
+        id: u64,
+        media: Media,
+        title: Option<String>,
+        view: &View,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let together = media.together_on(&view.community.server) && can_watch(view);
+        let what = called(&media, &title);
+        let (url, known) = (media.url.clone(), title.clone());
+        let button = |key: &'static str, at: &'static str, icon, label, says: SharedString| {
+            (
+                div().flex_none().debug_selector(move || at.into()),
+                Button::new((key, id as usize), label)
+                    .small()
+                    .icon(icon)
+                    .icon_size(theme::sp(16.))
+                    .title(says),
+            )
+        };
+        let mut row = div().flex().flex_wrap().items_center().gap(theme::sp(8.));
+        let playing = self.personal.read(cx).plays_in(id);
+        // One button: it keeps the keyboard as it changes.
+        row = if playing {
+            let says = format!("Stop {what}").into();
+            let (at, stop) = button("vplay", "vplay-stop", "stop", "Stop", says);
+            let personal = self.personal.clone();
+            row.child(at.child(stop.on_click(move |_, _, cx| {
+                personal.update(cx, |p, cx| p.close(cx));
+            })))
+        } else {
+            let (says, press) = self.play_press(id, media, title, cx);
+            let (at, play) = button("vplay", "vplay", "play_arrow", "Play", says);
+            row.child(at.child(play.on_click(press)))
+        };
+        if together {
+            let (at, watch) = button(
+                "vplay-together",
+                "vplay-together",
+                "smart_display",
+                "Watch together",
+                format!("Watch {what} together with your voice channel").into(),
+            );
+            row = row.child(at.child(watch.on_click(cx.listener(move |this, _, _, cx| {
+                this.watch_link(&url, known.clone(), cx);
+            }))));
+        }
+        if playing {
+            row = row.children(self.personal.update(cx, |p, cx| p.controls(cx)));
+        }
+        row.into_any_element()
+    }
+
+    /// The player came to a message or left one: the row is measured again,
+    /// as one out of sight wouldn't be.
+    pub(super) fn player_changed(&mut self, cx: &mut Context<Self>) {
+        let now = self.personal.read(cx).plays().map(|(message, _)| message);
+        let before = std::mem::replace(&mut self.played_in, now);
+        if before != now {
+            for ix in [before, now]
+                .into_iter()
+                .flatten()
+                .filter_map(|id| self.item_of(id))
+            {
+                self.list.remeasure_items(ix..ix + 1);
+            }
+        }
+        cx.notify();
+    }
+
+    /// The list's item of message `id`; the first is the start row.
+    fn item_of(&self, id: u64) -> Option<usize> {
+        (self.messages.iter())
+            .position(|m| m.id == id)
+            .map(|i| i + 1)
+    }
+
+    /// Once the channel's messages are in: ends the player whose message was
+    /// deleted, or edited to something else. One further back than what is
+    /// loaded plays on.
+    pub(super) fn keep_player(&mut self, cx: &mut Context<Self>) {
+        let Some((id, media)) = self.personal.read(cx).plays() else {
+            return;
+        };
+        let session = self.session.read(cx);
+        let Some(text) = session.connected_view().map(|v| &v.text) else {
+            return;
+        };
+        if text.loading || text.channel != session.shown() {
+            return;
+        }
+        let keep = match self.messages.iter().find(|m| m.id == id) {
+            Some(m) => playable(m).as_ref() == Some(media),
+            None => text.has_before && self.messages.first().is_some_and(|m| id < m.id),
+        };
+        if !keep {
+            self.personal.update(cx, |p, cx| p.close(cx));
+        }
+    }
+
+    /// Above the message box while the player's message is out of sight.
+    pub(super) fn player_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (state, title) = self.personal.read(cx).out_of_sight()?;
+        let id = self.personal.read(cx).plays()?.0;
+        let there = self.item_of(id).is_some();
+        let (mute, stop) = self.personal.update(cx, |p, cx| {
+            (
+                p.mute_button("vplayer-bar-mute", cx),
+                p.stop_button("vplayer-bar-stop", cx),
+            )
+        });
+        let words = SharedString::from(format!("{state} · {title}"));
+        let icon = if state == "Paused" {
+            "pause"
+        } else {
+            "play_arrow"
+        };
+        Some(
+            div()
+                .id("vplayer-bar")
+                .debug_selector(|| "vplayer-bar".into())
+                .role(gpui::Role::Group)
+                .aria_label(words.clone())
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(theme::sp(8.))
+                .mx(theme::sp(16.))
+                .py(theme::sp(4.))
+                .pl(theme::sp(12.))
+                .pr(theme::sp(4.))
+                .rounded(theme::RADIUS_CONTROL)
+                .bg(theme::RAISED)
+                .text_size(theme::TEXT_META)
+                .text_color(theme::TEXT_2)
+                .child(Icon::new(icon).size(theme::sp(18.)).color(theme::ACCENT))
+                .child(div().flex_1().min_w_0().truncate().child(words))
+                .children(mute)
+                .when(there, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .debug_selector(|| "vplayer-bar-jump".into())
+                            .child(
+                                Button::new("vplayer-bar-jump", "Jump to message")
+                                    .small()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.chat_hidden {
+                                            this.panes.update(cx, |p, cx| p.choose_chat(true, cx));
+                                        }
+                                        if let Some(ix) = this.item_of(id) {
+                                            // At the top: rows below that were
+                                            // never drawn have no height yet.
+                                            this.list.scroll_to(gpui::ListOffset {
+                                                item_ix: ix,
+                                                offset_in_item: gpui::px(0.),
+                                            });
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                })
+                .child(stop)
                 .into_any_element(),
         )
     }
@@ -403,6 +666,7 @@ impl Chat {
                     made.image.clone(),
                     false,
                     false,
+                    None,
                 ))
                 .into_any_element(),
         )
@@ -422,6 +686,26 @@ impl Chat {
     }
 }
 
+/// The link of `m` that Play is for: its card's if that plays, else the
+/// first in its text that does, where a card's link would be looked for.
+pub(super) fn playable(m: &Message) -> Option<Media> {
+    let (Content::Text { body, .. } | Content::Unencrypted(body)) = &m.content else {
+        return None;
+    };
+    let carded = m.preview.as_ref().and_then(|p| watch::parse(&p.url));
+    carded.or_else(|| {
+        // Most messages have no link: not taken apart for one each frame.
+        let links = body.contains('.').then(|| link_preview::body_links(body));
+        links?.iter().find_map(|link| watch::parse(link))
+    })
+}
+
+/// A link that plays, for the tooltips and names of its buttons: `title` is
+/// its card's.
+fn called(media: &Media, title: &Option<String>) -> String {
+    (title.clone()).unwrap_or_else(|| format!("this {} link", media.provider.label()))
+}
+
 /// The largest wide picture, and the small one beside the text.
 const WIDE: (f32, f32) = (400., 225.);
 const SMALL: f32 = 80.;
@@ -433,10 +717,35 @@ fn wide((w, h): (u32, u32)) -> bool {
     w >= 300 && w as f32 >= h as f32 * 1.3
 }
 
+/// The play button in the middle of a picture that plays.
+fn play_mark() -> gpui::Div {
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(theme::sp(48.))
+                .rounded(theme::RADIUS_PILL)
+                .bg(theme::SCRIM)
+                .child(
+                    Icon::new("play_arrow")
+                        .size(theme::sp(32.))
+                        .color(theme::WHITE),
+                ),
+        )
+}
+
 /// A link card, as Discord draws one: a bar down its left, the site, the
 /// title (opens the link), up to three lines of description, and its
 /// picture beside or under them. Its picture's box keeps its size while
-/// the picture loads. `compact` cards are smaller.
+/// the picture loads. `compact` cards are smaller. With `play`, a wide
+/// picture has a play button over it and plays instead of opening the link.
 pub(super) fn card(
     name: &'static str,
     n: usize,
@@ -444,6 +753,7 @@ pub(super) fn card(
     picture: Option<Arc<RenderImage>>,
     compact: bool,
     room_for_close: bool,
+    play: Option<(SharedString, Press)>,
 ) -> gpui::Stateful<gpui::Div> {
     let part = |what: &str| (SharedString::from(format!("{name}-{what}")), n);
     let url = lines::safe_url(&p.url);
@@ -463,8 +773,18 @@ pub(super) fn card(
         } else {
             media::fit(size.0 as f32, size.1 as f32, SMALL * scale, SMALL * scale)
         };
+        let play = play.filter(|_| wide);
+        let (label, plays, press) = match play {
+            Some((label, press)) => (label, true, press),
+            None => {
+                let press: Press = Box::new(open(url.clone()));
+                (format!("Open {}", p.title).into(), false, press)
+            }
+        };
         let frame = div()
             .id(part("picture"))
+            .debug_selector(move || format!("{name}-picture"))
+            .relative()
             .flex_none()
             .w(theme::sp(w))
             .h(theme::sp(h))
@@ -472,12 +792,17 @@ pub(super) fn card(
             .overflow_hidden()
             .bg(theme::RAISED)
             .cursor_pointer()
-            .role(gpui::Role::Link)
-            .aria_label(SharedString::from(format!("Open {}", p.title)))
-            .on_click(open(url.clone()))
+            .role(if plays {
+                gpui::Role::Button
+            } else {
+                gpui::Role::Link
+            })
+            .aria_label(label)
+            .on_click(press)
             .when_some(picture, |d, p| {
                 d.child(img(p).size_full().object_fit(gpui::ObjectFit::Cover))
-            });
+            })
+            .when(plays, |d| d.child(play_mark()));
         (wide, frame)
     });
     let title = div()

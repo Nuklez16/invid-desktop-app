@@ -264,6 +264,9 @@ pub struct VoiceSession {
     /// Watch together requests asked for, for tests.
     #[cfg(test)]
     pub together: std::cell::RefCell<Vec<invid_core::watch::Op>>,
+    /// Links taken for Watch together (`watch_add`), for tests.
+    #[cfg(test)]
+    pub watch_links: std::cell::RefCell<Vec<invid_core::watch::Media>>,
     /// Shares asked to be shown or no longer, for tests: whose, whether
     /// as a tile (`Command::Tile`) rather than the first (`Command::Watch`),
     /// and whether shown.
@@ -279,6 +282,19 @@ pub struct VoiceSession {
 }
 
 impl EventEmitter<SessionEvent> for VoiceSession {}
+
+/// What a link is called in Watch together's queue, for everyone: what its
+/// provider said, else its card's title as the server would keep it, else
+/// the link.
+fn watch_title(
+    provider: Option<String>,
+    card: Option<String>,
+    media: &invid_core::watch::Media,
+) -> String {
+    provider
+        .or_else(|| invid_core::watch::clean_title(&card?))
+        .unwrap_or_else(|| media.short_url().to_owned())
+}
 
 impl VoiceSession {
     pub fn new(
@@ -368,6 +384,8 @@ impl VoiceSession {
             deletes: Default::default(),
             #[cfg(test)]
             together: Default::default(),
+            #[cfg(test)]
+            watch_links: Default::default(),
             #[cfg(test)]
             shown_asked: Default::default(),
             #[cfg(test)]
@@ -1505,15 +1523,35 @@ impl VoiceSession {
         }
     }
 
-    /// Adds a Watch together link in this device's voice channel: reads
-    /// its title from the provider, then asks the server.
-    pub fn watch_add(&mut self, media: invid_core::watch::Media, cx: &mut Context<Self>) {
-        let Some(backend) = self.backend.as_ref() else {
+    /// What a playable link is called, read from its provider; for some
+    /// providers there is no answer. Nothing without a backend.
+    pub fn media_title(
+        &self,
+        media: invid_core::watch::Media,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Option<String>>>> {
+        match self.backend.as_ref() {
+            Some(backend) => Box::pin(backend.discovery.watch_title(media)),
+            None => Box::pin(std::future::ready(None)),
+        }
+    }
+
+    /// Adds a Watch together link in this device's voice channel, under the
+    /// title its provider gives. `card` is its card's, which whoever posted
+    /// the link chose: only where the provider gives none.
+    pub fn watch_add(
+        &mut self,
+        media: invid_core::watch::Media,
+        card: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(test)]
+        self.watch_links.borrow_mut().push(media.clone());
+        if self.backend.is_none() {
             return;
-        };
-        let title = backend.discovery.watch_title(media.clone());
+        }
+        let asked = self.media_title(media.clone());
         cx.spawn(async move |this, cx| {
-            let title = title.await.unwrap_or_else(|| media.url.clone());
+            let title = watch_title(asked.await, card, &media);
             let _ = this.update(cx, |s, _| {
                 s.send(Command::Together(invid_core::watch::Op::Add {
                     url: media.url,
@@ -2531,5 +2569,20 @@ mod tests {
             assert_eq!(*s.priorities.borrow(), [true, false]);
             assert_eq!(*s.push_mutes.borrow(), [true, false]);
         });
+    }
+
+    #[test]
+    fn everyones_queue_gets_the_providers_title() {
+        let media = invid_core::watch::parse("https://youtu.be/M7lc1UVf-VE").unwrap();
+        let title = |provider: Option<&str>, card: Option<&str>| {
+            watch_title(provider.map(Into::into), card.map(Into::into), &media)
+        };
+        // Whoever posts a link can put any words on its card.
+        assert_eq!(title(Some("The video"), Some("Free gifts")), "The video");
+        assert_eq!(title(None, Some(" A\n card\n ")), "A card");
+        assert_eq!(title(None, Some(&"a".repeat(999))).chars().count(), 200);
+        for card in [None, Some(" \n")] {
+            assert_eq!(title(None, card), media.short_url());
+        }
     }
 }

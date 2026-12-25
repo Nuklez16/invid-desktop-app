@@ -86,6 +86,8 @@ impl RenderOnce for JumpPill {
                     .text_size(theme::TEXT_META)
                     .text_color(theme::TEXT_2)
                     .whitespace_nowrap()
+                    .relative()
+                    .child(super::cover::cover(theme::RADIUS_PILL))
                     .child(text)
                     .child(
                         div()

@@ -1,7 +1,8 @@
 //! Integration fixture for Watch together against the sibling server: two
 //! native clients join one voice channel; the first starts a session, and
 //! both follow it through joining, pausing, seeking, the queue, handing
-//! over control and leaving. Credentials come from a disposable issuer over
+//! over control and leaving, then through Twitch links on a server that
+//! takes them. Credentials come from a disposable issuer over
 //! stdin. Never print a ticket or pass.
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use invid_core::{
@@ -14,7 +15,7 @@ use invid_engine::{handoff, identity};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    io::{self, Read},
+    io::{self, BufRead},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -317,8 +318,137 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
         return Err(Error::Invalid);
     }
     println!("{}", if ends { "Ended" } else { "Stopped" });
+    if a.view.community.server.has(invid_core::watch::TWITCH) {
+        twitch(&mut a, &mut b, second).await?;
+    } else {
+        println!("NoTwitch");
+    }
     a.feed.disconnect().await?;
     b.feed.disconnect().await
+}
+
+/// Asks watch.mjs to do `what`, and waits until it has.
+fn asks(what: &str) {
+    println!("{what}");
+    let mut line = String::new();
+    io::stdin().lock().read_line(&mut line).expect("stdin");
+    assert_eq!(line.trim(), "done");
+}
+
+/// On a server with `watch.twitch`: a live channel, a recording, and
+/// someone (watch.mjs's) whose app declares nothing. `second` is b.
+async fn twitch(a: &mut Peer, b: &mut Peer, second: u64) -> Result<(), Error> {
+    use invid_core::{watch::Session, whisper::Plan};
+    const LIVE: &str = "https://www.twitch.tv/some_body";
+    const VIDEO: &str = "https://www.twitch.tv/videos/2345678901";
+    let session = |v: &View| v.voice.watch.session.clone();
+    let add = |link: &str| Op::Add {
+        url: invid_core::watch::parse(link).unwrap().url,
+        title: "On Twitch".into(),
+    };
+    let current = |s: &Session, media: &str| {
+        (s.current.as_ref()).is_some_and(|i| i.provider == "twitch" && i.media_id == media)
+    };
+    let live = |s: &Session| current(s, "channel/some_body");
+    a.ask(add(LIVE));
+    b.until("the channel at b", |v| session(v).is_some_and(|s| live(&s)))
+        .await?;
+    b.ask(Op::Join);
+    b.until("b watching it", |v| {
+        session(v).is_some_and(|s| s.watching(second))
+    })
+    .await?;
+    // It plays and pauses, always at 0; a seek is taken and changes nothing.
+    let seen = b.view.voice.watch.syncs;
+    b.until("a sync of it", |v| v.voice.watch.syncs > seen)
+        .await?;
+    if b.view.voice.watch.position_now(local_ms()) != Some(0) {
+        return Err(Error::Invalid);
+    }
+    a.ask(Op::Seek(90_000));
+    for (op, playing) in [(Op::Pause(5_000), false), (Op::Play(7_000), true)] {
+        a.ask(op);
+        b.until("the channel paused, then playing", |v| {
+            session(v).is_some_and(|s| live(&s) && s.playing == playing && s.position_ms == 0)
+        })
+        .await?;
+    }
+    // b takes no whispers now: everything it can do is declared again, and
+    // without `watch.twitch` b would be out of the session.
+    let caps = |v: &View| -> Vec<String> {
+        (v.members.iter().find(|m| m.id == second)).map_or_else(Vec::new, |m| m.caps.clone())
+    };
+    let has = |v: &View, cap: &str| caps(v).iter().any(|c| c == cap);
+    if !has(&a.view, "whisper") || !has(&a.view, "watch.twitch") {
+        return Err(Error::Invalid);
+    }
+    b.feed.voice(Command::Whispers(Plan {
+        lists: Vec::new(),
+        allow: false,
+    }));
+    a.until("b's choice", |v| !has(v, "whisper")).await?;
+    if !has(&a.view, "watch.twitch") || !session(&a.view).is_some_and(|s| s.watching(second)) {
+        return Err(Error::Invalid);
+    }
+    println!("Live");
+
+    // Offline: b's app says so, and the recording queued plays.
+    a.ask(add(VIDEO));
+    b.until("the recording queued", |v| {
+        session(v).is_some_and(|s| s.queue.len() == 1)
+    })
+    .await?;
+    b.ask(Op::Ended(session(&b.view).unwrap().current.unwrap().id));
+    let recording = |s: &Session| current(s, "video/2345678901");
+    b.until("the recording", |v| {
+        session(v).is_some_and(|s| recording(&s) && s.playing)
+    })
+    .await?;
+    a.ask(Op::Seek(90_000));
+    b.until("the recording at 90 s", |v| {
+        session(v).is_some_and(|s| recording(&s) && s.position_ms == 90_000)
+    })
+    .await?;
+    if !(b.view.voice.watch.position_now(local_ms())).is_some_and(|at| at >= 90_000) {
+        return Err(Error::Invalid);
+    }
+    a.ask(Op::Stop);
+    b.until("the end", |v| session(v).is_none()).await?;
+    println!("Recording");
+
+    // Someone with an older app is in the channel: they can't add a Twitch
+    // link, nor join a session with one.
+    asks("Old app in");
+    a.ask(add(LIVE));
+    b.until("the channel again", |v| {
+        session(v).is_some_and(|s| live(&s))
+    })
+    .await?;
+    asks("Old app joins");
+    a.ask(Op::Stop);
+    b.until("the end again", |v| session(v).is_none()).await?;
+    // They watch a YouTube video: a Twitch link is refused in their name.
+    b.ask(add(FIRST));
+    b.until("b's session", |v| session(v).is_some()).await?;
+    asks("Old app watches");
+    b.until("them watching", |v| {
+        // Who they are comes with `presence`, a moment after.
+        session(v).is_some_and(|s| s.viewers.len() == 2) && v.name_of(14).is_some()
+    })
+    .await?;
+    let before = b.view.voice.watch.refusal.as_ref().map_or(0, |r| r.serial);
+    b.ask(add(LIVE));
+    b.until("the refusal", |v| {
+        (v.voice.watch.refusal.as_ref()).is_some_and(|r| r.serial > before)
+    })
+    .await?;
+    let words = b.view.voice.watch.refusal.clone().unwrap().words;
+    if words != "probe14 needs to update Invid to watch this." {
+        eprintln!("{words}");
+        return Err(Error::Invalid);
+    }
+    println!("Named");
+    Ok(())
 }
 
 fn local_ms() -> i64 {
@@ -388,7 +518,7 @@ async fn synced(a: &mut Peer, b: &mut Peer) -> Result<&'static str, Error> {
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
     let mut input = String::new();
-    io::stdin().read_to_string(&mut input).expect("stdin");
+    io::stdin().lock().read_line(&mut input).expect("stdin");
     let fixture: Fixture = serde_json::from_str(input.trim()).expect("invalid fixture");
     match run(fixture).await {
         Ok(()) => println!("Done"),

@@ -143,6 +143,8 @@ pub fn render_host(window: &mut Window, cx: &mut App) -> AnyElement {
                 };
                 d.aria_label(toast.title.clone()).child(
                     div()
+                        .relative()
+                        .child(super::cover::cover(theme::RADIUS_PANEL))
                         .flex()
                         .items_start()
                         .gap(sp(12.))

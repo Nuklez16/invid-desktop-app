@@ -3458,9 +3458,10 @@ pub const SMALL_UNDER: f32 = 700.;
 /// column is `column` high: 42% of the window, between 200 and 480, but
 /// never so much that the chat gets under 150, unless that takes it under
 /// 200. A share and Watch together use the same, so they are laid out alike.
-pub fn video_height(window: f32, column: f32) -> f32 {
+/// A provider that asks for more has its player at `least` as high.
+pub fn video_height(window: f32, column: f32, least: f32) -> f32 {
     let video = (0.42 * window).clamp(200., 480.);
-    video.min(column - PANE_ROWS - CHAT_ROOM).max(200.)
+    (video.min(column - PANE_ROWS - CHAT_ROOM)).max(least.max(200.))
 }
 
 /// What the large pane holds between its title and its controls.
@@ -3504,10 +3505,10 @@ pub struct Room {
 /// as the person chose; while they haven't, it is hidden where the pane
 /// would leave it under 110. Chosen there, it takes the video's place, so
 /// the message box is never pushed off the window. A larger window always
-/// shows both.
-pub fn room(window: f32, column: f32, holds: Holds, choice: Option<bool>) -> Room {
+/// shows both. `least` is as for [`video_height`].
+pub fn room(window: f32, column: f32, holds: Holds, least: f32, choice: Option<bool>) -> Room {
     let small = window < SMALL_UNDER;
-    let video = video_height(window, column);
+    let video = video_height(window, column, least);
     let beside_note = column - PANE_ROWS - NOTE_HEIGHT - PANE_GAP;
     let under = (beside_note - CHAT_ROOM).clamp(UNDER_LEAST, UNDER_MOST);
     let left = column
@@ -3728,6 +3729,10 @@ pub fn stop_question(people: usize, queued: usize, ends: bool) -> String {
 #[cfg_attr(not(any(windows, test, feature = "preview")), allow(dead_code))]
 pub const NEEDS_WEBVIEW2: &str = "Install Microsoft Edge WebView2 to watch together.";
 
+/// Why Play can't, on the same Windows.
+#[cfg_attr(not(any(windows, test, feature = "preview")), allow(dead_code))]
+pub const PLAY_NEEDS_WEBVIEW2: &str = "Install Microsoft Edge WebView2 to play links here.";
+
 /// What the button under the words does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Remedy {
@@ -3735,7 +3740,7 @@ pub enum Remedy {
     Skip,
     /// `/watch ` in the message box, as + › Watch together.
     AddLink,
-    /// Start the player, or the share, again.
+    /// Start the player, or the share, again; or load the link again.
     TryAgain,
 }
 
@@ -3758,6 +3763,8 @@ pub struct TogetherNow<'a> {
     pub unavailable: Option<&'a str>,
     /// The player's error code for the current item.
     pub error: Option<&'a str>,
+    /// The service whose player has too little room.
+    pub cramped: Option<&'a str>,
 }
 
 /// Why Watch together shows no video, if it can't. An empty queue comes
@@ -3781,16 +3788,53 @@ pub fn together_cant_play(now: TogetherNow) -> Option<CantPlay> {
             remedy: Some(Remedy::TryAgain),
         });
     }
-    let code = now.error?;
+    let Some(code) = now.error else {
+        return now.cramped.map(needs_room);
+    };
     let words = error_words(code);
     Some(CantPlay {
         icon: "warning",
         words: match now.controller {
-            Some(name) if blocked(code) => format!("{words} {name} can skip it."),
+            Some(name) if blocked(code) || code == OFFLINE => {
+                format!("{words} {name} can skip it.")
+            }
             _ => words.into(),
         },
         remedy: yours(Remedy::Skip),
     })
+}
+
+/// Why the personal player shows no video, if it can't: the player
+/// couldn't start (`unavailable`, in words), gave an `error` code, or has
+/// too little room for the service named by `cramped`. Trying again helps
+/// unless the video itself or the room is the reason.
+pub fn personal_cant_play(
+    unavailable: Option<&str>,
+    error: Option<&str>,
+    cramped: Option<&str>,
+) -> Option<CantPlay> {
+    if let (None, None, Some(service)) = (unavailable, error, cramped) {
+        return Some(needs_room(service));
+    }
+    let (words, again) = match (unavailable, error) {
+        (Some(why), _) => (why, true),
+        (None, Some(code)) => (error_words(code), !blocked(code) && !gone(code)),
+        (None, None) => return None,
+    };
+    Some(CantPlay {
+        icon: "warning",
+        words: words.to_owned(),
+        remedy: again.then_some(Remedy::TryAgain),
+    })
+}
+
+/// What a player too small for its `service` says; it goes on by itself.
+fn needs_room(service: &str) -> CantPlay {
+    CantPlay {
+        icon: "open_in_full",
+        words: format!("{service} needs a larger player. Give it more room to go on."),
+        remedy: None,
+    }
 }
 
 /// What a share without a picture says: that it waits for the first, or
@@ -3815,12 +3859,23 @@ fn blocked(code: &str) -> bool {
     matches!(code, "youtube-101" | "youtube-150" | "youtube-153")
 }
 
+/// The providers' codes for a video that isn't there.
+fn gone(code: &str) -> bool {
+    code == "youtube-100"
+}
+
+/// Twitch's channel isn't live.
+const OFFLINE: &str = "twitch-offline";
+
 /// The player's error, in words.
 fn error_words(code: &str) -> &'static str {
     match code {
         code if blocked(code) => "Its owner doesn't allow it to play outside YouTube.",
-        "youtube-100" => "This video was removed or made private.",
+        code if gone(code) => "This video was removed or made private.",
         "youtube-2" | "youtube-5" => "YouTube couldn't play this video.",
+        OFFLINE => "This channel isn't live right now.",
+        "twitch-silent" => "Twitch didn't play this. It may have been removed.",
+        "spotify-silent" => "Spotify didn't play this. It may have been removed.",
         "unreachable" => "The player couldn't reach the site.",
         _ => "This can't be played here.",
     }
@@ -3835,6 +3890,7 @@ mod cant_play_tests {
         controller: None,
         unavailable: None,
         error: None,
+        cramped: None,
     };
     const BENS: TogetherNow = TogetherNow {
         controller: Some("ben"),
@@ -3882,6 +3938,10 @@ mod cant_play_tests {
             ("youtube-2", "YouTube couldn't play this video."),
             ("youtube-5", "YouTube couldn't play this video."),
             ("unreachable", "The player couldn't reach the site."),
+            (
+                "twitch-silent",
+                "Twitch didn't play this. It may have been removed.",
+            ),
             ("soundcloud", "This can't be played here."),
         ] {
             let error = Some(code);
@@ -3891,6 +3951,69 @@ mod cant_play_tests {
                 expected(Some(Remedy::Skip))
             );
             assert_eq!(says(TogetherNow { error, ..BENS }), expected(None));
+        }
+    }
+
+    #[test]
+    fn a_channel_that_isnt_live_is_skipped_by_the_person_in_control() {
+        let error = Some("twitch-offline");
+        // Room makes no difference to it.
+        let cramped = Some("Twitch");
+        let said = says(TogetherNow {
+            error,
+            cramped,
+            ..PLAYS
+        });
+        assert_eq!(said.1, "This channel isn't live right now.");
+        assert_eq!(said.2, Some(Remedy::Skip));
+        let said = says(TogetherNow { error, ..BENS });
+        assert_eq!(
+            said.1,
+            "This channel isn't live right now. ben can skip it."
+        );
+        assert_eq!(said.2, None);
+        let said = says(TogetherNow { cramped, ..PLAYS });
+        assert_eq!(
+            said.1,
+            "Twitch needs a larger player. Give it more room to go on."
+        );
+        assert_eq!(said.2, None);
+    }
+
+    #[test]
+    fn the_personal_player_tries_again_unless_the_video_is_the_reason() {
+        assert_eq!(personal_cant_play(None, None, None), None);
+        let cramped = personal_cant_play(None, None, Some("Twitch")).expect("a reason");
+        assert_eq!(
+            cramped.words,
+            "Twitch needs a larger player. Give it more room to go on."
+        );
+        assert_eq!(cramped.remedy, None);
+        let says = |unavailable, error| {
+            let state = personal_cant_play(unavailable, error, Some("Twitch")).expect("a reason");
+            (state.words, state.remedy)
+        };
+        assert_eq!(
+            says(Some(PLAY_NEEDS_WEBVIEW2), Some("unreachable")),
+            (PLAY_NEEDS_WEBVIEW2.into(), Some(Remedy::TryAgain))
+        );
+        for (code, words, again) in [
+            ("unreachable", "The player couldn't reach the site.", true),
+            ("provider", "This can't be played here.", true),
+            ("twitch-offline", "This channel isn't live right now.", true),
+            (
+                "youtube-100",
+                "This video was removed or made private.",
+                false,
+            ),
+            (
+                "youtube-150",
+                "Its owner doesn't allow it to play outside YouTube.",
+                false,
+            ),
+        ] {
+            let remedy = again.then_some(Remedy::TryAgain);
+            assert_eq!(says(None, Some(code)), (words.into(), remedy), "{code}");
         }
     }
 
@@ -3971,7 +4094,7 @@ mod pane_tests {
 
     fn room_at(height: f32, scale: f32, holds: Holds, choice: Option<bool>) -> Room {
         let window = height / scale;
-        room(window, window - ABOVE, holds, choice)
+        room(window, window - ABOVE, holds, 0., choice)
     }
 
     fn near(a: f32, b: f32) {
@@ -3981,13 +4104,13 @@ mod pane_tests {
     #[test]
     fn the_video_leaves_the_chat_its_room() {
         // 1280 x 800: 42% of the window.
-        near(video_height(800., 664.), 336.);
+        near(video_height(800., 664., 0.), 336.);
         // 940 x 600: 464 - 110.5 - 150, not 42% (252).
-        near(video_height(600., 464.), 203.5);
+        near(video_height(600., 464., 0.), 203.5);
         // 1280 x 800 at 150%, 533 high: 200, not 136.8.
-        near(video_height(533.33, 397.33), 200.);
+        near(video_height(533.33, 397.33, 0.), 200.);
         // Never over 480.
-        near(video_height(1600., 1464.), 480.);
+        near(video_height(1600., 1464., 0.), 480.);
     }
 
     #[test]
@@ -4006,6 +4129,25 @@ mod pane_tests {
         // Either side of 110.
         assert_eq!(at(557., 1.).chat, ChatPart::Shown);
         assert_eq!(at(556., 1.).chat, ChatPart::Hidden);
+    }
+
+    #[test]
+    fn a_player_that_needs_300_gets_it_from_the_chat() {
+        let at = |window: f32, choice| room(window, window - ABOVE, Holds::Video, 300., choice);
+        // The least window: the chat gives way, and the pane fills it.
+        let room = at(600., None);
+        assert_eq!((room.chat, room.small), (ChatPart::Hidden, true));
+        let filled = 600. - ABOVE - PANE_ROWS;
+        assert!(filled >= 300., "{filled}");
+        // From 657 both fit.
+        let room = at(657., None);
+        assert_eq!(room.chat, ChatPart::Shown);
+        near(room.video, 300.);
+        near(room.chat_height, 110.5);
+        assert_eq!(at(656., None).chat, ChatPart::Hidden);
+        near(at(700., None).video, 300.);
+        // Where 42% is more it stays that.
+        near(at(800., None).video, 336.);
     }
 
     #[test]

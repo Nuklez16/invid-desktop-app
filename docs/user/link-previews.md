@@ -11,9 +11,11 @@ The card is made by the app of the person who sends the link, while they type it
 
 Only the first link in a message gets a card. Links inside code or a spoiler never do.
 
+If the link is a video, a track or a live channel the app can play, the card has a **Play** button, and plays it in the message. See [Play links in the chat](play-links.md).
+
 ## Privacy
 
-- **The people reading your message never contact the linked site.** Their apps show the card your app made. The site can't see who read the message, or that anyone did.
+- **The people reading your message never contact the linked site.** Their apps show the card your app made. The site can't see who read the message, or that anyone did. Pressing **Play** on a link is different: that opens the site's own player, so the site knows.
 - **Your app does contact the site** when you type a link with previews on, as your browser would if you opened it. It sends no cookies, no account details and no "referrer", only that the request comes from "InvidDesktop link preview".
 - Your app only reads public websites over HTTPS. It never reads addresses on your own network or computer, so a link can't be used to look inside your network.
 - The voice server can't read the card. It stores the picture encrypted, like an image attachment.
@@ -28,7 +30,7 @@ Right-click your message and choose **Remove preview**. The message stays as it 
 
 ## Turning previews off
 
-Open **Settings → Messages** and turn off **Link previews**. Your app then doesn't read links as you type, sends links without cards, and hides the cards in other people's messages.
+Open **Settings → Messages** and turn off **Link previews**. Your app then doesn't read links as you type, sends links without cards, and hides the cards in other people's messages, along with **Play**.
 
 ## What servers need
 

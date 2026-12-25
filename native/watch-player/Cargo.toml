@@ -14,3 +14,5 @@ invid-watch = { path = "../watch" }
 serde_json = "1"
 tao = "=0.38.0"
 wry = { version = "=0.58.2", default-features = false, features = ["os-webview"] }
+# Muting the web view, on wry's own handle to it.
+webkit2gtk = { version = "3.1.0", features = ["v2_30"] }

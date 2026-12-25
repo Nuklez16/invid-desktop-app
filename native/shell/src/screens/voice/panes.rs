@@ -8,6 +8,7 @@
 use super::{
     model::{self, ChatPart, ColumnPart, Holds, Live, Room},
     pane::{self, Others, Swap},
+    player,
     session::VoiceSession,
     stage::Stage,
     together::{self, Together},
@@ -39,6 +40,10 @@ pub struct Panes {
     /// Something arrived in the chat while it is hidden: a dot on its
     /// button.
     chat_news: bool,
+    /// The large one, and the least height its player had when the chat's
+    /// place was settled: its next item asking for more doesn't take the
+    /// chat away from someone writing.
+    settled: Option<(Live, f32)>,
     /// How the pane and the chat share the column in this frame.
     room: Room,
     /// What of the window's height isn't the column's, in 100% pixels: the
@@ -81,6 +86,7 @@ impl Panes {
             chat_choice: None,
             chat_focus: cx.focus_handle().tab_stop(true),
             chat_news: false,
+            settled: None,
             room: Room::default(),
             above: Rc::new(Cell::new(
                 theme::design(theme::NAV_HEIGHT) + theme::design(theme::PANE_HEAD),
@@ -180,6 +186,7 @@ impl Panes {
         self.follow(&view, cx);
         let Some(large) = self.layout.large() else {
             self.chat_choice = None;
+            self.settled = None;
             self.room = Room::default();
             return None;
         };
@@ -205,8 +212,36 @@ impl Panes {
             (true, false) => Holds::Note,
             (true, true) => Holds::NoteAndQueue,
         };
-        self.room = model::room(height, height - self.above.get(), holds, self.chat_choice);
+        let least = match large {
+            Live::Share(_) => 0.,
+            Live::Together => self.together.read(cx).least_height(cx),
+        };
+        let least = least / f32::from(theme::scaled(1., window));
+        let room = |least| {
+            let column = height - self.above.get();
+            model::room(height, column, holds, least, self.chat_choice)
+        };
+        let settled = self.settled.filter(|(live, _)| *live == large);
+        let least = match settled {
+            // The player says it needs more room, and the person gives it.
+            Some((_, before))
+                if self.chat_choice.is_none()
+                    && room(least).chat == ChatPart::Hidden
+                    && room(before).chat != ChatPart::Hidden =>
+            {
+                before
+            }
+            _ => least,
+        };
+        self.room = room(least);
+        self.settled = Some((large, least));
         Some(self.room)
+    }
+
+    /// Whether Watch together is the large one, and in full screen: its
+    /// pane covers the chat.
+    pub fn covered(&self, cx: &App) -> bool {
+        self.layout.large() == Some(Live::Together) && self.together.read(cx).full()
     }
 
     /// The button that hides and shows the chat, in a small window.
@@ -402,7 +437,7 @@ impl Render for Panes {
         let width = self.content_width(window);
         // Watch together in full screen fills the window: no small tiles.
         // (A share's full screen is drawn over all of this.)
-        let full = large == Live::Together && self.together.read(cx).full();
+        let full = self.covered(cx);
         let others = if full {
             Others::default()
         } else {
@@ -437,7 +472,7 @@ impl Render for Panes {
         });
         if full {
             return div()
-                .child(Together::full_view(pane, window))
+                .child(player::full_view(pane, window))
                 .children(over)
                 .into_any_element();
         }
@@ -749,19 +784,9 @@ mod tests {
         assert_eq!(large(&panes, cx), Some(Live::Share(DEE)));
         // Waiting has no button.
         assert!(cx.debug_bounds("share-retry-9000010").is_none());
-        // The process has one store of failures, and other tests' stages
-        // clear it of people they don't show, which can happen between
-        // the frame and the press: until a press has reached the button.
-        for _ in 0..100 {
-            stage::set_failure(DEE, Some("The video codec couldn't start."));
-            frame(cx);
-            if let Some(button) = cx.debug_bounds("share-retry-9000010") {
-                cx.simulate_click(button.center(), gpui::Modifiers::none());
-            }
-            if !shares_asked(&session, cx).is_empty() {
-                break;
-            }
-        }
+        stage::set_failure(DEE, Some("The video codec couldn't start."));
+        frame(cx);
+        click("share-retry-9000010", cx);
         assert_eq!(
             shares_asked(&session, cx),
             [(Some(DEE), true, false), (Some(DEE), true, true)]

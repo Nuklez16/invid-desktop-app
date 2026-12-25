@@ -82,7 +82,14 @@ node native/core/tests/two_clients.mjs "$control" "$probes/two_clients"
 check_keyring
 # Watch together needs Voice Server 1.4.0 or later.
 if grep -q '"watch.start"' "$server/native/control/src/permissions.rs"; then
-  node native/core/tests/watch.mjs "$control" "$probes/watch_probe"
+  # Twitch links need Voice Server 1.8.0 or later: a server that has them
+  # must have them checked.
+  if grep -rq '"watch.twitch"' "$server/native/control/src"; then
+    INVID_WATCH_ALL=1 node native/core/tests/watch.mjs "$control" "$probes/watch_probe" "$peer"
+  else
+    node native/core/tests/watch.mjs "$control" "$probes/watch_probe" "$peer"
+    echo 'SKIPPED Watch together with Twitch links: the server checkout predates them.'
+  fi
   check_keyring
 else
   echo 'Skipping Watch together: the server checkout predates it.'

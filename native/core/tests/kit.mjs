@@ -26,6 +26,52 @@ async function end(child) {
 }
 
 /**
+ * Someone in a voice channel whose app declares nothing, on the server at
+ * `port` with `cert`; `peer` is the server's example. `ask` sends a record
+ * and gives its answer, `leave` leaves the channel.
+ */
+export async function oldApp({ peer, id, channel, port, cert, issuer, serverId, children }) {
+  const device = makeDevice(id);
+  const body = { pass: issuer.pass(serverId, { id, name: `probe${id}` }), protocol: 2, deviceId: device.deviceId };
+  const grant = await new Promise((done, fail) => {
+    const req = request({ host: "127.0.0.1", port, path: "/api/session", method: "POST", ca: cert, agent: false,
+      minVersion: "TLSv1.3", ecdhCurve: "X25519MLKEM768", headers: { "Content-Type": "application/json" },
+      signal: AbortSignal.timeout(8000) }, res => {
+      let text = "";
+      res.on("data", chunk => { text += chunk; });
+      res.on("end", () => done(JSON.parse(text)));
+    }).on("error", fail);
+    req.end(JSON.stringify(body));
+  });
+  const run = spawn(peer, [], { stdio: ["pipe", "pipe", "inherit"] });
+  children.push(run);
+  const lines = createInterface({ input: run.stdout })[Symbol.asyncIterator]();
+  const send = record => run.stdin.write(JSON.stringify(record) + "\n");
+  const next = async matches => {
+    const until = AbortSignal.timeout(10000);
+    for (;;) {
+      const result = await Promise.race([lines.next(), once(until, "abort").then(() => null)]);
+      assert(result && !result.done, "the old app said nothing");
+      const record = JSON.parse(result.value);
+      if (matches(record)) return record;
+    }
+  };
+  send({ cert, port: grant.port, ticket: grant.ticket });
+  const hello = await next(r => r.event === "hello");
+  const proof = sign(null, Buffer.from("invid-device-proof-v2\n" + JSON.stringify([device.deviceId, hello.challenge])), device.privateKey).toString("base64url");
+  send({ id: 1, op: "device.register", proof, bundle: device.bundle });
+  assert.equal((await next(r => r.re === 1)).ok, true);
+  let last = 1;
+  const ask = async record => {
+    const id = ++last;
+    send({ id, ...record });
+    return next(r => r.re === id);
+  };
+  assert.equal((await ask({ op: "channel.join", channelId: channel })).ok, true);
+  return { ask, leave: async () => assert.equal((await ask({ op: "channel.leave" })).ok, true) };
+}
+
+/**
  * `clients` are who connects, by account: 11 is an Admin, 12 has the extra
  * permission, 14 has nothing.
  *
@@ -61,42 +107,8 @@ export async function run({ program, probe, permission, steps, clients = [11, 12
       stop: () => end(child),
       /** Someone in a voice channel whose app declares nothing. Gives how to make them leave. */
       async old(peer, id, channel) {
-        const device = makeDevice(id);
-        const body = { pass: issuer.pass(serverId, { id, name: `probe${id}` }), protocol: 2, deviceId: device.deviceId };
-        const grant = await new Promise((done, fail) => {
-          const req = request({ host: "127.0.0.1", port, path: "/api/session", method: "POST", ca: pair.cert, agent: false,
-            minVersion: "TLSv1.3", ecdhCurve: "X25519MLKEM768", headers: { "Content-Type": "application/json" },
-            signal: AbortSignal.timeout(8000) }, res => {
-            let text = "";
-            res.on("data", chunk => { text += chunk; });
-            res.on("end", () => done(JSON.parse(text)));
-          }).on("error", fail);
-          req.end(JSON.stringify(body));
-        });
-        const run = spawn(peer, [], { stdio: ["pipe", "pipe", "inherit"] });
-        children.push(run);
-        const lines = createInterface({ input: run.stdout })[Symbol.asyncIterator]();
-        const send = record => run.stdin.write(JSON.stringify(record) + "\n");
-        const next = async matches => {
-          const until = AbortSignal.timeout(10000);
-          for (;;) {
-            const result = await Promise.race([lines.next(), once(until, "abort").then(() => null)]);
-            assert(result && !result.done, "the old app said nothing");
-            const record = JSON.parse(result.value);
-            if (matches(record)) return record;
-          }
-        };
-        send({ cert: pair.cert, port: grant.port, ticket: grant.ticket });
-        const hello = await next(r => r.event === "hello");
-        const proof = sign(null, Buffer.from("invid-device-proof-v2\n" + JSON.stringify([device.deviceId, hello.challenge])), device.privateKey).toString("base64url");
-        send({ id: 1, op: "device.register", proof, bundle: device.bundle });
-        assert.equal((await next(r => r.re === 1)).ok, true);
-        send({ id: 2, op: "channel.join", channelId: channel });
-        assert.equal((await next(r => r.re === 2)).ok, true);
-        return async () => {
-          send({ id: 3, op: "channel.leave" });
-          assert.equal((await next(r => r.re === 3)).ok, true);
-        };
+        const old = await oldApp({ peer, id, channel, port, cert: pair.cert, issuer, serverId, children });
+        return old.leave;
       },
     };
     const fixture = { port, server: serverId, channels, role: role.id, pin: new X509Certificate(pair.cert).fingerprint256,

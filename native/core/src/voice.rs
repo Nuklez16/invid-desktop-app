@@ -406,6 +406,7 @@ fn caps_record(server: &crate::community::ServerInfo, whispers: bool) -> Option<
         (FEEDBACK, KEYFRAMES),
         (RECORD, NOTICE),
         (WHISPER, CAPABILITY),
+        (crate::watch::TWITCH, crate::watch::TWITCH),
     ];
     let caps: Vec<&str> = (every.into_iter())
         .filter(|(feature, _)| server.has(feature))
@@ -568,6 +569,8 @@ struct Session<'a> {
     /// `share.watch` and `client.caps` requests not yet answered: their
     /// answers are ignored.
     watch_requests: std::collections::HashSet<u64>,
+    /// `client.caps` was sent on this connection.
+    declared: bool,
     /// Watch together requests waiting for an answer.
     together: std::collections::HashMap<u64, crate::watch::Op>,
     /// Viewer lists that came while a join was being answered, applied
@@ -947,6 +950,16 @@ impl Session<'_> {
     }
 
     fn request(&mut self, mut record: Value) -> Result<u64, Error> {
+        // Watch together refuses a channel's Twitch link for someone in it
+        // who hasn't said that their app plays them.
+        if record["op"] == "client.caps" {
+            self.declared = true;
+        } else if record["op"] == "channel.join" {
+            debug_assert!(
+                self.declared || caps_record(&self.view.community.server, false).is_none(),
+                "client.caps goes before channel.join"
+            );
+        }
         self.next += 1;
         record["id"] = json!(self.next);
         self.control
@@ -2330,13 +2343,8 @@ impl Session<'_> {
                 if event["ok"] == true {
                     return Ok(());
                 }
-                let members = &self.view.members;
-                let words = op.refusal(&event, |id| {
-                    members
-                        .iter()
-                        .find(|m| m.id == id)
-                        .map(|m| m.shown().to_owned())
-                });
+                let name = |id| self.view.name_of(id).map(str::to_owned);
+                let words = op.refusal(&event, self.me, name);
                 self.view.voice.watch.unasked(&op);
                 self.view.voice.watch.refused(words);
                 return self.publish();
@@ -3025,6 +3033,7 @@ impl Connected {
                 .map(|(password, channel)| (channel, password)),
             told: Default::default(),
             watch_requests: Default::default(),
+            declared: false,
             together: Default::default(),
             early_viewers: Vec::new(),
             rejoin: self.rejoin.take().map(|channel| Rejoin {
@@ -3378,6 +3387,20 @@ mod tests {
         let caps = |whispers| caps_record(&server, whispers).unwrap()["caps"].clone();
         assert_eq!(caps(true), json!(["voice.red", "whisper"]));
         assert_eq!(caps(false), json!(["voice.red"]));
+    }
+
+    #[test]
+    fn twitch_is_declared_whatever_the_whispers_setting() {
+        // Left out of a later record, this person would stop watching.
+        let mut server = crate::community::ServerInfo {
+            features: vec!["voice.whisper".into(), "watch.twitch".into()],
+            ..Default::default()
+        };
+        let caps = |server: &_, whispers| caps_record(server, whispers).unwrap()["caps"].clone();
+        assert_eq!(caps(&server, true), json!(["whisper", "watch.twitch"]));
+        assert_eq!(caps(&server, false), json!(["watch.twitch"]));
+        server.features = vec!["voice.red".into(), "watch".into()];
+        assert_eq!(caps(&server, true), json!(["voice.red"]));
     }
 
     #[test]

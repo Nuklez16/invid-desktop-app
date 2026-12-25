@@ -1,4 +1,5 @@
-//! invid-watch: Watch together's player window on Linux. The app starts it
+//! invid-watch: the player window on Linux, for Watch together and for Play
+//! on a link in the chat. The app starts it
 //! and steers it over stdin (one `invid_watch::Command` as JSON a line); it
 //! answers on stdout (one `invid_watch::Event` a line). It ends when stdin
 //! closes, on `quit`, or when the person closes the window.
@@ -14,11 +15,12 @@ fn main() {
         platform::unix::WindowExtUnix,
         window::WindowBuilder,
     };
-    use wry::{WebViewBuilder, WebViewBuilderExtUnix};
+    use webkit2gtk::{LoadEvent, WebViewExt};
+    use wry::{NewWindowResponse, WebViewBuilder, WebViewBuilderExtUnix, WebViewExtUnix};
 
     enum Input {
         Command(Command),
-        Page(String),
+        Page(Event),
         Gone,
     }
 
@@ -31,11 +33,17 @@ fn main() {
     // The app's xdg-activation token, for the window to open in front of
     // the app on Wayland rather than behind it.
     let mut token = None;
+    let mut size = invid_watch::WINDOW;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match (arg.as_str(), args.next()) {
             ("--title", Some(t)) => title = t,
             ("--activation-token", Some(t)) => token = Some(t),
+            ("--size", Some(t)) => {
+                let given = t.split_once('x');
+                let given = given.and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+                size = given.unwrap_or(size);
+            }
             _ => {}
         }
     }
@@ -46,11 +54,17 @@ fn main() {
             return;
         }
     };
+    let logical = |(w, h): (u32, u32)| LogicalSize::new(f64::from(w), f64::from(h));
+    // Never too small for the provider, nor for more than a sound player.
+    let least = |provider: &str, size: (u32, u32)| {
+        let (width, height) = invid_watch::least_size(provider);
+        LogicalSize::new(f64::from(width), f64::from(height).min(f64::from(size.1)))
+    };
     let event_loop = EventLoopBuilder::<Input>::with_user_event().build();
     let window = match WindowBuilder::new()
         .with_title(&title)
-        .with_inner_size(LogicalSize::new(960.0, 540.0))
-        .with_min_inner_size(LogicalSize::new(320.0, 180.0))
+        .with_inner_size(logical(size))
+        .with_min_inner_size(least("", size))
         .build(&event_loop)
     {
         Ok(window) => window,
@@ -65,11 +79,17 @@ fn main() {
         return;
     };
     let view = match WebViewBuilder::new()
-        .with_url(page)
+        .with_url(&page.address)
         .with_autoplay(true)
         .with_background_color((0, 0, 0, 255))
-        .with_ipc_handler(move |request| {
-            let _ = page_proxy.send_event(Input::Page(request.body().clone()));
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+        .with_ipc_handler({
+            let page = page.clone();
+            move |request| {
+                if let Some(event) = page.event(request.body()) {
+                    let _ = page_proxy.send_event(Input::Page(event));
+                }
+            }
         })
         .build_gtk(vbox)
     {
@@ -79,6 +99,19 @@ fn main() {
             return;
         }
     };
+    // The window shows the page and nothing else. wry's navigation handler is
+    // also asked about the page's frames, and not told which it is; this
+    // hears only of the page.
+    view.webview().connect_load_changed(move |view, event| {
+        if view.uri().is_none_or(|uri| page.allows(&uri)) {
+            return;
+        }
+        match event {
+            LoadEvent::Started | LoadEvent::Redirected => view.stop_loading(),
+            LoadEvent::Committed => view.load_uri(&page.address),
+            _ => {}
+        }
+    });
     let input = event_loop.create_proxy();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
@@ -97,6 +130,7 @@ fn main() {
     let mut raise_at = token
         .is_some()
         .then(|| std::time::Instant::now() + std::time::Duration::from_millis(300));
+    let mut own_controls = false;
     event_loop.run(move |event, _, flow| {
         *flow = match raise_at {
             Some(at) => ControlFlow::WaitUntil(at),
@@ -113,13 +147,11 @@ fn main() {
                 *flow = ControlFlow::Wait;
                 raise(&token);
             }
-            WindowEvent::UserEvent(Input::Page(message)) => {
-                if let Some(event) = Event::parse(&message) {
-                    if matches!(event, Event::Loaded) {
-                        raise(&token.take());
-                    }
-                    say(&event);
+            WindowEvent::UserEvent(Input::Page(event)) => {
+                if matches!(event, Event::Loaded) {
+                    raise(&token.take());
                 }
+                say(&event);
             }
             WindowEvent::UserEvent(Input::Command(command)) => match command {
                 Command::Title(t) => window.set_title(&t),
@@ -137,6 +169,36 @@ fn main() {
                 }
                 Command::Quit(_) => *flow = ControlFlow::Exit,
                 command => {
+                    if let Command::OwnControls(own) = command {
+                        own_controls = own;
+                    }
+                    if let Command::Load(load) = &command {
+                        // Another shape than what it was opened or last
+                        // sized for; else it stays as the person left it.
+                        let fits = if own_controls {
+                            invid_watch::window_size(&load.provider, &load.media_id)
+                        } else {
+                            invid_watch::WINDOW
+                        };
+                        let least = least(&load.provider, fits);
+                        window.set_min_inner_size(Some(least));
+                        if fits != size {
+                            size = fits;
+                            window.set_inner_size(logical(fits));
+                        }
+                        // GTK keeps a smaller window as it is on some
+                        // desktops.
+                        let size = window.inner_size().to_logical::<f64>(window.scale_factor());
+                        if size.width < least.width || size.height < least.height {
+                            window.set_inner_size(LogicalSize::new(
+                                size.width.max(least.width),
+                                size.height.max(least.height),
+                            ));
+                        }
+                    }
+                    if let Command::Volume(volume) = command {
+                        view.webview().set_is_muted(volume == 0);
+                    }
                     if let Some(script) = command.script() {
                         let _ = view.evaluate_script(&script);
                     }

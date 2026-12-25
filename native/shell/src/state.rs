@@ -108,6 +108,13 @@ pub fn close_to_tray(cx: &App) -> bool {
     cx.try_global::<CloseToTray>().is_some_and(|c| c.0.get())
 }
 
+/// Set each time the person closes the window to the tray, for what goes
+/// with the window (the personal player). Minimising it isn't closing it.
+#[derive(Clone, Copy, Default)]
+pub struct ClosedToTray;
+
+impl Global for ClosedToTray {}
+
 /// The interface scale (1.0 is 100%). The root sets each window's rem size to
 /// `theme::REM * scale`; everything sized with `theme::sp` follows it.
 #[derive(Clone, Copy, Debug, PartialEq)]

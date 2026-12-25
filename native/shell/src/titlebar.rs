@@ -7,7 +7,7 @@
 //! `window_control_area`. On Linux the app moves the window itself and draws
 //! its own buttons, unless GPUI reports the system's own frame (X11 without
 //! a compositor), where the buttons are left to that frame.
-use crate::state::{AppState, Mode, StateEvent, VoiceSignal, close_to_tray};
+use crate::state::{AppState, ClosedToTray, Mode, StateEvent, VoiceSignal, close_to_tray};
 use crate::theme;
 use crate::theme::sp;
 use crate::ui::{Icon, Popover, Spaced, ToolBadge, focus, popover::Placement, tooltip::tooltip};
@@ -292,6 +292,7 @@ fn window_controls(
                     return;
                 }
                 if tray {
+                    cx.set_global(ClosedToTray);
                     window.minimize_window();
                 } else {
                     window.remove_window();

@@ -22,6 +22,8 @@ impl Render for Tooltip {
             .line_height(sp(18.))
             .text_color(theme::TEXT)
             .font(theme::ui_font(gpui::FontWeight::NORMAL))
+            .relative()
+            .child(super::cover::cover(theme::RADIUS_CONTROL))
             .child(self.text.clone())
     }
 }

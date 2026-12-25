@@ -77,7 +77,7 @@ Words in a channel message between `||` marks, drawn as a solid block until the 
 _Avoid_: Hidden text, blur
 
 **Link preview**:
-A card under a channel message that has a link: the linked page's site, title, a few lines of its description and its picture. The sender's app makes it as they type, fetching the page itself, and it goes sealed with the message, so the people who read the message never contact the linked site. The sender can send without it, or remove it later; anyone can turn **Link previews** off in Settings, which also hides other people's. Needs the `link.preview` **Feature** to send one.
+A card under a channel message that has a link: the linked page's site, title, a few lines of its description and its picture. The sender's app makes it as they type, fetching the page itself, and it goes sealed with the message, so the people who read the message never contact the linked site. The sender can send without it, or remove it later; anyone can turn **Link previews** off in Settings, which also hides other people's. On a link a provider's player can play, it has **Play**, which plays it there in the **Personal player**; only pressing that contacts the site. Needs the `link.preview` **Feature** to send one.
 _Avoid_: Embed, unfurl, link card
 
 **Unread line**:
@@ -165,8 +165,12 @@ A named group of **Bookmarks**, one level deep, kept on this computer only along
 _Avoid_: Group, category (a category groups **Channels**)
 
 **Watch together**:
-A YouTube or SoundCloud link played in step for the people in a voice **Channel** who join it, each in the provider's own player. One person at a time is in control of play, pause, seeking and the queue; they can hand control to another viewer, and it passes to the earliest viewer when they leave. Only the queue and the playback position are shared, through the **Voice server**, and nothing of it is stored.
+A YouTube, SoundCloud or Twitch link played in step for the people in a voice **Channel** who join it, each in the provider's own player. Twitch needs a **Voice server** with that **Feature**, and an app that plays it for everyone watching; a live channel is only played and paused together, as it has no position. One person at a time is in control of play, pause, seeking and the queue; they can hand control to another viewer, and it passes to the earliest viewer when they leave. Only the queue and where playback is are shared, through the **Voice server**, and nothing of it is stored.
 _Avoid_: Watch party, stream (a stream is a screen share), listen along
+
+**Personal player**:
+The provider's own player in a message of a **Channel**'s chat, where the card's picture was, after a person presses **Play** on its link, for them alone: YouTube, SoundCloud, Twitch, Kick, or a preview from Spotify. Nothing of it goes to the **Voice server** and nobody else sees it, so it needs no **Feature**. There is one player: **Play** on another link moves it there, and joining **Watch together** ends it. Once its message is out of sight it plays on, with a bar above the message box. On Linux it is a window of its own, and the message says so. In the app it is called "the player".
+_Avoid_: Embed, embedded player, media player, mini player
 
 **Admin**:
 A person who may manage a **Voice server** from the app: its **Channels**, and moving, muting, kicking and banning people. The top role: it holds every permission.

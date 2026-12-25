@@ -9,7 +9,8 @@ it is next updated.
 ## Who makes it
 
 Only the sender's app reads the linked page (`native/core/src/link_preview.rs`).
-Readers never contact the site: they show what the sender sealed.
+Readers never contact the site: they show what the sender sealed. Only
+pressing Play does ("Play on links" below).
 
 - The link is the first web address in the message's text, as
   `text::markup::links` finds it, outside code spans, code blocks and
@@ -42,8 +43,9 @@ Readers never contact the site: they show what the sender sealed.
   (description) and 40 (site) characters.
 - A link that is itself a picture becomes a card with the picture and the
   file's name as its title.
-- YouTube and SoundCloud links take their title, author and picture from the
-  providers' oEmbed answers, as Watch together reads titles.
+- YouTube, SoundCloud and Spotify links that `watch::parse` recognises take
+  their title, author and picture from the providers' oEmbed answers, as Watch
+  together reads titles. Twitch and Kick links are read like any page.
 - The picture is fetched under the same rules, up to 5 MiB, and must be
   `image/jpeg`, `image/png`, `image/webp` or `image/gif` both by its type and
   by its first bytes. It is decoded with bounds (at most 4096 pixels a side),
@@ -135,3 +137,122 @@ still in the text; the server keeps the picture. An edit whose text no
 longer has the link, or that the person made to remove the card, leaves the
 card out and sends `previewIds: []`, which deletes the picture. An edit never
 adds a card.
+
+## Play on links
+
+A link that a provider's own player can play gets **Play**
+(`chat/preview.rs`), which plays it in its message with the personal player
+(`personal.rs`). It adds nothing to the sealed format and sends nothing to the
+server.
+
+- `watch::parse` (`native/core/src/watch.rs`) decides from the link's text
+  alone. `Media::together_on` says whether Watch together takes it as well, on
+  the server the person is on.
+- Play is on the message's card when the card's link plays. Otherwise it is in
+  a slim row for the first link in the text that does, looked for where a
+  card's link is (`body_links`). The row fetches nothing.
+- With Link previews off there is no card, no row and no Play.
+- Until Play is pressed, nothing contacts the provider. Then the page of
+  `native/watch` loads the provider's player, and a link without a card has its
+  title read from the provider's oEmbed answer, where there is one.
+
+| Link | Watch together | Steered by the app |
+| --- | --- | --- |
+| YouTube `watch?v=`, `youtu.be`, `shorts`, `live`, `embed` | yes | play, pause, seek, time, volume, speed |
+| SoundCloud track or set | yes | play, pause, seek, time, volume |
+| Twitch channel (`twitch.tv/<channel>`) | with `watch.twitch` | play, pause, volume |
+| Twitch video (`twitch.tv/videos/<id>`) | with `watch.twitch` | play, pause, seek, time, volume |
+| Twitch clip (`clips.twitch.tv/<slug>`, `twitch.tv/<channel>/clip/<slug>`) | no | mute |
+| Kick channel (`kick.com/<channel>`) | no | mute |
+| Spotify track, episode, album, playlist, show or artist (`open.spotify.com/[intl-xx/]<kind>/<id>`) | no | play, pause, seek, time, mute |
+
+The page says what it can steer in `{"can": …}` (`invid_watch::Can`) as it
+loads an item. A message has the provider's own controls, and the app adds
+mute where there is no volume. A player that gives no
+position is never given one: a live channel reports only whether it plays, and
+a player that takes no commands reports nothing. A provider the page doesn't
+know is the error `provider`.
+
+Mute (volume 0) is the web view's own (`ICoreWebView2_8::SetIsMuted`,
+`webkit_web_view_set_is_muted`), so it works for players that take no volume.
+
+What the page works around, as seen with WebKitGTK 4.1 and WebView2 159:
+
+- **Twitch** videos may stall before their first picture until they are
+  seeked, and lose a seek or start asked for in a stall. The page nudges a
+  stalled one every 5 seconds, three times, and checks where it is once it
+  plays. Without a start it goes on from where this
+  person last watched, so it always gets one, and for a second or two after a
+  seek it still tells the place before. Its own seeks fire pause and play, so only a change that holds once
+  they have settled counts as the person's. A video that isn't there fires
+  nothing: after 20 seconds it is the error `twitch-silent`. A channel that
+  isn't live is `twitch-offline`; if it played here first, it `ended` before
+  that. A clip that is gone, like a Kick channel
+  that isn't live, says so only inside its frame.
+- **Twitch** asks for at least 400 x 300 (`invid_watch::least_size`). The Linux
+  window keeps to that. In a message its player is 534 x 300, and never lower
+  than 300 pixels; where the chat is narrower than 400 it waits and says so
+  (`player::measured`). Watch together's pane gives it the height, hiding the
+  chat where the window is too low for both, but not for the next item in the
+  queue while someone has the chat open.
+- **Twitch** gives no reason for a stop: a stream that fails after an ad, as
+  WebKitGTK's sometimes does ("Error #4000"), looks like the person pausing.
+  The page reports whether it plays, and never says that the person did it. It
+  may also ignore a play, so the page asks again every 1.5 seconds, three
+  times, until it says that it plays.
+- **Spotify** plays previews (about 30 seconds of a track), because nobody is
+  signed in to Spotify in the player; **Open in Spotify** has the whole. The
+  API has no volume, and no event for the end: it is over when the position
+  has been at the length for 2 seconds.
+- **Spotify** doesn't start when the page's language is invalid, which it is
+  with a locale such as `C.UTF-8`. WebKitGTK takes the language from `LC_ALL`,
+  `LC_CTYPE` or `LANG`, not from `LC_MESSAGES`. The Linux player is then
+  started with the language of `LC_MESSAGES` or `LANG` if one names one, else
+  with `en_US.UTF-8`; any other locale is left alone.
+- **Kick** has no public API. Nothing is put into its frame. That frame and a
+  Twitch clip's are sandboxed: they can't take the page elsewhere.
+- **Blocked starts.** YouTube may refuse to start by itself. The page then says
+  `blocked`, which nobody takes for a pause.
+
+The page is served on `127.0.0.1`, once per process, with a random key in it.
+The app hears only messages that start with that key, so a provider's frame
+can't speak for the page; `closed` is never heard from a page at all. The web
+view's top page can only be that page, and it opens no windows.
+
+### In the message
+
+- `invid_watch::inline_size` has each player's size at 100%. Videos keep their
+  shape in a narrower chat. The sound players are 152, 352 or 166 pixels high
+  at every interface scale, as they are made. `window_size` gives the Linux
+  window the same shape.
+- The chat's list drops rows that are out of sight, so the chat keeps the
+  player, not the row. Out of sight it plays on, and `Chat::player_bar` shows.
+  A deleted message ends it, and so does opening another channel.
+- YouTube's developer policies forbid playing a video that isn't displayed. So
+  where the player is in the app, a YouTube video whose box no frame has
+  painted for a second, or whose window is minimised, is paused, and only the
+  person starts it again (`Personal::keep_in_sight`). A menu or dialog over it
+  doesn't count.
+- On Windows the web view is a child window above everything the app draws. The
+  box's paint records where it is and which part is in sight, and right after
+  that frame the view is moved there and cut to that part with `SetWindowRgn`,
+  less what the app draws over it (`ui::cover`: "Jump to present", the message
+  buttons, the pickers, toasts, tooltips). Only what is in sight of those
+  counts: a message's buttons end where the messages do. Anything new that is
+  drawn over the messages needs a `cover()` in it. The view shows only while
+  the last frame of its own window painted its box (`player::new_frame`). A
+  poll every 150 ms sees to menus and dialogs.
+- Where it may not show it is moved off the window, not hidden: hidden, its
+  page is told, and Twitch pauses some seconds later and stays so.
+- Making a web view handles Windows' messages until it is there, so
+  `player::start` does it in a task of its own with nothing of the app
+  borrowed. Never make one from a click, a draw or `cx.defer`.
+- Escape comes from the web view itself (`AcceleratorKeyPressed`), as the page
+  sees no keys pressed in a provider's frame.
+- To test two copies of the app on one computer, start each with its own
+  `WEBVIEW2_USER_DATA_FOLDER`. In a shared one, two SoundCloud players pause
+  each other.
+
+Watch together and the personal player each keep a `player::Web`, which holds
+what they share: starting and ending the web view or its window, its volume,
+its place on screen, and full screen. Only one of them has something to play at a time.

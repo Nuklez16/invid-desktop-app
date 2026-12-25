@@ -608,7 +608,7 @@ impl Fetcher {
     async fn make(&self, link: &str, until: tokio::time::Instant) -> Option<Card> {
         let start = https(Url::parse(link).ok()?)?;
         #[cfg(not(test))]
-        if let Some(media) = crate::watch::parse(link) {
+        if let Some(media) = crate::watch::parse(link).filter(|m| m.has_oembed()) {
             return self.provider(link, &media, until).await;
         }
         let accept = "text/html,application/xhtml+xml";
@@ -669,8 +669,8 @@ impl Fetcher {
             .flatten()
     }
 
-    /// YouTube and SoundCloud say what a link is through oEmbed, as
-    /// Watch together reads its titles.
+    /// YouTube, SoundCloud and Spotify say what a link is through oEmbed,
+    /// as Watch together reads its titles.
     #[cfg(not(test))]
     async fn provider(
         &self,

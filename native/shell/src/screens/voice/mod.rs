@@ -23,8 +23,10 @@ mod overlay_linux;
 pub mod pane;
 pub mod panels;
 pub mod panes;
+pub mod personal;
 pub mod pictures;
 pub mod pip;
+pub mod player;
 #[cfg(target_os = "linux")]
 pub mod portal;
 pub mod recording;
@@ -114,7 +116,6 @@ pub fn start(
     session.update(cx, |s, _| s.focused = active);
     let screen = cx.new(|cx| VoiceScreen::new(session, window, cx));
     let mode_state = state.clone();
-    cx.set_global(together::AppMode(state.clone()));
     let bar = screen.read(cx).bar().clone();
     cx.subscribe(
         &bar,

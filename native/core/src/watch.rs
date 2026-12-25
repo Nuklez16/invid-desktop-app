@@ -1,40 +1,125 @@
-//! Watch together: a voice channel plays a YouTube or SoundCloud link in
-//! step. The server keeps the queue, who is in control and where playback
-//! is (docs/native/watch-together-protocol.md); each app plays the item in
-//! the provider's own embedded player.
+//! Links a provider's own player can play, and Watch together: a voice
+//! channel plays a YouTube, SoundCloud or Twitch link in step. The server keeps the
+//! queue, who is in control and where playback is
+//! (docs/native/watch-together-protocol.md); each app plays the item in the
+//! provider's own embedded player.
+//!
+//! [`parse`] knows more links than Watch together takes: the rest play only
+//! for the person who presses Play on them in the chat
+//! ([`Media::together`] tells them apart).
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 /// Where titles are read from (`account::oembed`).
-pub(crate) const OEMBED_HOSTS: [&str; 2] = ["www.youtube.com", "soundcloud.com"];
+pub(crate) const OEMBED_HOSTS: [&str; 3] =
+    ["www.youtube.com", "soundcloud.com", "open.spotify.com"];
 
-/// A link Watch together can play, in the form the server keeps.
+/// A link a provider's player can play, in the form the server keeps.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Media {
     pub provider: Provider,
-    /// YouTube's video id, or SoundCloud's `user/track` path.
+    /// YouTube's video id, SoundCloud's `user/track` path, Twitch's
+    /// `channel/<name>`, `video/<id>` or `clip/<slug>`, Kick's channel, or
+    /// Spotify's `track/<id>` and the like.
     pub media_id: String,
     /// The canonical link.
     pub url: String,
 }
 
-/// A site Watch together plays from. Another platform is another variant,
-/// with its parsing, its title source and its player.
+impl Media {
+    /// Watch together can play it. The others are for one person at a time.
+    pub fn together(&self) -> bool {
+        // Twitch's clip player can't be steered, so clips never can.
+        self.provider.together() && !self.clip()
+    }
+
+    /// Watch together on `server` can play it.
+    pub fn together_on(&self, server: &crate::community::ServerInfo) -> bool {
+        self.together()
+            && server.has("watch")
+            && self.provider.feature().is_none_or(|f| server.has(f))
+    }
+
+    /// The player plays only a part of it: Spotify's, to someone who isn't
+    /// signed in to Spotify in it, and the app has no way to sign in there.
+    pub fn preview_only(&self) -> bool {
+        self.provider == Provider::Spotify
+    }
+
+    /// Its provider answers for its title through oEmbed.
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn has_oembed(&self) -> bool {
+        self.provider.oembed(self).is_some()
+    }
+
+    fn clip(&self) -> bool {
+        self.provider == Provider::Twitch && self.media_id.starts_with(CLIP)
+    }
+
+    /// Links of its kind, for people: "Twitch clips".
+    pub fn kind(&self) -> String {
+        let what = if self.clip() { "clips" } else { "links" };
+        format!("{} {what}", self.provider.label())
+    }
+
+    /// The link, short enough for a title while nothing better is known:
+    /// "twitch.tv/somebody".
+    pub fn short_url(&self) -> &str {
+        let url = self.url.strip_prefix("https://").unwrap_or(&self.url);
+        url.strip_prefix("www.").unwrap_or(url)
+    }
+}
+
+/// How Twitch's media ids for a live channel and a clip begin.
+const CHANNEL: &str = "channel/";
+const CLIP: &str = "clip/";
+
+/// A site with a player of its own. Another platform is another variant,
+/// with its parsing, its title source, whether Watch together takes it, and
+/// its player (`player.html` in invid-watch).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provider {
     YouTube,
     SoundCloud,
+    Twitch,
+    Kick,
+    Spotify,
 }
 
 impl Provider {
-    pub const ALL: [Provider; 2] = [Provider::YouTube, Provider::SoundCloud];
+    pub const ALL: [Provider; 5] = [
+        Provider::YouTube,
+        Provider::SoundCloud,
+        Provider::Twitch,
+        Provider::Kick,
+        Provider::Spotify,
+    ];
 
-    /// The protocol's name for it.
+    /// Watch together plays its links. The one place that says so: a
+    /// provider added here is offered, sent to the server and played in
+    /// step.
+    pub fn together(self) -> bool {
+        matches!(
+            self,
+            Provider::YouTube | Provider::SoundCloud | Provider::Twitch
+        )
+    }
+
+    /// The server feature Watch together needs for its links, beside
+    /// `watch` itself. This app declares the capability of the same name.
+    pub fn feature(self) -> Option<&'static str> {
+        (self == Provider::Twitch).then_some(TWITCH)
+    }
+
+    /// The protocol's and the player page's name for it.
     pub fn key(self) -> &'static str {
         match self {
             Provider::YouTube => "youtube",
             Provider::SoundCloud => "soundcloud",
+            Provider::Twitch => "twitch",
+            Provider::Kick => "kick",
+            Provider::Spotify => "spotify",
         }
     }
 
@@ -47,6 +132,9 @@ impl Provider {
         match self {
             Provider::YouTube => "YouTube",
             Provider::SoundCloud => "SoundCloud",
+            Provider::Twitch => "Twitch",
+            Provider::Kick => "Kick",
+            Provider::Spotify => "Spotify",
         }
     }
 
@@ -55,21 +143,30 @@ impl Provider {
         match self {
             Provider::YouTube => youtube(host, path, query),
             Provider::SoundCloud => soundcloud(host, path),
+            Provider::Twitch => twitch(host, path),
+            Provider::Kick => kick(host, path),
+            Provider::Spotify => spotify(host, path),
         }
     }
 
-    /// Where its oEmbed answer, with the title, is: host and path.
-    fn oembed(self, media: &Media) -> (&'static str, String) {
+    /// Where its oEmbed answer, with the title, is: host and path. Twitch
+    /// and Kick have none; a link preview reads their pages.
+    fn oembed(self, media: &Media) -> Option<(&'static str, String)> {
         let url = percent_encode(&media.url);
         match self {
-            Provider::YouTube => (OEMBED_HOSTS[0], format!("/oembed?format=json&url={url}")),
-            Provider::SoundCloud => (OEMBED_HOSTS[1], format!("/oembed?format=json&url={url}")),
+            Provider::YouTube => Some((OEMBED_HOSTS[0], format!("/oembed?format=json&url={url}"))),
+            Provider::SoundCloud => {
+                Some((OEMBED_HOSTS[1], format!("/oembed?format=json&url={url}")))
+            }
+            Provider::Spotify => Some((OEMBED_HOSTS[2], format!("/oembed?url={url}"))),
+            Provider::Twitch | Provider::Kick => None,
         }
     }
 }
 
-/// The playable link in `text`, if it is one: the same forms the server
-/// accepts, so a refusal can be told before asking.
+/// The playable link in `text`, if it is one. For Watch together's
+/// providers these are the forms the server accepts, so a refusal can be
+/// told before asking; [`Media::together`] says whether it is one of them.
 pub fn parse(text: &str) -> Option<Media> {
     let text = text.trim();
     let rest = text
@@ -157,6 +254,178 @@ fn soundcloud(host: &str, path: &str) -> Option<Media> {
     })
 }
 
+/// First parts of a twitch.tv path that are pages, not channels: the same
+/// ones the server refuses (`TWITCH_PAGES` in its `together.rs`).
+const TWITCH_PAGES: [&str; 39] = [
+    "about",
+    "activate",
+    "bits",
+    "broadcast",
+    "checkout",
+    "clips",
+    "collections",
+    "communities",
+    "dashboard",
+    "directory",
+    "downloads",
+    "drops",
+    "embed",
+    "event",
+    "events",
+    "following",
+    "friends",
+    "inventory",
+    "jobs",
+    "login",
+    "logout",
+    "messages",
+    "moderator",
+    "payments",
+    "popout",
+    "prime",
+    "products",
+    "redeem",
+    "search",
+    "settings",
+    "signup",
+    "store",
+    "subs",
+    "subscriptions",
+    "team",
+    "turbo",
+    "user",
+    "videos",
+    "wallet",
+];
+
+/// First parts of a kick.com path that are pages, not channels.
+const KICK_PAGES: [&str; 18] = [
+    "about",
+    "auth",
+    "browse",
+    "categories",
+    "category",
+    "clips",
+    "community-guidelines",
+    "dashboard",
+    "following",
+    "login",
+    "privacy-policy",
+    "search",
+    "settings",
+    "signup",
+    "subscriptions",
+    "terms-of-service",
+    "video",
+    "videos",
+];
+
+/// A path's parts, with one slash at its end allowed.
+fn segments(path: &str) -> Vec<&str> {
+    let path = path.strip_prefix('/').unwrap_or(path);
+    path.strip_suffix('/').unwrap_or(path).split('/').collect()
+}
+
+/// `text` is `length` long and made of ASCII letters, digits and `extra`.
+fn made_of(text: &str, length: std::ops::RangeInclusive<usize>, extra: &[u8]) -> bool {
+    length.contains(&text.len())
+        && (text.bytes()).all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
+}
+
+/// A number as sites give their videos.
+fn number(text: &str) -> bool {
+    (1..=20).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn twitch(host: &str, path: &str) -> Option<Media> {
+    let segments = segments(path);
+    let channel = |name: &str| {
+        let name = name.to_ascii_lowercase();
+        (made_of(&name, 3..=25, b"_") && !TWITCH_PAGES.contains(&name.as_str())).then_some(name)
+    };
+    let slug = |slug: &str| made_of(slug, 1..=100, b"_-");
+    let (media_id, url) = match (host, segments.as_slice()) {
+        ("clips.twitch.tv", [clip]) if slug(clip) && *clip != "embed" => (
+            format!("clip/{clip}"),
+            format!("https://clips.twitch.tv/{clip}"),
+        ),
+        ("twitch.tv" | "www.twitch.tv" | "m.twitch.tv", segments) => match segments {
+            [name] => {
+                let name = channel(name)?;
+                (
+                    format!("channel/{name}"),
+                    format!("https://www.twitch.tv/{name}"),
+                )
+            }
+            ["videos", id] if number(id) => (
+                format!("video/{id}"),
+                format!("https://www.twitch.tv/videos/{id}"),
+            ),
+            [name, "clip", clip] if slug(clip) => {
+                channel(name)?;
+                (
+                    format!("clip/{clip}"),
+                    format!("https://clips.twitch.tv/{clip}"),
+                )
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(Media {
+        provider: Provider::Twitch,
+        media_id,
+        url,
+    })
+}
+
+fn kick(host: &str, path: &str) -> Option<Media> {
+    let segments = segments(path);
+    let (true, [name]) = (
+        matches!(host, "kick.com" | "www.kick.com"),
+        segments.as_slice(),
+    ) else {
+        return None;
+    };
+    let name = name.to_ascii_lowercase();
+    // Kick writes a name's underscores as hyphens in its links.
+    (made_of(&name, 3..=30, b"_-") && !KICK_PAGES.contains(&name.as_str())).then(|| Media {
+        provider: Provider::Kick,
+        url: format!("https://kick.com/{name}"),
+        media_id: name,
+    })
+}
+
+/// Spotify's short links (`spotify.link`) say nothing of what they open
+/// without being fetched, so they aren't taken.
+fn spotify(host: &str, path: &str) -> Option<Media> {
+    let segments = segments(path);
+    // A link shared in another language has it first: /intl-de/track/…
+    let segments = match segments.as_slice() {
+        [first, rest @ ..] if intl(first) => rest,
+        all => all,
+    };
+    let (true, [what, id]) = (host == "open.spotify.com", segments) else {
+        return None;
+    };
+    let known = matches!(
+        *what,
+        "track" | "episode" | "album" | "playlist" | "show" | "artist"
+    );
+    (known && made_of(id, 22..=22, b"")).then(|| Media {
+        provider: Provider::Spotify,
+        media_id: format!("{what}/{id}"),
+        url: format!("https://open.spotify.com/{what}/{id}"),
+    })
+}
+
+/// "intl-de", "intl-pt-BR".
+fn intl(segment: &str) -> bool {
+    segment
+        .strip_prefix("intl-")
+        .is_some_and(|language| made_of(language, 2..=10, b"-"))
+}
+
 fn percent_encode(text: &str) -> String {
     let mut out = String::with_capacity(text.len() * 3);
     for b in text.bytes() {
@@ -174,7 +443,7 @@ pub const TITLE_MAX: usize = 200;
 
 /// The item's title from its provider, or `None` if it couldn't be read.
 pub async fn title(media: &Media) -> Option<String> {
-    let (host, path) = media.provider.oembed(media);
+    let (host, path) = media.provider.oembed(media)?;
     let answer = crate::account::oembed(host, &path).await.ok()?;
     clean_title(answer["title"].as_str()?)
 }
@@ -183,7 +452,7 @@ pub async fn title(media: &Media) -> Option<String> {
 /// author and picture), or `None` if it couldn't be read.
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) async fn oembed(media: &Media) -> Option<Value> {
-    let (host, path) = media.provider.oembed(media);
+    let (host, path) = media.provider.oembed(media)?;
     crate::account::oembed(host, &path).await.ok()
 }
 
@@ -215,8 +484,27 @@ pub struct Item {
 }
 
 impl Item {
+    /// Its provider, if this app plays it in Watch together. A server may
+    /// name one it doesn't know, or doesn't play in step.
     pub fn provider(&self) -> Option<Provider> {
-        Provider::from_key(&self.provider)
+        self.media().map(|media| media.provider)
+    }
+
+    /// What to play for it, read from its link as this app reads any: what
+    /// the server says of the link reaches no player. None if the app
+    /// doesn't play the link in step, or reads another one in it.
+    pub fn media(&self) -> Option<Media> {
+        parse(&self.url).filter(|media| {
+            media.together()
+                && media.provider.key() == self.provider
+                && media.media_id == self.media_id
+        })
+    }
+
+    /// A live stream: it plays or is paused, but has no position to follow
+    /// or seek in, and ends when it goes offline.
+    pub fn live(&self) -> bool {
+        self.provider == Provider::Twitch.key() && self.media_id.starts_with(CHANNEL)
     }
 }
 
@@ -241,8 +529,12 @@ pub struct Session {
 }
 
 impl Session {
-    /// Where playback is at `server_ms` on the server's clock.
+    /// Where playback is at `server_ms` on the server's clock: always 0 in
+    /// a live stream.
     pub fn position_at(&self, server_ms: i64) -> u64 {
+        if self.current.as_ref().is_some_and(Item::live) {
+            return 0;
+        }
         if !self.playing {
             return self.position_ms;
         }
@@ -696,9 +988,9 @@ impl Op {
         }
     }
 
-    /// Words for the server's refusal of this request; `name` gives a
-    /// member's display name.
-    pub fn refusal(&self, reply: &Value, name: impl Fn(u64) -> Option<String>) -> String {
+    /// Words for the server's refusal of this request by `me`; `name` gives
+    /// a member's display name.
+    pub fn refusal(&self, reply: &Value, me: u64, name: impl Fn(u64) -> Option<String>) -> String {
         let code = reply["error"].as_str().unwrap_or("");
         match (self, code) {
             (_, "forbidden") => match reply["controllerId"].as_u64().and_then(&name) {
@@ -709,10 +1001,11 @@ impl Op {
                 None => "Only the person in control can do that.".into(),
             },
             (Op::Add { .. }, "invalid") => {
-                "That link can't be played. Use a YouTube or SoundCloud link, \
+                "That link can't be played. Use a YouTube, SoundCloud or Twitch link, \
                  and at most 50 in the queue."
                     .into()
             }
+            (_, "unsupported") => old_apps(reply, me, name),
             (Op::HandOver(_), "invalid") => "They aren't watching any more.".into(),
             (_, "rate_limited" | "slow_down") => "Too fast. Try again in a moment.".into(),
             (Op::Stop, "not_found") => "Nothing is playing in Watch together.".into(),
@@ -721,6 +1014,37 @@ impl Op {
         }
     }
 }
+
+/// Whose version of Invid can't play what is in the session, or what was to
+/// go into it (`userIds`).
+fn old_apps(reply: &Value, me: u64, name: impl Fn(u64) -> Option<String>) -> String {
+    let ids: Vec<u64> = (reply["userIds"].as_array().into_iter().flatten())
+        .filter_map(Value::as_u64)
+        .collect();
+    if ids.contains(&me) {
+        return "Update Invid to watch this.".into();
+    }
+    let named: Vec<String> = ids.iter().filter_map(|id| name(*id)).collect();
+    let who = match (named.as_slice(), ids.len() - named.len()) {
+        ([], 0 | 1) => return "Someone watching needs to update Invid to watch this.".into(),
+        ([], more) => format!("{more} people"),
+        ([one], 0) => return format!("{one} needs to update Invid to watch this."),
+        ([most @ .., last], 0) if most.len() < 4 => format!("{} and {last}", most.join(", ")),
+        (all, more) => {
+            let shown = &all[..all.len().min(3)];
+            match all.len() - shown.len() + more {
+                1 => format!("{} and 1 other", shown.join(", ")),
+                rest => format!("{} and {rest} others", shown.join(", ")),
+            }
+        }
+    };
+    format!("{who} need to update Invid to watch this.")
+}
+
+/// The server feature for Twitch links in Watch together, and the
+/// capability of an app that plays them. The server takes someone whose app
+/// doesn't declare it out of a session that has one.
+pub const TWITCH: &str = "watch.twitch";
 
 /// The server feature that lets the person in control end a session for
 /// everyone ([`Op::Stop`]).
@@ -790,6 +1114,9 @@ pub const SETTLE_MS: i64 = 3_000;
 /// A player still in the other state (playing or paused) this long after
 /// it was told is told again.
 const REAPPLY_MS: i64 = 6_000;
+/// How long a player does the other of playing and paused before it is told
+/// again: its page takes most of a second to say that the person did it.
+const THEIRS_MS: i64 = 1_500;
 /// The most a jump is aimed ahead to make up for the player's time to
 /// resume after it.
 const LEAD_MAX_MS: i64 = 2_000;
@@ -885,6 +1212,8 @@ pub struct Follow {
     buffering: bool,
     /// The buffering began on its own, not after a change of ours.
     stalled: bool,
+    /// Since when it does the other of playing and paused.
+    differs_at: Option<i64>,
     /// Check at the next report without waiting to settle.
     now_please: bool,
 }
@@ -905,6 +1234,7 @@ impl Follow {
         self.seeked = false;
         self.buffering = false;
         self.stalled = false;
+        self.differs_at = None;
         self.now_please = false;
         self.nudge_until.take().is_some()
     }
@@ -956,13 +1286,18 @@ impl Follow {
             return Action::None;
         }
         if report.playing != shared_playing {
-            // Still loading; say again if it holds.
-            if now - self.changed_at > REAPPLY_MS {
+            // Still loading; say again if it holds. Long after a change, the
+            // person may have pressed the player's own button: its page says
+            // so within a second, and that is heard first.
+            let since = *self.differs_at.get_or_insert(now);
+            if now - self.changed_at > REAPPLY_MS && now - since >= THEIRS_MS {
+                self.differs_at = None;
                 self.changed_at = now;
                 return Action::Reapply;
             }
             return Action::None;
         }
+        self.differs_at = None;
         let drift = report.ms as i64 - expected as i64;
         if std::mem::take(&mut self.seeked) && drift.unsigned_abs() < NUDGE_MAX_MS {
             // Where the last jump landed says how long the player takes to
@@ -1082,6 +1417,271 @@ mod tests {
         ] {
             assert_eq!(parse(link), None, "{link}");
         }
+    }
+
+    #[track_caller]
+    fn plays(link: &str, provider: Provider, media_id: &str, url: &str) {
+        assert_eq!(
+            parse(link),
+            Some(Media {
+                provider,
+                media_id: media_id.into(),
+                url: url.into(),
+            }),
+            "{link}"
+        );
+    }
+
+    #[test]
+    fn twitch_channels_videos_and_clips() {
+        for link in [
+            "https://www.twitch.tv/Some_Body",
+            "https://twitch.tv/some_body/",
+            "http://m.twitch.tv/some_body?referrer=raid#x",
+            "twitch.tv/some_body",
+        ] {
+            let url = "https://www.twitch.tv/some_body";
+            plays(link, Provider::Twitch, "channel/some_body", url);
+        }
+        for link in [
+            "https://www.twitch.tv/videos/2345678901",
+            "https://m.twitch.tv/videos/2345678901/?t=1h2m3s",
+        ] {
+            let url = "https://www.twitch.tv/videos/2345678901";
+            plays(link, Provider::Twitch, "video/2345678901", url);
+        }
+        // The oldest channels have three characters; a video's id is text.
+        let url = "https://www.twitch.tv/xqc";
+        plays("twitch.tv/XQC", Provider::Twitch, "channel/xqc", url);
+        let url = "https://www.twitch.tv/videos/00000000001234567890";
+        let id = "video/00000000001234567890";
+        plays(url, Provider::Twitch, id, url);
+        for link in [
+            "https://clips.twitch.tv/BoldCleverOtter-a_B1",
+            "https://www.twitch.tv/some_body/clip/BoldCleverOtter-a_B1?filter=clips",
+            "https://m.twitch.tv/some_body/clip/BoldCleverOtter-a_B1",
+        ] {
+            let url = "https://clips.twitch.tv/BoldCleverOtter-a_B1";
+            plays(link, Provider::Twitch, "clip/BoldCleverOtter-a_B1", url);
+        }
+        for link in [
+            "https://www.twitch.tv/",
+            "https://www.twitch.tv/ab",
+            "https://www.twitch.tv/abcdefghijklmnopqrstuvwxyz",
+            "https://www.twitch.tv/some-body",
+            "https://www.twitch.tv/directory",
+            "https://www.twitch.tv/redeem",
+            "https://www.twitch.tv/Messages",
+            "https://www.twitch.tv/Videos/2345678901",
+            "https://www.twitch.tv/Settings",
+            "https://www.twitch.tv/videos",
+            "https://www.twitch.tv/videos/12a",
+            "https://www.twitch.tv/videos/",
+            "https://www.twitch.tv/some_body/videos",
+            "https://www.twitch.tv/some_body//",
+            "https://www.twitch.tv/some_body/clip/",
+            "https://www.twitch.tv/some_body/clip/a%20b",
+            "https://www.twitch.tv/directory/clip/BoldCleverOtter",
+            "https://clips.twitch.tv/",
+            "https://clips.twitch.tv/embed?clip=BoldCleverOtter",
+            "https://clips.twitch.tv/a/b",
+            "https://player.twitch.tv/?channel=some_body",
+            "https://twitch.tv.evil.com/some_body",
+            "https://eviltwitch.tv/some_body",
+            "https://me@twitch.tv/some_body",
+        ] {
+            assert_eq!(parse(link), None, "{link}");
+        }
+    }
+
+    #[test]
+    fn kick_channels() {
+        for link in [
+            "https://kick.com/Some-Body",
+            "https://www.kick.com/some-body/?x=1",
+            "kick.com/some-body",
+        ] {
+            let url = "https://kick.com/some-body";
+            plays(link, Provider::Kick, "some-body", url);
+        }
+        for link in [
+            "https://kick.com/",
+            "https://kick.com/ab",
+            "https://kick.com/browse",
+            "https://kick.com/Categories",
+            "https://kick.com/some-body/videos/0f3a",
+            "https://kick.com/some-body/clips/clip_01",
+            "https://kick.com/some.body",
+            "https://player.kick.com/some-body",
+            "https://kick.com.evil.com/some-body",
+        ] {
+            assert_eq!(parse(link), None, "{link}");
+        }
+    }
+
+    #[test]
+    fn spotify_links() {
+        const ID: &str = "4uLU6hMCjMI75M1A2tKUQC";
+        for what in ["track", "episode", "album", "playlist", "show", "artist"] {
+            let url = format!("https://open.spotify.com/{what}/{ID}");
+            for link in [
+                url.clone(),
+                format!("{url}?si=abc123"),
+                format!("https://open.spotify.com/intl-de/{what}/{ID}/"),
+                format!("open.spotify.com/intl-pt-BR/{what}/{ID}#x"),
+            ] {
+                plays(&link, Provider::Spotify, &format!("{what}/{ID}"), &url);
+            }
+        }
+        for link in [
+            "https://open.spotify.com/",
+            "https://open.spotify.com/track",
+            "https://open.spotify.com/track/",
+            "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQ",
+            "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC1",
+            "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKU-C",
+            "https://open.spotify.com/user/4uLU6hMCjMI75M1A2tKUQC",
+            "https://open.spotify.com/de/track/4uLU6hMCjMI75M1A2tKUQC",
+            "https://open.spotify.com/intl-/track/4uLU6hMCjMI75M1A2tKUQC",
+            "https://open.spotify.com/embed/track/4uLU6hMCjMI75M1A2tKUQC",
+            "https://spotify.link/abcDEF",
+            "https://www.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC",
+            "https://open.spotify.com.evil.com/track/4uLU6hMCjMI75M1A2tKUQC",
+            "spotify:track:4uLU6hMCjMI75M1A2tKUQC",
+            // TikTok's links stay plain links.
+            "https://www.tiktok.com/@some.body_1/video/7123456789012345678",
+        ] {
+            assert_eq!(parse(link), None, "{link}");
+        }
+    }
+
+    #[test]
+    fn some_links_go_to_watch_together() {
+        for (link, together) in [
+            ("https://youtu.be/M7lc1UVf-VE", true),
+            ("https://soundcloud.com/forss/flickermood", true),
+            ("https://www.twitch.tv/some_body", true),
+            ("https://www.twitch.tv/videos/2345678901", true),
+            ("https://clips.twitch.tv/BoldCleverOtter", false),
+            ("https://kick.com/some-body", false),
+            (
+                "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC",
+                false,
+            ),
+        ] {
+            let media = parse(link).unwrap();
+            assert_eq!(media.together(), together, "{link}");
+            // The names go both ways, and one from a server that isn't
+            // played in step here is none.
+            let key = media.provider.key();
+            assert_eq!(Provider::from_key(key), Some(media.provider));
+            let item = Item {
+                provider: key.into(),
+                media_id: media.media_id.clone(),
+                url: link.into(),
+                ..Default::default()
+            };
+            assert_eq!(item.live(), link.ends_with("some_body"), "{link}");
+            assert_eq!(item.provider(), together.then_some(media.provider));
+        }
+        let unknown = Item {
+            provider: "spotify".into(),
+            ..Default::default()
+        };
+        assert_eq!(unknown.provider(), None);
+    }
+
+    #[test]
+    fn links_have_a_kind_and_a_short_form() {
+        let media = |link| parse(link).unwrap();
+        let clip = media("https://clips.twitch.tv/BoldCleverOtter");
+        assert_eq!(clip.kind(), "Twitch clips");
+        assert_eq!(clip.short_url(), "clips.twitch.tv/BoldCleverOtter");
+        let live = media("https://www.twitch.tv/some_body");
+        assert_eq!(live.kind(), "Twitch links");
+        assert_eq!(live.short_url(), "twitch.tv/some_body");
+    }
+
+    #[test]
+    fn titles_come_from_the_providers_that_give_them() {
+        let from = |link| {
+            let media = parse(link).unwrap();
+            media.provider.oembed(&media)
+        };
+        assert_eq!(
+            from("https://open.spotify.com/show/4uLU6hMCjMI75M1A2tKUQC"),
+            Some((
+                "open.spotify.com",
+                "/oembed?url=https%3A%2F%2Fopen.spotify.com%2Fshow%2F4uLU6hMCjMI75M1A2tKUQC".into()
+            ))
+        );
+        for (link, host) in [
+            ("https://youtu.be/M7lc1UVf-VE", "www.youtube.com"),
+            ("https://soundcloud.com/forss/flickermood", "soundcloud.com"),
+        ] {
+            assert_eq!(from(link).unwrap().0, host);
+            assert!(OEMBED_HOSTS.contains(&host));
+        }
+        assert_eq!(from("https://www.twitch.tv/some_body"), None);
+        assert_eq!(from("https://kick.com/some-body"), None);
+    }
+
+    #[test]
+    fn an_item_plays_what_its_own_link_is() {
+        let item = |provider: &str, media_id: &str, url: &str| Item {
+            provider: provider.into(),
+            media_id: media_id.into(),
+            url: url.into(),
+            ..Default::default()
+        };
+        let url = "https://www.twitch.tv/some_body";
+        let good = item("twitch", "channel/some_body", url);
+        assert_eq!(good.media(), parse(url));
+        assert_eq!(good.provider(), Some(Provider::Twitch));
+        // The link as this app writes it, not as the server did.
+        let track = item(
+            "soundcloud",
+            "a/b",
+            "https://soundcloud.com/a/b?x=&callback=//evil.example",
+        );
+        assert_eq!(track.media().unwrap().url, "https://soundcloud.com/a/b");
+        for bad in [
+            item("twitch", "channel/some_body", "https://evil.example/"),
+            item("soundcloud", "a/b", url),
+            item("twitch", "channel/else", url),
+            item("youtube", "M7lc1UVf-VE&x=1", "https://youtu.be/M7lc1UVf-VE"),
+            // It plays, but not in step.
+            item("kick", "some-body", "https://kick.com/some-body"),
+        ] {
+            assert_eq!((bad.media(), bad.provider()), (None, None), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_press_in_the_player_is_heard_before_it_is_undone() {
+        let report = |playing| Report {
+            ms: 10_000,
+            playing,
+            buffering: false,
+        };
+        let mut follow = Follow::new(0);
+        let mut heard = |now, playing| follow.heard(now, report(playing), true, 10_000, &[], true);
+        assert_eq!(heard(20_000, true), Action::None);
+        // Paused in the player: its page says that the person did it 800 ms
+        // on, and it isn't told to play before.
+        for now in [20_500, 21_000, 21_500] {
+            assert_eq!(heard(now, false), Action::None);
+        }
+        assert_eq!(heard(22_000, false), Action::Reapply);
+        // Told again no sooner than before.
+        for now in [22_500, 25_000, 28_000] {
+            assert_eq!(heard(now, false), Action::None);
+        }
+        assert_eq!(heard(28_500, false), Action::Reapply);
+        // A moment of it isn't added to the last one.
+        assert_eq!(heard(40_000, false), Action::None);
+        assert_eq!(heard(40_500, true), Action::None);
+        assert_eq!(heard(42_500, false), Action::None);
     }
 
     #[test]
@@ -1449,18 +2049,73 @@ mod tests {
         assert_eq!(
             add.refusal(
                 &json!({"ok":false,"error":"forbidden","controllerId":42}),
+                ME,
                 name
             ),
             "Sam is in control of Watch together."
         );
         assert_eq!(
-            add.refusal(&json!({"ok":false,"error":"forbidden"}), name),
+            add.refusal(&json!({"ok":false,"error":"forbidden"}), ME, name),
             "You can't start Watch together in this channel."
         );
         assert!(
-            add.refusal(&json!({"error":"invalid"}), name)
+            add.refusal(&json!({"error":"invalid"}), ME, name)
                 .starts_with("That link")
         );
+    }
+
+    #[test]
+    fn refusals_name_who_needs_a_newer_app() {
+        let name = |id| match id {
+            42..=48 => Some(format!("m{id}")),
+            _ => None,
+        };
+        let words = |op: &Op, ids: Value| {
+            op.refusal(&json!({"error":"unsupported","userIds":ids}), ME, name)
+        };
+        let add = Op::Add {
+            url: "u".into(),
+            title: "t".into(),
+        };
+        for (ids, who) in [
+            (json!([42]), "m42 needs"),
+            (json!([42, 43]), "m42 and m43 need"),
+            (json!([42, 43, 44]), "m42, m43 and m44 need"),
+            (
+                json!([42, 43, 44, 45, 46]),
+                "m42, m43, m44 and 2 others need",
+            ),
+            (json!([42, 99]), "m42 and 1 other need"),
+            (json!([99]), "Someone watching needs"),
+            (json!([98, 99]), "2 people need"),
+            (json!([]), "Someone watching needs"),
+            (json!(null), "Someone watching needs"),
+        ] {
+            let said = words(&add, ids.clone());
+            assert_eq!(
+                said,
+                format!("{who} to update Invid to watch this."),
+                "{ids}"
+            );
+        }
+        for op in [add, Op::Join, Op::Take] {
+            assert_eq!(words(&op, json!([ME])), "Update Invid to watch this.");
+        }
+    }
+
+    #[test]
+    fn a_live_stream_has_no_position() {
+        let mut view = View::default();
+        let mut event = state(true);
+        event["session"]["current"]["provider"] = "twitch".into();
+        event["session"]["current"]["mediaId"] = "channel/some_body".into();
+        event["session"]["positionMs"] = 0.into();
+        view.state(&event, Some("12"), 7, 10_000, 0);
+        assert_eq!(view.position_now(95_000), Some(0));
+        // A recording runs on.
+        event["session"]["current"]["mediaId"] = "video/2345678901".into();
+        view.state(&event, Some("12"), 7, 10_000, 0);
+        assert_eq!(view.position_now(12_000), Some(2_500));
     }
 
     /// This device's user, and two others.
