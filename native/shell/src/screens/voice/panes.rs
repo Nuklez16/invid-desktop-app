@@ -830,19 +830,9 @@ mod tests {
         assert_eq!(large(&panes, cx), Some(Live::Share(DEE)));
         // Waiting has no button.
         assert!(cx.debug_bounds("share-retry-9000010").is_none());
-        // The process has one store of failures, and other tests' stages
-        // clear it of people they don't show, which can happen between
-        // the frame and the press: until a press has reached the button.
-        for _ in 0..100 {
-            stage::set_failure(DEE, Some("The video codec couldn't start."));
-            frame(cx);
-            if let Some(button) = cx.debug_bounds("share-retry-9000010") {
-                cx.simulate_click(button.center(), gpui::Modifiers::none());
-            }
-            if !shares_asked(&session, cx).is_empty() {
-                break;
-            }
-        }
+        stage::set_failure(DEE, Some("The video codec couldn't start."));
+        frame(cx);
+        click("share-retry-9000010", cx);
         assert_eq!(
             shares_asked(&session, cx),
             [(Some(DEE), true, false), (Some(DEE), true, true)]

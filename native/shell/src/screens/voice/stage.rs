@@ -84,9 +84,19 @@ fn keep_only(users: &[u64]) {
 
 /// Why a share watched can't be shown, by whose share it is: the engine's
 /// viewer says so rather than leave its tile black.
+#[cfg(not(test))]
 fn failures() -> &'static Mutex<HashMap<u64, String>> {
     static ONE: OnceLock<Mutex<HashMap<u64, String>>> = OnceLock::new();
     ONE.get_or_init(Default::default)
+}
+
+/// Each test has its own: another's stage would clear what it doesn't show.
+#[cfg(test)]
+fn failures() -> &'static Mutex<HashMap<u64, String>> {
+    thread_local! {
+        static ONE: &'static Mutex<HashMap<u64, String>> = Box::leak(Default::default());
+    }
+    ONE.with(|one| *one)
 }
 
 /// Notes (or with `None`, clears) why `user`'s share can't be shown.
