@@ -3,7 +3,8 @@
 // in a disposable Secret Service session:
 //   node native/core/tests/watch.mjs <invid-control> <watch_probe> <peer>
 // INVID_VOICE_SERVER_DIR names the server checkout; `peer` is its example,
-// for someone with an older app.
+// for someone with an older app. With INVID_WATCH_ALL=1 it fails if the
+// server is too old for any of the checks.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { X509Certificate } from "node:crypto";
@@ -60,9 +61,13 @@ try {
   console.log("A native client started Watch together; the other saw the session and its notice");
   const synced = await word();
   assert(["Synced", "Unsynced"].includes(synced), synced);
-  console.log(synced === "Synced"
-    ? "watch.sync reached the other client, both agreed where playback was, and a player knocked 2 s ahead was corrected (a jump, or a quarter slower where speeds are offered)"
-    : "The server has no watch.sync: skipped the periodic sync check");
+  // What this server is too old for, said last.
+  const skipped = [];
+  if (synced === "Synced") {
+    console.log("watch.sync reached the other client, both agreed where playback was, and a player knocked 2 s ahead was corrected (a jump, or a quarter slower where speeds are offered)");
+  } else {
+    skipped.push("the periodic sync (the server has no watch.sync)");
+  }
   assert.equal(await word(), "Followed");
   console.log("Only the person in control could add or play; pause and seek reached the viewer");
   assert.equal(await word(), "Queued");
@@ -77,7 +82,7 @@ try {
   const live = await word();
   assert(["Live", "NoTwitch"].includes(live), live);
   if (live === "NoTwitch") {
-    console.log("The server has no watch.twitch: skipped the Twitch checks");
+    skipped.push("Twitch links (the server has no watch.twitch)");
   } else {
     console.log("A Twitch channel stayed at 0 through play, pause, a seek and watch.sync, and turning whispers off kept its viewer");
     assert.equal(await word(), "Recording");
@@ -103,7 +108,11 @@ try {
   }
   watch.stdin.end();
   assert.equal(await word(), "Done");
-  console.log("Native Watch together checks passed");
+  console.log(skipped.length
+    ? `Native Watch together checks INCOMPLETE, NOT CHECKED: ${skipped.join("; ")}`
+    : "Native Watch together checks passed");
+  // For a run that has to cover everything, as before a release.
+  assert(!skipped.length || !process.env.INVID_WATCH_ALL, "checks were skipped");
 } finally {
   for (const process of children) if (process.exitCode === null && process.signalCode === null) process.kill();
   if (child && child.exitCode === null && child.signalCode === null) { child.kill(); await once(child, "exit"); }

@@ -569,6 +569,8 @@ struct Session<'a> {
     /// `share.watch` and `client.caps` requests not yet answered: their
     /// answers are ignored.
     watch_requests: std::collections::HashSet<u64>,
+    /// `client.caps` was sent on this connection.
+    declared: bool,
     /// Watch together requests waiting for an answer.
     together: std::collections::HashMap<u64, crate::watch::Op>,
     /// Viewer lists that came while a join was being answered, applied
@@ -948,6 +950,16 @@ impl Session<'_> {
     }
 
     fn request(&mut self, mut record: Value) -> Result<u64, Error> {
+        // Watch together refuses a channel's Twitch link for someone in it
+        // who hasn't said that their app plays them.
+        if record["op"] == "client.caps" {
+            self.declared = true;
+        } else if record["op"] == "channel.join" {
+            debug_assert!(
+                self.declared || caps_record(&self.view.community.server, false).is_none(),
+                "client.caps goes before channel.join"
+            );
+        }
         self.next += 1;
         record["id"] = json!(self.next);
         self.control
@@ -3021,6 +3033,7 @@ impl Connected {
                 .map(|(password, channel)| (channel, password)),
             told: Default::default(),
             watch_requests: Default::default(),
+            declared: false,
             together: Default::default(),
             early_viewers: Vec::new(),
             rejoin: self.rejoin.take().map(|channel| Rejoin {

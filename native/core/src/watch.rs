@@ -256,7 +256,7 @@ fn soundcloud(host: &str, path: &str) -> Option<Media> {
 
 /// First parts of a twitch.tv path that are pages, not channels: the same
 /// ones the server refuses (`TWITCH_PAGES` in its `together.rs`).
-const TWITCH_PAGES: [&str; 38] = [
+const TWITCH_PAGES: [&str; 39] = [
     "about",
     "activate",
     "bits",
@@ -278,6 +278,7 @@ const TWITCH_PAGES: [&str; 38] = [
     "jobs",
     "login",
     "logout",
+    "messages",
     "moderator",
     "payments",
     "popout",
@@ -486,8 +487,17 @@ impl Item {
     /// Its provider, if this app plays it in Watch together. A server may
     /// name one it doesn't know, or doesn't play in step.
     pub fn provider(&self) -> Option<Provider> {
-        Provider::from_key(&self.provider).filter(|p| {
-            p.together() && !(*p == Provider::Twitch && self.media_id.starts_with(CLIP))
+        self.media().map(|media| media.provider)
+    }
+
+    /// What to play for it, read from its link as this app reads any: what
+    /// the server says of the link reaches no player. None if the app
+    /// doesn't play the link in step, or reads another one in it.
+    pub fn media(&self) -> Option<Media> {
+        parse(&self.url).filter(|media| {
+            media.together()
+                && media.provider.key() == self.provider
+                && media.media_id == self.media_id
         })
     }
 
@@ -1450,6 +1460,8 @@ mod tests {
             "https://www.twitch.tv/some-body",
             "https://www.twitch.tv/directory",
             "https://www.twitch.tv/redeem",
+            "https://www.twitch.tv/Messages",
+            "https://www.twitch.tv/Videos/2345678901",
             "https://www.twitch.tv/Settings",
             "https://www.twitch.tv/videos",
             "https://www.twitch.tv/videos/12a",
@@ -1555,6 +1567,7 @@ mod tests {
             let item = Item {
                 provider: key.into(),
                 media_id: media.media_id.clone(),
+                url: link.into(),
                 ..Default::default()
             };
             assert_eq!(item.live(), link.ends_with("some_body"), "{link}");
@@ -1600,6 +1613,37 @@ mod tests {
         }
         assert_eq!(from("https://www.twitch.tv/some_body"), None);
         assert_eq!(from("https://kick.com/some-body"), None);
+    }
+
+    #[test]
+    fn an_item_plays_what_its_own_link_is() {
+        let item = |provider: &str, media_id: &str, url: &str| Item {
+            provider: provider.into(),
+            media_id: media_id.into(),
+            url: url.into(),
+            ..Default::default()
+        };
+        let url = "https://www.twitch.tv/some_body";
+        let good = item("twitch", "channel/some_body", url);
+        assert_eq!(good.media(), parse(url));
+        assert_eq!(good.provider(), Some(Provider::Twitch));
+        // The link as this app writes it, not as the server did.
+        let track = item(
+            "soundcloud",
+            "a/b",
+            "https://soundcloud.com/a/b?x=&callback=//evil.example",
+        );
+        assert_eq!(track.media().unwrap().url, "https://soundcloud.com/a/b");
+        for bad in [
+            item("twitch", "channel/some_body", "https://evil.example/"),
+            item("soundcloud", "a/b", url),
+            item("twitch", "channel/else", url),
+            item("youtube", "M7lc1UVf-VE&x=1", "https://youtu.be/M7lc1UVf-VE"),
+            // It plays, but not in step.
+            item("kick", "some-body", "https://kick.com/some-body"),
+        ] {
+            assert_eq!((bad.media(), bad.provider()), (None, None), "{bad:?}");
+        }
     }
 
     #[test]
