@@ -124,7 +124,7 @@ const youtube = (() => {
         up = new Promise((resolve) => {
           yt = new YT.Player("yt", {
             videoId: item.mediaId,
-            playerVars: { autoplay: item.playing ? 1 : 0, playsinline: 1, start,
+            playerVars: { autoplay: wantPlaying ? 1 : 0, playsinline: 1, start,
                           origin: location.origin, enablejsapi: 1, rel: 0 },
             events: {
               onReady: () => resolve(),
@@ -139,14 +139,15 @@ const youtube = (() => {
         if (current !== self) self.stop();
         return;
       }
+      // What was asked last: it may have been paused while this loaded.
       if (!first) {
-        if (item.playing) yt.loadVideoById({ videoId: item.mediaId, startSeconds: start });
+        if (wantPlaying) yt.loadVideoById({ videoId: item.mediaId, startSeconds: start });
         else yt.cueVideoById({ videoId: item.mediaId, startSeconds: start });
       }
       if (!ownControls) yt.setVolume(volume);
       if (yt.setPlaybackRate) yt.setPlaybackRate(1);
       if (item.startMs % 1000) yt.seekTo(item.startMs / 1000, true);
-      if (item.playing) yt.playVideo(); else yt.pauseVideo();
+      if (wantPlaying) yt.playVideo(); else yt.pauseVideo();
       say({ ready: true });
       rates();
     },
@@ -191,14 +192,15 @@ const soundcloud = (() => {
         if (!ownControls) sc.setVolume(volume);
         sc.seekTo(item.startMs);
         at.ms = item.startMs;
-        if (item.playing) sc.play(); else sc.pause();
+        // As asked last: it may have been paused while this loaded.
+        if (wantPlaying) sc.play(); else sc.pause();
         setTimeout(() => { loading = false; }, 1500);
         say({ ready: true });
         // The widget has no speed control: the app jumps instead.
         say({ rates: [] });
       };
       if (!sc) {
-        frame.src = src + "&auto_play=" + (item.playing ? "true" : "false");
+        frame.src = src + "&auto_play=" + (wantPlaying ? "true" : "false");
         sc = SC.Widget(frame);
         sc.bind(SC.Widget.Events.READY, start);
         sc.bind(SC.Widget.Events.FINISH, () => { if (current === self) say({ ended: true }); });
@@ -221,7 +223,7 @@ const soundcloud = (() => {
           at.progressAt = now();
         });
       } else {
-        sc.load(item.url, { auto_play: item.playing, visual: !ownControls,
+        sc.load(item.url, { auto_play: wantPlaying, visual: !ownControls,
                             show_comments: false, callback: start });
       }
     },

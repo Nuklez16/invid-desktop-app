@@ -501,3 +501,36 @@ console.log("player.html: in a message each player keeps its own volume, OK");
   assert.equal(scripts.length, from + 2);
 }
 console.log("player.html: a script that couldn't be fetched is tried again, OK");
+
+// Paused while the player still loads, as when its message is scrolled away
+// at once: it doesn't start.
+for (const provider of ["youtube", "soundcloud", "spotify"]) {
+  const own = { ...ctx, window: { ipc: ctx.window.ipc } };
+  own.window.window = own.window;
+  for (const id of Object.keys(byId)) delete byId[id];
+  vm.createContext(own);
+  vm.runInContext(script, own);
+  const run = (command) => own.window.invid.run(command);
+  const from = scripts.length, calls = scCalls.length;
+  ytState = -1;
+  run({ load: { provider, mediaId: "track/a", url: "https://x/a/b", startMs: 0, playing: true } });
+  run({ pause: 0 });
+  if (provider === "youtube") {
+    own.window.onYouTubeIframeAPIReady();
+    await wait();
+    assert.equal(ytState, 2);
+  } else if (provider === "soundcloud") {
+    scripts[from].onload();
+    await wait();
+    assert.match(get("soundcloud").src, /auto_play=false/);
+    scEvents.r();
+    assert(!scCalls.slice(calls).some(([name]) => name === "play"), JSON.stringify(scCalls.slice(calls)));
+  } else {
+    own.window.onSpotifyIframeApiReady(ctx.spotifyApi);
+    await wait();
+    const last = spotifies.at(-1);
+    last.on.ready();
+    assert(!last.calls.some((c) => c[0] === "resume" || c[0] === "play"), JSON.stringify(last.calls));
+  }
+}
+console.log("player.html: a pause while a player loads is kept, OK");
