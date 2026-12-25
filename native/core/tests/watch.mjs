@@ -1,8 +1,9 @@
 // Watch together between two native desktop cores, through the native
-// server (Voice Server 1.4.0). Run like text.mjs, in a disposable Secret
-// Service session:
-//   node native/core/tests/watch.mjs <invid-control> <watch_probe>
-// INVID_VOICE_SERVER_DIR names the server checkout.
+// server (Voice Server 1.4.0; Twitch links from 1.8.0). Run like text.mjs,
+// in a disposable Secret Service session:
+//   node native/core/tests/watch.mjs <invid-control> <watch_probe> <peer>
+// INVID_VOICE_SERVER_DIR names the server checkout; `peer` is its example,
+// for someone with an older app.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { X509Certificate } from "node:crypto";
@@ -13,9 +14,10 @@ import { tmpdir } from "node:os";
 import { join, dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
+import { oldApp } from "./kit.mjs";
 
-const [, , program, probe] = process.argv;
-assert(program && probe, "usage: node watch.mjs <invid-control> <watch_probe>");
+const [, , program, probe, peer] = process.argv;
+assert(program && probe && peer, "usage: node watch.mjs <invid-control> <watch_probe> <peer>");
 const server = [process.env.INVID_VOICE_SERVER_DIR, resolve(import.meta.dirname, "../../../../invid-voice-server"), "/srv/invid-voice-server"]
   .find(dir => dir && existsSync(join(dir, "src/store.ts")));
 const from = path => import(pathToFileURL(join(server, path)).href);
@@ -47,7 +49,7 @@ try {
     clients: [11, 12].map(id => ({ account: id, passes: [issuer.pass(serverId, { id, name: `probe${id}` })] })) };
   const watch = spawn(probe, [], { stdio: ["pipe", "pipe", "inherit"] });
   children.push(watch);
-  watch.stdin.end(JSON.stringify(fixture) + "\n");
+  watch.stdin.write(JSON.stringify(fixture) + "\n");
   const said = createInterface({ input: watch.stdout })[Symbol.asyncIterator]();
   const word = async () => {
     const result = await Promise.race([said.next(), sleep(240000, null, { ref: false })]);
@@ -72,6 +74,34 @@ try {
   console.log(stopped === "Ended"
     ? "The person in control stopped it, and the server ended the session for everyone at once"
     : "The person in control stopped it on a server without watch.stop: nothing played, the queue emptied, and they were out");
+  const live = await word();
+  assert(["Live", "NoTwitch"].includes(live), live);
+  if (live === "NoTwitch") {
+    console.log("The server has no watch.twitch: skipped the Twitch checks");
+  } else {
+    console.log("A Twitch channel stayed at 0 through play, pause, a seek and watch.sync, and turning whispers off kept its viewer");
+    assert.equal(await word(), "Recording");
+    console.log("Going offline gave way to a Twitch recording, which kept a position and could be seeked");
+    // Someone whose app doesn't declare watch.twitch.
+    const TWITCH = "https://www.twitch.tv/some_body";
+    const refused = (reply) => {
+      assert.equal(reply.error, "unsupported");
+      assert.deepEqual(reply.userIds, [14]);
+    };
+    assert.equal(await word(), "Old app in");
+    const old = await oldApp({ peer, id: 14, channel: lobby.id, port, cert: pair.cert, issuer, serverId, children });
+    refused(await old.ask({ op: "watch.add", url: TWITCH }));
+    watch.stdin.write("done\n");
+    assert.equal(await word(), "Old app joins");
+    refused(await old.ask({ op: "watch.join" }));
+    watch.stdin.write("done\n");
+    assert.equal(await word(), "Old app watches");
+    assert.equal((await old.ask({ op: "watch.join" })).ok, true);
+    watch.stdin.write("done\n");
+    assert.equal(await word(), "Named");
+    console.log("An app without watch.twitch couldn't add a Twitch link or join one, and while it watched, adding one named its person");
+  }
+  watch.stdin.end();
   assert.equal(await word(), "Done");
   console.log("Native Watch together checks passed");
 } finally {

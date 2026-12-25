@@ -2331,13 +2331,8 @@ impl Session<'_> {
                 if event["ok"] == true {
                     return Ok(());
                 }
-                let members = &self.view.members;
-                let words = op.refusal(&event, self.me, |id| {
-                    members
-                        .iter()
-                        .find(|m| m.id == id)
-                        .map(|m| m.shown().to_owned())
-                });
+                let name = |id| self.view.name_of(id).map(str::to_owned);
+                let words = op.refusal(&event, self.me, name);
                 self.view.voice.watch.unasked(&op);
                 self.view.voice.watch.refused(words);
                 return self.publish();
