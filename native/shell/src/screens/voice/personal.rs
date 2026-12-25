@@ -722,6 +722,13 @@ mod tests {
         personal.update(cx, |p, cx| p.play(media, Some("A title".into()), 7, cx));
     }
 
+    /// As after its first frame: on Windows the player waits for the app's
+    /// window, which it is laid over.
+    fn has_window(personal: &Entity<Personal>, cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| gpui::Empty).into();
+        personal.update(cx, |p, _| p.web.window = Some(window));
+    }
+
     /// The player with `link` loaded, its page up and `can` told.
     fn playing(
         link: &str,
@@ -732,12 +739,7 @@ mod tests {
         cx.update(|cx| cx.set_global(NoPlayer));
         let session = cx.update(|cx| super::super::fixtures::session("voice-server", cx));
         let personal = cx.new(|cx| Personal::new(session.clone(), cx));
-        // Windows waits for the app's window.
-        if cfg!(windows) {
-            personal.update(cx, |p, cx| {
-                player::start(p, String::new(), cx);
-            });
-        }
+        has_window(&personal, cx);
         play(&personal, link, cx);
         for event in [Event::Loaded, Event::Can(can), Event::Ready] {
             tell(&personal, event, cx);
@@ -869,11 +871,9 @@ mod tests {
         cx.update(|cx| cx.set_global(SlowPlayer(made.clone())));
         let session = cx.update(|cx| super::super::fixtures::session("voice-server", cx));
         let personal = cx.new(|cx| Personal::new(session.clone(), cx));
+        has_window(&personal, cx);
         let press = |link: &str, cx: &mut TestAppContext| {
             play(&personal, link, cx);
-            if cfg!(windows) {
-                personal.update(cx, |p, cx| player::start(p, String::new(), cx));
-            }
             cx.run_until_parked();
         };
         let come = |cx: &mut TestAppContext| {

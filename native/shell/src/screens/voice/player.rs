@@ -298,7 +298,7 @@ pub struct Web {
     pub(super) full: Full,
     /// The web view is off the window (Windows).
     pub(super) away: bool,
-    window: Option<AnyWindowHandle>,
+    pub(super) window: Option<AnyWindowHandle>,
     /// What to say on a Windows without WebView2.
     #[cfg_attr(not(windows), allow(dead_code))]
     needs_webview2: &'static str,
@@ -522,10 +522,6 @@ pub fn start<T: Owner>(owner: &mut T, title: String, cx: &mut Context<T>) {
     // Often asked for by a click, while the window is in use, so its part
     // waits for the task too.
     cx.spawn(async move |this, cx| {
-        let Ok(place) = this.update(cx, |t, cx| place(t, title, cx)) else {
-            return;
-        };
-        // Nothing of the app is borrowed here.
         #[cfg(test)]
         if let Some(slow) = slow {
             let _ = slow.await;
@@ -534,6 +530,10 @@ pub fn start<T: Owner>(owner: &mut T, title: String, cx: &mut Context<T>) {
             });
             return;
         }
+        let Ok(place) = this.update(cx, |t, cx| place(t, title, cx)) else {
+            return;
+        };
+        // Nothing of the app is borrowed here.
         let made = match place {
             Ok(place) => open(place, send),
             Err(why) => Err(why),
