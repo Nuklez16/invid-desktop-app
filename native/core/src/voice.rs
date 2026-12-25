@@ -406,6 +406,7 @@ fn caps_record(server: &crate::community::ServerInfo, whispers: bool) -> Option<
         (FEEDBACK, KEYFRAMES),
         (RECORD, NOTICE),
         (WHISPER, CAPABILITY),
+        (crate::watch::TWITCH, crate::watch::TWITCH),
     ];
     let caps: Vec<&str> = (every.into_iter())
         .filter(|(feature, _)| server.has(feature))
@@ -2331,7 +2332,7 @@ impl Session<'_> {
                     return Ok(());
                 }
                 let members = &self.view.members;
-                let words = op.refusal(&event, |id| {
+                let words = op.refusal(&event, self.me, |id| {
                     members
                         .iter()
                         .find(|m| m.id == id)
@@ -3378,6 +3379,20 @@ mod tests {
         let caps = |whispers| caps_record(&server, whispers).unwrap()["caps"].clone();
         assert_eq!(caps(true), json!(["voice.red", "whisper"]));
         assert_eq!(caps(false), json!(["voice.red"]));
+    }
+
+    #[test]
+    fn twitch_is_declared_whatever_the_whispers_setting() {
+        // Left out of a later record, this person would stop watching.
+        let mut server = crate::community::ServerInfo {
+            features: vec!["voice.whisper".into(), "watch.twitch".into()],
+            ..Default::default()
+        };
+        let caps = |server: &_, whispers| caps_record(server, whispers).unwrap()["caps"].clone();
+        assert_eq!(caps(&server, true), json!(["whisper", "watch.twitch"]));
+        assert_eq!(caps(&server, false), json!(["watch.twitch"]));
+        server.features = vec!["voice.red".into(), "watch".into()];
+        assert_eq!(caps(&server, true), json!(["voice.red"]));
     }
 
     #[test]

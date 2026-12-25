@@ -1,5 +1,5 @@
 //! Links a provider's own player can play, and Watch together: a voice
-//! channel plays a YouTube or SoundCloud link in step. The server keeps the
+//! channel plays a YouTube, SoundCloud or Twitch link in step. The server keeps the
 //! queue, who is in control and where playback is
 //! (docs/native/watch-together-protocol.md); each app plays the item in the
 //! provider's own embedded player.
@@ -47,7 +47,7 @@ impl Media {
     }
 
     fn clip(&self) -> bool {
-        self.provider == Provider::Twitch && self.media_id.starts_with("clip/")
+        self.provider == Provider::Twitch && self.media_id.starts_with(CLIP)
     }
 
     /// Links of its kind, for people: "Twitch clips".
@@ -63,6 +63,10 @@ impl Media {
         url.strip_prefix("www.").unwrap_or(url)
     }
 }
+
+/// How Twitch's media ids for a live channel and a clip begin.
+const CHANNEL: &str = "channel/";
+const CLIP: &str = "clip/";
 
 /// A site with a player of its own. Another platform is another variant,
 /// with its parsing, its title source, whether Watch together takes it, and
@@ -89,7 +93,16 @@ impl Provider {
     /// provider added here is offered, sent to the server and played in
     /// step.
     pub fn together(self) -> bool {
-        matches!(self, Provider::YouTube | Provider::SoundCloud)
+        matches!(
+            self,
+            Provider::YouTube | Provider::SoundCloud | Provider::Twitch
+        )
+    }
+
+    /// The server feature Watch together needs for its links, beside
+    /// `watch` itself. This app declares the capability of the same name.
+    pub fn feature(self) -> Option<&'static str> {
+        (self == Provider::Twitch).then_some(TWITCH)
     }
 
     /// The protocol's and the player page's name for it.
@@ -466,7 +479,15 @@ impl Item {
     /// Its provider, if this app plays it in Watch together. A server may
     /// name one it doesn't know, or doesn't play in step.
     pub fn provider(&self) -> Option<Provider> {
-        Provider::from_key(&self.provider).filter(|p| p.together())
+        Provider::from_key(&self.provider).filter(|p| {
+            p.together() && !(*p == Provider::Twitch && self.media_id.starts_with(CLIP))
+        })
+    }
+
+    /// A live stream: it plays or is paused, but has no position to follow
+    /// or seek in, and ends when it goes offline.
+    pub fn live(&self) -> bool {
+        self.provider == Provider::Twitch.key() && self.media_id.starts_with(CHANNEL)
     }
 }
 
@@ -491,8 +512,12 @@ pub struct Session {
 }
 
 impl Session {
-    /// Where playback is at `server_ms` on the server's clock.
+    /// Where playback is at `server_ms` on the server's clock: always 0 in
+    /// a live stream.
     pub fn position_at(&self, server_ms: i64) -> u64 {
+        if self.current.as_ref().is_some_and(Item::live) {
+            return 0;
+        }
         if !self.playing {
             return self.position_ms;
         }
@@ -946,9 +971,9 @@ impl Op {
         }
     }
 
-    /// Words for the server's refusal of this request; `name` gives a
-    /// member's display name.
-    pub fn refusal(&self, reply: &Value, name: impl Fn(u64) -> Option<String>) -> String {
+    /// Words for the server's refusal of this request by `me`; `name` gives
+    /// a member's display name.
+    pub fn refusal(&self, reply: &Value, me: u64, name: impl Fn(u64) -> Option<String>) -> String {
         let code = reply["error"].as_str().unwrap_or("");
         match (self, code) {
             (_, "forbidden") => match reply["controllerId"].as_u64().and_then(&name) {
@@ -959,10 +984,11 @@ impl Op {
                 None => "Only the person in control can do that.".into(),
             },
             (Op::Add { .. }, "invalid") => {
-                "That link can't be played. Use a YouTube or SoundCloud link, \
+                "That link can't be played. Use a YouTube, SoundCloud or Twitch link, \
                  and at most 50 in the queue."
                     .into()
             }
+            (_, "unsupported") => old_apps(reply, me, name),
             (Op::HandOver(_), "invalid") => "They aren't watching any more.".into(),
             (_, "rate_limited" | "slow_down") => "Too fast. Try again in a moment.".into(),
             (Op::Stop, "not_found") => "Nothing is playing in Watch together.".into(),
@@ -971,6 +997,37 @@ impl Op {
         }
     }
 }
+
+/// Whose version of Invid can't play what is in the session, or what was to
+/// go into it (`userIds`).
+fn old_apps(reply: &Value, me: u64, name: impl Fn(u64) -> Option<String>) -> String {
+    let ids: Vec<u64> = (reply["userIds"].as_array().into_iter().flatten())
+        .filter_map(Value::as_u64)
+        .collect();
+    if ids.contains(&me) {
+        return "Update Invid to watch this.".into();
+    }
+    let named: Vec<String> = ids.iter().filter_map(|id| name(*id)).collect();
+    let who = match (named.as_slice(), ids.len() - named.len()) {
+        ([], 0 | 1) => return "Someone watching needs to update Invid to watch this.".into(),
+        ([], more) => format!("{more} people"),
+        ([one], 0) => return format!("{one} needs to update Invid to watch this."),
+        ([most @ .., last], 0) if most.len() < 4 => format!("{} and {last}", most.join(", ")),
+        (all, more) => {
+            let shown = &all[..all.len().min(3)];
+            match all.len() - shown.len() + more {
+                1 => format!("{} and 1 other", shown.join(", ")),
+                rest => format!("{} and {rest} others", shown.join(", ")),
+            }
+        }
+    };
+    format!("{who} need to update Invid to watch this.")
+}
+
+/// The server feature for Twitch links in Watch together, and the
+/// capability of an app that plays them. The server takes someone whose app
+/// doesn't declare it out of a session that has one.
+pub const TWITCH: &str = "watch.twitch";
 
 /// The server feature that lets the person in control end a session for
 /// everyone ([`Op::Stop`]).
@@ -1463,12 +1520,12 @@ mod tests {
     }
 
     #[test]
-    fn only_youtube_and_soundcloud_go_to_watch_together() {
+    fn some_links_go_to_watch_together() {
         for (link, together) in [
             ("https://youtu.be/M7lc1UVf-VE", true),
             ("https://soundcloud.com/forss/flickermood", true),
-            ("https://www.twitch.tv/some_body", false),
-            ("https://www.twitch.tv/videos/2345678901", false),
+            ("https://www.twitch.tv/some_body", true),
+            ("https://www.twitch.tv/videos/2345678901", true),
             ("https://clips.twitch.tv/BoldCleverOtter", false),
             ("https://kick.com/some-body", false),
             (
@@ -1484,8 +1541,10 @@ mod tests {
             assert_eq!(Provider::from_key(key), Some(media.provider));
             let item = Item {
                 provider: key.into(),
+                media_id: media.media_id.clone(),
                 ..Default::default()
             };
+            assert_eq!(item.live(), link.ends_with("some_body"), "{link}");
             assert_eq!(item.provider(), together.then_some(media.provider));
         }
         let unknown = Item {
@@ -1895,18 +1954,73 @@ mod tests {
         assert_eq!(
             add.refusal(
                 &json!({"ok":false,"error":"forbidden","controllerId":42}),
+                ME,
                 name
             ),
             "Sam is in control of Watch together."
         );
         assert_eq!(
-            add.refusal(&json!({"ok":false,"error":"forbidden"}), name),
+            add.refusal(&json!({"ok":false,"error":"forbidden"}), ME, name),
             "You can't start Watch together in this channel."
         );
         assert!(
-            add.refusal(&json!({"error":"invalid"}), name)
+            add.refusal(&json!({"error":"invalid"}), ME, name)
                 .starts_with("That link")
         );
+    }
+
+    #[test]
+    fn refusals_name_who_needs_a_newer_app() {
+        let name = |id| match id {
+            42..=48 => Some(format!("m{id}")),
+            _ => None,
+        };
+        let words = |op: &Op, ids: Value| {
+            op.refusal(&json!({"error":"unsupported","userIds":ids}), ME, name)
+        };
+        let add = Op::Add {
+            url: "u".into(),
+            title: "t".into(),
+        };
+        for (ids, who) in [
+            (json!([42]), "m42 needs"),
+            (json!([42, 43]), "m42 and m43 need"),
+            (json!([42, 43, 44]), "m42, m43 and m44 need"),
+            (
+                json!([42, 43, 44, 45, 46]),
+                "m42, m43, m44 and 2 others need",
+            ),
+            (json!([42, 99]), "m42 and 1 other need"),
+            (json!([99]), "Someone watching needs"),
+            (json!([98, 99]), "2 people need"),
+            (json!([]), "Someone watching needs"),
+            (json!(null), "Someone watching needs"),
+        ] {
+            let said = words(&add, ids.clone());
+            assert_eq!(
+                said,
+                format!("{who} to update Invid to watch this."),
+                "{ids}"
+            );
+        }
+        for op in [add, Op::Join, Op::Take] {
+            assert_eq!(words(&op, json!([ME])), "Update Invid to watch this.");
+        }
+    }
+
+    #[test]
+    fn a_live_stream_has_no_position() {
+        let mut view = View::default();
+        let mut event = state(true);
+        event["session"]["current"]["provider"] = "twitch".into();
+        event["session"]["current"]["mediaId"] = "channel/some_body".into();
+        event["session"]["positionMs"] = 0.into();
+        view.state(&event, Some("12"), 7, 10_000, 0);
+        assert_eq!(view.position_now(95_000), Some(0));
+        // A recording runs on.
+        event["session"]["current"]["mediaId"] = "video/2345678901".into();
+        view.state(&event, Some("12"), 7, 10_000, 0);
+        assert_eq!(view.position_now(12_000), Some(2_500));
     }
 
     /// This device's user, and two others.
