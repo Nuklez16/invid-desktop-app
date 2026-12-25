@@ -518,7 +518,8 @@ impl Together {
                 self.loaded = None;
                 self.follow(cx);
             }
-            Event::Ready => {}
+            // Everything it plays can be steered and tells where it is.
+            Event::Ready | Event::Can(_) | Event::State { .. } => {}
             Event::Time {
                 ms,
                 playing,

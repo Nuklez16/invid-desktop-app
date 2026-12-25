@@ -1,5 +1,6 @@
-//! Watch together's player: YouTube's and SoundCloud's own embedded players
-//! in a web view, steered by the app.
+//! The players for links: YouTube's, SoundCloud's, Twitch's, Kick's and
+//! Spotify's own embedded players in a web view, steered by the app as far as
+//! each allows. Watch together uses it, and Play on a link in the chat.
 //!
 //! The page ([`PAGE`]) is served from 127.0.0.1, because the providers'
 //! embeds refuse a page without a web origin. On Windows the web view is a
@@ -18,12 +19,22 @@ pub const PAGE: &str = include_str!("player.html");
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Load {
-    /// "youtube" or "soundcloud".
+    /// "youtube", "soundcloud", "twitch", "kick" or "spotify"; the page
+    /// answers any other with an error.
     pub provider: String,
     pub media_id: String,
     pub url: String,
     pub start_ms: u64,
     pub playing: bool,
+}
+
+/// The least width and height the player of `provider` may have, in logical
+/// pixels. Twitch asks for 400 x 300 and may not play in less.
+pub fn least_size(provider: &str) -> (f32, f32) {
+    match provider {
+        "twitch" => (400., 300.),
+        _ => (320., 180.),
+    }
 }
 
 /// A command to the player.
@@ -63,11 +74,29 @@ impl Command {
     }
 }
 
+/// What the app can do with the loaded item, as its provider's player
+/// allows. What isn't here the person does in the player itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Can {
+    /// Play and pause, and it tells which it does.
+    pub play: bool,
+    pub seek: bool,
+    /// It tells where playback is ([`Event::Time`]).
+    pub time: bool,
+    /// Volume at any level.
+    pub volume: bool,
+    /// Volume 0, and back.
+    pub mute: bool,
+}
+
 /// What the player tells the app.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// The page is up and can take commands.
     Loaded,
+    /// What can be done with the item now loading.
+    Can(Can),
     /// The item is loaded and positioned.
     Ready,
     /// Where playback is, and how long the item is (0 for live or unknown).
@@ -78,6 +107,12 @@ pub enum Event {
         /// Waiting for data, its position held.
         buffering: bool,
         duration: u64,
+    },
+    /// Whether it plays, from a player that doesn't tell where (a live
+    /// stream), in place of `Time`.
+    State {
+        playing: bool,
+        buffering: bool,
     },
     /// The speeds the player offers, in percent; empty when it can't
     /// change speed (SoundCloud).
@@ -111,6 +146,15 @@ impl Event {
                 buffering: value["buffering"] == true,
                 duration: value["duration"].as_f64().map_or(0, |d| d.max(0.0) as u64),
             })
+        } else if let Some(playing) = value["playing"].as_bool() {
+            Some(Event::State {
+                playing,
+                buffering: value["buffering"] == true,
+            })
+        } else if value["can"].is_object() {
+            serde_json::from_value(value["can"].clone())
+                .ok()
+                .map(Event::Can)
         } else if let Some(rates) = value["rates"].as_array() {
             Some(Event::Rates(
                 rates
@@ -139,7 +183,11 @@ impl Event {
     pub fn message(&self) -> String {
         let value = match self {
             Event::Loaded => serde_json::json!({"loaded":true}),
+            Event::Can(can) => serde_json::json!({"can":can}),
             Event::Ready => serde_json::json!({"ready":true}),
+            Event::State { playing, buffering } => {
+                serde_json::json!({"playing":playing,"buffering":buffering})
+            }
             Event::Time {
                 ms,
                 playing,
@@ -391,6 +439,20 @@ pub mod linux {
         if wayland && get("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
             env.push(("WEBKIT_DISABLE_DMABUF_RENDERER", "1"));
         }
+        // WebKitGTK takes a page's language from the locale, and "C.UTF-8"
+        // is none: Spotify's player stops at the invalid language. Plain
+        // "C" it knows for English. A system without en_US falls back to
+        // that one.
+        let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+            .into_iter()
+            .find_map(|key| get(key).filter(|v| !v.is_empty()));
+        let bare = |v: &str| {
+            let name = v.split(['.', '@']).next().unwrap_or(v);
+            name.eq_ignore_ascii_case("C") || name.eq_ignore_ascii_case("POSIX")
+        };
+        if locale.is_some_and(|v| bare(&v)) {
+            env.push(("LC_ALL", "en_US.UTF-8"));
+        }
         env
     }
 
@@ -550,7 +612,7 @@ pub mod linux {
         }
 
         #[test]
-        fn wayland_turns_off_webkits_dmabuf_renderer_unless_set() {
+        fn the_environment_changes_only_where_webkit_needs_it() {
             let env = |pairs: &'static [(&'static str, &'static str)]| {
                 move |key: &str| {
                     pairs
@@ -569,6 +631,16 @@ pub mod linux {
                 environment(env(&[("XDG_SESSION_TYPE", "wayland"), ("DISPLAY", ":0")])),
                 [("WEBKIT_DISABLE_DMABUF_RENDERER", "1")]
             );
+            // A locale without a language gets one; any other stays.
+            for bare in [
+                env(&[("LC_ALL", "C.UTF-8"), ("LANG", "de_DE.UTF-8")]),
+                env(&[("LC_CTYPE", "POSIX")]),
+                env(&[("LC_ALL", ""), ("LANG", "C.utf8")]),
+            ] {
+                assert_eq!(environment(bare), [("LC_ALL", "en_US.UTF-8")]);
+            }
+            assert!(environment(env(&[("LANG", "de_DE.UTF-8")])).is_empty());
+            assert!(environment(env(&[("LC_ALL", "ca_ES@valencia"), ("LANG", "C")])).is_empty());
             // X11 sessions are left as they were.
             assert!(environment(env(&[("DISPLAY", ":0")])).is_empty());
             assert!(environment(env(&[("XDG_SESSION_TYPE", "x11"), ("DISPLAY", ":0")])).is_empty());
@@ -648,6 +720,15 @@ mod tests {
                 buffering: true,
                 duration: 60_000,
             },
+            Event::State {
+                playing: true,
+                buffering: false,
+            },
+            Event::Can(Can {
+                play: true,
+                mute: true,
+                ..Default::default()
+            }),
             Event::Rates(vec![25, 50, 75, 100, 125, 150, 175, 200]),
             Event::Rates(vec![]),
             Event::Ended,
@@ -673,6 +754,13 @@ mod tests {
         assert_eq!(
             Event::parse("{\"rates\":[0.25,0.5,1,1.25,\"x\",-1,1e9]}"),
             Some(Event::Rates(vec![25, 50, 100, 125]))
+        );
+        assert_eq!(
+            Event::parse("{\"can\":{\"play\":true,\"dance\":true}}"),
+            Some(Event::Can(Can {
+                play: true,
+                ..Default::default()
+            }))
         );
         assert_eq!(Event::parse("{\"user\":\"dance\"}"), None);
         assert_eq!(Event::parse("nope"), None);

@@ -1,4 +1,5 @@
-//! invid-watch: Watch together's player window on Linux. The app starts it
+//! invid-watch: the player window on Linux, for Watch together and for Play
+//! on a link in the chat. The app starts it
 //! and steers it over stdin (one `invid_watch::Command` as JSON a line); it
 //! answers on stdout (one `invid_watch::Event` a line). It ends when stdin
 //! closes, on `quit`, or when the person closes the window.
@@ -46,11 +47,15 @@ fn main() {
             return;
         }
     };
+    let least = |provider: &str| {
+        let (width, height) = invid_watch::least_size(provider);
+        LogicalSize::new(f64::from(width), f64::from(height))
+    };
     let event_loop = EventLoopBuilder::<Input>::with_user_event().build();
     let window = match WindowBuilder::new()
         .with_title(&title)
         .with_inner_size(LogicalSize::new(960.0, 540.0))
-        .with_min_inner_size(LogicalSize::new(320.0, 180.0))
+        .with_min_inner_size(least(""))
         .build(&event_loop)
     {
         Ok(window) => window,
@@ -137,6 +142,19 @@ fn main() {
                 }
                 Command::Quit(_) => *flow = ControlFlow::Exit,
                 command => {
+                    if let Command::Load(load) = &command {
+                        let least = least(&load.provider);
+                        window.set_min_inner_size(Some(least));
+                        // GTK keeps a smaller window as it is on some
+                        // desktops.
+                        let size = window.inner_size().to_logical::<f64>(window.scale_factor());
+                        if size.width < least.width || size.height < least.height {
+                            window.set_inner_size(LogicalSize::new(
+                                size.width.max(least.width),
+                                size.height.max(least.height),
+                            ));
+                        }
+                    }
                     if let Some(script) = command.script() {
                         let _ = view.evaluate_script(&script);
                     }
