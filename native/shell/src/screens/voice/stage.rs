@@ -895,9 +895,9 @@ impl Stage {
             extra: None,
             muted: quiet(view, user),
             swap,
-            on_mute: Box::new(cx.listener(move |this, _, _, cx| {
+            on_mute: Some(Box::new(cx.listener(move |this, _, _, cx| {
                 toggle_quiet(this.session.read(cx), user);
-            })),
+            }))),
             leave: format!("Stop watching {name}'s screen"),
             on_leave: Box::new(cx.listener(move |this, _, window, cx| {
                 this.stop_watching(user, window, cx);

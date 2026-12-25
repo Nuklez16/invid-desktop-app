@@ -1,7 +1,7 @@
-//! The pane a watched screen share or Watch together shows in, above the
-//! chat: a title row (icon, title, a line under it, buttons), the video,
-//! and a row of controls. `Stage` and `Together` keep their own state and
-//! media and describe themselves to it, so both are laid out alike.
+//! The pane a watched screen share, Watch together or the personal player
+//! shows in, above the chat: a title row (icon, title, a line under it, buttons), the video,
+//! and a row of controls. `Stage`, `Together` and `Personal` keep their own
+//! state and media and describe themselves to it, so all are laid out alike.
 //!
 //! The pane knows nothing of shares or players: it takes a description and
 //! returns the element, which its owner may decorate (full screen's keys)
@@ -604,7 +604,7 @@ impl Others {
     }
 }
 
-type Press = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+pub type Press = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 /// What a small tile's swap button does, and the focus it keeps while the
 /// two change places.
@@ -630,7 +630,8 @@ pub struct SmallTile {
     pub extra: Option<AnyElement>,
     pub muted: bool,
     pub swap: Swap,
-    pub on_mute: Press,
+    /// None where the app can't mute it: no button.
+    pub on_mute: Option<Press>,
     /// What leaving it is called ("Stop watching ben's screen").
     pub leave: String,
     pub on_leave: Press,
@@ -685,7 +686,10 @@ impl SmallTile {
             )
             .children(self.extra)
             .child(swap_at.child(swap.track_focus(&self.swap.focus).on_click(self.swap.press)))
-            .child(mute_at.child(mute.pressed(self.muted).on_click(self.on_mute)))
+            .children(
+                self.on_mute
+                    .map(|press| mute_at.child(mute.pressed(self.muted).on_click(press))),
+            )
             .child(leave_at.child(leave.on_click(self.on_leave)));
         let selector = format!("tile-{key}");
         div()

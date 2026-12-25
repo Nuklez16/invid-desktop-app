@@ -25,6 +25,7 @@ pub mod panels;
 pub mod panes;
 pub mod pictures;
 pub mod pip;
+pub mod player;
 #[cfg(target_os = "linux")]
 pub mod portal;
 pub mod recording;
