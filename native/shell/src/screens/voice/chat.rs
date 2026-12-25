@@ -3802,7 +3802,7 @@ impl Chat {
     /// The tools on a hovered message (`MessageTools`).
     fn tools(&mut self, m: &Message, view: &View, cx: &mut Context<Self>) -> AnyElement {
         let mut bar = crate::ui::context_menu::message_toolbar();
-        bar = bar.child(crate::ui::cover::cover());
+        bar = bar.child(crate::ui::cover::cover(theme::RADIUS_CONTROL));
         let id = m.id as usize;
         if view.text.can_react {
             for (i, emoji) in lines::QUICK_REACTIONS.iter().enumerate() {
@@ -4034,7 +4034,7 @@ impl Chat {
         let picker = self.picker.clone().map(|(found, chosen)| {
             // Just above the message box, over the typing line.
             let mut list = popover_surface()
-                .child(crate::ui::cover::cover())
+                .child(crate::ui::cover::cover(theme::RADIUS_PANEL))
                 .absolute()
                 .bottom(gpui::relative(1.))
                 .mb(theme::sp(8.))
@@ -7733,12 +7733,19 @@ mod tests {
         // the tooltip of Stop, under the player.
         let covers = |cx: &mut VisualTestContext| {
             cx.update(|window, cx| {
-                crate::ui::cover::covers(window.window_handle().window_id(), cx).to_vec()
+                let covers = crate::ui::cover::covers(window.window_handle().window_id(), cx);
+                covers.iter().map(|c| c.bounds).collect::<Vec<_>>()
             })
         };
         // The message's tools may show too.
         let before = covers(cx).len();
         assert!(before > 0);
+        // As round as it is drawn: the pill's ends are half circles.
+        cx.update(|window, cx| {
+            let covers = crate::ui::cover::covers(window.window_handle().window_id(), cx);
+            let round = |c: &crate::ui::cover::Cover| c.radius == c.bounds.size.height / 2.;
+            assert_eq!(covers.iter().filter(|c| round(c)).count(), 1, "{covers:?}");
+        });
         chat.update(cx, |c, cx| {
             c.picker = Some((vec![Pick::plain("ana".into(), "@ana".into())], 0));
             cx.notify();

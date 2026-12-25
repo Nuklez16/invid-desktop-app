@@ -23,7 +23,7 @@ impl Render for Tooltip {
             .text_color(theme::TEXT)
             .font(theme::ui_font(gpui::FontWeight::NORMAL))
             .relative()
-            .child(super::cover::cover())
+            .child(super::cover::cover(theme::RADIUS_CONTROL))
             .child(self.text.clone())
     }
 }

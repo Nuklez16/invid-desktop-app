@@ -96,6 +96,24 @@ fn cut(whole: Area, part: Area, scale: f32) -> Option<[i32; 4]> {
     (all != some).then_some(some)
 }
 
+/// The place of something drawn over a player, with the width
+/// and height of the ellipse that rounds its corners (0 for none). In
+/// physical pixels from the player's corner.
+#[cfg(any(windows, test))]
+type Hole = ([i32; 4], i32);
+
+/// The hole in `whole` for a box `over` it with corners of this radius.
+#[cfg(any(windows, test))]
+fn hole(whole: Area, (over, radius): (Area, f32), scale: f32) -> Hole {
+    let edges = cut(whole, over, scale).unwrap_or([
+        0,
+        0,
+        (whole.2 * scale).ceil() as i32,
+        (whole.3 * scale).ceil() as i32,
+    ]);
+    (edges, (2. * radius * scale).round() as i32)
+}
+
 /// A command to the player.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -396,14 +414,18 @@ pub mod windows {
         Microsoft::Web::WebView2::Win32::{COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, ICoreWebView2_8},
     };
     use windows::Win32::{
-        Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, HRGN, RGN_DIFF, SetWindowRgn},
+        Foundation::HWND,
+        Graphics::Gdi::{
+            CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, HRGN, RGN_DIFF,
+            SetWindowRgn,
+        },
         UI::Input::KeyboardAndMouse::{GetFocus, VK_ESCAPE},
         UI::WindowsAndMessaging::{
-            GA_ROOT, GetAncestor, IsChild, IsIconic, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-            SetWindowPos,
+            DestroyWindow, FindWindowExW, GA_ROOT, GetAncestor, IsChild, IsIconic, SWP_NOACTIVATE,
+            SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
         },
     };
-    use windows_core::Interface;
+    use windows_core::{Interface, PCWSTR, w};
     use wry::{
         NewWindowResponse, Rect, WebView, WebViewBuilder, WebViewExtWindows,
         dpi::{LogicalPosition, LogicalSize},
@@ -419,7 +441,7 @@ pub mod windows {
     }
 
     /// In physical pixels: a box of the web view, less others.
-    type Shape = ([i32; 4], Vec<[i32; 4]>);
+    type Shape = ([i32; 4], Vec<super::Hole>);
 
     /// The app's window, for the web view to be made in while nothing of the
     /// app is held.
@@ -450,6 +472,49 @@ pub mod windows {
         scale: f32,
     }
 
+    thread_local! {
+        /// The windows of the web views there are. All are made on the UI
+        /// thread.
+        static LIVE: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+    }
+
+    impl Drop for Embedded {
+        fn drop(&mut self) {
+            let view = self.view.hwnd();
+            LIVE.with_borrow_mut(|live| live.retain(|w| *w != view));
+        }
+    }
+
+    /// The windows in `window` that wry made for web views.
+    fn containers(window: &Parent) -> Vec<HWND> {
+        let window = HWND(window.0.hwnd.get() as *mut _);
+        let mut found = Vec::new();
+        let mut last = None;
+        // SAFETY: questions about windows, which fail for one that is gone.
+        while let Ok(next) =
+            unsafe { FindWindowExW(Some(window), last, w!("WRY_WEBVIEW"), PCWSTR::null()) }
+            && !next.is_invalid()
+            // They changed meanwhile, and it started over.
+            && !found.contains(&next)
+        {
+            found.push(next);
+            last = Some(next);
+        }
+        found
+    }
+
+    /// Removes what a start that failed made in `window`: all that wasn't
+    /// there `before` it and isn't of another start, which can come and be
+    /// done while one waits. One that began earlier is in `before`.
+    fn remove_failed(window: &Parent, before: &[HWND]) {
+        for left in containers(window) {
+            if !before.contains(&left) && !LIVE.with_borrow(|live| live.contains(&left)) {
+                // SAFETY: a window this thread made, and nothing uses.
+                let _ = unsafe { DestroyWindow(left) };
+            }
+        }
+    }
+
     impl Embedded {
         /// Opens the player as a child of `window`, off it until it is given
         /// a place. Windows' messages are handled meanwhile, so nothing of
@@ -459,6 +524,7 @@ pub mod windows {
             let sink = Rc::new(sink);
             let escape = sink.clone();
             let page = super::serve().map_err(|e| e.to_string())?;
+            let before = containers(window);
             let view = WebViewBuilder::new()
                 .with_url(&page.address)
                 .with_autoplay(true)
@@ -481,7 +547,12 @@ pub mod windows {
                     }
                 })
                 .build_as_child(window)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| {
+                    // wry leaves the window it made for it.
+                    remove_failed(window, &before);
+                    e.to_string()
+                })?;
+            LIVE.with_borrow_mut(|live| live.push(view.hwnd()));
             // Escape, wherever in the page the keyboard is: also in a
             // provider's frame, of which the page sees no keys.
             let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
@@ -529,9 +600,10 @@ pub mod windows {
         }
 
         /// Puts it `at` a box of the window at `scale`, showing only the
-        /// part `seen`, and not where the app draws `over` it.
-        pub fn place(&self, at: Area, seen: Area, over: &[Area], scale: f32) {
-            let holes: Vec<[i32; 4]> = over.iter().filter_map(|o| cut(at, *o, scale)).collect();
+        /// part `seen`, and not where the app draws `over` it: boxes, each
+        /// with the radius of its corners.
+        pub fn place(&self, at: Area, seen: Area, over: &[(Area, f32)], scale: f32) {
+            let holes: Vec<_> = over.iter().map(|o| super::hole(at, *o, scale)).collect();
             let seen = cut(at, seen, scale);
             let shape = (seen.is_some() || !holes.is_empty()).then(|| {
                 let all = [
@@ -584,8 +656,14 @@ pub mod windows {
                 let region = |[l, t, r, b]: [i32; 4]| CreateRectRgn(l, t, r, b);
                 let whole = shape.map(|(seen, holes)| {
                     let whole = region(*seen);
-                    for hole in holes {
-                        let hole = region(*hole);
+                    for (hole, corner) in holes {
+                        let hole = match (*hole, *corner) {
+                            (hole, 0) => region(hole),
+                            // It leaves out the last row and column.
+                            ([l, t, r, b], corner) => {
+                                CreateRoundRectRgn(l, t, r + 1, b + 1, corner, corner)
+                            }
+                        };
                         CombineRgn(Some(whole), Some(whole), Some(hole), RGN_DIFF);
                         let _ = DeleteObject(hole.into());
                     }
@@ -1173,6 +1251,12 @@ mod tests {
     fn a_part_of_the_web_view_is_cut_out_in_whole_pixels() {
         let whole = (100.3, 50., 400., 225.);
         assert_eq!(cut(whole, whole, 1.5), None);
+        // Something over all of it leaves nothing.
+        assert_eq!(hole(whole, (whole, 4.), 1.5).1, 12);
+        assert_eq!(
+            hole(whole, (whole, 0.), 1.).0,
+            [0, 0, whole.2 as i32, whole.3 as i32]
+        );
         // Its top 100 are scrolled out: from there to its end, to the pixel
         // the window itself ends at.
         let part = (100.3, 150., 400., 125.);
