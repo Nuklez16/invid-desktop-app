@@ -458,6 +458,16 @@ pub fn figures(id: impl Into<ElementId>, figures: &str, poor: bool) -> AnyElemen
         .into_any_element()
 }
 
+/// Small grey words in the controls row: the time, or "Live".
+pub fn words(words: impl Into<SharedString>) -> Div {
+    div()
+        .min_w_0()
+        .truncate()
+        .text_size(theme::TEXT_META)
+        .text_color(theme::TEXT_3)
+        .child(words.into())
+}
+
 /// A 28px control that opens and closes the pane's side column: an icon
 /// and how many are in it, lit while open. `label` says what pressing it
 /// does ("Show the queue") and is its tooltip; `name` says it to screen

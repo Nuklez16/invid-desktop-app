@@ -21,10 +21,10 @@ use crate::{
 };
 use gpui::{
     AnyElement, App, Context, Entity, IntoElement, ScrollHandle, SharedString, Subscription,
-    Window, canvas, div, prelude::*, px,
+    Window, div, prelude::*,
 };
 use invid_core::watch::Media;
-use invid_watch::{Can, Command as Play, Event, Load, least_size};
+use invid_watch::{Can, Command as Play, Event, Load};
 use std::time::{Duration, Instant};
 
 /// The height of the small tile's player, as Watch together's.
@@ -222,40 +222,34 @@ impl Personal {
         self.web.run(Play::Volume(self.web.heard_volume()));
     }
 
-    /// Its box became too small for the provider, or large enough again:
-    /// what plays waits meanwhile. A player that takes no commands is
-    /// emptied, and loads again.
-    fn cramp(&mut self, cramped: bool, cx: &mut Context<Self>) {
-        let Some(now) = self.now.as_mut().filter(|now| now.cramped != cramped) else {
-            return;
-        };
-        let at = now.position().unwrap_or(0);
-        now.cramped = cramped;
-        if now.loaded && now.can.play {
-            if now.playing {
-                self.moved(at);
-                self.web.run(if cramped {
-                    Play::Pause(at)
-                } else {
-                    Play::Play(at)
-                });
-            }
-        } else if cramped {
-            now.loaded = false;
-            now.ready = false;
-            self.web.run(Play::Stop(true));
-        } else {
-            self.load(cx);
-        }
-        cx.notify();
-    }
-
     /// Close: the player goes.
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.web.end();
+        // Its pane goes with it, so nothing on screen would leave full
+        // screen: from the tray or a server that was left, neither would
+        // the panes.
+        player::leave_full_later(self, cx);
         if self.now.take().is_some() {
             cx.notify();
         }
+    }
+
+    /// Filling the window.
+    pub fn full(&self) -> bool {
+        self.web.full.on()
+    }
+
+    /// Back above the chat, and the window as it was before.
+    pub fn leave_full(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        player::leave_full(self, window, cx);
+    }
+
+    /// The least height of the player's box, in logical pixels, where its
+    /// provider asks for more than most.
+    pub fn least_height(&self) -> f32 {
+        (self.now.as_ref())
+            .and_then(|now| player::needs(now.media.provider.key()))
+            .map_or(0., |(_, height)| height)
     }
 
     fn toggle_play(&mut self, cx: &mut Context<Self>) {
@@ -375,7 +369,8 @@ impl Personal {
             video,
         )
         .side(side)
-        .controls(controls);
+        .controls(controls)
+        .full(self.full());
         if let Some(url) = whole {
             let label = format!("Open in {service}");
             pane = pane.action(
@@ -437,8 +432,8 @@ impl Personal {
     fn player_area(&mut self, small: bool, cx: &mut Context<Self>) -> Video {
         let show = cx
             .listener(|this, _, window: &mut Window, cx| this.show_player(raise_token(window), cx));
-        let measure = self.measure(cx);
-        if let Some(state) = self.cant_play() {
+        let provider = (self.now.as_ref()).map_or("", |now| now.media.provider.key());
+        let video = if let Some(state) = self.cant_play() {
             let button = (state.remedy == Some(Remedy::TryAgain)).then(|| {
                 pane::remedy_button(
                     "personal-retry",
@@ -447,33 +442,11 @@ impl Personal {
                     show,
                 )
             });
-            return Video::Frame(measured(pane::notice(&state, small, button), measure));
-        }
-        match self.web.place(small, "personal-show", show) {
-            Video::Frame(place) => Video::Frame(measured(place, measure)),
-            note => note,
-        }
-    }
-
-    /// Watches whether its box is large enough, where the provider asks for
-    /// more than any box here has. A window of its own keeps to that itself.
-    fn measure(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (width, height) = self
-            .now
-            .as_ref()
-            .map(|now| least_size(now.media.provider.key()))
-            .filter(|least| embedded() && *least != least_size(""))?;
-        let this = cx.entity().downgrade();
-        let watch = canvas(
-            move |bounds, window, cx| {
-                let cramped = bounds.size.width < px(width) || bounds.size.height < px(height);
-                window.defer(cx, move |_, cx| {
-                    let _ = this.update(cx, |t, cx| t.cramp(cramped, cx));
-                });
-            },
-            |_, _, _, _| {},
-        );
-        Some(watch.absolute().inset_0().size_full().into_any_element())
+            Video::Frame(pane::notice(&state, small, button))
+        } else {
+            self.web.place(small, "personal-show", show)
+        };
+        player::measured(video, provider, cx)
     }
 
     /// The controls row: only what this provider's player lets the app do.
@@ -542,7 +515,8 @@ impl Personal {
                 } else {
                     clock(duration)
                 };
-                controls.push(note(format!("{} / {end}", clock(position))).into_any_element());
+                controls
+                    .push(pane::words(format!("{} / {end}", clock(position))).into_any_element());
             }
         } else {
             // Why there is little or nothing to press here.
@@ -553,7 +527,7 @@ impl Personal {
             } else {
                 "Use the player's own controls"
             };
-            controls.push(note(words).flex_1().into_any_element());
+            controls.push(pane::words(words).flex_1().into_any_element());
         }
         if can.mute {
             let (toggled, changed) = (cx.entity().downgrade(), cx.entity().downgrade());
@@ -583,6 +557,7 @@ impl Personal {
             );
         }
         controls.extend(buttons.into_iter().flatten());
+        controls.extend(player::full_button("personal-full", self.full(), cx));
         controls
     }
 
@@ -609,29 +584,6 @@ impl Personal {
         }
         cx.notify();
     }
-}
-
-/// `content` filling the video's box, with what measures the box under it.
-fn measured(content: AnyElement, measure: Option<AnyElement>) -> AnyElement {
-    match measure {
-        Some(measure) => div()
-            .relative()
-            .size_full()
-            .child(measure)
-            .child(content)
-            .into_any_element(),
-        None => content,
-    }
-}
-
-/// Small grey words in the controls row.
-fn note(words: impl Into<SharedString>) -> gpui::Div {
-    div()
-        .min_w_0()
-        .truncate()
-        .text_size(theme::TEXT_META)
-        .text_color(theme::TEXT_3)
-        .child(words.into())
 }
 
 impl Owner for Personal {
@@ -692,6 +644,32 @@ impl Owner for Personal {
         // its pane isn't drawn.
         self.is_open() && self.session.read(cx).connected_view().is_some()
     }
+
+    /// A player that takes no commands is emptied, and loads again.
+    fn cramp(&mut self, cramped: bool, cx: &mut Context<Self>) {
+        let Some(now) = self.now.as_mut().filter(|now| now.cramped != cramped) else {
+            return;
+        };
+        let at = now.position().unwrap_or(0);
+        now.cramped = cramped;
+        if now.loaded && now.can.play {
+            if now.playing {
+                self.moved(at);
+                self.web.run(if cramped {
+                    Play::Pause(at)
+                } else {
+                    Play::Play(at)
+                });
+            }
+        } else if cramped {
+            now.loaded = false;
+            now.ready = false;
+            self.web.run(Play::Stop(true));
+        } else {
+            self.load(cx);
+        }
+        cx.notify();
+    }
 }
 
 #[cfg(test)]
@@ -704,7 +682,7 @@ mod tests {
         together::tests::{EMBEDDED, click, frame, open_panes, widen},
     };
     use super::*;
-    use gpui::{TestAppContext, VisualTestContext, size};
+    use gpui::{TestAppContext, VisualTestContext, px, size};
     use invid_core::watch::parse;
 
     const LIVE: &str = "https://www.twitch.tv/some_body";
@@ -938,30 +916,67 @@ mod tests {
     fn twitch_waits_while_its_box_is_too_small(cx: &mut TestAppContext) {
         let (_, personal, _, cx) = playing(LIVE, ALL, cx);
         let last = |cx: &mut VisualTestContext| told(&personal, cx).last().cloned();
-        // The box is 42% of the window's height.
-        let window = |height, cx: &mut VisualTestContext| {
-            cx.simulate_resize(size(px(1280.), px(height)));
+        // The pane gives it the height, so only a narrow one is too small.
+        let window = |width: f32, cx: &mut VisualTestContext| {
+            cx.simulate_resize(size(px(width), px(800.)));
             frame(cx);
             frame(cx);
         };
         assert!(personal.read_with(cx, |p, _| !p.now.as_ref().unwrap().cramped));
-        window(710., cx);
+        window(420., cx);
         assert_eq!(last(cx), Some(Play::Pause(0)));
         assert!(cx.debug_bounds("pane-notice").is_some());
         assert!(cx.debug_bounds("personal-retry").is_none());
         assert_eq!(shown(cx), [false; 3]);
         // The pause is the app's: it goes on by itself.
         tell(&personal, Event::UserPause(0), cx);
-        window(1000., cx);
+        window(1280., cx);
         assert_eq!(last(cx), Some(Play::Play(0)));
         assert!(cx.debug_bounds("pane-notice").is_none());
         // A clip can't be paused: it goes, and comes back.
         tell(&personal, Event::Can(Can::default()), cx);
-        window(710., cx);
+        window(420., cx);
         assert_eq!(last(cx), Some(Play::Stop(true)));
-        window(1000., cx);
+        window(1280., cx);
         let sent = told(&personal, cx);
         assert!(matches!(&sent[sent.len() - 2], Play::Load(l) if l.playing));
+    }
+
+    #[gpui::test]
+    fn it_fills_the_window_and_leaves_it(cx: &mut TestAppContext) {
+        let (panes, personal, _, cx) = playing(LIVE, ALL, cx);
+        let full = |cx: &mut VisualTestContext| personal.read_with(cx, |p, _| p.full());
+        let shown = |cx: &mut VisualTestContext| {
+            frame(cx);
+            personal.read_with(cx, |p, _| p.web.area.borrow().unwrap().size)
+        };
+        let before = shown(cx);
+        let count = told(&personal, cx).len();
+        click("personal-full", cx);
+        assert!(full(cx) && panes.read_with(cx, |p, cx| p.covered(cx)));
+        assert!(shown(cx).height > before.height);
+        // Its own layer doesn't hide the player.
+        cx.update(|window, cx| {
+            let own = personal.read(cx).web.full.layer();
+            assert!(!crate::ui::layers::others_open(window, cx, own));
+        });
+        cx.update(|window, cx| assert!(crate::ui::layers::escape(window, cx)));
+        assert!(!full(cx));
+        assert_eq!(shown(cx), before);
+        click("personal-full", cx);
+        click("personal-full", cx);
+        assert!(!full(cx));
+        // The player was told nothing of it.
+        assert_eq!(told(&personal, cx).len(), count);
+        // Closed while full, as to the tray, it takes full screen with it.
+        click("personal-full", cx);
+        cx.update(|_, cx| cx.set_global(crate::state::ClosedToTray));
+        frame(cx);
+        assert!(personal.read_with(cx, |p, _| !p.is_open() && !p.full()));
+        cx.update(|window, cx| {
+            assert!(!window.is_fullscreen());
+            assert!(!crate::ui::layers::others_open(window, cx, None));
+        });
     }
 
     #[gpui::test]

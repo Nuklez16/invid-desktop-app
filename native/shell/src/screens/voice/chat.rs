@@ -1213,6 +1213,12 @@ impl Chat {
     /// voice channel. `/watch stop`: the person in control ends it for
     /// everyone. Whether it was taken (the box empties).
     fn watch(&mut self, link: &str, cx: &mut Context<Self>) -> bool {
+        self.watch_link(link, None, cx)
+    }
+
+    /// The same, for a link whose `title` the chat may know from its card:
+    /// not every provider tells one.
+    fn watch_link(&mut self, link: &str, title: Option<String>, cx: &mut Context<Self>) -> bool {
         let refuse = |words: String, cx: &mut Context<Self>| {
             toast::show(Toast::danger("Watch together", words), cx);
             false
@@ -1249,12 +1255,18 @@ impl Chat {
             let name = super::stage::name_of(view, s.controller_id);
             return refuse(format!("{name} is in control of Watch together."), cx);
         }
+        let server = &view.community.server;
+        let takes = if server.has(invid_core::watch::TWITCH) {
+            "YouTube, SoundCloud or Twitch"
+        } else {
+            "YouTube or SoundCloud"
+        };
         if link.is_empty() {
-            return refuse("Add a YouTube or SoundCloud link: /watch <link>".into(), cx);
+            return refuse(format!("Add a {takes} link: /watch <link>"), cx);
         }
         let Some(media) = invid_core::watch::parse(link) else {
             return refuse(
-                "That link can't be played. Use a YouTube or SoundCloud link.".into(),
+                format!("That link can't be played. Use a {takes} link."),
                 cx,
             );
         };
@@ -1262,13 +1274,24 @@ impl Chat {
             // It plays, but only for one person: Play on it in the chat.
             return refuse(
                 format!(
-                    "{} can't be watched together. Use a YouTube or SoundCloud link.",
+                    "{} can't be watched together. Post the link and press Play \
+                     on it to watch it yourself.",
                     media.kind()
                 ),
                 cx,
             );
         }
-        self.session.update(cx, |s, cx| s.watch_add(media, cx));
+        if !media.together_on(server) {
+            return refuse(
+                format!(
+                    "This server needs updating to watch {} together.",
+                    media.kind()
+                ),
+                cx,
+            );
+        }
+        self.session
+            .update(cx, |s, cx| s.watch_add(media, title, cx));
         true
     }
 
@@ -4425,8 +4448,8 @@ impl Render for Chat {
         let news = self.chat_news(&view);
         self.panes.update(cx, |p, _| p.set_chat_news(news));
         let column = self.panes.read(cx).column_measure();
-        // Watch together fills the window, or the pane the column.
-        let covered = hidden || self.panes.read(cx).together.read(cx).full();
+        // A player fills the window, or the pane the column.
+        let covered = hidden || self.panes.read(cx).covered(cx);
         let empty = self.messages.is_empty()
             && !view.text.loading
             && view.text.channel.as_deref() == Some(shown.as_str());
@@ -5587,6 +5610,14 @@ mod tests {
         });
     }
 
+    /// It takes Twitch links too.
+    fn has_twitch(chat: &Entity<Chat>, cx: &mut VisualTestContext) {
+        change(chat, cx, |v| {
+            let features = &mut v.community.server.features;
+            features.push(invid_core::watch::TWITCH.into());
+        });
+    }
+
     /// The chat under a title bar, at an interface scale, as the window's
     /// root shows it.
     struct Scaled(Entity<Chat>, f32);
@@ -5681,6 +5712,42 @@ mod tests {
                 });
                 frame(cx);
                 inside("vbox", cx);
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn twitch_has_its_300_pixels_wherever_the_window_has_them(cx: &mut TestAppContext) {
+        use super::super::together::tests::twitch;
+        for (width, height) in [(940., 600.), (1280., 700.), (1280., 800.)] {
+            for percent in (80..=150).step_by(5) {
+                let scale = percent as f32 / 100.;
+                let at = format!("{width} x {height} at {percent}%");
+                // The player's height with an item, and where the chat has
+                // its place, with the chat put away.
+                let shown = |chat: &Entity<Chat>, cx: &mut VisualTestContext| {
+                    if player(chat, cx).is_none() && cx.debug_bounds("pane-chat").is_some() {
+                        press("pane-chat", cx);
+                    }
+                    player(chat, cx)
+                };
+                let (chat, cx) = open_sized("voice-watch", (width, height), scale, cx);
+                let youtube = shown(&chat, cx).unwrap();
+                let session = chat.read_with(cx, |c, _| c.session.clone());
+                twitch("channel/some_body", &session, cx);
+                frame(cx);
+                match shown(&chat, cx) {
+                    Some(video) => assert!(video >= 300. && video >= youtube, "{at}: {video}"),
+                    // What is left of the window under and over it.
+                    None => {
+                        let rest = height - scale * (64. + 72. + super::super::model::PANE_ROWS);
+                        assert!(rest < 300. + 2., "{at}: {rest}");
+                    }
+                }
+                if cx.debug_bounds("vbox").is_some() {
+                    let bottom = cx.debug_bounds("vbox").unwrap().bottom();
+                    assert!(bottom.as_f32() <= height + 0.5, "{at}");
+                }
             }
         }
     }
@@ -7412,8 +7479,12 @@ mod tests {
         let links = chat.read_with(cx, |c, cx| c.session.read(cx).watch_links.borrow().clone());
         assert_eq!(links, [invid_core::watch::parse(VIDEO).unwrap()]);
         assert!(!personal(&chat, cx));
-        // Not a link it takes.
+        // Not a link it takes: not on this server, then not at all.
         says(&chat, 951, TWITCH, None, cx);
+        assert!(cx.debug_bounds("vplay").is_some() && !offered(cx));
+        has_twitch(&chat, cx);
+        assert!(offered(cx));
+        says(&chat, 953, "https://kick.com/some-body", None, cx);
         assert!(cx.debug_bounds("vplay").is_some() && !offered(cx));
         // Not allowed, or in no voice channel.
         says(&chat, 952, VIDEO, Some(VIDEO), cx);
@@ -7433,7 +7504,6 @@ mod tests {
         has_watch(&chat, cx);
         change(&chat, cx, |v| v.voice.watch.can_start = true);
         for (link, kind) in [
-            (TWITCH, "Twitch links"),
             ("https://clips.twitch.tv/BoldOtter", "Twitch clips"),
             ("https://kick.com/some-body", "Kick links"),
             (
@@ -7446,15 +7516,38 @@ mod tests {
             let toast = cx.update(|_, cx| toast::showing(cx)).expect("a refusal");
             assert_eq!(
                 toast.message.as_ref(),
-                format!("{kind} can't be watched together. Use a YouTube or SoundCloud link.")
+                format!(
+                    "{kind} can't be watched together. Post the link and press Play \
+                     on it to watch it yourself."
+                )
             );
         }
+        // Twitch needs a server that takes it.
+        assert!(!chat.update(cx, |c, cx| c.watch(TWITCH, cx)));
+        let said =
+            |cx: &mut VisualTestContext| cx.update(|_, cx| toast::showing(cx)).unwrap().message;
+        assert_eq!(
+            said(cx).as_ref(),
+            "This server needs updating to watch Twitch links together."
+        );
+        chat.update(cx, |c, cx| c.watch("", cx));
+        assert_eq!(
+            said(cx).as_ref(),
+            "Add a YouTube or SoundCloud link: /watch <link>"
+        );
+        has_twitch(&chat, cx);
+        chat.update(cx, |c, cx| c.watch("https://example.com/", cx));
+        assert_eq!(
+            said(cx).as_ref(),
+            "That link can't be played. Use a YouTube, SoundCloud or Twitch link."
+        );
         let links = |cx: &mut VisualTestContext| {
             chat.read_with(cx, |c, cx| c.session.read(cx).watch_links.borrow().len())
         };
         assert_eq!(links(cx), 0);
         assert!(chat.update(cx, |c, cx| c.watch(VIDEO, cx)));
-        assert_eq!(links(cx), 1);
+        assert!(chat.update(cx, |c, cx| c.watch(TWITCH, cx)));
+        assert_eq!(links(cx), 2);
     }
 
     #[gpui::test]

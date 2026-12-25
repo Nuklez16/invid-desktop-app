@@ -442,13 +442,12 @@ impl Chat {
         view: &View,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let together = media.together()
+        let together = media.together_on(&view.community.server)
             && view.voice.channel.is_some()
-            && view.community.server.has("watch")
             && view.voice.watch.can_start;
         let what =
             (title.clone()).unwrap_or_else(|| format!("this {} link", media.provider.label()));
-        let url = media.url.clone();
+        let (url, known) = (media.url.clone(), title.clone());
         let button = |key: &'static str, icon, label, says: String| {
             (
                 div().flex_none().debug_selector(move || key.into()),
@@ -482,7 +481,7 @@ impl Chat {
                     format!("Watch {what} together with your voice channel"),
                 );
                 d.child(at.child(watch.on_click(cx.listener(move |this, _, _, cx| {
-                    this.watch(&url, cx);
+                    this.watch_link(&url, known.clone(), cx);
                 }))))
             })
             .into_any_element()

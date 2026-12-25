@@ -8,17 +8,17 @@
 //! child window draws above everything, so it hides while a menu or dialog
 //! is open or the voice screen isn't showing. On Linux it is its own window.
 
-use super::pane::{self, Video};
+use super::pane::{self, Pane, Video};
 use crate::{
     state::AppState,
-    theme,
-    ui::{Button, layers::Layer},
+    theme::{self, Z},
+    ui::{Button, IconButton, layers::Layer},
 };
 use gpui::{
     AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, Context, Entity, Global, IntoElement,
-    Pixels, SharedString, Task, Window, canvas, prelude::*,
+    Pixels, SharedString, Task, Window, anchored, canvas, deferred, div, point, prelude::*, px,
 };
-use invid_watch::{Command as Play, Event};
+use invid_watch::{Command as Play, Event, least_size};
 use std::{cell::RefCell, rc::Rc};
 
 /// The app's state, for whether the voice screen is the one showing.
@@ -92,11 +92,159 @@ pub trait Owner: Sized + 'static {
     #[cfg_attr(not(windows), allow(dead_code))]
     fn showing(&self, cx: &App) -> bool;
 
-    /// Windows: a layer of its own (full screen) that doesn't cover it.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    fn own_layer(&self) -> Option<&Layer> {
-        None
+    /// Its box became too small for the provider, or large enough again
+    /// ([`measured`]): what plays waits meanwhile.
+    fn cramp(&mut self, cramped: bool, cx: &mut Context<Self>);
+}
+
+/// An owner's pane filling the window; the web view follows its place.
+#[derive(Default)]
+pub struct Full {
+    /// While full: Escape leaves it, when the key reaches the app (not
+    /// while the web view has the keyboard).
+    layer: Option<Layer>,
+    /// The window went full screen for this, so leaving undoes it.
+    made: bool,
+}
+
+impl Full {
+    pub fn on(&self) -> bool {
+        self.layer.is_some()
     }
+
+    /// Its own layer, which doesn't cover the player as a dialog's does.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub fn layer(&self) -> Option<&Layer> {
+        self.layer.as_ref()
+    }
+}
+
+/// Fills the window with `owner`'s pane.
+pub fn enter_full<T: Owner>(owner: &mut T, window: &mut Window, cx: &mut Context<T>) {
+    if owner.web().full.on() {
+        return;
+    }
+    let this = cx.entity().downgrade();
+    let layer = Layer::open(Z::Viewer, None, window, cx, move |window, cx| {
+        let _ = this.update(cx, |t, cx| leave_full(t, window, cx));
+    });
+    let made = !window.is_fullscreen();
+    if made {
+        window.toggle_fullscreen();
+    }
+    owner.web().full = Full {
+        layer: Some(layer),
+        made,
+    };
+    cx.notify();
+}
+
+/// Back above the chat, and the window as it was before.
+pub fn leave_full<T: Owner>(owner: &mut T, window: &mut Window, cx: &mut Context<T>) {
+    let full = std::mem::take(&mut owner.web().full);
+    let Some(layer) = full.layer else { return };
+    layer.close(window, cx);
+    if full.made && window.is_fullscreen() {
+        window.toggle_fullscreen();
+    }
+    cx.notify();
+}
+
+/// [`leave_full`] where the window isn't at hand.
+pub fn leave_full_later<T: Owner>(owner: &mut T, cx: &mut Context<T>) {
+    let web = owner.web();
+    let Some(window) = web.window.filter(|_| web.full.on()) else {
+        return;
+    };
+    let this = cx.entity().downgrade();
+    cx.defer(move |cx| {
+        let _ = window.update(cx, |_, window, cx| {
+            this.update(cx, |t, cx| leave_full(t, window, cx))
+        });
+    });
+}
+
+/// The controls row's last button, where the player is in the pane: fills
+/// the window, or goes back.
+pub fn full_button<T: Owner>(
+    id: &'static str,
+    full: bool,
+    cx: &mut Context<T>,
+) -> Option<AnyElement> {
+    let (icon, label, title) = if full {
+        (
+            "fullscreen_exit",
+            "Exit full screen",
+            "Exit full screen (Esc)",
+        )
+    } else {
+        ("fullscreen", "Full screen", "Full screen")
+    };
+    embedded().then(|| {
+        let button = IconButton::new(id, icon, label)
+            .title(title)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if full {
+                    leave_full(this, window, cx);
+                } else {
+                    enter_full(this, window, cx);
+                }
+            }));
+        div()
+            .flex_none()
+            .debug_selector(move || id.into())
+            .child(button)
+            .into_any_element()
+    })
+}
+
+/// A pane described while in full screen, over the whole window, as a
+/// full-screen share is.
+pub fn full_view(pane: Pane, window: &Window) -> AnyElement {
+    let size = window.viewport_size();
+    let tile = pane
+        .build()
+        .occlude()
+        .w(size.width)
+        .min_w(size.width)
+        .max_w(size.width)
+        .h(size.height);
+    deferred(anchored().position(point(px(0.), px(0.))).child(tile)).into_any_element()
+}
+
+/// The room `provider`'s player asks for, in logical pixels, where that is
+/// more than the pane and the tiles always have. None for the others, and
+/// where the player has a window of its own, which keeps to it itself.
+pub fn needs(provider: &str) -> Option<(f32, f32)> {
+    let least = least_size(provider);
+    (embedded() && least != least_size("")).then_some(least)
+}
+
+/// `video` filling its box, with what tells the owner whether that box is
+/// large enough for `provider` ([`Owner::cramp`]).
+pub fn measured<T: Owner>(video: Video, provider: &str, cx: &mut Context<T>) -> Video {
+    let (content, (width, height)) = match (video, needs(provider)) {
+        (Video::Frame(content), Some(least)) => (content, least),
+        (video, _) => return video,
+    };
+    let this = cx.entity().downgrade();
+    let measure = canvas(
+        move |bounds, window, cx| {
+            let cramped = bounds.size.width < px(width) || bounds.size.height < px(height);
+            window.defer(cx, move |_, cx| {
+                let _ = this.update(cx, |t, cx| t.cramp(cramped, cx));
+            });
+        },
+        |_, _, _, _| {},
+    );
+    Video::Frame(
+        div()
+            .relative()
+            .size_full()
+            .child(measure.absolute().inset_0().size_full())
+            .child(content)
+            .into_any_element(),
+    )
 }
 
 /// A web view and what is kept about it between frames.
@@ -114,6 +262,7 @@ pub struct Web {
     pub(super) muted: bool,
     /// Where the player's box was last laid out, for the web view.
     pub(super) area: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    pub(super) full: Full,
     /// The web view is shown (Windows).
     #[cfg_attr(not(windows), allow(dead_code))]
     shown: bool,
@@ -135,6 +284,7 @@ impl Web {
             volume: 100,
             muted: false,
             area: Rc::new(RefCell::new(None)),
+            full: Full::default(),
             shown: false,
             window: None,
             needs_webview2,
@@ -378,7 +528,7 @@ fn follow_box<T: Owner>(owner: &mut T, cx: &mut Context<T>) {
     };
     // Its own full screen's layer doesn't cover it; a menu or dialog
     // opened over full screen does.
-    let own = owner.own_layer();
+    let own = owner.web().full.layer();
     let covered = cx
         .update_window(window, |_, window, cx| {
             crate::ui::layers::others_open(window, cx, own)

@@ -182,10 +182,17 @@ assert(!said.some((m) => m.user));
 tw.on.play(); await due(800);
 assert.deepEqual(said.at(-1), { user: "play", ms: 0 });
 assert(!said.some((m) => "time" in m));
-// Not live, or no longer.
+// No longer live: it ended, and there is nothing to show.
 tw.on.offline();
-assert.deepEqual(said.at(-1), { error: "twitch-offline" });
+assert.deepEqual(said.slice(-2), [{ ended: true }, { error: "twitch-offline" }]);
 assert.equal(frame(), undefined);
+// Not live to begin with, even once told to play: that is no end.
+load("twitch", "channel/some_one");
+await wait();
+tw = twitches.at(-1);
+tw.on.ready(); tw.on.blocked(); tw.on.offline();
+assert.deepEqual(said.at(-1), { error: "twitch-offline" });
+assert(!said.some((m) => m.ended));
 // A video has a length and a position. One that stalls before its first
 // picture is seeked, and a start that was lost is asked for again.
 load("twitch", "video/123", { startMs: 90_000 });

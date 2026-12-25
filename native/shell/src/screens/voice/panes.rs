@@ -9,6 +9,7 @@ use super::{
     model::{self, ChatPart, ColumnPart, Holds, Live, Room},
     pane::{self, Others, Swap},
     personal::Personal,
+    player,
     session::VoiceSession,
     stage::Stage,
     together::{self, Together},
@@ -246,8 +247,34 @@ impl Panes {
             (true, false) => Holds::Note,
             (true, true) => Holds::NoteAndQueue,
         };
-        self.room = model::room(height, height - self.above.get(), holds, self.chat_choice);
+        let least = match large {
+            Live::Share(_) => 0.,
+            Live::Together => self.together.read(cx).least_height(cx),
+            Live::Personal => self.personal.read(cx).least_height(),
+        };
+        self.room = model::room(
+            height,
+            height - self.above.get(),
+            holds,
+            least / f32::from(theme::scaled(1., window)),
+            self.chat_choice,
+        );
         Some(self.room)
+    }
+
+    /// Whether the large one is a player in full screen: its pane fills the
+    /// window.
+    fn player_full(&self, large: Live, cx: &App) -> bool {
+        match large {
+            Live::Share(_) => false,
+            Live::Together => self.together.read(cx).full(),
+            Live::Personal => self.personal.read(cx).full(),
+        }
+    }
+
+    /// Whether a player covers the chat in full screen.
+    pub fn covered(&self, cx: &App) -> bool {
+        (self.layout.large()).is_some_and(|large| self.player_full(large, cx))
     }
 
     /// The button that hides and shows the chat, in a small window.
@@ -405,6 +432,7 @@ impl Panes {
     fn settle_full(&self, large: Option<Live>, window: &mut Window, cx: &mut Context<Self>) {
         let share = self.stage.read(cx).full().map(Live::Share);
         let together = (self.together.read(cx).full()).then_some(Live::Together);
+        let personal = (self.personal.read(cx).full()).then_some(Live::Personal);
         let stray = |full: Option<Live>| full.is_some() && full != large;
         if stray(share) {
             let stage = self.stage.clone();
@@ -416,6 +444,12 @@ impl Panes {
             let together = self.together.clone();
             window.defer(cx, move |window, cx| {
                 together.update(cx, |t, cx| t.leave_full(window, cx))
+            });
+        }
+        if stray(personal) {
+            let personal = self.personal.clone();
+            window.defer(cx, move |window, cx| {
+                personal.update(cx, |p, cx| p.leave_full(window, cx))
             });
         }
     }
@@ -443,9 +477,9 @@ impl Render for Panes {
             return div().into_any_element();
         };
         let width = self.content_width(window);
-        // Watch together in full screen fills the window: no small tiles.
-        // (A share's full screen is drawn over all of this.)
-        let full = large == Live::Together && self.together.read(cx).full();
+        // Full screen fills the window: no small tiles. (A share's is
+        // drawn over all of this.)
+        let full = self.player_full(large, cx);
         let others = if full {
             Others::default()
         } else {
@@ -484,7 +518,7 @@ impl Render for Panes {
         });
         if full {
             return div()
-                .child(Together::full_view(pane, window))
+                .child(player::full_view(pane, window))
                 .children(over)
                 .into_any_element();
         }

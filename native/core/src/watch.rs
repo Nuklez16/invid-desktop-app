@@ -34,6 +34,13 @@ impl Media {
         self.provider.together() && !self.clip()
     }
 
+    /// Watch together on `server` can play it.
+    pub fn together_on(&self, server: &crate::community::ServerInfo) -> bool {
+        self.together()
+            && server.has("watch")
+            && self.provider.feature().is_none_or(|f| server.has(f))
+    }
+
     /// The player plays only a part of it: Spotify's, to someone who isn't
     /// signed in to Spotify in it, and the app has no way to sign in there.
     pub fn preview_only(&self) -> bool {

@@ -1522,17 +1522,26 @@ impl VoiceSession {
         }
     }
 
-    /// Adds a Watch together link in this device's voice channel: reads
-    /// its title from the provider, then asks the server.
-    pub fn watch_add(&mut self, media: invid_core::watch::Media, cx: &mut Context<Self>) {
+    /// Adds a Watch together link in this device's voice channel. Without a
+    /// `title` it is read from the provider first.
+    pub fn watch_add(
+        &mut self,
+        media: invid_core::watch::Media,
+        title: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         #[cfg(test)]
         self.watch_links.borrow_mut().push(media.clone());
         if self.backend.is_none() {
             return;
         }
-        let title = self.media_title(media.clone());
+        let asked = title.is_none().then(|| self.media_title(media.clone()));
         cx.spawn(async move |this, cx| {
-            let title = title.await.unwrap_or_else(|| media.url.clone());
+            let title = match asked {
+                Some(asked) => asked.await,
+                None => title,
+            };
+            let title = title.unwrap_or_else(|| media.short_url().to_owned());
             let _ = this.update(cx, |s, _| {
                 s.send(Command::Together(invid_core::watch::Op::Add {
                     url: media.url,
