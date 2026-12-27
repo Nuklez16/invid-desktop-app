@@ -110,8 +110,18 @@ impl Pictures {
     }
 }
 
-/// A custom emoji or category picture from the server, fetched once under
-/// `key`; None until it has come (and when it could not).
+/// A custom emoji's key among one server's pictures.
+pub fn emoji_key(id: &str) -> String {
+    format!("emoji:{id}")
+}
+
+/// The key of a server's own picture: two servers number theirs alike.
+pub fn on_server(address: &str, key: &str) -> String {
+    format!("{address}|{key}")
+}
+
+/// A custom emoji or category picture from the server on screen, fetched
+/// once under `key`; None until it has come (and when it could not).
 pub fn server_picture(
     session: &gpui::Entity<super::session::VoiceSession>,
     picture: invid_core::text::ServerPicture,
@@ -119,11 +129,13 @@ pub fn server_picture(
     cx: &mut gpui::App,
 ) -> Option<Arc<RenderImage>> {
     let pictures = session.read(cx).pictures.clone();
+    let address = session.read(cx).viewed_address();
+    let key = &on_server(&address, key);
     if pictures.read(cx).known(key) {
         return pictures.read(cx).ready(key);
     }
     let (command, reply) = invid_core::voice::Command::picture(picture);
-    session.read(cx).send(command);
+    session.read(cx).send_to(&address, command);
     pictures.update(cx, |p, cx| {
         p.fetch(
             key,
@@ -144,7 +156,7 @@ pub fn custom_emoji(
     server_picture(
         session,
         invid_core::text::ServerPicture::Emoji(emoji.id.clone()),
-        &format!("emoji:{}", emoji.id),
+        &emoji_key(&emoji.id),
         cx,
     )
 }

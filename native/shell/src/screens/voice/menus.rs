@@ -90,7 +90,7 @@ pub fn channel_items(screen: &VoiceScreen, id: &str, cx: &mut Context<VoiceScree
                     own.muted = !own.muted;
                 }),
                 ChannelAction::Join => screen.session.update(cx, |s, cx| s.join(id, cx)),
-                ChannelAction::Leave => screen.session.read(cx).send(Command::Leave),
+                ChannelAction::Leave => screen.session.read(cx).leave_here(),
                 ChannelAction::Files => screen.open_ask(Ask::Files(id), window, cx),
                 ChannelAction::Notifications => {
                     let items = notification_items(screen, &id, cx);
@@ -510,7 +510,7 @@ mod tests {
         let screen: Entity<VoiceScreen> = screen;
         screen.update(cx, |s, cx| {
             s.session.update(cx, |session, _| {
-                let text = &mut session.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                let text = &mut session.live_mut().unwrap().view.as_mut().unwrap().text;
                 let mut badges = std::collections::HashMap::new();
                 for (channel, unread) in [("lobby", 2), ("gaming", 1)] {
                     badges.insert(

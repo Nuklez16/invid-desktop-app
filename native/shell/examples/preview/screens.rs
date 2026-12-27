@@ -586,7 +586,7 @@ pub fn overlay(_: &Entity<AppState>, _: &mut Window, cx: &mut App) -> Built {
     let session = invid_shell::screens::voice::fixtures::overlay_session(overlay_prefs(), cx);
     // Cara records, and ana is a priority speaker.
     session.update(cx, |s, _| {
-        if let Some(view) = s.live.as_mut().and_then(|l| l.view.as_mut()) {
+        if let Some(view) = s.live_mut().and_then(|l| l.view.as_mut()) {
             for m in std::sync::Arc::make_mut(&mut view.members) {
                 m.recording = m.id == 3;
                 m.priority = m.id == 1;

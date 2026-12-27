@@ -141,7 +141,7 @@ impl StatusEditor {
     /// to nothing.
     fn current(&self, cx: &App) -> Option<CustomStatus> {
         let session = self.session.read(cx);
-        let status = match session.connected_view() {
+        let status = match session.voice_view() {
             Some(view) => view.community.status.clone(),
             None => session.profile().and_then(|p| p.voice_settings().status),
         };
@@ -192,13 +192,11 @@ impl StatusEditor {
     fn set(&mut self, status: Option<CustomStatus>, cx: &mut Context<Self>) {
         self.load(status.clone(), cx);
         self.session.update(cx, |s, _| {
-            if s.connected_view().is_some() {
+            if s.voice_view().is_some() {
                 // Saved by the session, and sent after each connection.
                 s.request(Request::Status(status));
             } else if let Some(profile) = s.profile() {
-                let mut saved = profile.voice_settings();
-                saved.status = status;
-                let _ = profile.save_voice_settings(&saved);
+                let _ = profile.change_voice_settings(|saved| saved.status = status);
             }
         });
         cx.emit(Done);
@@ -406,7 +404,7 @@ mod tests {
             assert!(e.touched(cx));
         });
         session.update(cx, |s, _| {
-            let view = s.live.as_mut().and_then(|l| l.view.as_mut()).unwrap();
+            let view = s.live_mut().and_then(|l| l.view.as_mut()).unwrap();
             view.community.status = None;
         });
         editor.update(cx, |e, cx| {

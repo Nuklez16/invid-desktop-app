@@ -79,6 +79,18 @@ fn can_watch(view: &View) -> bool {
         && (watch.session.as_ref()).is_none_or(|s| s.controller_id == me)
 }
 
+/// What the chat keeps of a server while another is on screen.
+#[derive(Default)]
+struct Aside {
+    connection: super::seen::Seen,
+    live: model::LiveMemory,
+    lines_seen: HashMap<model::LineKey, Instant>,
+    log_source: u64,
+    log_seen: usize,
+    log_cleared: u64,
+    log_hidden: bool,
+}
+
 /// Saves a pasted picture as `image.png` (or its own format's extension),
 /// each in a folder of its own, so it attaches like a chosen file under
 /// the name pasted pictures usually get.
@@ -298,6 +310,10 @@ pub struct Chat {
     chat_hidden: bool,
     arrivals: model::Arrivals,
     log_seen: usize,
+    /// The address of the server all this is about, and what is kept of the
+    /// others.
+    on_server: String,
+    asides: HashMap<String, Aside>,
     /// The connection the notices and the log's marks are from: a new one
     /// numbers them from 1 again.
     connection: super::seen::Seen,
@@ -465,6 +481,8 @@ impl Chat {
             chat_hidden: false,
             arrivals: Default::default(),
             log_seen: 0,
+            on_server: String::new(),
+            asides: Default::default(),
             connection: Default::default(),
             log_prefs: Default::default(),
             log_menu: false,
@@ -489,12 +507,69 @@ impl Chat {
         this
     }
 
+    /// Another server is on screen: what is about the one left closes, and
+    /// what is kept of each is put away and taken out again. (The channel,
+    /// its draft and its messages follow in `sync`, as for any channel.)
+    fn change_server(&mut self, server: String, cx: &mut Context<Self>) {
+        let left = std::mem::replace(&mut self.on_server, server);
+        let back = self.asides.remove(&self.on_server).unwrap_or_default();
+        let aside = Aside {
+            connection: std::mem::replace(&mut self.connection, back.connection),
+            live: std::mem::replace(&mut self.live, back.live),
+            lines_seen: std::mem::replace(&mut self.lines_seen, back.lines_seen),
+            log_source: std::mem::replace(&mut self.log_source, back.log_source),
+            log_seen: std::mem::replace(&mut self.log_seen, back.log_seen),
+            log_cleared: std::mem::replace(&mut self.log_cleared, back.log_cleared),
+            log_hidden: std::mem::replace(&mut self.kept_log.hidden, back.log_hidden),
+        };
+        if left.is_empty() {
+            return;
+        }
+        let session = self.session.read(cx);
+        if self.panel == Some(Panel::Search) {
+            session.send_to(&left, Command::ClearSearch);
+        }
+        self.asides
+            .retain(|address, _| session.connection(address).is_some());
+        if session.connection(&left).is_some() {
+            self.asides.insert(left, aside);
+        }
+        // Members and the Server log stay open, now the other server's.
+        self.panel = self
+            .panel
+            .filter(|p| matches!(p, Panel::Users | Panel::Log));
+        self.arrivals = Default::default();
+        self.search.update(cx, |f, cx| f.clear(cx));
+        self.members_query.update(cx, |f, cx| f.clear(cx));
+        self.selection.clear();
+        self.hovered = Default::default();
+        self.marked = None;
+        self.menu = false;
+        self.log_menu = false;
+        self.kept_log.asking = false;
+        self.lightbox = None;
+        self.poll_form = None;
+        self.poll_picks.clear();
+        self.picker = None;
+        self.volume_open = None;
+        // A voice message half recorded was for a channel there.
+        self.taking = None;
+    }
+
     /// Keeps the list in step with the core's messages, keeping the place
     /// when older ones arrive above.
     fn sync(&mut self, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
+        let on_screen = session.viewed_address();
+        if on_screen != self.on_server {
+            self.change_server(on_screen, cx);
+        }
+        let session = self.session.read(cx);
         let shown = session.shown();
         let Some(view) = session.connected_view() else {
+            // What is going on the other servers is followed all the same.
+            let session = self.session.clone();
+            self.track_sends(session.read(cx), &[]);
             cx.notify();
             return;
         };
@@ -524,7 +599,7 @@ impl Chat {
         let Some(view) = session.connected_view() else {
             return;
         };
-        let server = session.live_address();
+        let server = Some(session.viewed_address());
         let text = &view.text;
         let open = text.channel.clone();
         // Opening the channel on screen, once.
@@ -1414,12 +1489,18 @@ impl Chat {
             _ => Write::New,
         };
         let recorder = taking.recorder;
+        let server = self.server.clone();
         let encoding = cx
             .background_executor()
             .spawn(async move { recorder.finish() });
         cx.spawn_in(window, async move |this, cx| {
             let recording = encoding.await;
             let _ = this.update_in(cx, |c, _, cx| match recording {
+                // Another server is on screen by now: it isn't for that one.
+                Some(_) if c.server != server => toast::show(
+                    Toast::info("Voice message not sent", "You went to another server."),
+                    cx,
+                ),
                 Some(r) if r.seconds >= MIN_SECONDS => {
                     let voice = invid_core::text::VoiceUpload {
                         info: invid_core::text::VoiceInfo {
@@ -1793,6 +1874,7 @@ impl Chat {
         };
         let source = super::video::BytesSource::Attachment {
             session: self.session.clone(),
+            server: self.on_server.clone(),
             channel,
             message: key.0,
             index: key.1,
@@ -2251,12 +2333,14 @@ impl Chat {
                                 .icon_size(theme::sp(16.))
                                 .icon_colour(theme::DANGER_TEXT)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.session.read(cx).send(Command::Leave)
+                                    this.session.read(cx).leave_here()
                                 })),
                         )
                         .into_any_element()
                 } else {
-                    Button::new("vch-join", "Join voice")
+                    // One line on what joining leaves, on another server.
+                    let leaves = (self.session.read(cx).leaves_words()).filter(|_| !offline);
+                    let join = Button::new("vch-join", "Join voice")
                         .small()
                         .primary()
                         .icon("volume_up")
@@ -2265,7 +2349,24 @@ impl Chat {
                         .title(if offline { "Voice is offline on this server" } else { "" })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.session.update(cx, |s, cx| s.join(id.clone(), cx))
-                        }))
+                        }));
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(theme::sp(10.))
+                        .when_some(leaves, |d, words| {
+                            d.child(
+                                div()
+                                    .id("vch-leaves")
+                                    .max_w(theme::sp(300.))
+                                    .truncate()
+                                    .text_size(theme::TEXT_META)
+                                    .text_color(theme::TEXT_3)
+                                    .tooltip(crate::ui::tooltip(words.clone()))
+                                    .child(words),
+                            )
+                        })
+                        .child(join)
                         .into_any_element()
                 }))
             })
@@ -2322,12 +2423,12 @@ impl Chat {
 
     pub(super) fn save_panels(&self, cx: &App) {
         if let Some(profile) = self.session.read(cx).profile() {
-            let mut s = profile.voice_settings();
-            s.group_by_role = self.members_by_role;
-            s.show_users = self.panel == Some(Panel::Users);
-            s.show_log = self.panel == Some(Panel::Log);
             // Not saving a view preference is not worth interrupting for.
-            let _ = profile.save_voice_settings(&s);
+            let _ = profile.change_voice_settings(|s| {
+                s.group_by_role = self.members_by_role;
+                s.show_users = self.panel == Some(Panel::Users);
+                s.show_log = self.panel == Some(Panel::Log);
+            });
         }
     }
 
@@ -2899,11 +3000,10 @@ impl Chat {
                     .iter()
                     .find(|e| &e.name == name)
                     .is_none_or(|e| {
-                        self.session
-                            .read(cx)
-                            .pictures
-                            .read(cx)
-                            .failed(&format!("emoji:{}", e.id))
+                        let session = self.session.read(cx);
+                        let key = super::pictures::emoji_key(&e.id);
+                        let key = super::pictures::on_server(&session.viewed_address(), &key);
+                        session.pictures.read(cx).failed(&key)
                     });
                 if !failed {
                     out.insert(name.clone(), image);
@@ -3407,13 +3507,14 @@ impl Chat {
                 MediaKind::Video => {
                     if let Some(channel) = self.shown.clone() {
                         out.push(super::video::inline_video(
-                            format!("vvideo-{channel}-{}-{}", key.0, key.1),
+                            format!("vvideo-{}-{channel}-{}-{}", self.on_server, key.0, key.1),
                             &super::video::FileDetails {
                                 name: a.name.clone(),
                                 size: a.size as u64,
                             },
                             super::video::BytesSource::Attachment {
                                 session: self.session.clone(),
+                                server: self.on_server.clone(),
                                 channel,
                                 message: key.0,
                                 index: key.1,
@@ -4078,7 +4179,7 @@ impl Chat {
                         super::pictures::server_picture(
                             &session,
                             invid_core::text::ServerPicture::Emoji(id.clone()),
-                            &format!("emoji:{id}"),
+                            &super::pictures::emoji_key(id),
                             cx,
                         )
                         .map_or_else(
@@ -4448,7 +4549,17 @@ impl Render for Chat {
             self.list.splice(1..n + 1, n);
             self.composing = Default::default();
         }
-        let room = self.panes.update(cx, |p, cx| p.arrange(window, cx));
+        // Shares and Watch together are of the server with voice; on
+        // another's page they carry on unseen, as in Messages.
+        let voice_here = self.session.read(cx).voice_here();
+        let room = (self.panes).update(cx, |p, cx| {
+            if voice_here {
+                p.arrange(window, cx)
+            } else {
+                p.set_aside(window, cx);
+                None
+            }
+        });
         let hidden = room.is_some_and(|r| r.chat == model::ChatPart::Hidden);
         self.follow_hidden(hidden, cx);
         let session = self.session.read(cx);
@@ -4491,7 +4602,8 @@ impl Render for Chat {
         let column = self.panes.read(cx).column_measure();
         // A player fills the window, or the pane the column.
         let full_player = (self.personal).update(cx, |p, cx| p.full_view(window, cx));
-        let covered = hidden || full_player.is_some() || self.panes.read(cx).covered(cx);
+        let covered =
+            hidden || full_player.is_some() || (voice_here && self.panes.read(cx).covered(cx));
         let empty = self.messages.is_empty()
             && !view.text.loading
             && view.text.channel.as_deref() == Some(shown.as_str());
@@ -4514,9 +4626,10 @@ impl Render for Chat {
             });
         let player_bar = (!covered).then(|| self.player_bar(cx)).flatten();
         // With the chat hidden, under what is in its place.
-        let bar_alone = (hidden && !self.panes.read(cx).covered(cx) && full_player.is_none())
-            .then(|| self.player_bar(cx))
-            .flatten();
+        let bar_alone =
+            (hidden && !(voice_here && self.panes.read(cx).covered(cx)) && full_player.is_none())
+                .then(|| self.player_bar(cx))
+                .flatten();
         let composer =
             (!covered).then(|| self.composer_box(&view, room.map(|r| r.chat_height), window, cx));
         let panel = self
@@ -4689,7 +4802,7 @@ impl Render for Chat {
                         .absolute()
                         .inset_0(),
                     )
-                    .child(self.panes.clone())
+                    .when(voice_here, |d| d.child(self.panes.clone()))
                     .when(!covered, |d| d.child(
                         div()
                             .relative()
@@ -4840,6 +4953,10 @@ impl Chat {
 
     /// Opens what a card or the channel list's button stands for.
     pub fn open_live(&mut self, live: model::Live, cx: &mut Context<Self>) {
+        // Only what is in the voice channel this person is in opens.
+        if !self.session.read(cx).voice_here() {
+            return;
+        }
         self.panes.update(cx, |p, cx| p.open(live, cx));
     }
 
@@ -5343,7 +5460,7 @@ pub(super) fn emoji_items(session: &Entity<VoiceSession>, pick: PickEmoji, cx: &
                     let picture = super::pictures::server_picture(
                         &session,
                         invid_core::text::ServerPicture::Emoji(emoji.id.clone()),
-                        &format!("emoji:{}", emoji.id),
+                        &super::pictures::emoji_key(&emoji.id),
                         cx,
                     );
                     let name = format!(":{}:", emoji.name);
@@ -5487,7 +5604,7 @@ mod tests {
         has_watch(&chat, cx);
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, _| {
-                let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+                let view = s.live_mut().unwrap().view.as_mut().unwrap();
                 view.community.server.features.push("watch.stop".into());
             })
         });
@@ -5513,7 +5630,7 @@ mod tests {
     fn change(chat: &Entity<Chat>, cx: &mut VisualTestContext, f: impl FnOnce(&mut View)) {
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                f(s.live.as_mut().unwrap().view.as_mut().unwrap());
+                f(s.live_mut().unwrap().view.as_mut().unwrap());
                 cx.notify();
             })
         });
@@ -5659,7 +5776,7 @@ mod tests {
     fn has_watch(chat: &Entity<Chat>, cx: &mut VisualTestContext) {
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, _| {
-                let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+                let view = s.live_mut().unwrap().view.as_mut().unwrap();
                 view.community.server.features.push("watch".into());
                 assert!(view.voice.channel.is_some());
             })
@@ -6012,7 +6129,7 @@ mod tests {
     fn finish(chat: &Entity<Chat>, ok: bool, cx: &mut VisualTestContext) {
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                let text = &mut s.live_mut().unwrap().view.as_mut().unwrap().text;
                 text.completed += 1;
                 text.write_ok = ok;
                 cx.notify();
@@ -6048,7 +6165,7 @@ mod tests {
         let show = |ids: std::ops::Range<u64>, chat: &Entity<Chat>, cx: &mut VisualTestContext| {
             chat.update(cx, |c, cx| {
                 c.session.update(cx, |s, cx| {
-                    let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                    let text = &mut s.live_mut().unwrap().view.as_mut().unwrap().text;
                     text.messages = Arc::new(
                         ids.map(|id| message(id, (ANA, "ana"), &format!("line {id}"), 0, false))
                             .collect(),
@@ -6129,7 +6246,7 @@ mod tests {
         // Unmuted, it stays listed and is not counted as new.
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+                let view = s.live_mut().unwrap().view.as_mut().unwrap();
                 std::sync::Arc::make_mut(&mut view.board.log.entries).push_back(left.clone());
                 cx.notify();
             });
@@ -6152,7 +6269,7 @@ mod tests {
         let reconnect = |chat: &Entity<Chat>, cx: &mut VisualTestContext, source: Option<u64>| {
             chat.update(cx, |c, cx| {
                 c.session.update(cx, |s, cx| {
-                    let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+                    let view = s.live_mut().unwrap().view.as_mut().unwrap();
                     view.voice.connection += 1;
                     let log = &mut view.board.log;
                     let entries = std::sync::Arc::make_mut(&mut log.entries);
@@ -6206,7 +6323,7 @@ mod tests {
         chat.update(cx, |c, cx| {
             c.open_panel(Panel::Pins, cx);
             c.session.update(cx, |s, cx| {
-                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                let text = &mut s.live_mut().unwrap().view.as_mut().unwrap().text;
                 text.pins = Some(std::sync::Arc::new(vec![super::super::fixtures::message(
                     42,
                     (1, "ana"),
@@ -6222,14 +6339,7 @@ mod tests {
         assert!(cx.debug_bounds("vpin-unpin-42").is_none());
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                s.live
-                    .as_mut()
-                    .unwrap()
-                    .view
-                    .as_mut()
-                    .unwrap()
-                    .text
-                    .can_manage = true;
+                s.live_mut().unwrap().view.as_mut().unwrap().text.can_manage = true;
                 cx.notify();
             })
         });
@@ -6268,14 +6378,7 @@ mod tests {
         }));
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                s.live
-                    .as_mut()
-                    .unwrap()
-                    .view
-                    .as_mut()
-                    .unwrap()
-                    .text
-                    .archived = true;
+                s.live_mut().unwrap().view.as_mut().unwrap().text.archived = true;
                 cx.notify();
             });
         });
@@ -6379,7 +6482,7 @@ mod tests {
     ) {
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                let text = &mut s.live_mut().unwrap().view.as_mut().unwrap().text;
                 Arc::make_mut(&mut text.sends).insert(nonce, now);
                 cx.notify();
             })
@@ -6392,7 +6495,7 @@ mod tests {
         use super::super::fixtures::{BEN, message};
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                let text = &mut s.live_mut().unwrap().view.as_mut().unwrap().text;
                 Arc::make_mut(&mut text.messages).push(message(id, (BEN, "ben"), body, 0, false));
                 cx.notify();
             })
@@ -6562,8 +6665,7 @@ mod tests {
         // tried again, never sent twice unasked.
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                s.live
-                    .as_mut()
+                s.live_mut()
                     .unwrap()
                     .view
                     .as_mut()
@@ -6681,7 +6783,7 @@ mod tests {
         // The marker moving on as messages are read doesn't move the line.
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                let text = &mut s.live_mut().unwrap().view.as_mut().unwrap().text;
                 text.last_read = 67;
                 cx.notify();
             })
@@ -6742,7 +6844,7 @@ mod tests {
         chat.read_with(cx, |c, _| assert!(!c.list.is_following_tail()));
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                let text = &mut s.live_mut().unwrap().view.as_mut().unwrap().text;
                 let mut messages = (*text.messages).clone();
                 messages.push(message(68, (ANA, "ana"), "one", 0, false));
                 messages.push(message(69, (ANA, "ana"), "two", 0, false));
@@ -6843,7 +6945,7 @@ mod tests {
         // marker it had (the core starts reading again from the server).
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+                let view = s.live_mut().unwrap().view.as_mut().unwrap();
                 view.voice.connection += 1;
                 view.text.channel = None;
                 cx.notify();
@@ -6865,7 +6967,7 @@ mod tests {
         // Gaming, read to its newest message.
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, _| {
-                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                let text = &mut s.live_mut().unwrap().view.as_mut().unwrap().text;
                 text.last_read = 67;
             })
         });
@@ -6890,7 +6992,7 @@ mod tests {
     fn switch_to(chat: &Entity<Chat>, channel: &str, cx: &mut VisualTestContext) {
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                let text = &mut s.live_mut().unwrap().view.as_mut().unwrap().text;
                 text.channel = Some(channel.into());
                 s.select(channel.into(), cx);
             })
@@ -6944,7 +7046,7 @@ mod tests {
         let server = |index: usize, chat: &Entity<Chat>, cx: &mut VisualTestContext| {
             chat.update(cx, |c, cx| {
                 c.session.update(cx, |s, cx| {
-                    s.live.as_mut().unwrap().index = index;
+                    s.move_live_for_test(index);
                     cx.notify();
                 })
             });
@@ -6957,6 +7059,108 @@ mod tests {
         assert_eq!(text(&chat, cx), "for the lobby");
         server(1, &chat, cx);
         assert_eq!(text(&chat, cx), "for the other lobby");
+    }
+
+    /// `voice-two-servers`: Study Hall on screen while in voice on Friday
+    /// Night Squad, whose channels have the same ids.
+    const FNS: &str = "127.0.0.1:44531";
+    const STUDY: &str = "203.0.113.10:4443";
+
+    fn view_server(chat: &Entity<Chat>, address: &str, cx: &mut VisualTestContext) {
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, cx| s.view_server(address, cx));
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn two_connected_servers_keep_their_chats_apart(cx: &mut TestAppContext) {
+        let (chat, cx) = open_in("voice-two-servers", cx);
+        let first = |cx: &mut VisualTestContext| {
+            chat.read_with(cx, |c, _| c.messages.first().map(|m| m.author.clone()))
+        };
+        assert_eq!(first(cx).as_deref(), Some("wren"));
+        cx.simulate_input("half a thought");
+        chat.update(cx, |c, cx| {
+            c.open_panel(Panel::Pins, cx);
+            c.search.update(cx, |f, cx| f.set_value("notes", cx));
+            c.lightbox = Some((vec![(10, 0)], 0));
+            c.marked = Some(("lobby".into(), 11));
+            c.log_cleared = 4;
+        });
+        view_server(&chat, FNS, cx);
+        assert_eq!(first(cx).as_deref(), Some("ana"));
+        assert_eq!(text(&chat, cx), "");
+        chat.read_with(cx, |c, cx| {
+            assert_eq!(c.panel, None);
+            assert_eq!(c.search.read(cx).value(), "");
+            assert!(c.lightbox.is_none() && c.marked.is_none());
+            assert_eq!(c.log_cleared, 0);
+        });
+        // Members and the log stay open, now the other server's.
+        chat.update(cx, |c, cx| c.open_panel(Panel::Log, cx));
+        chat.read_with(cx, |c, _| assert_eq!(c.log_seen, 2));
+        view_server(&chat, STUDY, cx);
+        assert_eq!(text(&chat, cx), "half a thought");
+        chat.read_with(cx, |c, _| {
+            assert_eq!(c.panel, Some(Panel::Log));
+            assert_eq!((c.log_cleared, c.log_seen), (4, 0));
+        });
+        view_server(&chat, FNS, cx);
+        chat.read_with(cx, |c, _| assert_eq!((c.log_cleared, c.log_seen), (0, 2)));
+    }
+
+    #[gpui::test]
+    fn a_message_goes_to_its_server_whichever_is_viewed(cx: &mut TestAppContext) {
+        use invid_core::text::Sending;
+        let (chat, cx) = open_in("voice-two-servers", cx);
+        let sends = |c: &Chat, address: &str, cx: &App| {
+            let live = c.session.read(cx).connection(address).unwrap();
+            let sent = live.sent.borrow();
+            sent.iter().filter(|k| **k == "post").count()
+        };
+        cx.simulate_input("one");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("two");
+        cx.simulate_keystrokes("enter");
+        chat.read_with(cx, |c, cx| {
+            // The second waits for the first.
+            assert_eq!((sends(c, STUDY, cx), sends(c, FNS, cx)), (1, 0));
+        });
+        view_server(&chat, FNS, cx);
+        assert_eq!(chat.read_with(cx, |c, _| c.pending_count()), 0);
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, cx| {
+                let nonce = s.posts.borrow()[0].nonce;
+                let text = &mut s.fixture_view(STUDY).unwrap().text;
+                Arc::make_mut(&mut text.sends).insert(nonce, Sending::Sent(12));
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        chat.read_with(cx, |c, cx| {
+            assert_eq!((sends(c, STUDY, cx), sends(c, FNS, cx)), (2, 0));
+        });
+    }
+
+    #[gpui::test]
+    fn watch_together_is_only_on_the_page_of_the_server_with_voice(cx: &mut TestAppContext) {
+        let (chat, cx) = open_in("voice-two-servers", cx);
+        // Study Hall has it too, but this person is in no channel there.
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, _| {
+                for address in [FNS, STUDY] {
+                    let view = s.fixture_view(address).unwrap();
+                    view.community.server.features.push("watch".into());
+                    view.voice.watch.can_start = true;
+                }
+            });
+            assert!(!c.watch("https://youtu.be/M7lc1UVf-VE", cx));
+        });
+        view_server(&chat, FNS, cx);
+        chat.update(cx, |c, cx| {
+            assert!(c.watch("https://youtu.be/M7lc1UVf-VE", cx))
+        });
     }
 
     /// The Delete message asks made so far.
@@ -7043,7 +7247,7 @@ mod tests {
         };
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                let text = &mut s.live_mut().unwrap().view.as_mut().unwrap().text;
                 let mut messages = (*text.messages).clone();
                 messages.push(picture.clone());
                 text.messages = Arc::new(messages);
@@ -7172,7 +7376,7 @@ mod tests {
         };
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+                let view = s.live_mut().unwrap().view.as_mut().unwrap();
                 std::sync::Arc::make_mut(&mut view.board.log.entries).push_back(entry);
                 cx.notify();
             })
@@ -7221,7 +7425,7 @@ mod tests {
         });
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, _| {
-                let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+                let view = s.live_mut().unwrap().view.as_mut().unwrap();
                 view.community.server.features.push("link.preview".into());
                 view.text.can_attach = true;
             })
@@ -7331,7 +7535,7 @@ mod tests {
         use super::super::fixtures::{ANA, BEN, message};
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                let text = &mut s.live_mut().unwrap().view.as_mut().unwrap().text;
                 let author = if mine { (BEN, "ben") } else { (ANA, "ana") };
                 let mut m = message(id, author, "see https://example.com/a", 0, false);
                 m.preview = Some(invid_core::text::LinkPreview {
@@ -8005,8 +8209,7 @@ mod tests {
         // The server can't be reached: the chat draws nothing.
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                s.live.as_mut().unwrap().phase =
-                    Some(model::Phase::Reconnecting(Default::default()));
+                s.live_mut().unwrap().phase = Some(model::Phase::Reconnecting(Default::default()));
                 cx.notify();
             })
         });

@@ -175,7 +175,7 @@ impl Together {
     }
 
     fn view<'a>(&self, cx: &'a App) -> Option<&'a View> {
-        self.session.read(cx).connected_view()
+        self.session.read(cx).voice_view()
     }
 
     /// Joins the session in this device's voice channel, as its card in
@@ -1583,7 +1583,7 @@ pub(super) mod tests {
         // Ben is in control and ana may not take it: no menu.
         assert!(cx.debug_bounds("watch-more").is_none());
         session.update(cx, |s, cx| {
-            let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+            let view = s.live_mut().unwrap().view.as_mut().unwrap();
             view.voice.watch.can_take = true;
             cx.notify();
         });
@@ -1615,7 +1615,7 @@ pub(super) mod tests {
     fn stop_for_everyone_without_watch_stop_clears_and_leaves(cx: &mut gpui::TestAppContext) {
         let (together, session, cx) = open("voice-watch-queue", cx);
         let expected = session.read_with(cx, |s, _| {
-            s.connected_view()
+            s.voice_view()
                 .unwrap()
                 .voice
                 .watch
@@ -1689,7 +1689,7 @@ pub(super) mod tests {
         f: impl FnOnce(&mut invid_core::watch::Session),
     ) {
         session.update(cx, |s, cx| {
-            let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+            let view = s.live_mut().unwrap().view.as_mut().unwrap();
             f(view.voice.watch.session.as_mut().unwrap());
             cx.notify();
         });

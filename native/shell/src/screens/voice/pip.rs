@@ -214,7 +214,7 @@ impl Render for PipView {
         self.drawn.sweep(window);
         remember(window);
         let user = self.user;
-        let view = self.session.read(cx).connected_view().cloned();
+        let view = self.session.read(cx).voice_view().cloned();
         let name = view
             .as_ref()
             .map_or_else(|| format!("#{user}"), |v| stage::name_of(v, user));

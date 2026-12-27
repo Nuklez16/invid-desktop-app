@@ -159,8 +159,8 @@ impl Store for Sample {
     fn voice(&self) -> VoiceSettings {
         self.voice.borrow().clone()
     }
-    fn save_voice(&self, settings: &VoiceSettings) {
-        *self.voice.borrow_mut() = settings.clone();
+    fn change_voice(&self, change: &mut dyn FnMut(&mut VoiceSettings)) {
+        change(&mut self.voice.borrow_mut());
     }
     fn away(&self) -> away::Preferences {
         *self.away.borrow()

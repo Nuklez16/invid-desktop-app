@@ -136,7 +136,7 @@ fn show(path: &Path, cx: &mut App) {
 impl VoiceSession {
     /// The Record item, the Stop button and the hotkey.
     pub fn toggle_recording(&mut self, cx: &mut Context<Self>) {
-        let Some(view) = self.connected_view() else {
+        let Some(view) = self.voice_view() else {
             return;
         };
         let recording = &view.voice.recording;
@@ -181,11 +181,8 @@ impl VoiceSession {
     }
 
     fn recording_told(&self, outcome: Told, cx: &mut Context<Self>) {
-        if matches!(outcome, Told::Failed(_))
-            && let Some(sounds) = &self.sounds
-            && !self.quiet
-        {
-            sounds.cue("error");
+        if matches!(outcome, Told::Failed(_)) && !self.quiet {
+            self.cue(self.voice_live(), "error");
         }
         toast::show(told(outcome), cx);
     }
@@ -253,15 +250,15 @@ mod tests {
             };
             // Not on this server, then not allowed here: nothing is sent.
             press(s, cx);
-            let live = s.live.as_mut().unwrap().view.as_mut().unwrap();
+            let live = s.live_mut().unwrap().view.as_mut().unwrap();
             live.community.server.features.push(FEATURE.into());
             press(s, cx);
             assert!(s.records.borrow().is_empty());
-            let live = s.live.as_mut().unwrap().view.as_mut().unwrap();
+            let live = s.live_mut().unwrap().view.as_mut().unwrap();
             live.voice.recording.can = true;
             press(s, cx);
             assert_eq!(*s.records.borrow(), [true]);
-            let live = s.live.as_mut().unwrap().view.as_mut().unwrap();
+            let live = s.live_mut().unwrap().view.as_mut().unwrap();
             live.voice.recording.since = Some(std::time::Instant::now());
             press(s, cx);
             assert_eq!(*s.records.borrow(), [true, false]);

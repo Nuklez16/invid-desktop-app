@@ -3,7 +3,7 @@
 //! on every screen while a server is connected, so it is its own view.
 use super::{
     model::{self, Phase},
-    mute::{Toggle, live_view},
+    mute::Toggle,
     session::VoiceSession,
     share::{self, SharePanel},
     whisper,
@@ -48,21 +48,21 @@ impl VoiceBar {
         let observe = cx.observe(&session, |this: &mut Self, session, cx| {
             // Leaving the channel or disconnecting closes the menu and popover.
             let s = session.read(cx);
-            let can = live_view(s).is_some_and(share::can_share);
+            let can = s.voice_view().is_some_and(share::can_share);
             if !can {
                 this.share = None;
             }
             // The bar also shows outside a channel, where the session changes
             // as others talk: that leaves an open menu alone.
-            let in_channel = live_view(s).is_some_and(|v| v.voice.channel.is_some());
-            if live_view(s).is_none() || (this.in_channel && !in_channel) {
+            let in_channel = s.voice_view().is_some_and(|v| v.voice.channel.is_some());
+            if s.voice_view().is_none() || (this.in_channel && !in_channel) {
                 this.menu = false;
             }
             this.in_channel = in_channel;
             // The engine's figures come every second while in voice.
-            let own = live_view(s).and_then(model::own_quality);
+            let own = s.voice_view().and_then(model::own_quality);
             this.unstable.observe(own, std::time::Instant::now());
-            let recording = live_view(s).is_some_and(|v| v.voice.recording.on());
+            let recording = s.voice_view().is_some_and(|v| v.voice.recording.on());
             if !recording {
                 this.clock = None;
             } else if this.clock.is_none() {
@@ -78,7 +78,10 @@ impl VoiceBar {
             }
             cx.notify();
         });
-        let in_channel = live_view(session.read(cx)).is_some_and(|v| v.voice.channel.is_some());
+        let in_channel = session
+            .read(cx)
+            .voice_view()
+            .is_some_and(|v| v.voice.channel.is_some());
         Self {
             session,
             menu: false,
@@ -136,38 +139,34 @@ impl VoiceBar {
 impl Render for VoiceBar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let session = self.session.read(cx);
-        let Some(live) = session.live.as_ref() else {
-            // After reconnecting gave up, the bar stays until Disconnect or
-            // the pane is closed.
-            let lost = session
-                .ended
-                .as_ref()
-                .is_some_and(|e| matches!(e.why, model::Ended::GaveUp(_)));
-            if !lost {
-                return div().into_any_element();
-            }
-            return self.bar(true, cx).into_any_element();
-        };
-        let _ = live;
-        self.bar(false, cx).into_any_element()
+        // After reconnecting gave up, the bar stays until Disconnect or the
+        // pane is closed.
+        let lost = session.voice_lost().is_some();
+        if !lost && session.voice_live().is_none() {
+            return div().into_any_element();
+        }
+        self.bar(lost, cx).into_any_element()
     }
 }
 
 impl VoiceBar {
     fn bar(&mut self, lost: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let session = self.session.read(cx);
-        let phase = session.live_phase();
+        let phase = session.voice_phase().filter(|_| !lost);
         // The server voice is on, whichever one is on screen.
-        let view = live_view(session);
-        let server = if lost {
-            session
-                .ended
-                .as_ref()
-                .map(|e| e.name.clone())
-                .unwrap_or_default()
-        } else {
-            session.live_name()
+        let view = session.voice_view().filter(|_| !lost);
+        let address = match session.voice_lost() {
+            Some(ended) => ended.address.clone(),
+            None => session.voice_address().unwrap_or_default(),
         };
+        let server = session.name_of_server(&address);
+        // In voice, or on the way: Disconnect leaves voice. Else it is about
+        // the server itself.
+        let in_call = !lost
+            && (session.in_voice().is_some()
+                || view.is_some_and(|v| v.voice.joining || v.voice.back.pending));
+        // Looking at another server: which one voice is on is worth a line.
+        let away_from = (in_call && !session.voice_here()).then(|| server.clone());
         let voice = view.map(|v| &v.voice);
         // Whom this person whispers to, and who whispers to them.
         let whispering = view.and_then(|v| whisper::own(session, v));
@@ -301,7 +300,13 @@ impl VoiceBar {
             .aria_description(SharedString::from(status.clone()))
             .tooltip(crate::ui::tooltip(where_title))
             .on_click(cx.listener(|this, _, _, cx| {
-                this.session.update(cx, |s, cx| s.show_connected(cx));
+                this.session.update(cx, |s, cx| match s.voice_lost() {
+                    Some(ended) => {
+                        let address = ended.address.clone();
+                        s.view_server(&address, cx);
+                    }
+                    None => s.show_voice(cx),
+                });
                 cx.emit(BarEvent::Open);
             }))
             .child(
@@ -338,6 +343,18 @@ impl VoiceBar {
                                 where_
                             }),
                     )
+                    .when_some(away_from.filter(|_| unstable.is_none()), |d, server| {
+                        d.child(
+                            div()
+                                .id("voicebar-server")
+                                .min_w_0()
+                                .truncate()
+                                .text_size(theme::TEXT_META)
+                                .line_height(theme::sp(15.))
+                                .text_color(theme::TEXT_3)
+                                .child(server),
+                        )
+                    })
                     .when_some(unstable, |d, why| {
                         d.child(
                             div()
@@ -437,7 +454,7 @@ impl VoiceBar {
         }));
         let open = self.menu;
         // Only for a server that has them, while connected to it.
-        let status = (self.session.read(cx).connected_view())
+        let status = (self.session.read(cx).voice_view())
             .filter(|v| v.community.server.has("member.status"))
             .map(|v| v.community.status.is_some());
         let statuses = status.is_some();
@@ -539,21 +556,30 @@ impl VoiceBar {
                     .child(menu_rule())
                 })
                 .child(
-                    MenuRow::new("voicebar-disconnect", "Disconnect")
-                        .icon("link_off")
-                        .text_size(theme::TEXT_BODY)
-                        .gap(theme::sp(12.))
-                        .danger(true)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.menu = false;
-                            this.session.update(cx, |s, cx| {
-                                if s.live.is_some() {
-                                    s.disconnect(cx);
-                                } else {
-                                    s.dismiss_ended(cx);
-                                }
-                            });
-                        })),
+                    MenuRow::new(
+                        "voicebar-disconnect",
+                        if in_call || lost {
+                            "Disconnect".to_owned()
+                        } else {
+                            format!("Disconnect from {server}")
+                        },
+                    )
+                    .icon("link_off")
+                    .text_size(theme::TEXT_BODY)
+                    .gap(theme::sp(12.))
+                    .danger(true)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.menu = false;
+                        this.session.update(cx, |s, cx| {
+                            if lost {
+                                s.dismiss_ended(&address, cx);
+                            } else if in_call {
+                                s.leave_voice(cx);
+                            } else {
+                                s.disconnect(&address, cx);
+                            }
+                        });
+                    })),
                 )
         });
         let mut more = Popover::new(
@@ -647,7 +673,11 @@ impl VoiceBar {
                             "Join {name} here, taking voice from your other device"
                         ))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.session.update(cx, |s, cx| s.join(id.clone(), cx))
+                            this.session.update(cx, |s, cx| {
+                                if let Some(address) = s.voice_address() {
+                                    s.join_on(&address, id.clone(), cx);
+                                }
+                            })
                         })),
                 )
             })
@@ -692,7 +722,7 @@ mod tests {
         let bar = cx.update(|cx| cx.new(|cx| VoiceBar::new(session.clone(), cx)));
         let set = |channel: Option<&str>, cx: &mut gpui::TestAppContext| {
             session.update(cx, |s, cx| {
-                let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+                let view = s.live_mut().unwrap().view.as_mut().unwrap();
                 view.voice.channel = channel.map(Into::into);
                 cx.notify();
             });
@@ -711,7 +741,7 @@ mod tests {
         set(None, cx);
         assert!(bar.read_with(cx, |b, _| b.menu));
 
-        session.update(cx, |s, cx| s.disconnect(cx));
+        session.update(cx, |s, cx| s.disconnect("voice.fns.gg", cx));
         cx.run_until_parked();
         assert!(!bar.read_with(cx, |b, _| b.menu));
     }

@@ -43,11 +43,46 @@ const RESTART: Duration = Duration::from_secs(2);
 
 // ---- The newest pictures ------------------------------------------------------
 
+/// Whose share on which server: two servers number their people alike.
+type Whose = (Arc<str>, u64);
+
 /// The newest picture of each share shown, by whose share it is. Writers
 /// replace; readers clone the `Arc`, so nobody takes a picture from another.
-fn store() -> &'static Mutex<HashMap<u64, Arc<RenderImage>>> {
-    static ONE: OnceLock<Mutex<HashMap<u64, Arc<RenderImage>>>> = OnceLock::new();
+fn store() -> &'static Mutex<HashMap<Whose, Arc<RenderImage>>> {
+    static ONE: OnceLock<Mutex<HashMap<Whose, Arc<RenderImage>>>> = OnceLock::new();
     ONE.get_or_init(Default::default)
+}
+
+/// The address of the server the shares shown are on: the one with voice.
+/// The engine names only the person.
+#[cfg(not(test))]
+fn server() -> &'static Mutex<Arc<str>> {
+    static ONE: OnceLock<Mutex<Arc<str>>> = OnceLock::new();
+    ONE.get_or_init(|| Mutex::new("".into()))
+}
+
+/// Each test has its own, as `failures`.
+#[cfg(test)]
+fn server() -> &'static Mutex<Arc<str>> {
+    thread_local! {
+        static ONE: &'static Mutex<Arc<str>> = Box::leak(Box::new(Mutex::new("".into())));
+    }
+    ONE.with(|one| *one)
+}
+
+fn whose(user: u64) -> Whose {
+    let server = server().lock().map_or_else(|_| "".into(), |s| s.clone());
+    (server, user)
+}
+
+/// Voice is on the server at `address`: pictures are of its shares from now
+/// on.
+pub fn voice_on(address: &str) {
+    if let Ok(mut server) = server().lock()
+        && **server != *address
+    {
+        *server = address.into();
+    }
 }
 
 /// Grows with every picture stored, so a view can tell cheaply whether
@@ -56,7 +91,7 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// The newest picture of `user`'s share, if one was shown.
 pub fn latest(user: u64) -> Option<Arc<RenderImage>> {
-    store().lock().ok()?.get(&user).cloned()
+    store().lock().ok()?.get(&whose(user)).cloned()
 }
 
 /// The count of pictures stored so far.
@@ -67,7 +102,7 @@ pub fn generation() -> u64 {
 /// Stores `frame` as `user`'s newest picture (previews put theirs here).
 pub fn put(user: u64, frame: Arc<RenderImage>) {
     if let Ok(mut store) = store().lock() {
-        store.insert(user, frame);
+        store.insert(whose(user), frame);
     }
     GENERATION.fetch_add(1, Ordering::AcqRel);
 }
@@ -75,26 +110,28 @@ pub fn put(user: u64, frame: Arc<RenderImage>) {
 /// Forgets the pictures of shares no longer shown.
 fn keep_only(users: &[u64]) {
     if let Ok(mut store) = store().lock() {
-        store.retain(|user, _| users.contains(user));
+        let (server, _) = whose(0);
+        store.retain(|(on, user), _| *on == server && users.contains(user));
     }
     if let Ok(mut failures) = failures().lock() {
-        failures.retain(|user, _| users.contains(user));
+        let (server, _) = whose(0);
+        failures.retain(|(on, user), _| *on == server && users.contains(user));
     }
 }
 
 /// Why a share watched can't be shown, by whose share it is: the engine's
 /// viewer says so rather than leave its tile black.
 #[cfg(not(test))]
-fn failures() -> &'static Mutex<HashMap<u64, String>> {
-    static ONE: OnceLock<Mutex<HashMap<u64, String>>> = OnceLock::new();
+fn failures() -> &'static Mutex<HashMap<Whose, String>> {
+    static ONE: OnceLock<Mutex<HashMap<Whose, String>>> = OnceLock::new();
     ONE.get_or_init(Default::default)
 }
 
 /// Each test has its own: another's stage would clear what it doesn't show.
 #[cfg(test)]
-fn failures() -> &'static Mutex<HashMap<u64, String>> {
+fn failures() -> &'static Mutex<HashMap<Whose, String>> {
     thread_local! {
-        static ONE: &'static Mutex<HashMap<u64, String>> = Box::leak(Default::default());
+        static ONE: &'static Mutex<HashMap<Whose, String>> = Box::leak(Default::default());
     }
     ONE.with(|one| *one)
 }
@@ -103,8 +140,11 @@ fn failures() -> &'static Mutex<HashMap<u64, String>> {
 pub(super) fn set_failure(user: u64, why: Option<&str>) {
     if let Ok(mut failures) = failures().lock() {
         match why {
-            Some(why) => failures.insert(user, format!("This screen share can't be shown. {why}")),
-            None => failures.remove(&user),
+            Some(why) => failures.insert(
+                whose(user),
+                format!("This screen share can't be shown. {why}"),
+            ),
+            None => failures.remove(&whose(user)),
         };
     }
     GENERATION.fetch_add(1, Ordering::AcqRel);
@@ -113,7 +153,10 @@ pub(super) fn set_failure(user: u64, why: Option<&str>) {
 /// What a share without a picture says: why it can't show one, or that
 /// it waits for the first.
 fn cant_show(user: u64, name: &str) -> CantPlay {
-    let failed = failures().lock().ok().and_then(|f| f.get(&user).cloned());
+    let failed = failures()
+        .lock()
+        .ok()
+        .and_then(|f| f.get(&whose(user)).cloned());
     model::share_cant_show(name, failed.as_deref())
 }
 
@@ -238,7 +281,7 @@ fn quiet(view: &View, user: u64) -> bool {
 
 /// Mutes or unmutes `user`'s share's sound, for you only.
 pub fn toggle_quiet(session: &VoiceSession, user: u64) {
-    if let Some(v) = session.connected_view() {
+    if let Some(v) = session.voice_view() {
         let mut audio = (*v.voice.audio).clone();
         if !audio.quiet.users.remove(&user) {
             audio.quiet.users.insert(user);
@@ -255,7 +298,7 @@ fn share_volume(view: &View, user: u64) -> f32 {
 /// Sets `user`'s screen share sound, for you only. Turning it unmutes the
 /// stream, as Discord's slider does.
 pub fn set_share_volume(session: &VoiceSession, user: u64, volume: f32) {
-    if let Some(v) = session.connected_view() {
+    if let Some(v) = session.voice_view() {
         let mut audio = (*v.voice.audio).clone();
         audio.set_share_volume(user, volume);
         audio.quiet.users.remove(&user);
@@ -410,7 +453,7 @@ impl Stage {
     /// as can be, or when it already shows (`Panes::open` makes it the
     /// large one).
     pub fn open(&mut self, user: u64, cx: &mut Context<Self>) {
-        let Some(view) = self.session.read(cx).connected_view() else {
+        let Some(view) = self.session.read(cx).voice_view() else {
             return;
         };
         let watched = watched(view);
@@ -437,7 +480,7 @@ impl Stage {
     /// Try again: stops watching `user`'s share and starts again, as the
     /// first share or a further one, whichever it was.
     pub fn try_again(&mut self, user: u64, cx: &mut Context<Self>) {
-        let Some(view) = self.session.read(cx).connected_view() else {
+        let Some(view) = self.session.read(cx).voice_view() else {
             return;
         };
         if !watched(view).contains(&user) {
@@ -468,7 +511,7 @@ impl Stage {
         let first = self
             .session
             .read(cx)
-            .connected_view()
+            .voice_view()
             .is_some_and(|v| v.voice.share.watching == Some(user));
         self.watch(user, false, first, cx);
     }

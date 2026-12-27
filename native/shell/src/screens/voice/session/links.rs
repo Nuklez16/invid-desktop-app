@@ -115,6 +115,15 @@ pub(super) struct Links {
     check: Option<Task<()>>,
 }
 
+/// A Connection opened for a link.
+fn arriving(address: String) -> super::Live {
+    super::Live {
+        address,
+        land: true,
+        ..Default::default()
+    }
+}
+
 impl VoiceSession {
     /// The link the join dialog shows, if any.
     pub fn opened_link(&self) -> Option<&Opened> {
@@ -265,29 +274,32 @@ impl VoiceSession {
 
     /// The saved server a link leads to, by its address and what its bookmark
     /// trusts: no server is asked.
-    fn saved_for(&self, link: &Link) -> Option<usize> {
+    fn saved_for(&self, link: &Link) -> Option<String> {
         let known = (self.bookmarks.info.iter()).find(|b| link.leads_to(b))?;
-        (self.saved.iter()).position(|s| s.address == known.address)
+        (self.saved.iter())
+            .any(|s| s.address == known.address)
+            .then(|| known.address.clone())
     }
 
     /// The saved server that answered to a link, under whatever address.
-    fn saved_as(&self, preview: &Preview) -> Option<usize> {
+    fn saved_as(&self, preview: &Preview) -> Option<String> {
         let address = preview.saved.as_ref()?;
         let id = self.bookmarks.info(address)?.server_id.as_deref()?;
-        (self.saved.iter())
-            .position(|s| s.address == *address)
-            .filter(|_| id == preview.server_id())
+        (id == preview.server_id() && self.saved.iter().any(|s| s.address == *address))
+            .then(|| address.clone())
     }
 
     /// The name of the saved server the open link leads to, if it does.
     pub fn link_known(&self) -> Option<String> {
         let opened = self.links.opened.as_ref()?;
-        let index = match &opened.step {
+        let address = match &opened.step {
             Step::Offered => self.saved_for(&opened.link),
             Step::Ready(preview) => self.saved_as(preview),
             _ => None,
         }?;
-        Some(self.saved[index].label().to_owned())
+        (self.saved.iter())
+            .find(|s| s.address == address)
+            .map(|s| s.label().to_owned())
     }
 
     /// Whether the open link's server, saved here, takes the person to the
@@ -296,8 +308,8 @@ impl VoiceSession {
         let opened = self.links.opened.as_ref()?;
         if opened.step == Step::Offered {
             // On the server already, opening it only shows it.
-            let live = self.live.as_ref().filter(|l| l.connected())?;
-            return (self.saved_for(&opened.link) == Some(live.index)).then_some(false);
+            let address = self.saved_for(&opened.link)?;
+            return (self.connection(&address)?.connected()).then_some(false);
         }
         opened.preview().map(|p| p.member_invites)
     }
@@ -306,7 +318,7 @@ impl VoiceSession {
     /// link leads to who it is.
     fn follow_link(&mut self, link: Link, cx: &mut Context<Self>) {
         match self.saved_for(&link) {
-            Some(index) => self.open_saved(index, link, cx),
+            Some(address) => self.open_saved(address, link, cx),
             None => self.check_link(link, cx),
         }
     }
@@ -314,37 +326,36 @@ impl VoiceSession {
     /// Opens a saved server a link leads to, as its bookmark does, and the
     /// invite's channel if the server names it. Whether the invite still works
     /// matters only for that, and if the server wants its password.
-    fn open_saved(&mut self, index: usize, link: Link, cx: &mut Context<Self>) {
+    ///
+    /// One that is connected already is only shown: what channel the invite
+    /// is for, its server tells nobody but who arrives with it.
+    fn open_saved(&mut self, address: String, link: Link, cx: &mut Context<Self>) {
         self.links.check = None;
         self.links.opened = None;
         self.flow = None;
         cx.emit(SessionEvent::LinkOpened);
-        if self.live.as_ref().is_some_and(|l| l.index == index) {
-            self.already_there(cx);
+        // One being opened in the background gives way to this.
+        if (self.connection(&address)).is_some_and(|l| l.connected() || !l.background) {
+            self.already_there(&address, cx);
             return;
         }
-        let address = self.saved[index].address.clone();
         #[cfg(test)]
         self.opens.borrow_mut().push(address.clone());
         if let Some(backend) = &self.backend {
-            let feed = backend.discovery.open_saved(address, link);
-            // Off to another server, as in `connect`.
-            if self.remembered.as_ref().is_none_or(|(at, _)| *at != index) {
-                self.forget();
-            }
-            self.follow(index, feed, true, cx);
+            let feed = backend.discovery.open_saved(address.clone(), link);
+            self.follow(arriving(address), Some(feed), cx);
         }
         cx.notify();
     }
 
     /// Shows the server that is open already, in place of joining it.
-    fn already_there(&mut self, cx: &mut Context<Self>) {
-        self.show_connected(cx);
-        if self.live.as_ref().is_some_and(super::Live::connected) {
+    fn already_there(&mut self, address: &str, cx: &mut Context<Self>) {
+        self.view_server(address, cx);
+        if (self.connection(address)).is_some_and(super::Live::connected) {
             toast::show(
                 Toast::info(
                     "Already connected",
-                    format!("You're connected to {} now.", self.live_name()),
+                    format!("You're connected to {} now.", self.name_of_server(address)),
                 ),
                 cx,
             );
@@ -382,17 +393,18 @@ impl VoiceSession {
     ) {
         let step = match found {
             Ok(preview) => {
-                if self.is_connected_to(preview.server_id()) {
+                if let Some(address) = self.connected_to(preview.server_id()) {
                     self.links.opened = None;
-                    self.already_there(cx);
+                    self.already_there(&address, cx);
                     return;
                 }
-                // Another server is only left once the person agreed to it.
-                if let Some(index) = self.saved_as(&preview)
-                    && !self.connecting_or_connected()
+                // The invite may be for a voice channel: another one is only
+                // left once the person agreed to it.
+                if let Some(address) = self.saved_as(&preview)
+                    && self.in_voice().is_none()
                     && let Some(opened) = &self.links.opened
                 {
-                    self.open_saved(index, opened.link.clone(), cx);
+                    self.open_saved(address, opened.link.clone(), cx);
                     return;
                 }
                 Step::Ready(preview)
@@ -405,13 +417,11 @@ impl VoiceSession {
         cx.notify();
     }
 
-    fn is_connected_to(&self, server: &str) -> bool {
-        self.live.as_ref().is_some_and(|l| {
-            l.connected()
-                && l.view
-                    .as_ref()
-                    .is_some_and(|v| v.community.server.id == server)
-        })
+    /// The address of the server with this identity, while connected to it.
+    fn connected_to(&self, server: &str) -> Option<String> {
+        self.connections()
+            .find(|l| l.now().is_some_and(|v| v.community.server.id == server))
+            .map(|l| l.address.clone())
     }
 
     fn refused(&self, error: JoinError, cx: &App) -> Refused {
@@ -443,12 +453,17 @@ impl VoiceSession {
         info.is_some_and(|i| i.pin.is_some())
     }
 
-    /// The other server connected now, which joining leaves. None when the
-    /// link leads to the one that is open.
-    pub fn link_leaves(&self) -> Option<String> {
-        let live = self.live.as_ref()?;
+    /// The channel and server voice is on now, which an invite to a voice
+    /// channel of another server takes this person out of.
+    pub fn link_leaves(&self) -> Option<(String, String)> {
+        let live = self.in_voice()?;
         let opened = self.links.opened.as_ref()?;
-        (self.saved_for(&opened.link) != Some(live.index)).then(|| self.live_name())
+        if self.saved_for(&opened.link).as_ref() == Some(&live.address) {
+            return None;
+        }
+        let view = live.view.as_ref()?;
+        let channel = model::find_channel(&view.channels, live.channel()?)?;
+        Some((channel.name.to_owned(), self.name_of_server(&live.address)))
     }
 
     /// The join dialog's Continue, Join or Try again.
@@ -462,8 +477,8 @@ impl VoiceSession {
         };
         let preview = match opened.step {
             Step::Ready(preview) => match self.saved_as(&preview) {
-                Some(index) => {
-                    self.open_saved(index, opened.link, cx);
+                Some(address) => {
+                    self.open_saved(address, opened.link, cx);
                     return;
                 }
                 None => preview,
@@ -477,26 +492,16 @@ impl VoiceSession {
         };
         self.flow = None;
         let address = preview.address();
-        let index = match self.saved.iter().position(|s| s.address == address) {
-            Some(index) => index,
-            None => {
-                // Its bookmark is saved once the server lets the person in.
-                self.saved.push(Saved {
-                    name: preview.name.clone(),
-                    address,
-                    startup: false,
-                });
-                self.saved.len() - 1
-            }
-        };
-        if let Some(backend) = &self.backend {
-            let feed = backend.discovery.join(preview.clone());
-            // Off to another server, as in `connect`.
-            if self.remembered.as_ref().is_none_or(|(at, _)| *at != index) {
-                self.forget();
-            }
-            self.follow(index, feed, true, cx);
+        if !self.saved.iter().any(|s| s.address == address) {
+            // Its bookmark is saved once the server lets the person in.
+            self.saved.push(Saved {
+                name: preview.name.clone(),
+                address: address.clone(),
+                startup: false,
+            });
         }
+        let feed = (self.backend.as_ref()).map(|b| b.discovery.join(preview.clone()));
+        self.follow(arriving(address), feed, cx);
         self.links.opened = Some(Opened {
             link: opened.link,
             step: Step::Joining(preview),
@@ -512,32 +517,54 @@ impl VoiceSession {
             return;
         }
         self.links.check = None;
-        if let Some(opened) = self.links.opened.take()
-            && opened.joining()
-            && self.live.as_ref().is_some_and(|l| !l.opened)
+        let joining = self.joining_address();
+        self.links.opened = None;
+        if let Some(address) = joining
+            && self.connection(&address).is_some_and(|l| !l.opened)
         {
-            self.disconnect(cx);
+            self.drop_connection(&address, cx);
+            if self.bookmarks.info(&address).is_none() {
+                self.saved.retain(|s| s.address != address);
+            }
             self.refresh_saved();
+            self.keep_up(cx);
         }
         cx.notify();
     }
 
-    /// Another connection, or none, took the place of the one being joined.
-    pub(super) fn link_replaced(&mut self) {
-        if self.links.opened.as_ref().is_some_and(Opened::joining) {
+    /// The address of the server a link is joining, while it is.
+    pub(super) fn joining_address(&self) -> Option<String> {
+        match &self.links.opened.as_ref()?.step {
+            Step::Joining(preview) => Some(preview.address()),
+            _ => None,
+        }
+    }
+
+    /// Another connection to `address`, or none, took the place of the one
+    /// being joined there.
+    pub(super) fn link_replaced(&mut self, address: &str) {
+        if self.joining_address().as_deref() == Some(address) {
             self.links.opened = None;
         }
     }
 
-    /// The server let the person in.
-    pub(super) fn link_joined(&mut self, cx: &mut Context<Self>) {
-        self.link_replaced();
+    /// The server at `address` let the person in.
+    pub(super) fn link_joined(&mut self, address: &str, cx: &mut Context<Self>) {
+        self.link_replaced(address);
         self.next_link(cx);
     }
 
     /// Joining failed before it connected. True when the join dialog says
     /// so, rather than the server's page.
-    pub(super) fn link_failed(&mut self, error: &Error, cx: &mut Context<Self>) -> bool {
+    pub(super) fn link_failed(
+        &mut self,
+        address: &str,
+        error: &Error,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.joining_address().as_deref() != Some(address) {
+            return false;
+        }
         let Some(Opened { link, step }) = self.links.opened.take() else {
             return false;
         };
@@ -579,8 +606,8 @@ impl VoiceSession {
 
     /// Goes to the channel the link leads to. None when there is none to
     /// go to; else whether it is joining voice there.
-    pub(super) fn land_on_invite(&mut self, cx: &mut Context<Self>) -> Option<bool> {
-        let view = self.view()?;
+    pub(super) fn land_on_invite(&mut self, address: &str, cx: &mut Context<Self>) -> Option<bool> {
+        let view = self.connection(address)?.view.as_ref()?;
         let id = view.community.invite_channel.clone()?;
         let channel = model::find_channel(&view.channels, &id)?;
         let me = view.board.standing.me;
@@ -594,9 +621,9 @@ impl VoiceSession {
             && !elsewhere
             && view.community.service == Service::Running;
         let asks = join && model::needs_password(view, &id);
-        self.selected = Some(id.clone());
+        self.selected.insert(address.to_owned(), id.clone());
         if join {
-            self.join(id, cx);
+            self.join_on(address, id, cx);
         }
         Some(join && !asks)
     }
@@ -728,7 +755,10 @@ mod tests {
             s.join_link(cx);
             assert_eq!(s.opened_link().unwrap().step, Step::Checking);
             s.link_checked(Ok(preview("raid")), cx);
-            assert_eq!(s.link_leaves().as_deref(), Some("Friday Night Squad"));
+            assert_eq!(
+                s.link_leaves(),
+                Some(("Lobby".into(), "Friday Night Squad".into()))
+            );
             let before = s.saved.len();
             s.join_link(cx);
             assert!(s.opened_link().unwrap().joining());
@@ -737,7 +767,7 @@ mod tests {
             // A link opened meanwhile waits for this one.
             s.offer_link(invite_link("later"), cx);
             assert_eq!(opened(s).as_deref(), Some("raid"));
-            assert!(s.link_failed(&Error::Full, cx));
+            assert!(s.link_failed("raid:9987", &Error::Full, cx));
             assert_eq!(s.saved.len(), before);
             assert_eq!(opened(s).as_deref(), Some("later"));
         });
@@ -754,7 +784,7 @@ mod tests {
                 s.pasted(invite_link("raid"), cx);
                 s.link_checked(Ok(preview("raid")), cx);
                 s.join_link(cx);
-                assert!(s.link_failed(&error, cx));
+                assert!(s.link_failed("raid:9987", &error, cx));
                 let refused = s.opened_link().unwrap().step.clone();
                 assert!(match &refused {
                     Step::Refused(Some(_), Refused::Over(words)) => over && words == "Over.",
@@ -852,6 +882,9 @@ mod tests {
         ] {
             let session = session(true, cx);
             session.update(cx, |s, cx| {
+                // In voice nowhere: nothing keeps it from landing.
+                let first = s.live_mut().and_then(|l| l.view.as_mut()).unwrap();
+                first.voice.channel = None;
                 s.pasted(invite_link("raid"), cx);
                 s.link_checked(Ok(preview("raid")), cx);
                 s.join_link(cx);
@@ -874,12 +907,13 @@ mod tests {
                 }
                 view.members = members.into();
                 view.community.invite_channel = channel.map(Into::into);
-                let live = s.live.as_mut().unwrap();
-                (live.opened, live.land) = (false, true);
-                s.selected = None;
-                s.apply(Some(Update::Ready(view)), cx);
+                s.apply("raid:9987", Some(Update::Ready(view)), cx);
                 assert_eq!(s.opened_link(), None);
-                assert_eq!(s.selected.as_deref(), selected, "{channel:?}");
+                assert_eq!(
+                    s.selected.get("raid:9987").map(String::as_str),
+                    selected,
+                    "{channel:?}"
+                );
                 let joins: Vec<_> = s.joins.borrow().clone();
                 assert_eq!(joins, Vec::from_iter(joined), "{channel:?}");
             });
@@ -938,7 +972,7 @@ mod tests {
             s.join_link(cx);
             assert_eq!(*s.opens.borrow(), ["lan:9987"]);
             // With nothing to leave it opens at once.
-            s.live = None;
+            s.connections.clear();
             s.pasted(invite_link("raid"), cx);
             s.link_checked(answer(), cx);
             assert_eq!(s.opens.borrow().len(), 2);
@@ -951,12 +985,11 @@ mod tests {
         let session = session(true, cx);
         session.update(cx, |s, cx| {
             let before = s.saved.len();
-            let index = s.live.as_ref().unwrap().index;
-            s.live.as_mut().unwrap().opened = false;
-            s.ended(Error::InviteOver, cx);
+            let address = s.voice_address().unwrap();
+            s.live_mut().unwrap().opened = false;
+            s.ended(&address, Error::InviteOver, cx);
             assert_eq!(s.saved.len(), before);
-            let ended = s.ended.as_ref().unwrap();
-            assert_eq!(ended.index, index);
+            let ended = s.ended_at(&address).unwrap();
             let asked = model::Asked::InviteOver;
             assert_eq!(ended.why, model::Ended::Password(asked));
         });
@@ -967,9 +1000,9 @@ mod tests {
         let session = session(true, cx);
         session.update(cx, |s, cx| {
             s.saved.push(saved("Study", "study:9987"));
-            s.view_server(s.saved.len() - 1, cx);
-            let live = s.live.as_mut().and_then(|l| l.view.as_mut()).unwrap();
-            live.community.server.id = preview("raid").server_id().to_owned();
+            s.view_server("study:9987", cx);
+            let view = s.live_mut().and_then(|l| l.view.as_mut()).unwrap();
+            view.community.server.id = preview("raid").server_id().to_owned();
             s.pasted(invite_link("raid"), cx);
             s.link_checked(Ok(preview("raid")), cx);
             assert_eq!(s.opened_link(), None);
@@ -982,10 +1015,16 @@ mod tests {
         session.update(cx, |s, cx| {
             s.fixture_saved("Raiders", "raid");
             s.offer_link(invite_link("raid"), cx);
-            assert_eq!(s.link_leaves().as_deref(), Some("Friday Night Squad"));
+            assert_eq!(
+                s.link_leaves(),
+                Some(("Lobby".into(), "Friday Night Squad".into()))
+            );
             // What that server can do isn't known yet.
             assert_eq!(s.link_lands(), None);
-            s.live.as_mut().unwrap().index = s.saved.len() - 1;
+            let first = s.saved[0].address.clone();
+            let mut live = s.connections.remove(&first).unwrap();
+            live.address = "raid:9987".into();
+            s.fixture_live(live);
             assert_eq!(s.link_lands(), Some(false));
             assert_eq!(s.link_known().as_deref(), Some("Raiders"));
             assert_eq!(s.link_leaves(), None);
