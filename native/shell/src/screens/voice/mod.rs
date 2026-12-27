@@ -72,6 +72,7 @@ pub fn session(
 ) -> Entity<VoiceSession> {
     crate::spelling::install(profile.clone(), cx);
     crate::link_previews::install(profile.clone(), cx);
+    crate::formatting::install(profile.clone(), cx);
     profile.start_server_logs();
     let session = cx.new(|cx| VoiceSession::new(profile, discovery, cx));
     let signal_state = state.clone();

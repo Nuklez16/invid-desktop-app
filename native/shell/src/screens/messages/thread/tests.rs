@@ -322,6 +322,16 @@ fn messages_sent_quickly_go_one_at_a_time_in_order(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_box_has_no_formatting(cx: &mut TestAppContext) {
+    let (view, _, jobs, cx) = open(cx);
+    cx.simulate_input("**bold** ```x");
+    view.read_with(cx, |t, cx| assert!(t.composer.read(cx).styles().is_empty()));
+    // Nor code blocks to stay in.
+    cx.simulate_keystrokes("enter");
+    assert_eq!(jobs.borrow()[0].draft.text, "**bold** ```x");
+}
+
+#[gpui::test]
 fn leaving_the_conversation_keeps_what_is_on_its_way(cx: &mut TestAppContext) {
     let (view, messenger, jobs, cx) = open(cx);
     cx.simulate_input("on its way");

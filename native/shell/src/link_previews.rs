@@ -3,8 +3,8 @@
 //! no card is fetched, none is sent and none is shown.
 //!
 //! The Messages tab is the direct messages' own while signed in to
-//! Invid.au; signed out, it holds only this switch and Check spelling, the
-//! two that voice channel chat uses.
+//! Invid.au; signed out, it holds only this switch, Check spelling and Show
+//! formatting as you type, the ones that voice channel chat uses.
 use crate::screens::settings;
 use crate::ui::Switch;
 use gpui::{AnyElement, App, Global, IntoElement, ParentElement, Styled};

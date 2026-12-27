@@ -2,13 +2,13 @@
 //! selectable like any other, with a button that copies all of it.
 use super::style;
 use crate::{
+    formatting::code_colours,
     theme,
     ui::{CopyButton, Selection, focus, selectable},
 };
 use gpui::{
     App, IntoElement, RenderOnce, SharedString, StyledText, TextRun, Window, div, prelude::*,
 };
-use invid_core::text::highlight::{Token, highlight};
 
 /// A code block, `key` being its place in `selection`.
 #[derive(IntoElement)]
@@ -20,44 +20,19 @@ pub(super) struct CodeBlock {
     pub selection: Selection,
 }
 
-fn colour(token: Token) -> gpui::Rgba {
-    match token {
-        Token::Keyword => theme::SYNTAX_KEYWORD,
-        Token::String => theme::SYNTAX_STRING,
-        Token::Number => theme::SYNTAX_NUMBER,
-        Token::Comment => theme::SYNTAX_COMMENT,
-        Token::Name => theme::SYNTAX_NAME,
-        Token::Type => theme::SYNTAX_TYPE,
-        Token::Added => theme::SYNTAX_ADDED,
-        Token::Removed => theme::SYNTAX_REMOVED,
-        Token::Heading => theme::SYNTAX_HEADING,
-    }
-}
-
-/// The runs that draw all of `code`: its coloured stretches, and what is
-/// between them in the secondary text colour.
+/// The runs that draw all of `code` in its colours.
 fn runs(lang: Option<&str>, code: &str) -> Vec<TextRun> {
-    let run = |len: usize, colour: gpui::Rgba| TextRun {
-        len,
-        font: style::mono_font(),
-        color: theme::colour(colour),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let mut out = Vec::new();
-    let mut at = 0;
-    for (range, token) in lang.map_or_else(Vec::new, |lang| highlight(lang, code)) {
-        if range.start > at {
-            out.push(run(range.start - at, theme::TEXT_2));
-        }
-        out.push(run(range.len(), colour(token)));
-        at = range.end;
-    }
-    if at < code.len() || out.is_empty() {
-        out.push(run(code.len() - at, theme::TEXT_2));
-    }
-    out
+    code_colours(lang, code)
+        .into_iter()
+        .map(|(range, colour)| TextRun {
+            len: range.len(),
+            font: style::mono_font(),
+            color: theme::colour(colour),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        })
+        .collect()
 }
 
 impl RenderOnce for CodeBlock {

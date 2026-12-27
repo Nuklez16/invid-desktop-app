@@ -68,7 +68,7 @@ pub use slider::Slider;
 pub use spinner::{Busy, Spinner};
 pub use status_line::StatusLine;
 pub use switch::Switch;
-pub use text_field::{FieldChrome, FieldEvent, FieldKey, TextField};
+pub use text_field::{FieldChrome, FieldEvent, FieldKey, FieldStyle, TextField};
 pub use toast::Toast;
 pub use tooltip::tooltip;
 pub use video_player::{InlineVideo, VideoPlayer};
