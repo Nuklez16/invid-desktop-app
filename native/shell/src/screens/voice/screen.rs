@@ -98,6 +98,8 @@ pub enum Ask {
     /// A voice channel's password, before joining it; `error` after the
     /// server refused the one given, in its words.
     Password {
+        /// The server's address.
+        server: String,
         channel: String,
         error: Option<String>,
     },
@@ -113,7 +115,8 @@ pub enum NewKind {
 /// What a confirmation does once confirmed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfirmRun {
-    RemoveSaved(usize),
+    /// A bookmark, by its address, as are the servers below.
+    RemoveSaved(String),
     LeaveServer,
     DeleteChannel(String),
     DeleteCategory(String),
@@ -127,7 +130,7 @@ pub enum ConfirmRun {
     /// A bookmark folder that holds bookmarks.
     DeleteFolder(String),
     /// A bookmark's certificate and identity.
-    ForgetIdentity(usize),
+    ForgetIdentity(String),
     /// An invite, by its token.
     RevokeInvite(String),
 }
@@ -142,6 +145,8 @@ pub struct VoiceScreen {
     pub manager: super::bookmarks::Manager,
     pub(super) collapsed: Vec<String>,
     collapsed_for: String,
+    /// The address of the server on screen: what the dialogs are about.
+    on_screen: String,
     pub(super) channels_scroll: ScrollHandle,
     pub(super) ask: Option<Ask>,
     /// The Roles dialog's state while it is open.
@@ -245,7 +250,11 @@ impl VoiceScreen {
         let bar = cx.new(|cx| VoiceBar::new(session.clone(), cx));
         let chat = cx.new(|cx| Chat::new(session.clone(), window, cx));
         let mut subscriptions = vec![
-            cx.observe(&session, |this: &mut Self, _, cx| {
+            cx.observe_in(&session, window, |this: &mut Self, _, window, cx| {
+                // A menu over the server that was on screen acts on it.
+                if this.session.read(cx).viewed_address() != this.on_screen {
+                    crate::ui::context_menu::close(window, cx);
+                }
                 this.sync(cx);
                 cx.notify();
             }),
@@ -341,6 +350,7 @@ impl VoiceScreen {
         }));
         let (manager, manager_subscriptions) = super::bookmarks::Manager::new(window, cx);
         subscriptions.extend(manager_subscriptions);
+        let session_address = session.read(cx).viewed_address();
         let mut this = Self {
             session,
             bar,
@@ -350,6 +360,7 @@ impl VoiceScreen {
             switcher: false,
             collapsed: Vec::new(),
             collapsed_for: String::new(),
+            on_screen: session_address,
             channels_scroll: ScrollHandle::new(),
             ask: None,
             roles: None,
@@ -397,6 +408,27 @@ impl VoiceScreen {
     /// Keeps what depends on the session in step: the folded categories of
     /// the server on screen, the countdown's timer.
     fn sync(&mut self, cx: &mut Context<Self>) {
+        let on_screen = self.session.read(cx).viewed_address();
+        if on_screen != self.on_screen {
+            // What was open is about the server that was on screen.
+            if !matches!(self.ask, Some(Ask::Status)) {
+                self.close_ask(cx);
+            }
+            let kept = |run: &ConfirmRun| {
+                matches!(
+                    run,
+                    ConfirmRun::RemoveSaved(_)
+                        | ConfirmRun::ForgetIdentity(_)
+                        | ConfirmRun::ResetKeys(_)
+                        | ConfirmRun::DeleteFolder(_)
+                )
+            };
+            self.confirm = self.confirm.take().filter(|(_, run)| kept(run));
+            self.drag = Default::default();
+            // A password half typed for one server is not another's.
+            self.fields.pane_password.update(cx, |f, cx| f.clear(cx));
+            self.on_screen = on_screen;
+        }
         if self.roles.is_some() {
             let community = self
                 .session
@@ -484,8 +516,17 @@ impl VoiceScreen {
                 let id = id.clone();
                 self.session.update(cx, |s, cx| s.select(id, cx));
             }
-            SessionEvent::Password { channel, error } => {
+            SessionEvent::Password {
+                server,
+                channel,
+                error,
+            } => {
+                // Where the person asked to join: that server comes with it.
+                if self.session.read(cx).viewed_address() != *server {
+                    self.show_server(server, cx);
+                }
                 let ask = Ask::Password {
+                    server: server.clone(),
                     channel: channel.clone(),
                     error: error.clone(),
                 };
@@ -519,6 +560,12 @@ impl VoiceScreen {
                 cx.notify()
             }
         }
+    }
+
+    /// Puts a server on screen, before something about it is opened.
+    pub(super) fn show_server(&mut self, address: &str, cx: &mut Context<Self>) {
+        self.session.update(cx, |s, cx| s.view_server(address, cx));
+        self.sync(cx);
     }
 
     // ---- Asking and confirming ------------------------------------------------
@@ -613,9 +660,10 @@ impl VoiceScreen {
             self.upload_tasks.clear();
             self.uploads.clear();
             self.files_asked = None;
-            self.session
-                .read(cx)
-                .send(invid_core::voice::Command::WatchFiles(None));
+            self.session.read(cx).send_to(
+                &self.on_screen,
+                invid_core::voice::Command::WatchFiles(None),
+            );
         }
     }
 
@@ -640,12 +688,14 @@ impl VoiceScreen {
     }
 
     /// Asks to remove a saved server (`askRemove`).
-    pub(super) fn ask_remove(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn ask_remove(&mut self, address: &str, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
-        let Some(saved) = session.saved.get(index) else {
+        let Some(saved) = session.saved.iter().find(|s| s.address == address) else {
             return;
         };
-        let live = session.live.as_ref().is_some_and(|l| l.index == index);
+        let live = session
+            .connection(address)
+            .is_some_and(super::session::Live::connected);
         let body = format!(
             "Remove {} ({}) from your bookmarks?{} You can add it again any time with Connect to a server.",
             saved.label(),
@@ -662,14 +712,14 @@ impl VoiceScreen {
                 body: body.into(),
                 label: "Remove".into(),
             },
-            ConfirmRun::RemoveSaved(index),
+            ConfirmRun::RemoveSaved(address.to_owned()),
             cx,
         );
     }
 
     /// Asks to leave the connected server for good (`askLeave`).
     pub(super) fn ask_leave(&mut self, cx: &mut Context<Self>) {
-        let name = self.session.read(cx).live_name();
+        let name = self.session.read(cx).viewed_name();
         self.open_confirm(
             Confirm {
                 title: "Leave server".into(),
@@ -681,8 +731,9 @@ impl VoiceScreen {
         );
     }
 
-    pub(super) fn ask_reset(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(saved) = self.session.read(cx).saved.get(index) else {
+    pub(super) fn ask_reset(&mut self, address: &str, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let Some(saved) = session.saved.iter().find(|s| s.address == address) else {
             return;
         };
         self.open_confirm(
@@ -700,30 +751,28 @@ impl VoiceScreen {
         use invid_core::voice::Command;
         let session = self.session.clone();
         match run {
-            ConfirmRun::RemoveSaved(index) => session.update(cx, |s, cx| s.remove(index, cx)),
+            ConfirmRun::RemoveSaved(address) => session.update(cx, |s, cx| s.remove(&address, cx)),
             ConfirmRun::DeleteFolder(id) => self.delete_folder(id, cx),
-            ConfirmRun::ForgetIdentity(index) => {
-                session.update(cx, |s, cx| s.forget_identity(index, cx))
+            ConfirmRun::ForgetIdentity(address) => {
+                session.update(cx, |s, cx| s.forget_identity(&address, cx))
             }
             ConfirmRun::LeaveServer => {
-                let index = session.read(cx).live.as_ref().map(|l| l.index);
+                let address = session.read(cx).viewed_address();
                 session.update(cx, |s, _| s.request(Request::Leave));
                 // The session ends with "left"; the saved server goes with it.
-                if let Some(index) = index {
-                    cx.spawn(async move |_, cx| {
-                        for _ in 0..50 {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(100))
-                                .await;
-                            let gone = session.update(cx, |s, _| s.live.is_none());
-                            if gone {
-                                session.update(cx, |s, cx| s.remove(index, cx));
-                                break;
-                            }
+                cx.spawn(async move |_, cx| {
+                    for _ in 0..50 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
+                        let gone = session.update(cx, |s, _| s.connection(&address).is_none());
+                        if gone {
+                            session.update(cx, |s, cx| s.remove(&address, cx));
+                            break;
                         }
-                    })
-                    .detach();
-                }
+                    }
+                })
+                .detach();
             }
             ConfirmRun::DeleteChannel(id) => session.update(cx, |s, _| {
                 super::channels::delete_channel(s, id);
@@ -820,7 +869,7 @@ impl VoiceScreen {
                 });
             }
             TextRun::PrivilegeKey => {
-                let name = self.session.read(cx).live_name();
+                let name = self.session.read(cx).viewed_name();
                 self.session.update(cx, |s, _| {
                     s.request(Request::RedeemKey(Zeroizing::new(value)))
                 });
@@ -836,7 +885,10 @@ impl VoiceScreen {
 
     /// Joins the channel the password prompt is for, with what was typed.
     pub(super) fn submit_password(&mut self, cx: &mut Context<Self>) {
-        let Some(Ask::Password { channel, .. }) = self.ask.clone() else {
+        let Some(Ask::Password {
+            server, channel, ..
+        }) = self.ask.clone()
+        else {
             return;
         };
         let typed = Zeroizing::new(self.fields.channel_password.read(cx).value().to_owned());
@@ -846,9 +898,10 @@ impl VoiceScreen {
         self.fields
             .channel_password
             .update(cx, |f, cx| f.set_value("", cx));
-        self.session
-            .read(cx)
-            .send(invid_core::voice::Command::Join(channel, Some(typed)));
+        self.session.read(cx).send_to(
+            &server,
+            invid_core::voice::Command::Join(channel, Some(typed)),
+        );
         self.close_ask(cx);
     }
 
@@ -856,24 +909,15 @@ impl VoiceScreen {
 
     pub(super) fn open_connect(
         &mut self,
-        index: Option<usize>,
+        server: Option<&str>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let address = index
-            .and_then(|i| {
-                self.session
-                    .read(cx)
-                    .saved
-                    .get(i)
-                    .map(|s| s.address.clone())
-            })
-            .unwrap_or_default();
         self.fields
             .address
-            .update(cx, |f, cx| f.set_value(&address, cx));
+            .update(cx, |f, cx| f.set_value(server.unwrap_or_default(), cx));
         self.fields.password.update(cx, |f, cx| f.clear(cx));
-        self.session.update(cx, |s, cx| s.open_connect(index, cx));
+        self.session.update(cx, |s, cx| s.open_connect(server, cx));
     }
 
     fn submit_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -886,16 +930,16 @@ impl VoiceScreen {
         let password = self.password_value(&self.fields.password, cx);
         match flow.step {
             Step::Trust { fingerprint, .. } => {
-                if let Some(index) = flow.index {
+                if let Some(server) = flow.server {
                     self.session
-                        .update(cx, |s, cx| s.trust(index, fingerprint, password, cx));
+                        .update(cx, |s, cx| s.trust(&server, fingerprint, password, cx));
                 }
             }
             Step::ConfirmReset => {
-                if let Some(index) = flow.index {
+                if let Some(server) = flow.server {
                     self.session.update(cx, |s, cx| {
                         s.flow = None;
-                        s.reset_keys(index, cx);
+                        s.reset_keys_at(server, cx);
                     });
                 }
             }
@@ -920,51 +964,33 @@ impl VoiceScreen {
         cx: &mut Context<Self>,
     ) {
         let session = self.session.read(cx);
-        let ended = session.ended_here().cloned();
-        let index = ended
-            .as_ref()
-            .map(|e| e.index)
-            .or(session.live.as_ref().map(|l| l.index));
+        let address = session.viewed_address();
+        let ended = session.ended_here().map(|e| e.why.clone());
         match action {
-            PaneAction::Close => self.session.update(cx, |s, cx| s.dismiss_ended(cx)),
+            PaneAction::Close => self
+                .session
+                .update(cx, |s, cx| s.dismiss_ended(&address, cx)),
             PaneAction::Cancel | PaneAction::Disconnect => {
-                self.session.update(cx, |s, cx| s.disconnect(cx))
+                self.session.update(cx, |s, cx| s.disconnect(&address, cx))
             }
-            PaneAction::TryNow | PaneAction::RetryNow => self.session.read(cx).retry_now(),
-            PaneAction::TryAgain => self.session.update(cx, |s, cx| s.try_again(cx)),
-            PaneAction::ResetKeys => {
-                if let Some(i) = index {
-                    self.ask_reset(i, cx);
-                }
-            }
-            PaneAction::ConnectAgain | PaneAction::ConnectHere => {
-                if let Some(i) = index {
-                    self.session.update(cx, |s, cx| {
-                        s.ended = None;
-                        s.connect(i, None, None, cx);
-                    });
-                }
-            }
-            PaneAction::RemoveSaved => {
-                if let Some(i) = index {
-                    self.ask_remove(i, cx);
-                }
-            }
+            PaneAction::TryNow | PaneAction::RetryNow => session.retry_now(),
+            PaneAction::ResetKeys => self.ask_reset(&address, cx),
+            PaneAction::TryAgain | PaneAction::ConnectAgain | PaneAction::ConnectHere => self
+                .session
+                .update(cx, |s, cx| s.connect(&address, None, None, cx)),
+            PaneAction::RemoveSaved => self.ask_remove(&address, cx),
             PaneAction::Trust => {
-                if let (Some(i), Some(Ended::Certificate(f))) =
-                    (index, ended.as_ref().map(|e| e.why.clone()))
-                {
-                    self.session.update(cx, |s, cx| s.trust(i, f, None, cx));
+                if let Some(Ended::Certificate(f) | Ended::Untrusted(f)) = ended {
+                    self.session
+                        .update(cx, |s, cx| s.trust(&address, f, None, cx));
                 }
             }
             PaneAction::Connect => {
                 let password = self.password_value(&self.fields.pane_password, cx);
-                if let (Some(i), Some(_)) = (index, password.as_ref()) {
+                if password.is_some() {
                     self.fields.pane_password.update(cx, |f, cx| f.clear(cx));
-                    self.session.update(cx, |s, cx| {
-                        s.ended = None;
-                        s.connect(i, password, None, cx);
-                    });
+                    self.session
+                        .update(cx, |s, cx| s.connect(&address, password, None, cx));
                 }
             }
         }
@@ -1020,8 +1046,6 @@ impl VoiceScreen {
         let session = self.session.read(cx);
         let name = session.viewed_name();
         let address = session.viewed_address();
-        let elsewhere = session.live.is_some().then(|| session.live_name());
-        let index = session.viewed();
         let card = div()
             .id("vconnect")
             .flex()
@@ -1045,25 +1069,13 @@ impl VoiceScreen {
                 theme::RADIUS_PANEL,
             ))
             .child(server_title(&name, &address))
-            .when_some(elsewhere, |d, other| {
-                d.child(
-                    div()
-                        .text_size(theme::TEXT_CONTROL)
-                        .text_color(theme::TEXT_3)
-                        .child(gpui::StyledText::new(format!(
-                            "You can be on one server at a time. Connecting here leaves {other}."
-                        ))),
-                )
-            })
             .child(
                 Button::new("vconnect-go", "Connect")
                     .primary()
                     .block()
                     .icon("link")
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(i) = index {
-                            this.open_connect(Some(i), window, cx);
-                        }
+                        this.open_connect(Some(&address), window, cx);
                     })),
             );
         // The accent top border: GPUI gives one border colour, so the top is
@@ -1167,7 +1179,7 @@ impl VoiceScreen {
                 }))
         });
         let fingerprint = match &ended {
-            Some(Ended::Certificate(f)) => Some(model::fingerprint(f)),
+            Some(Ended::Certificate(f) | Ended::Untrusted(f)) => Some(model::fingerprint(f)),
             _ => None,
         };
         let password = matches!(ended, Some(Ended::Password(_)));
@@ -1764,6 +1776,57 @@ impl Render for VoiceScreen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn a_servers_dialogs_close_when_another_is_on_screen(cx: &mut gpui::TestAppContext) {
+        const FNS: &str = "127.0.0.1:44531";
+        const STUDY: &str = "203.0.113.10:4443";
+        cx.update(crate::ui::init);
+        let (screen, cx) = cx.add_window_view(|window, cx| {
+            let session = super::super::fixtures::session("voice-two-servers", cx);
+            VoiceScreen::new(session, window, cx)
+        });
+        let sent = |cx: &mut gpui::VisualTestContext, address: &str| {
+            screen.read_with(cx, |s, cx| {
+                let live = s.session.read(cx).connection(address).unwrap();
+                live.sent.take()
+            })
+        };
+        screen.update_in(cx, |s, window, cx| {
+            s.open_ask(Ask::Files("lobby".into()), window, cx);
+            s.open_confirm(
+                Confirm::delete_message(),
+                ConfirmRun::DeleteMessage("lobby".into(), 11),
+                cx,
+            );
+        });
+        sent(cx, STUDY);
+        screen.update(cx, |s, cx| {
+            s.session.update(cx, |s, cx| s.view_server(FNS, cx));
+        });
+        cx.run_until_parked();
+        screen.read_with(cx, |s, _| assert!(s.ask.is_none() && s.confirm.is_none()));
+        // The list it watched is let go of there, not here.
+        assert!(sent(cx, STUDY).contains(&"files"));
+        assert!(!sent(cx, FNS).contains(&"files"));
+        // A channel's password asked for goes to the server that asked, and
+        // brings it on screen.
+        screen.update_in(cx, |s, window, cx| {
+            let event = SessionEvent::Password {
+                server: STUDY.into(),
+                channel: "gaming".into(),
+                error: None,
+            };
+            s.session_event(&event, window, cx);
+            assert_eq!(s.session.read(cx).viewed_address(), STUDY);
+            s.fields
+                .channel_password
+                .update(cx, |f, cx| f.set_value("hush", cx));
+            s.submit_password(cx);
+        });
+        assert!(sent(cx, STUDY).contains(&"join"));
+        assert!(!sent(cx, FNS).contains(&"join"));
+    }
 
     #[test]
     fn only_open_client_info_is_kept_live() {

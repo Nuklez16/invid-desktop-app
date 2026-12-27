@@ -29,6 +29,9 @@ pub enum BytesSource {
     /// Attachment `index` of message `message` in `channel`, over the session.
     Attachment {
         session: Entity<VoiceSession>,
+        /// The server's address: another may be on screen by the time the
+        /// bytes are asked for.
+        server: String,
         channel: String,
         message: u64,
         index: usize,
@@ -41,12 +44,13 @@ impl BytesSource {
         match self {
             Self::Attachment {
                 session,
+                server,
                 channel,
                 message,
                 index,
             } => {
                 let (command, reply) = Command::media(channel.clone(), *message, *index);
-                session.read(cx).send(command);
+                session.read(cx).send_to(server, command);
                 async move {
                     reply
                         .await
@@ -61,15 +65,14 @@ impl BytesSource {
         match self {
             Self::Attachment {
                 session,
+                server,
                 channel,
                 message,
                 index,
-            } => session.read(cx).send(Command::SaveAttachment(
-                channel.clone(),
-                *message,
-                *index,
-                path,
-            )),
+            } => session.read(cx).send_to(
+                server,
+                Command::SaveAttachment(channel.clone(), *message, *index, path),
+            ),
         }
     }
 }
@@ -109,7 +112,7 @@ pub fn inline_video(id: String, file: &FileDetails, source: BytesSource, cx: &Ap
         move |cx| {
             let output = session
                 .read(cx)
-                .connected_view()
+                .voice_view()
                 .map(|v| v.voice.audio.output_id.clone())
                 .unwrap_or_default();
             let bytes = fetched.fetch(cx);

@@ -490,18 +490,20 @@ impl Discovery {
     /// is sent once; a session lost later is reopened as any other is.
     pub fn join(&self, preview: crate::invite::Preview) -> crate::session::Feed {
         let address = preview.address();
+        let stays = self.stay_connected(&address);
         self.open_feed(Opened {
             link: Some(Opening::Join(preview)),
-            ..Opened::new(Some(address), crate::session::Retry::LOST)
+            ..Opened::new(Some(address), crate::session::Retry::LOST.endless(stays))
         })
     }
 
     /// Connects to the saved server at `address` for a link that leads to
     /// it. See `NativeProfile::connect_opened`.
     pub fn open_saved(&self, address: String, link: crate::invite::Link) -> crate::session::Feed {
+        let stays = self.stay_connected(&address);
         self.open_feed(Opened {
             link: Some(Opening::Saved(link)),
-            ..Opened::new(Some(address), crate::session::Retry::LOST)
+            ..Opened::new(Some(address), crate::session::Retry::LOST.endless(stays))
         })
     }
 

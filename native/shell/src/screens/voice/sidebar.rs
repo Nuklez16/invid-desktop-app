@@ -236,9 +236,7 @@ impl VoiceScreen {
         let connected = session.connected_view().is_some();
         let here = session.here();
         let ended = session.ended_here().map(|e| e.why.clone());
-        let name = if here {
-            session.live_name()
-        } else if session.viewed().is_some() {
+        let name = if session.viewed().is_some() {
             session.viewed_name()
         } else {
             "Voice servers".into()
@@ -391,9 +389,13 @@ impl VoiceScreen {
     fn switcher_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let session = self.session.read(cx);
         let viewed = session.viewed();
-        let live = session.live.as_ref().map(|l| (l.index, l.phase.clone()));
+        let words: Vec<_> = (session.saved.iter())
+            .map(|s| connection_word(session, &s.address))
+            .collect();
         let saved = session.saved.clone();
-        let startup = viewed.and_then(|i| saved.get(i).map(|s| (i, s.clone())));
+        let startup = viewed.and_then(|i| saved.get(i).cloned());
+        // Connected or on the way: this can be closed here.
+        let open = session.viewed_live().map(|l| l.address.clone());
         let manage: Vec<(&'static str, &'static str, u8)> = match session.connected_view() {
             Some(view) => {
                 let s = &view.board.standing;
@@ -465,14 +467,8 @@ impl VoiceScreen {
                 );
             }
             let label = server.label().to_owned();
-            let live_word =
-                live.as_ref()
-                    .filter(|(li, _)| *li == i)
-                    .map(|(_, phase)| match phase {
-                        None => ("Connected", theme::ONLINE),
-                        Some(model::Phase::Reconnecting(_)) => ("Reconnecting", theme::WARN),
-                        Some(model::Phase::Connecting) => ("Connecting", theme::WARN),
-                    });
+            let live_word = words[i];
+            let (view, remove) = (server.address.clone(), server.address.clone());
             let remove_label = format!("Remove {label} from bookmarks");
             let row = div()
                 .id(("vswitcher-row", i))
@@ -498,7 +494,7 @@ impl VoiceScreen {
                         .aria_label(SharedString::from(label.clone()))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.switcher = false;
-                            this.session.update(cx, |s, cx| s.view_server(i, cx));
+                            this.session.update(cx, |s, cx| s.view_server(&view, cx));
                         }))
                         .child(style::tile(
                             model::server_initials(&label),
@@ -559,7 +555,7 @@ impl VoiceScreen {
                         .hover(|s| s.bg(theme::OVERLAY))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.switcher = false;
-                            this.ask_remove(i, cx);
+                            this.ask_remove(&remove, cx);
                         }))
                         .child(
                             Icon::new("bookmark_remove")
@@ -602,8 +598,9 @@ impl VoiceScreen {
                     this.open_bookmarks(window, cx);
                 })),
         );
-        if let Some((i, server)) = startup {
+        if let Some(server) = startup {
             let on = server.startup;
+            let address = server.address.clone();
             list = list.child(
                 div()
                     .id("vswitcher-startup-tip")
@@ -618,8 +615,25 @@ impl VoiceScreen {
                         .icon(if on { "check_box" } else { "check_box_outline_blank" })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.switcher = false;
-                            this.session.update(cx, |s, cx| s.set_startup(i, !on, cx));
+                            this.session.update(cx, |s, cx| s.set_startup(&address, !on, cx));
                         })),
+                    ),
+            );
+        }
+        if let Some(address) = open {
+            list = list.child(
+                div()
+                    .id("vswitcher-disconnect-tip")
+                    .tooltip(crate::ui::tooltip(
+                        "Until you connect again, or Invid Desktop opens again.",
+                    ))
+                    .child(
+                        MenuRow::new("vswitcher-disconnect", "Disconnect from this server")
+                            .icon("link_off")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.switcher = false;
+                                this.session.update(cx, |s, cx| s.disconnect(&address, cx));
+                            })),
                     ),
             );
         }
@@ -1157,6 +1171,10 @@ impl VoiceScreen {
             format!("{}: password required, double-click to join", c.name)
         } else {
             format!("{}: double-click to join", c.name)
+        };
+        let title = match self.session.read(cx).leaves_words() {
+            Some(leaves) if c.voice && !mine && !locked => format!("{title}. {leaves}"),
+            _ => title,
         };
         let dragging = self.drag.channel.as_deref() == Some(c.id);
         let line = self
@@ -1879,7 +1897,7 @@ impl VoiceScreen {
         if id == view.board.standing.me {
             match channel {
                 Some(c) => self.session.update(cx, |s, cx| s.join(c, cx)),
-                None => session.send(Command::Leave),
+                None => session.leave_here(),
             }
         } else if model::has(&view.board.standing, "member.move") {
             session.send(Command::Moderate {
@@ -1925,6 +1943,35 @@ impl VoiceScreen {
             crate::ui::context_menu::open(at, items, window, cx);
         }
     }
+}
+
+/// How a server's Connection is, beside it in the switcher: nothing for one
+/// that isn't connected and needs nothing.
+pub(super) fn connection_word(
+    session: &super::session::VoiceSession,
+    address: &str,
+) -> Option<(&'static str, gpui::Rgba)> {
+    use super::session::ServerState;
+    let signal = session.server_signal(address);
+    Some(match signal.state {
+        ServerState::Connected if signal.voice => ("In voice", theme::ONLINE),
+        ServerState::Connected => ("Connected", theme::ONLINE),
+        ServerState::Waiting | ServerState::Offline => {
+            match session.connection(address).map(|l| &l.phase) {
+                Some(Some(model::Phase::Reconnecting(_))) => ("Reconnecting", theme::WARN),
+                _ => ("Connecting", theme::WARN),
+            }
+        }
+        ServerState::Needs => match session.ended_at(address).map(|e| &e.why) {
+            Some(model::Ended::Password(_)) => ("Needs password", theme::WARN),
+            Some(model::Ended::Untrusted(_)) => ("Not trusted yet", theme::WARN),
+            Some(model::Ended::Certificate(_)) => ("Certificate changed", theme::DANGER_TEXT),
+            Some(model::Ended::Identity) => ("Identity changed", theme::DANGER_TEXT),
+            _ => ("Needs new keys", theme::DANGER_TEXT),
+        },
+        ServerState::Lost => ("Disconnected", theme::TEXT_3),
+        ServerState::Off => return None,
+    })
 }
 
 /// What every row needs to know.

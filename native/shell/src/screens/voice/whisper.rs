@@ -78,17 +78,14 @@ pub fn strip(id: &'static str, words: String) -> AnyElement {
 }
 
 impl VoiceSession {
-    /// Tells the core which lists' keys are held.
-    pub(super) fn whisper(&self, lists: Vec<String>) {
-        #[cfg(test)]
-        self.whispers.borrow_mut().push(lists.clone());
-        if let Some(remote) = self.live.as_ref().and_then(|l| l.remote.as_ref()) {
-            remote.whisper(lists);
-        }
-    }
-
     /// The sounds as a whisper starts and ends, and why one didn't start.
-    pub(super) fn whisper_told(&mut self, view: &View, old: Option<&View>, cx: &mut Context<Self>) {
+    pub(super) fn whisper_told(
+        &mut self,
+        address: &str,
+        view: &View,
+        old: Option<&View>,
+        cx: &mut Context<Self>,
+    ) {
         let now = &view.voice.whisper;
         let was = old.is_some_and(|v| v.voice.whisper.to.is_some());
         // As push to talk sounds, for those whose microphone a key opens.
@@ -100,13 +97,12 @@ impl VoiceSession {
             sounds.play(if was { "ptt_off" } else { "ptt_on" });
         }
         if let Some((seq, why)) = &now.refused
-            && *seq > self.not_whispered
+            && let Some(live) = self.live_at(address)
+            && *seq > live.not_whispered
         {
-            self.not_whispered = *seq;
-            if let Some(sounds) = &self.sounds
-                && !self.quiet
-            {
-                sounds.cue("error");
+            live.not_whispered = *seq;
+            if !self.quiet {
+                self.cue(self.connection(address), "error");
             }
             toast::show(Toast::danger("Not whispering", why.clone()), cx);
         }
@@ -171,7 +167,7 @@ mod tests {
             assert_eq!(s.whispers.take(), ids(&[&[]]));
             // Let go while reconnecting: still told.
             s.hotkey(Job::whisper("a"), true, cx);
-            let live = s.live.as_mut().unwrap();
+            let live = s.live_mut().unwrap();
             live.phase = Some(super::super::model::Phase::Reconnecting(Default::default()));
             s.hotkey(Job::whisper("a"), false, cx);
             assert_eq!(s.whispers.take(), ids(&[&["a"], &[]]));
@@ -184,9 +180,11 @@ mod tests {
         session.update(cx, |s, cx| {
             let mut view = fixtures::server_view();
             let told = |s: &mut VoiceSession, view: &View, cx: &mut Context<VoiceSession>| {
-                let before = s.not_whispered;
-                s.whisper_told(view, None, cx);
-                s.not_whispered != before
+                let told = |s: &VoiceSession| s.voice_live().unwrap().not_whispered;
+                let before = told(s);
+                let address = s.voice_address().unwrap();
+                s.whisper_told(&address, view, None, cx);
+                told(s) != before
             };
             assert!(!told(s, &view, cx));
             view.voice.whisper.refused = Some((7, "Unmute to whisper.".into()));

@@ -187,6 +187,37 @@ pub fn server_view() -> View {
     }
 }
 
+/// Study Hall, connected beside Friday Night Squad: ben is there too, but
+/// in no voice channel of it. Its ids are the other server's.
+pub fn study_view() -> View {
+    use super::scenes::CARA;
+    let mut view = server_view();
+    let server = &mut view.community.server;
+    (server.id, server.name) = ("study".into(), "Study Hall".into());
+    view.channels = Arc::new(vec![
+        voice_row("lobby", "Quiet room", true),
+        voice_row("gaming", "Group work", false),
+    ]);
+    view.members = Arc::new(vec![
+        member(ANA, "wren", Some("lobby")),
+        member(BEN, "ben", None),
+        member(CARA, "cara", Some("lobby")),
+    ]);
+    view.voice = Voice {
+        connection: 2,
+        ..Default::default()
+    };
+    view.text.messages = Arc::new(vec![
+        message(10, (ANA, "wren"), "notes from today are up", 9, false),
+        message(11, (CARA, "cara"), "thanks! reading them now", 6, false),
+    ]);
+    view.board.log = ServerLog {
+        source: 2,
+        entries: Default::default(),
+    };
+    view
+}
+
 /// The overlay's channel: ben (this person) and ana talking, cara muted,
 /// dana deafened, gus muted by an admin; eli elsewhere and fay in none.
 pub fn overlay_view() -> View {
@@ -357,15 +388,7 @@ fn servers() -> Vec<Saved> {
 }
 
 fn live(view: Option<View>, phase: Option<Phase>) -> Live {
-    Live {
-        index: 0,
-        phase,
-        view,
-        remote: None,
-        opened: true,
-        land: false,
-        launch: false,
-    }
+    Live::fixture(view, phase)
 }
 
 /// The session for a named voice state.
@@ -648,10 +671,11 @@ fn bookmarks(state: &str) -> super::session::Bookmarks {
 /// The vstate references are of Outage Server, as ana.
 fn ended(why: Ended) -> EndedAt {
     EndedAt {
-        index: 0,
         name: "Outage Server".into(),
         address: "127.0.0.1:37589".into(),
         why,
+        quiet: false,
+        voice: false,
     }
 }
 

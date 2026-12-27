@@ -115,6 +115,10 @@ pub enum Ended {
     Replaced,
     /// The server presented another certificate; its fingerprint.
     Certificate([u8; 32]),
+    /// Nobody confirmed the server's certificate here yet; its fingerprint.
+    Untrusted([u8; 32]),
+    /// The server says it is another one than the one saved.
+    Identity,
     /// Its password is needed: it changed, one typed here was refused, or
     /// the invite that stood in for it no longer works.
     Password(Asked),
@@ -128,6 +132,8 @@ pub const INVITE_OVER: &str = "Your invite to this server no longer works. Enter
 /// Why a server's password is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Asked {
+    /// Not entered since the app opened: it is never kept.
+    Needed,
     Changed,
     Wrong,
     InviteOver,
@@ -172,8 +178,10 @@ pub struct ConnectionView {
 
 const BACK: &str = "Channels and people come back once you're reconnected.";
 
+/// How many attempts there will be isn't said: a server that stays
+/// connected is tried for as long as it takes.
 fn attempts(r: &Reconnect) -> String {
-    format!("{} of {RETRY_LIMIT}", r.attempt)
+    r.attempt.to_string()
 }
 
 /// What to show for the server on screen (`connectionView`): an ended
@@ -260,10 +268,32 @@ pub fn connection_view(
                 "Disconnected · certificate changed",
                 None,
             ),
+            Ended::Untrusted(_) => gone(
+                Tone::Warn,
+                "Not trusted yet",
+                "gpp_maybe",
+                "warning",
+                format!("Check that {name} is the right server"),
+                "Disconnected",
+                "Check the server's fingerprint to connect.",
+                "Disconnected · not trusted yet",
+                None,
+            ),
+            Ended::Identity => gone(
+                Tone::Danger,
+                "Identity changed",
+                "gpp_maybe",
+                "warning",
+                "This server's identity doesn't match the one saved".into(),
+                "Disconnected",
+                "It may be another server, or one saved at another address.",
+                "Disconnected · identity changed",
+                None,
+            ),
             Ended::Password(asked) => gone(
                 Tone::Warn,
                 match asked {
-                    Asked::InviteOver => "Password needed",
+                    Asked::InviteOver | Asked::Needed => "Password needed",
                     Asked::Changed | Asked::Wrong => "Password changed",
                 },
                 "password",
@@ -271,7 +301,7 @@ pub fn connection_view(
                 match asked {
                     Asked::Wrong => format!("{name} didn't accept that password"),
                     Asked::Changed => format!("{name} needs its new password"),
-                    Asked::InviteOver => format!("{name} needs its password"),
+                    Asked::InviteOver | Asked::Needed => format!("{name} needs its password"),
                 },
                 "Disconnected",
                 "Enter the password to connect again.",
@@ -487,8 +517,19 @@ pub fn pane_text(phase: Option<&Phase>, ended: Option<&Ended>, name: &str) -> Pa
                 t.note = "That happens when the server was reinstalled, and also when someone is intercepting the connection. Only trust it if the server's owner confirms this fingerprint.".into();
                 t.primary = Some(PaneAction::Trust);
             }
+            Ended::Untrusted(_) => {
+                t.note = "Compare this fingerprint with the one the server's owner gave you before you trust it.".into();
+                t.primary = Some(PaneAction::Trust);
+            }
+            Ended::Identity => {
+                t.note = "Ask the server's owner whether it was moved or reinstalled. If it was, forget its identity in Manage bookmarks and connect again.".into();
+                t.primary = Some(PaneAction::ConnectAgain);
+            }
             Ended::Password(asked) => {
                 t.note = match asked {
+                    Asked::Needed => {
+                        "Invid Desktop never keeps a server's password, so it asks for it again after a restart."
+                    }
                     Asked::Wrong => "Check the password with the server's owner and try again.",
                     Asked::Changed => {
                         "The password was changed while you were connected. Ask the server's owner for the new one."
@@ -521,7 +562,8 @@ pub fn pane_text(phase: Option<&Phase>, ended: Option<&Ended>, name: &str) -> Pa
                     None => "Your mute and deafen settings stay as they were.".into(),
                 };
                 t.primary = Some(PaneAction::RetryNow);
-                t.ticks = Some(r.attempt);
+                // One that stays connected goes on past the last of them.
+                t.ticks = (r.attempt <= RETRY_LIMIT).then_some(r.attempt);
             }
         }
         _ => {
@@ -2103,12 +2145,12 @@ mod tests {
         };
         let v =
             connection_view(Some(&Phase::Reconnecting(r.clone())), None, "Squad", "a:1").unwrap();
-        assert_eq!(v.status, "Awaiting connect retry 3 of 15");
+        assert_eq!(v.status, "Awaiting connect retry 3");
         assert_eq!(v.ring, Ring::Drain);
-        assert_eq!(v.sub, "Reconnecting · attempt 3 of 15");
+        assert_eq!(v.sub, "Reconnecting · attempt 3");
         let trying = Reconnect { trying: true, ..r };
         let v = connection_view(Some(&Phase::Reconnecting(trying)), None, "Squad", "a").unwrap();
-        assert_eq!(v.status, "Reconnecting… attempt 3 of 15");
+        assert_eq!(v.status, "Reconnecting… attempt 3");
         assert!(v.busy);
         let restart = Reconnect {
             attempt: 1,

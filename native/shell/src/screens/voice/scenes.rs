@@ -123,6 +123,9 @@ pub const SCENES: &[&str] = &[
     "voice-chat-formatting",
     // A code block pointed at: its copy button, and the toolbar above it.
     "voice-code-copy",
+    // Several connections: Study Hall on screen while in voice on Friday
+    // Night Squad, which the voice bar names.
+    "voice-two-servers",
     // After desktop 1.7.0: the "Jump to present" pill over a list scrolled back.
     "voice-jump",
     // After desktop 1.7.0: a picture on its way, and one that couldn't be sent.
@@ -1340,23 +1343,16 @@ fn polish_view(me: u64) -> View {
 }
 
 fn live(view: View, phase: Option<Phase>) -> Live {
-    Live {
-        index: 0,
-        phase,
-        view: Some(view),
-        remote: None,
-        opened: true,
-        land: false,
-        launch: false,
-    }
+    Live::fixture(Some(view), phase)
 }
 
 fn outage_ended(why: Ended) -> EndedAt {
     EndedAt {
-        index: 0,
         name: "Outage Server".into(),
         address: "127.0.0.1:37589".into(),
         why,
+        quiet: false,
+        voice: false,
     }
 }
 
@@ -1668,10 +1664,11 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
             fns(),
             None,
             Some(EndedAt {
-                index: 0,
                 name: "Friday Night Squad".into(),
                 address: "127.0.0.1:44531".into(),
                 why: Ended::Kicked("afk".into()),
+                quiet: false,
+                voice: true,
             }),
         ),
         "voice-roles" | "voice-member-roles" => {
@@ -2136,6 +2133,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         | "voice-poll-voters" | "voice-note-message" | "viewer-paging" => {
             (fns(), Some(live(poll_view(state), None)), None)
         }
+        "voice-two-servers" => (fns(), Some(live(server_view(), None)), None),
         "voice-chat-formatting" => (fns(), Some(live(formatting_view(), None)), None),
         "voice-code-copy" => (fns(), Some(live(code_view(), None)), None),
         "voice-link-preview" | "voice-link-preview-composer" => {
@@ -2300,6 +2298,15 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         signal_bars(view, bars);
     }
     let entity = cx.new(|cx| VoiceSession::fixture(saved, live_now, ended, cx));
+    if state == "voice-two-servers" {
+        entity.update(cx, |s, cx| {
+            let study = "203.0.113.10:4443";
+            let mut second = live(super::fixtures::study_view(), None);
+            second.address = study.into();
+            s.fixture_live(second);
+            s.view_server(study, cx);
+        });
+    }
     if let Some(step) = invite_step(state) {
         let host = match state {
             "invite-offered-local" => "192.168.1.20",
@@ -2371,6 +2378,9 @@ pub fn press_soon(
 
 /// Opens what a scene shows over the screen: a dialog, panel or menu.
 pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, cx: &mut App) {
+    // A server's own pictures are kept by its address.
+    let server = (screen.read(cx).session.read(cx)).viewed_address();
+    let here = |key: &str| super::pictures::on_server(&server, key);
     use crate::ui::toast::{self, Toast};
     if state == "voice-members"
         || state.starts_with("polish-") && !state.starts_with("polish-badge")
@@ -2444,6 +2454,7 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         screen.update(cx, |s, cx| {
             s.open_ask(
                 Ask::Password {
+                    server: "127.0.0.1:44531".into(),
                     channel: "den".into(),
                     error: Some("That password isn't right.".into()),
                 },
@@ -2543,7 +2554,7 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
     if state.starts_with("nickname-") || state.starts_with("status-") {
         let pictures = screen.read(cx).session.read(cx).pictures.clone();
         pictures.update(cx, |p, _| {
-            p.insert("emoji:e1".into(), solid(32, 32, [0x2b, 0xb3, 0xf4, 0xff]))
+            p.insert(here("emoji:e1"), solid(32, 32, [0x2b, 0xb3, 0xf4, 0xff]))
         });
         let chat = screen.read(cx).chat().clone();
         chat.update(cx, |c, cx| c.open_panel(Panel::Users, cx));
@@ -2554,8 +2565,8 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
     if state == "voice-custom-emoji" {
         let pictures = screen.read(cx).session.read(cx).pictures.clone();
         pictures.update(cx, |p, _| {
-            p.insert("emoji:e1".into(), solid(32, 32, [0x2b, 0xb3, 0xf4, 0xff]));
-            p.insert("emoji:e2".into(), solid(64, 32, [0x5e, 0xde, 0x4a, 0xff]));
+            p.insert(here("emoji:e1"), solid(32, 32, [0x2b, 0xb3, 0xf4, 0xff]));
+            p.insert(here("emoji:e2"), solid(64, 32, [0x5e, 0xde, 0x4a, 0xff]));
         });
         let chat = screen.read(cx).chat().clone();
         chat.update(cx, |c, cx| {
@@ -2692,7 +2703,7 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         // the width of the message box.
         let pictures = screen.read(cx).session.read(cx).pictures.clone();
         pictures.update(cx, |p, _| {
-            p.insert("emoji:e1".into(), solid(32, 32, [0x2b, 0xb3, 0xf4, 0xff]));
+            p.insert(here("emoji:e1"), solid(32, 32, [0x2b, 0xb3, 0xf4, 0xff]));
         });
         let chat = screen.read(cx).chat().clone();
         chat.update(cx, |c, cx| c.type_for_test(":pa", cx));
@@ -2702,7 +2713,7 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         let pictures = screen.read(cx).session.read(cx).pictures.clone();
         pictures.update(cx, |p, _| {
             p.insert(
-                format!("category:{ICONIC_PICTURE}"),
+                here(&format!("category:{ICONIC_PICTURE}")),
                 solid(32, 32, [0x14, 0x0c, 0x8b, 0xff]),
             )
         });

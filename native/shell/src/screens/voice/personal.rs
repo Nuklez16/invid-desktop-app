@@ -143,10 +143,11 @@ impl Personal {
     fn follow(&mut self, cx: &mut Context<Self>) {
         let Some(now) = &self.now else { return };
         let session = self.session.read(cx);
-        let left = session.live.is_none() || session.live_address() != now.place.server;
-        let elsewhere = session.connected_view().is_some_and(|view| {
-            together::watching(view) || session.shown().as_ref() != Some(&now.place.channel)
-        });
+        // Looking at another server is leaving the message it plays in.
+        let left = !session.here() || Some(session.viewed_address()) != now.place.server;
+        let elsewhere = session.voice_view().is_some_and(together::watching)
+            || (session.connected_view().is_some()
+                && session.shown().as_ref() != Some(&now.place.channel));
         if left || elsewhere {
             self.close(cx);
         }
@@ -164,10 +165,10 @@ impl Personal {
         cx: &mut Context<Self>,
     ) {
         let session = self.session.read(cx);
-        let (Some(view), Some(channel)) = (session.connected_view(), session.shown()) else {
+        let (Some(_), Some(channel)) = (session.connected_view(), session.shown()) else {
             return;
         };
-        if together::watching(view) {
+        if session.voice_view().is_some_and(together::watching) {
             toast::show(
                 Toast::info(
                     "Watch together is open",
@@ -178,7 +179,7 @@ impl Personal {
             return;
         }
         let place = Place {
-            server: session.live_address(),
+            server: Some(session.viewed_address()),
             channel,
             message,
         };
@@ -907,7 +908,7 @@ mod tests {
         personal.update(cx, |p, cx| p.close(cx));
         press(VIDEO, cx);
         session.update(cx, |s, cx| {
-            s.live = None;
+            s.end_all(cx);
             cx.notify();
         });
         cx.run_until_parked();
@@ -1005,7 +1006,7 @@ mod tests {
         // Won back after a moment: it plays on.
         let phase = |phase: Option<Phase>, cx: &mut TestAppContext| {
             session.update(cx, |s, cx| {
-                let live = s.live.as_mut().unwrap();
+                let live = s.live_mut().unwrap();
                 let before = std::mem::replace(&mut live.phase, phase);
                 cx.notify();
                 before
@@ -1028,17 +1029,17 @@ mod tests {
         // Another server, in the same frame.
         play(&personal, VIDEO, cx);
         session.update(cx, |s, cx| {
-            let index = s.live.as_ref().unwrap().index;
+            let index = s.viewed();
             let other = (0..s.saved.len())
-                .find(|i| *i != index)
+                .find(|i| Some(*i) != index)
                 .expect("another server");
-            s.live.as_mut().unwrap().index = other;
+            s.move_live_for_test(other);
             cx.notify();
         });
         assert!(!is_open(&personal, cx));
         play(&personal, VIDEO, cx);
         session.update(cx, |s, cx| {
-            s.live = None;
+            s.end_all(cx);
             cx.notify();
         });
         assert!(!is_open(&personal, cx));

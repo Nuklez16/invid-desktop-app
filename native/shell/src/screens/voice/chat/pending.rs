@@ -74,27 +74,26 @@ fn kind_of(path: &std::path::Path) -> (Option<MediaKind>, &'static str) {
 /// refused by the core anyway.
 const READ_LIMIT: u64 = 64 * 1024 * 1024;
 
-/// Moves one pending row by the core's word on its attempt (`sends`),
-/// on the server it was written for (`here`) and the connection now up.
+/// Moves one pending row by the core's word on its attempt: `server` is
+/// the connection now up to the server it was written for and what is sent
+/// on it, None without one.
 /// A row given up on (Failed, or queued again by Retry) keeps its last
 /// attempt: the live record may yet say it was taken.
 fn follow(
     out: &mut Outbox<u64, ChannelDraft>,
     key: u64,
-    sends: &std::collections::BTreeMap<u64, Sending>,
-    here: bool,
-    connection: u64,
+    server: Option<(u64, &std::collections::BTreeMap<u64, Sending>)>,
 ) {
     let Some((nonce, on)) = out.get(&key).and_then(|p| p.draft.attempt) else {
         return;
     };
-    if !here {
+    let Some((connection, sends)) = server else {
         out.failed(
             &key,
             Some("The connection to the server ended before it was sent.".into()),
         );
         return;
-    }
+    };
     match sends.get(&nonce) {
         Some(Sending::Uploading(percent)) => {
             out.progress(&key, *percent);
@@ -267,18 +266,24 @@ impl Chat {
     /// replaces those the chat now lists, and starts the next of each
     /// channel. Called whenever the session changes.
     pub(super) fn track_sends(&mut self, session: &VoiceSession, messages: &[Message]) {
-        let Some(view) = session.connected_view() else {
-            return;
+        // The server a message is for sends it, whichever is on screen. Of
+        // one reconnecting nothing is said until it is back.
+        type Server = Option<(u64, Arc<std::collections::BTreeMap<u64, Sending>>)>;
+        let on = |address: &str| -> Option<Server> {
+            let Some(live) = session.connection(address) else {
+                return Some(None);
+            };
+            let view = live.now()?;
+            Some(Some((view.voice.connection, view.text.sends.clone())))
         };
-        let server = session.live_address();
-        let connection = view.voice.connection;
-        let sends = view.text.sends.clone();
         let shown = self.place();
         // A sent message's pictures, and its card's, kept for its row.
         type Shown = Option<Arc<RenderImage>>;
         let mut replaced: Vec<(u64, Vec<Shown>, Shown)> = Vec::new();
         for (place, out) in self.outbox.iter_mut() {
-            let here = server.as_ref() == Some(&place.0);
+            let Some(server) = on(&place.0) else {
+                continue;
+            };
             let keys: Vec<u64> = out.items().iter().map(|p| p.key).collect();
             for key in keys {
                 let Some(p) = out.get(&key) else { continue };
@@ -298,7 +303,7 @@ impl Chat {
                     }
                     continue;
                 }
-                follow(out, key, &sends, here, connection);
+                follow(out, key, server.as_ref().map(|(on, sends)| (*on, &**sends)));
             }
         }
         self.outbox.retain(|_, out| !out.is_empty());
@@ -318,14 +323,11 @@ impl Chat {
                     .or_insert(Picture::Ready(image));
             }
         }
-        // The next of each channel on this server goes.
-        let Some(server) = server else {
-            return;
-        };
+        // The next of each channel goes.
         for (place, out) in self.outbox.iter_mut() {
-            if place.0 != server {
+            let Some(Some((connection, _))) = on(&place.0) else {
                 continue;
-            }
+            };
             // One sent before its link preview was ready waits for it, and
             // those after it wait their turn.
             let first = out.items().iter().find(|p| p.stage == Stage::Queued);
@@ -338,7 +340,7 @@ impl Chat {
             let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
             next.draft.attempt = Some((nonce, connection));
             let (key, draft) = (next.key, &next.draft);
-            session.send(Command::Post(Post {
+            let post = Command::Post(Post {
                 nonce,
                 channel: place.1.clone(),
                 body: draft.body.clone(),
@@ -346,7 +348,8 @@ impl Chat {
                 paths: draft.files.iter().map(|f| f.path.clone()).collect(),
                 voice: draft.voice.clone(),
                 preview: draft.preview.card(),
-            }));
+            });
+            session.send_to(&place.0, post);
             // Nothing to count up: a spinner until the server has it.
             if draft.files.is_empty() {
                 out.uploaded(&key);
@@ -721,15 +724,15 @@ mod tests {
         out.get_mut(&1).unwrap().draft.attempt = Some((10, 3));
         let mut sends = BTreeMap::new();
         sends.insert(10, Sending::Confirming);
-        follow(&mut out, 1, &sends, true, 3);
+        follow(&mut out, 1, Some((3, &sends)));
         assert_eq!(out.get(&1).unwrap().stage, Stage::Confirming);
         // No answer in time.
         sends.insert(10, Sending::Failed("No answer.".into()));
-        follow(&mut out, 1, &sends, true, 3);
+        follow(&mut out, 1, Some((3, &sends)));
         assert!(matches!(out.get(&1).unwrap().stage, Stage::Failed(_)));
         // Then its live record: the row is the message, not a Retry.
         sends.insert(10, Sending::Sent(77));
-        follow(&mut out, 1, &sends, true, 3);
+        follow(&mut out, 1, Some((3, &sends)));
         let row = out.get(&1).unwrap();
         assert_eq!(row.stage, Stage::Sent);
         assert_eq!(row.draft.sent_as, Some(77));
@@ -744,16 +747,16 @@ mod tests {
         // Failed, and Retry pressed before the live record came.
         out.get_mut(&1).unwrap().stage = Stage::Failed(None);
         out.retry(&1);
-        follow(&mut out, 1, &sends, true, 3);
+        follow(&mut out, 1, Some((3, &sends)));
         assert_eq!(out.get(&1).unwrap().stage, Stage::Queued);
         sends.insert(11, Sending::Sent(78));
-        follow(&mut out, 1, &sends, true, 3);
+        follow(&mut out, 1, Some((3, &sends)));
         assert_eq!(out.get(&1).unwrap().stage, Stage::Sent);
         assert!(out.start().is_none(), "nothing left to post");
         // A failed row is not failed again by a dropped connection.
         out.push(2, draft(Some((12, 2))));
         out.get_mut(&2).unwrap().stage = Stage::Failed(Some("Refused.".into()));
-        follow(&mut out, 2, &BTreeMap::new(), true, 3);
+        follow(&mut out, 2, Some((3, &BTreeMap::new())));
         assert_eq!(
             out.get(&2).unwrap().stage,
             Stage::Failed(Some("Refused.".into()))

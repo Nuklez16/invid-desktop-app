@@ -137,6 +137,11 @@ const MAYBE_CHANNEL: &str =
 /// Said of the one that is open now.
 const HERE: &str = "You're connected to this server now, so this only shows it.";
 
+/// Which channel the invite is for isn't known before it is opened.
+fn leaving((channel, server): &(String, String)) -> String {
+    format!("If the invite is for a voice channel, you'll leave {channel} on {server}.")
+}
+
 /// The dialog for the link that was opened, if one is.
 pub(super) fn join_dialog(
     screen: &VoiceScreen,
@@ -237,10 +242,8 @@ pub(super) fn join_dialog(
             rows.push(quiet(
                 if lands.is_some() { HERE } else { MAYBE_CHANNEL }.into(),
             ));
-            if let Some(other) = leaves {
-                rows.push(quiet(format!(
-                    "You can be on one server at a time. Opening this one leaves {other}."
-                )));
+            if let Some(leaves) = &leaves {
+                rows.push(quiet(leaving(leaves)));
             }
             dialog("Open this invite?".into())
                 .child(body(rows))
@@ -265,10 +268,8 @@ pub(super) fn join_dialog(
             .footer(go("Join", cx).disabled(true)),
         Step::Ready(p) => {
             let mut rows = vec![server(&p.name, online(p.online))];
-            if let Some(other) = leaves {
-                rows.push(quiet(format!(
-                    "You can be on one server at a time. Joining this one leaves {other}."
-                )));
+            if let Some(leaves) = &leaves {
+                rows.push(quiet(leaving(leaves)));
             }
             if let Some(saved) = known {
                 let saved = format!("You have this server saved as {saved}.");
@@ -1149,7 +1150,7 @@ mod tests {
         // What the server answers, as the core shows it.
         let answer = |cx: &mut gpui::VisualTestContext, ok: bool, revoked: bool| {
             session.update(cx, |s, cx| {
-                let view = s.live.as_mut().and_then(|l| l.view.as_mut()).unwrap();
+                let view = s.live_mut().and_then(|l| l.view.as_mut()).unwrap();
                 let c = &mut view.community;
                 let seq = c.result.as_ref().map_or(1, |(seq, _)| seq + 1);
                 let mut made = invite(None, None, 0);
@@ -1202,7 +1203,7 @@ mod tests {
         };
         assert_eq!(asked(cx), ["voice.example.com:9987"]);
         session.update(cx, |s, _| {
-            let view = s.live.as_mut().and_then(|l| l.view.as_mut()).unwrap();
+            let view = s.live_mut().and_then(|l| l.view.as_mut()).unwrap();
             view.community.reached.as_mut().unwrap().host = "192.168.1.20".into();
         });
         let lan = editor.update(cx, |e, cx| {
@@ -1233,7 +1234,7 @@ mod tests {
         // at once, and is a short one again.
         let set = |cx: &mut gpui::VisualTestContext, host: Option<&str>| {
             session.update(cx, |s, cx| {
-                let view = s.live.as_mut().and_then(|l| l.view.as_mut()).unwrap();
+                let view = s.live_mut().and_then(|l| l.view.as_mut()).unwrap();
                 view.community.server.address =
                     host.map(|host| invid_core::invite::PublicAddress {
                         host: host.into(),

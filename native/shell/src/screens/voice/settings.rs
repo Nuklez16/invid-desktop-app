@@ -111,7 +111,9 @@ pub trait Store {
         None
     }
     fn voice(&self) -> VoiceSettings;
-    fn save_voice(&self, settings: &VoiceSettings);
+    /// Reads, changes and saves them in one step, since more than one
+    /// Connection may write them.
+    fn change_voice(&self, change: &mut dyn FnMut(&mut VoiceSettings));
     fn away(&self) -> away::Preferences;
     fn save_away(&self, prefs: away::Preferences);
     /// A server's notification settings (changes go through its session).
@@ -160,8 +162,8 @@ impl Store for ProfileStore {
     fn voice(&self) -> VoiceSettings {
         self.0.voice_settings()
     }
-    fn save_voice(&self, settings: &VoiceSettings) {
-        let _ = self.0.save_voice_settings(settings);
+    fn change_voice(&self, change: &mut dyn FnMut(&mut VoiceSettings)) {
+        let _ = self.0.change_voice_settings(change);
     }
     fn away(&self) -> away::Preferences {
         self.0.away_preferences()
@@ -508,7 +510,7 @@ impl VoicePrefs {
 
     fn audio(&self, cx: &App) -> AudioPrefs {
         let s = self.session.read(cx);
-        s.connected_view()
+        s.voice_view()
             .map(|v| (*v.voice.audio).clone())
             .or_else(|| self.store(cx).map(|s| s.audio()))
             .unwrap_or_default()
@@ -517,7 +519,7 @@ impl VoicePrefs {
     /// Applies audio settings: to the session when connected, else saved.
     fn set_audio(&self, audio: AudioPrefs, cx: &mut Context<Self>) {
         let s = self.session.read(cx);
-        if s.connected_view().is_some() {
+        if s.voice_view().is_some() {
             s.send(Command::Audio(audio));
         } else if let Some(store) = self.store(cx) {
             store.save_audio(&audio);
@@ -549,9 +551,8 @@ impl VoicePrefs {
         let Some(store) = self.store(cx) else {
             return;
         };
-        let mut s = store.voice();
-        s.hotkeys = rows;
-        store.save_voice(&s);
+        store.change_voice(&mut |s| s.hotkeys.clone_from(&rows));
+        let s = store.voice();
         let talk = s
             .keys_for(HotkeyAction::PushToTalk)
             .unwrap_or("")
@@ -570,10 +571,13 @@ impl VoicePrefs {
         let Some(store) = self.store(cx) else {
             return;
         };
-        let mut s = store.voice();
-        f(&mut s);
-        store.save_voice(&s);
-        let overlay = s.overlay;
+        let mut f = Some(f);
+        store.change_voice(&mut |s| {
+            if let Some(f) = f.take() {
+                f(s);
+            }
+        });
+        let overlay = store.voice().overlay;
         self.session.update(cx, |s, cx| {
             s.set_overlay(overlay, cx);
             s.bind_hotkeys(cx);
@@ -683,7 +687,7 @@ impl VoicePrefs {
     fn devices(&self, cx: &App) -> Vec<invid_core::audio_profile::AudioDevice> {
         self.session
             .read(cx)
-            .connected_view()
+            .voice_view()
             .and_then(|v| v.voice.devices.clone())
             .unwrap_or_else(|| {
                 if self.store.is_some() {
@@ -1201,7 +1205,7 @@ impl VoicePrefs {
     /// `Troubleshooting`: Copy diagnostics, and the developer figures.
     fn troubleshooting(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let session = self.session.read(cx);
-        let on = match session.connected_view() {
+        let on = match session.voice_view() {
             Some(v) => v.community.developer_on,
             None => self.store(cx).is_some_and(|s| s.voice().developer_stats),
         };
@@ -1240,7 +1244,7 @@ impl VoicePrefs {
     /// Advanced tab's (`crate::diagnostics`).
     fn diagnostics(&self, cx: &App) -> String {
         let session = self.session.read(cx);
-        let view = session.connected_view();
+        let view = session.voice_view();
         let voice = view.map(|v| v.voice.clone()).unwrap_or_default();
         let audio = self.audio(cx);
         let devices = self.devices(cx);
@@ -1258,7 +1262,7 @@ impl VoicePrefs {
     /// `DeveloperStats`: the engine's figures while in voice.
     fn developer_figures(&self, cx: &App) -> AnyElement {
         let session = self.session.read(cx);
-        let Some(view) = session.connected_view() else {
+        let Some(view) = session.voice_view() else {
             return small("Join a voice channel to see figures. They update every second.");
         };
         let mut list = div()
@@ -1732,7 +1736,7 @@ impl VoicePrefs {
             .filter(|k| !k.is_empty())
             .collect();
         let session = self.session.read(cx);
-        let connected = session.connected_view().is_some();
+        let connected = session.voice_view().is_some();
         let bound = &session.hotkeys;
         let global = settings.global_hotkeys;
         let labels: Vec<&'static str> = HotkeyAction::ALL.iter().map(|a| a.label()).collect();
@@ -2206,7 +2210,7 @@ impl VoicePrefs {
                         .take(invid_core::community::AWAY_MAX)
                         .collect();
                     let session = this.session.read(cx);
-                    if session.connected_view().is_some() {
+                    if session.voice_view().is_some() {
                         // Saved by the session, and used for the next away.
                         session.send(Command::Community(Request::AwayMessage(text)));
                     } else {
@@ -2220,7 +2224,7 @@ impl VoicePrefs {
         };
         let _ = window;
         // Not on a server without them; with none, it is kept for the next.
-        let statuses = (self.session.read(cx).connected_view())
+        let statuses = (self.session.read(cx).voice_view())
             .is_none_or(|v| v.community.server.has("member.status"));
         let status = statuses.then(|| {
             let session = self.session.clone();
@@ -2477,11 +2481,7 @@ impl VoicePrefs {
                 .flatten(),
             );
         };
-        let address = session
-            .live
-            .as_ref()
-            .and_then(|l| session.saved.get(l.index))
-            .map(|server| server.address.clone());
+        let address = Some(session.viewed_address());
         let server = view.community.server.name.clone();
         let label = session.viewed_name();
         let security = view.community.security.clone();
@@ -2593,7 +2593,9 @@ impl VoicePrefs {
                     label: "Remove".into(),
                 }
             }
-            Ask::ResetKeys(_) => super::screen::reset_confirm(&self.session.read(cx).viewed_name()),
+            Ask::ResetKeys(address) => {
+                super::screen::reset_confirm(&self.session.read(cx).name_of_server(address))
+            }
             Ask::RemoveWhispers(server, list) => self.remove_whispers(server, list, cx)?,
             Ask::StopKeepingLog => Confirm {
                 title: "Stop saving the Server log?".into(),

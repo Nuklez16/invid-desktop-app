@@ -350,11 +350,16 @@ impl VoiceScreen {
             multiple: true,
             prompt: Some("Upload".into()),
         });
+        let server = self.session.read(cx).viewed_address();
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = picked.await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
+                // The dialog, and its channel, went with its server.
+                if this.session.read(cx).viewed_address() != server {
+                    return;
+                }
                 for path in paths {
                     let size = std::fs::metadata(&path).map_or(0, |m| m.len());
                     let name = path
@@ -384,9 +389,8 @@ impl VoiceScreen {
 /// A transfer's sound (Files in Voice sounds), unless the connection is
 /// settling.
 fn cue(session: &gpui::Entity<VoiceSession>, id: &str, cx: &App) {
-    if let Some(s) = &session.read(cx).sounds {
-        s.cue(id);
-    }
+    let session = session.read(cx);
+    session.cue(session.viewed_live(), id);
 }
 
 /// Saves a file where the person picks, then says so.
@@ -400,6 +404,7 @@ fn download(screen: &VoiceScreen, file: ChannelFile, cx: &mut Context<VoiceScree
     let shown = label(&file);
     let dialog = cx.prompt_for_new_path(&dir, Some(&file_list::save_name(&shown)));
     let session = screen.session.clone();
+    let server = session.read(cx).viewed_address();
     cx.spawn(async move |_, cx| {
         let Ok(Ok(Some(path))) = dialog.await else {
             return;
@@ -411,7 +416,7 @@ fn download(screen: &VoiceScreen, file: ChannelFile, cx: &mut Context<VoiceScree
             .unwrap_or_default();
         let reply = session.update(cx, |s, _| {
             let (command, reply) = Command::transfer_file(FileTransfer::Download { file, path });
-            s.send(command);
+            s.send_to(&server, command);
             reply
         });
         let result = reply

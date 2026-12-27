@@ -322,19 +322,20 @@ impl VoiceScreen {
         cx.notify();
     }
 
-    fn connect_bookmark(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn connect_bookmark(&mut self, address: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.close_bookmarks(window, cx);
         self.session.update(cx, |s, cx| {
-            s.view_server(index, cx);
-            if s.live.as_ref().is_none_or(|l| l.index != index) {
-                s.ended = None;
-                s.connect(index, None, None, cx);
+            s.view_server(address, cx);
+            // One that needs something says so on its page.
+            let needs = s.server_signal(address).state == super::session::ServerState::Needs;
+            if s.connection(address).is_none() && !needs {
+                s.connect(address, None, None, cx);
             }
         });
     }
 
-    fn disconnect_bookmark(&mut self, cx: &mut Context<Self>) {
-        self.session.update(cx, |s, cx| s.disconnect(cx));
+    fn disconnect_bookmark(&mut self, address: &str, cx: &mut Context<Self>) {
+        self.session.update(cx, |s, cx| s.disconnect(address, cx));
     }
 
     // ---- Changes ---------------------------------------------------------------
@@ -413,7 +414,7 @@ impl VoiceScreen {
         };
         let session = self.session.read(cx);
         let saved = session.saved[index].clone();
-        let live = session.live.as_ref().is_some_and(|l| l.index == index);
+        let in_voice = (session.in_voice()).is_some_and(|l| l.address == saved.address);
         let same_address = invid_core::parse_address(&address)
             .is_some_and(|(h, p)| format!("{h}:{p}") == saved.address);
         if name == saved.name && same_address {
@@ -422,8 +423,10 @@ impl VoiceScreen {
             cx.notify();
             return;
         }
-        if live && !same_address {
-            self.manager.address_error = Some("Disconnect to change its address.".into());
+        // Its Connection closes and another opens to the new address: not
+        // under someone's voice.
+        if in_voice && !same_address {
+            self.manager.address_error = Some("Leave voice to change its address.".into());
             addr_f.update(cx, |f, cx| f.set_value(&saved.address, cx));
             cx.notify();
             return;
@@ -550,8 +553,9 @@ impl VoiceScreen {
         self.change_layout(cx, |layout, _| layout.delete_folder(&id));
     }
 
-    fn ask_forget(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(saved) = self.session.read(cx).saved.get(index).cloned() else {
+    fn ask_forget(&mut self, address: &str, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let Some(saved) = session.saved.iter().find(|s| s.address == address).cloned() else {
             return;
         };
         self.open_confirm(
@@ -564,7 +568,7 @@ impl VoiceScreen {
                 .into(),
                 label: "Forget".into(),
             },
-            ConfirmRun::ForgetIdentity(index),
+            ConfirmRun::ForgetIdentity(saved.address),
             cx,
         );
     }
@@ -634,11 +638,14 @@ impl VoiceScreen {
         let Some(saved) = session.saved.get(index).cloned() else {
             return;
         };
-        let live = session.live.as_ref().is_some_and(|l| l.index == index);
-        let invite = (session.live.as_ref())
-            .filter(|l| l.connected())
-            .and_then(|l| l.view.as_ref())
+        // By its address from here on: the list may change while the menu is
+        // open.
+        let address = saved.address.clone();
+        let live = session.connection(&address).is_some();
+        let invite = (session.connection(&address))
+            .and_then(super::session::Live::now)
             .is_some_and(super::invites::may_invite);
+        let stays = session.stays(&address);
         let folders = session.bookmarks.layout.folders.clone();
         let current = session
             .tree()
@@ -646,17 +653,18 @@ impl VoiceScreen {
             .iter()
             .find(|(_, items)| items.contains(&index))
             .map(|(f, _)| f.id.clone());
+        let (open, invited) = (address.clone(), address.clone());
         let mut items = vec![if live {
             Item::action(
                 "Disconnect",
-                act(cx, |this, _, cx| this.disconnect_bookmark(cx)),
+                act(cx, move |this, _, cx| this.disconnect_bookmark(&open, cx)),
             )
             .icon("call_end")
         } else {
             Item::action(
                 "Connect",
                 act(cx, move |this, window, cx| {
-                    this.connect_bookmark(index, window, cx)
+                    this.connect_bookmark(&open, window, cx)
                 }),
             )
             .icon("link")
@@ -665,7 +673,8 @@ impl VoiceScreen {
             items.push(
                 Item::action(
                     "Invite people…",
-                    act(cx, |this, window, cx| {
+                    act(cx, move |this, window, cx| {
+                        this.show_server(&invited, cx);
                         this.open_ask(super::screen::Ask::Invite(None), window, cx)
                     }),
                 )
@@ -700,12 +709,27 @@ impl VoiceScreen {
         }
         items.push(Item::Separator);
         let on_startup = saved.startup;
+        let (staying, starting, removed) = (address.clone(), address.clone(), address);
+        items.push(
+            Item::action(
+                "Stay connected",
+                act(cx, move |this, _, cx| {
+                    this.session
+                        .update(cx, |s, cx| s.set_stays(&staying, !stays, cx))
+                }),
+            )
+            .icon(if stays {
+                "check_box"
+            } else {
+                "check_box_outline_blank"
+            }),
+        );
         items.push(
             Item::action(
                 "Connect on startup",
                 act(cx, move |this, _, cx| {
                     this.session
-                        .update(cx, |s, cx| s.set_startup(index, !on_startup, cx))
+                        .update(cx, |s, cx| s.set_startup(&starting, !on_startup, cx))
                 }),
             )
             .icon(if on_startup {
@@ -718,7 +742,7 @@ impl VoiceScreen {
         items.push(
             Item::action(
                 "Remove bookmark",
-                act(cx, move |this, _, cx| this.ask_remove(index, cx)),
+                act(cx, move |this, _, cx| this.ask_remove(&removed, cx)),
             )
             .icon("bookmark_remove")
             .danger(true),
@@ -1193,10 +1217,7 @@ impl VoiceScreen {
         let session = self.session.read(cx);
         let saved = session.saved[i].clone();
         let label = saved.label().to_owned();
-        let live = session
-            .live
-            .as_ref()
-            .is_some_and(|l| l.index == i && l.phase.is_none());
+        let live = (session.connection(&saved.address)).is_some_and(|l| l.phase.is_none());
         let selected =
             !self.manager.draft && self.manager.selected.as_ref() == Some(&saved.address);
         let signed_in = session.bookmarks.signed_in;
@@ -1204,7 +1225,8 @@ impl VoiceScreen {
         let cloud = !conflict && session.bookmarks.synced(&saved.address);
         let before = self.manager.target == Some(Target::Before(saved.address.clone()));
         let after = self.manager.target == Some(Target::After(saved.address.clone()));
-        let (pick, menu, drag_a, over) = (
+        let (open, pick, menu, drag_a, over) = (
+            saved.address.clone(),
             saved.address.clone(),
             saved.address.clone(),
             saved.address.clone(),
@@ -1238,7 +1260,7 @@ impl VoiceScreen {
             .when(after, |d| d.border_b_2().border_color(theme::ACCENT))
             .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                 if e.click_count() >= 2 {
-                    this.connect_bookmark(i, window, cx);
+                    this.connect_bookmark(&open, window, cx);
                 } else {
                     this.select(pick.clone(), window, cx);
                 }
@@ -1247,7 +1269,10 @@ impl VoiceScreen {
                 MouseButton::Right,
                 cx.listener(move |this, e: &gpui::MouseDownEvent, window, cx| {
                     this.select(menu.clone(), window, cx);
-                    this.bookmark_menu(i, e.position, window, cx);
+                    // Its place now, not when the row was drawn.
+                    if let Some(i) = this.selected_index(cx) {
+                        this.bookmark_menu(i, e.position, window, cx);
+                    }
                     cx.stop_propagation();
                 }),
             )
@@ -1442,8 +1467,9 @@ impl VoiceScreen {
             .as_ref()
             .map(|s| s.label().to_owned())
             .unwrap_or_else(|| "Untitled bookmark".into());
-        let live = index.is_some_and(|i| session.live.as_ref().is_some_and(|l| l.index == i));
-        let connected = live && session.live.as_ref().is_some_and(|l| l.phase.is_none());
+        let live = session.connection(&address).is_some();
+        let connected = (session.connection(&address)).is_some_and(|l| l.phase.is_none());
+        let stays = session.stays(&address);
         let info = session.bookmarks.info(&address).cloned();
         let synced = saved.is_some() && session.bookmarks.synced(&address);
         let conflict = if session.bookmarks.signed_in {
@@ -1537,18 +1563,21 @@ impl VoiceScreen {
                 gpui::rgba(0xfbbf2473),
             ));
         }
-        let cta = index.map(|i| {
+        let cta = index.map(|_| {
+            let address = address.clone();
             if live {
                 Button::new("bm-disconnect", "Disconnect")
                     .primary()
                     .icon("call_end")
-                    .on_click(on(cx, |this, _, cx| this.disconnect_bookmark(cx)))
+                    .on_click(on(cx, move |this, _, cx| {
+                        this.disconnect_bookmark(&address, cx)
+                    }))
             } else {
                 Button::new("bm-connect", "Connect")
                     .primary()
                     .icon("link")
                     .on_click(on(cx, move |this, window, cx| {
-                        this.connect_bookmark(i, window, cx)
+                        this.connect_bookmark(&address, window, cx)
                     }))
             }
         });
@@ -1810,8 +1839,25 @@ impl VoiceScreen {
                 .disabled(saved.is_none())
                 .on_change(move |on, _, cx| {
                     let _ = this.update(cx, |this, cx| {
-                        if let Some(i) = this.selected_index(cx) {
-                            this.session.update(cx, |s, cx| s.set_startup(i, on, cx));
+                        if let Some(address) = this.manager.selected.clone() {
+                            this.session
+                                .update(cx, |s, cx| s.set_startup(&address, on, cx));
+                        }
+                    });
+                })
+        };
+        let stays_switch = {
+            let this = cx.entity().downgrade();
+            Switch::new("bm-stays", stays, "Stay connected")
+                .hint(
+                    "Shows who is in voice, new messages and mentions while you look at another server. A server's password is never kept, so it is asked for after a restart.",
+                )
+                .disabled(saved.is_none())
+                .on_change(move |on, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(address) = this.manager.selected.clone() {
+                            this.session
+                                .update(cx, |s, cx| s.set_stays(&address, on, cx));
                         }
                     });
                 })
@@ -1839,6 +1885,10 @@ impl VoiceScreen {
                             .pt(sp(16.))
                             .border_t_1()
                             .border_color(theme::BORDER)
+                            .flex()
+                            .flex_col()
+                            .gap(sp(16.))
+                            .child(stays_switch)
                             .child(startup_switch),
                     ),
             )
@@ -1871,7 +1921,7 @@ impl VoiceScreen {
                 .child(text)
                 .into_any_element()
         };
-        let forget_index = index;
+        let (forgets, removes) = (saved.clone(), saved.clone());
         out.push(
             card(
                 "Trust",
@@ -1923,10 +1973,10 @@ impl VoiceScreen {
                                 Button::new("bm-forget", "Forget this server's identity")
                                     .ghost()
                                     .icon("gpp_maybe")
-                                    .disabled(fresh || forget_index.is_none())
+                                    .disabled(fresh || forgets.is_none())
                                     .on_click(on(cx, move |this, _, cx| {
-                                        if let Some(i) = forget_index {
-                                            this.ask_forget(i, cx);
+                                        if let Some(s) = &forgets {
+                                            this.ask_forget(&s.address, cx);
                                         }
                                     })),
                             )
@@ -1937,8 +1987,8 @@ impl VoiceScreen {
                                     .icon("bookmark_remove")
                                     .disabled(index.is_none())
                                     .on_click(on(cx, move |this, _, cx| {
-                                        if let Some(i) = index {
-                                            this.ask_remove(i, cx);
+                                        if let Some(s) = &removes {
+                                            this.ask_remove(&s.address, cx);
                                         }
                                     })),
                             ),
@@ -2078,7 +2128,7 @@ mod tests {
             assert_eq!(s.manager.selected.as_deref(), Some("cup.example:9000"));
             assert_eq!(s.session.read(cx).tree().folders[0].1, [0, 1]);
         });
-        // The connected one keeps its address while connected.
+        // The one voice is on keeps its address until voice leaves.
         screen.update_in(cx, |s, window, cx| {
             s.select("voice.invid.au:9987".into(), window, cx)
         });
@@ -2087,7 +2137,7 @@ mod tests {
         screen.read_with(cx, |s, cx| {
             assert_eq!(
                 s.manager.address_error.as_deref(),
-                Some("Disconnect to change its address.")
+                Some("Leave voice to change its address.")
             );
             assert_eq!(s.session.read(cx).saved[0].address, "voice.invid.au:9987");
         });
@@ -2183,6 +2233,50 @@ mod tests {
             screen.read_with(cx, |s, cx| s.session.read(cx).tree().folders.len()),
             2
         );
+    }
+
+    /// The screen with the window's menus, as the app's root shows them.
+    struct Host(Entity<VoiceScreen>);
+
+    impl gpui::Render for Host {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(self.0.clone())
+                .children(context_menu::render_host(window, cx))
+        }
+    }
+
+    #[gpui::test]
+    fn an_open_menu_acts_on_its_server_after_the_list_changes(cx: &mut TestAppContext) {
+        const STUDY: &str = "203.0.113.10:4443";
+        cx.update(crate::ui::init);
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let session = super::super::fixtures::session("voice-two-servers", cx);
+            Host(cx.new(|cx| VoiceScreen::new(session, window, cx)))
+        });
+        let screen = host.read_with(cx, |h, _| h.0.clone());
+        screen.update_in(cx, |s, window, cx| {
+            s.bookmark_menu(1, gpui::Point::default(), window, cx)
+        });
+        // A sync puts another in front while the menu is open.
+        screen.update(cx, |s, cx| {
+            s.session.update(cx, |s, cx| {
+                let new = super::super::session::saved("New", "new.example:9987");
+                s.saved.insert(0, new);
+                cx.notify();
+            })
+        });
+        frame(cx);
+        // The first item: Disconnect.
+        cx.simulate_keystrokes("down enter");
+        frame(cx);
+        screen.read_with(cx, |s, cx| {
+            let session = s.session.read(cx);
+            assert!(session.connection(STUDY).is_none());
+            assert_eq!(session.connections().count(), 1);
+            assert!(session.in_voice().is_some());
+        });
     }
 
     #[gpui::test]
