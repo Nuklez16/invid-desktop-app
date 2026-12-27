@@ -22,6 +22,7 @@ use invid_core::{
     community::{Request, Service},
     discovery::{BookmarkInfo, Discovery, Failure, Open, Status},
     migration::NativeProfile,
+    server_password::SavedPassword,
     session::{Error, Feed, Needs, Remote, Update, View},
     sidebar::Row,
     voice::Command,
@@ -99,6 +100,8 @@ pub struct Bookmarks {
     pub signed_in: bool,
     /// The account's name, as bookmarks sign in.
     pub account: Option<String>,
+    /// The bookmarks this account saved a password for on this computer.
+    pub passwords: Vec<SavedPassword>,
 }
 
 impl Bookmarks {
@@ -110,6 +113,12 @@ impl Bookmarks {
     pub fn conflict(&self, address: &str) -> Option<&Conflict> {
         let id = self.info(address)?.server_id.as_deref()?;
         self.pending.conflicts.iter().find(|c| c.server_id == id)
+    }
+
+    /// Whether a password is saved for the bookmark at `address`, and
+    /// whether the server refused it. What it is, nothing here knows.
+    pub fn password(&self, address: &str) -> Option<&SavedPassword> {
+        self.passwords.iter().find(|p| p.address == address)
     }
 
     pub fn synced(&self, address: &str) -> bool {
@@ -182,6 +191,9 @@ pub struct VoiceSession {
     /// What the servers that aren't connected said of themselves.
     checks: checks::Checks,
     pub flow: Option<Flow>,
+    /// "Save password on this computer", as last clicked in the form that
+    /// asks for a password; None as it opened (`saves_typed`).
+    save_typed: Option<bool>,
     /// The invite link opened, and one waiting.
     links: links::Links,
     /// Unsent text per channel, by the server's address and the channel:
@@ -207,6 +219,9 @@ pub struct VoiceSession {
     /// The place last saved for the next launch, so an unchanged one is
     /// not written again.
     remembered: Option<(String, Option<String>)>,
+    /// The passwords saved (the server, and what), for tests.
+    #[cfg(test)]
+    pub kept_passwords: std::cell::RefCell<Vec<(String, String)>>,
     /// The Connections opened, for tests: the server, and for whom.
     #[cfg(test)]
     pub opened: std::cell::RefCell<Vec<(String, &'static str)>>,
@@ -338,6 +353,9 @@ impl VoiceSession {
             wanted: None,
             checks: Default::default(),
             flow: None,
+            save_typed: None,
+            #[cfg(test)]
+            kept_passwords: Default::default(),
             links: Default::default(),
             drafts: HashMap::new(),
             pictures,
@@ -516,13 +534,136 @@ impl VoiceSession {
         self.ended.retain(|address, _| known(address));
         self.closed.retain(known);
         self.checks.retain(known);
+        self.bookmarks.passwords.retain(|p| known(&p.address));
         self.remembered = self.remembered.take().filter(|(a, _)| known(a));
         self.saved = saved;
     }
 
     pub fn saved_servers_changed(&mut self, cx: &mut Context<Self>) {
         self.refresh_saved();
+        self.refresh_passwords(cx);
         cx.notify();
+    }
+
+    // ---- Saved passwords ----------------------------------------------------
+
+    /// Asks the core again which bookmarks have a password saved.
+    fn refresh_passwords(&mut self, cx: &mut Context<Self>) {
+        let Some(b) = &self.backend else { return };
+        let job = b.discovery.saved_passwords();
+        cx.spawn(async move |this, cx| {
+            let passwords = job.await;
+            let _ = this.update(cx, |session, cx| {
+                if session.bookmarks.passwords != passwords && session.bookmarks.signed_in {
+                    session.bookmarks.passwords = passwords;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Whether the password typed for the server at `address` is to be
+    /// saved: as clicked, else as it was for this server.
+    pub fn saves_typed(&self, address: &str) -> bool {
+        (self.save_typed).unwrap_or_else(|| self.bookmarks.password(address).is_some())
+    }
+
+    /// "Save password on this computer" was clicked.
+    pub fn set_save_typed(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.save_typed = Some(on);
+        cx.notify();
+    }
+
+    /// Saves a bookmark's password on this computer, in place of the last
+    /// one. A server that was waiting for it is connected again if it stays
+    /// connected.
+    pub fn save_password(
+        &mut self,
+        address: &str,
+        password: Zeroizing<String>,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(test)]
+        (self.kept_passwords.borrow_mut()).push((address.to_owned(), password.to_string()));
+        let server = (self.connection(address).and_then(Live::now))
+            .map(|v| v.community.server.id.clone())
+            .filter(|id| !id.is_empty());
+        let address = address.to_owned();
+        let Some(b) = &self.backend else {
+            self.password_saved(&address, cx);
+            return;
+        };
+        let job = (b.discovery).save_password(address.clone(), server, password);
+        cx.spawn(async move |this, cx| {
+            let saved = job.await;
+            let _ = this.update(cx, |session, cx| match saved {
+                Ok(()) => session.password_saved(&address, cx),
+                Err(failure) => session.password_not_changed("save_password", failure, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn password_saved(&mut self, address: &str, cx: &mut Context<Self>) {
+        self.bookmarks.passwords.retain(|p| p.address != address);
+        self.bookmarks.passwords.push(SavedPassword {
+            address: address.to_owned(),
+            refused: false,
+        });
+        if (self.ended_at(address)).is_some_and(|e| matches!(e.why, Ended::Password(_))) {
+            self.ended.remove(address);
+            self.closed.remove(address);
+            self.keep_up(cx);
+        }
+        cx.notify();
+    }
+
+    /// Deletes a bookmark's saved password. A Connection made with it stays.
+    pub fn forget_password(&mut self, address: &str, cx: &mut Context<Self>) {
+        let address = address.to_owned();
+        let forgotten = move |session: &mut Self, address: &str, cx: &mut Context<Self>| {
+            (session.bookmarks.passwords).retain(|p| p.address != address);
+            cx.notify();
+        };
+        let Some(b) = &self.backend else {
+            forgotten(self, &address, cx);
+            return;
+        };
+        let job = b.discovery.forget_password(address.clone());
+        cx.spawn(async move |this, cx| {
+            let done = job.await;
+            let _ = this.update(cx, |session, cx| match done {
+                Ok(()) => forgotten(session, &address, cx),
+                Err(failure) => session.password_not_changed("forget_password", failure, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn password_not_changed(&self, operation: &str, failure: Failure, cx: &mut Context<Self>) {
+        let words = "Cannot save to the protected profile.";
+        let words = discovery_error(cx, words, operation, failure);
+        toast::show(
+            Toast::danger("Couldn't change the saved password", words),
+            cx,
+        );
+    }
+
+    /// The server took the password it was opened with: saved now if the
+    /// person chose that, and one saved before is deleted if they chose not
+    /// to any more.
+    fn settle_typed(&mut self, address: &str, cx: &mut Context<Self>) {
+        let typed = (self.connections.get_mut(address)).and_then(|l| l.typed.take());
+        let Some((password, save)) = typed else {
+            return;
+        };
+        self.save_typed = None;
+        if save {
+            self.save_password(address, password, cx);
+        } else if self.bookmarks.password(address).is_some() {
+            self.forget_password(address, cx);
+        }
     }
 
     // ---- What is on screen ------------------------------------------------
@@ -585,6 +726,10 @@ impl VoiceSession {
     /// channel the person is in.
     pub fn view_server(&mut self, address: &str, cx: &mut Context<Self>) {
         let already = self.viewed_address() == address;
+        if !already && self.flow.is_none() {
+            // Another server's form.
+            self.save_typed = None;
+        }
         self.viewed = Some(address.to_owned());
         self.wanted = self.wanted.take().filter(|(a, _)| a == address);
         if let Some(live) = self.connections.get(address) {
@@ -740,12 +885,15 @@ impl VoiceSession {
             // The core's own channel is one it goes back to: not while in
             // voice elsewhere, and without asking for its password. This one
             // is joined as any other, once connected.
+            let save = self.saves_typed(address);
+            let typed = password.clone().map(|password| (password, save));
             let how = Open::Person {
                 password,
                 channel: None,
             };
             self.open(address.to_owned(), how, cx);
             if let Some(live) = self.connections.get_mut(address) {
+                live.typed = typed;
                 live.go_to = channel;
             }
         }
@@ -863,6 +1011,7 @@ impl VoiceSession {
                     self.opened_first(address, cx);
                 }
                 self.after_view(address, old.as_ref(), had_voice, cx);
+                self.invite_answered(address, cx);
                 self.settle_voice(cx);
                 // Redrawn for a server that is neither on screen nor has
                 // voice only when what shows of it elsewhere changed: how
@@ -889,6 +1038,7 @@ impl VoiceSession {
             }
             Some(Update::Synchronising) => true,
             Some(Update::Reconnecting(attempt)) => {
+                self.links.unasked(address);
                 let rejoin = live
                     .view
                     .as_ref()
@@ -935,6 +1085,7 @@ impl VoiceSession {
             self.flow = None;
         }
         self.refresh_saved();
+        self.settle_typed(address, cx);
         self.link_joined(address, cx);
         let (land, go_to) = (self.connections.get_mut(address))
             .map(|l| (std::mem::take(&mut l.land), l.go_to.take()))
@@ -1255,9 +1406,10 @@ impl VoiceSession {
         }
     }
 
-    fn ended(&mut self, address: &str, error: Error, cx: &mut Context<Self>) {
+    pub(super) fn ended(&mut self, address: &str, error: Error, cx: &mut Context<Self>) {
         let had_voice = self.in_voice().is_some_and(|l| l.address == address);
         let loud = self.loud(address);
+        self.links.unasked(address);
         let Some(mut live) = self.connections.remove(address) else {
             return;
         };
@@ -1282,6 +1434,14 @@ impl VoiceSession {
             })
             .unwrap_or_default();
         let opened = live.opened;
+        // Marked as refused with the bookmark, too.
+        let refused = (self.bookmarks.password(address)).is_some_and(|p| p.refused);
+        if matches!(error, Error::SavedPasswordOver) {
+            for p in &mut self.bookmarks.passwords {
+                p.refused |= p.address == address;
+            }
+            self.refresh_passwords(cx);
+        }
         if let Some(s) = &self.sounds {
             s.end(
                 &mut live.sequence,
@@ -1294,6 +1454,8 @@ impl VoiceSession {
             );
         }
         if matches!(error, Error::Left) {
+            // The core deleted it along with the keys.
+            self.bookmarks.passwords.retain(|p| p.address != address);
             self.closed.insert(address.to_owned());
             cx.notify();
             return;
@@ -1349,7 +1511,7 @@ impl VoiceSession {
                     flow.needs_password = true;
                     flow.error = None;
                 }
-                Error::InviteOver => {
+                Error::InviteOver | Error::SavedPasswordOver => {
                     flow.step = Step::Address;
                     flow.needs_password = true;
                     flow.error = Some(voice_error(cx, error_words(&error), &error));
@@ -1381,6 +1543,8 @@ impl VoiceSession {
             Error::Discovery(Failure::Identity(_)) | Error::Identity => Ended::Identity,
             // Only one that was let in before knows an older password.
             Error::PasswordRequired if opened => Ended::Password(model::Asked::Changed),
+            Error::SavedPasswordOver => Ended::Password(model::Asked::Saved),
+            Error::PasswordRequired if refused => Ended::Password(model::Asked::Saved),
             Error::PasswordRequired => Ended::Password(model::Asked::Needed),
             Error::InviteOver => Ended::Password(model::Asked::InviteOver),
             Error::WrongPassword => Ended::Password(model::Asked::Wrong),
@@ -1454,6 +1618,12 @@ impl VoiceSession {
         if self.bookmarks.account != name || self.bookmarks.signed_in != signed_in {
             self.bookmarks.account = name;
             self.bookmarks.signed_in = signed_in;
+            // They are whoever's saved them: another account has its own.
+            if self.backend.is_some() || !signed_in {
+                self.bookmarks.passwords.clear();
+            }
+            self.save_typed = None;
+            self.refresh_passwords(cx);
             if signed_in {
                 self.next_link(cx);
                 self.closed.clear();
@@ -1679,6 +1849,8 @@ impl VoiceSession {
         }
         self.ended.remove(old);
         self.closed.remove(old);
+        // It was for the server there.
+        self.bookmarks.passwords.retain(|p| p.address != old);
         self.seen.remove(old);
         self.checks.retain(|a| a != old);
         if let Some(channel) = self.selected.remove(old) {
@@ -1699,6 +1871,7 @@ impl VoiceSession {
         let address = address.to_owned();
         let Some(b) = &self.backend else {
             self.bookmarks.info.retain(|i| i.address != address);
+            self.bookmarks.passwords.retain(|p| p.address != address);
             self.identity_forgotten(&address, cx);
             cx.notify();
             return;
@@ -1793,6 +1966,7 @@ impl VoiceSession {
         channel: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.save_typed = None;
         self.flow = Some(Flow {
             server: server.map(Into::into),
             address: server.unwrap_or_default().to_owned(),
@@ -1950,7 +2124,7 @@ impl VoiceSession {
             let _ = this.update(cx, |session, cx| {
                 match result {
                     Ok(_) => {
-                        session.refresh_saved();
+                        session.saved_servers_changed(cx);
                         session.trusted(&address, password, cx);
                     }
                     Err(failure) => {
@@ -2080,6 +2254,7 @@ impl VoiceSession {
         self.disconnect(&address, cx);
         let Some(b) = &self.backend else {
             self.saved.retain(|s| s.address != address);
+            self.bookmarks.passwords.retain(|p| p.address != address);
             self.closed.remove(&address);
             self.checks.retain(|a| *a != address);
             self.viewed = self.viewed.take().filter(|a| *a != address);
@@ -2213,6 +2388,7 @@ pub fn error_words(error: &Error) -> String {
         Error::PasswordRequired => "This server needs a password.",
         Error::WrongPassword => "That password is wrong.",
         Error::InviteOver => model::INVITE_OVER,
+        Error::SavedPasswordOver => model::SAVED_OVER,
         Error::Discovery(Failure::Identity(_)) | Error::Identity => {
             "This server's identity doesn't match the one saved."
         }

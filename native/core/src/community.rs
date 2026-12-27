@@ -390,6 +390,9 @@ pub(crate) fn member_info(v: &Value) -> Option<MemberInfo> {
     })
 }
 
+/// The server feature for `Request::OpenInvite`.
+pub const OPENS_INVITES: &str = "invite.open";
+
 /// A request for the server, answered in `Community::result`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
@@ -453,6 +456,11 @@ pub enum Request {
     ListInvites,
     /// Stop an invite working, by its token.
     RevokeInvite(zeroize::Zeroizing<String>),
+    /// Ask where an invite to this server leads, being on it already
+    /// ([`OPENS_INVITES`]). The caller's number comes back
+    /// with the answer in `opened_invite`; one the connection ends before is
+    /// never answered.
+    OpenInvite(u64, crate::invite::Link),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -559,11 +567,23 @@ pub struct Community {
     /// The channel the link just used leads to, in the first session after
     /// joining with one. It may be gone, or not for this person to see.
     pub invite_channel: Option<String>,
+    /// The answer to the last `Request::OpenInvite`, by its number: the
+    /// channel the invite leads to, if any, or why it no longer works.
+    pub opened_invite: Option<(u64, Result<Option<String>, String>)>,
+    /// This person's notification settings for the server, as the unread
+    /// counts follow them.
+    pub notify: std::sync::Arc<crate::voice_settings::ServerNotify>,
     /// The latest outcome and its sequence number, which grows with each.
     pub result: Option<(u64, Outcome)>,
 }
 
 impl Community {
+    /// What this server can show of the person's status: not the emoji of
+    /// another server.
+    pub(crate) fn status_here(&self) -> Option<crate::status::CustomStatus> {
+        (self.status.as_ref()?).for_server(&self.server.id, &self.emojis)
+    }
+
     /// Where links to this server lead: the public address it gave, else the
     /// one this session reached it by.
     pub fn invite_address(&self) -> Option<crate::invite::Reached> {
@@ -692,6 +712,8 @@ pub(crate) enum Pending {
     SavedStatus,
     /// `RefreshInfo`: no outcome either way.
     Refresh,
+    /// `OpenInvite`, by its number.
+    Opened(u64),
     Page {
         after: Option<u64>,
         page: u32,
@@ -994,6 +1016,10 @@ impl Tracker {
             Request::RevokeInvite(token) => {
                 Ok((json!({"op":"invite.revoke","token":*token}), plain(Kind::RevokeInvite)))
             }
+            Request::OpenInvite(number, link) => Ok((
+                json!({"op":"invite.open","token":link.token()}),
+                Pending::Opened(number),
+            )),
             // Answered by the session from its pins.
             Request::SecurityCode(_) | Request::ConfirmCode(..) => return None,
         };
@@ -1070,6 +1096,16 @@ impl Tracker {
                     view.info = Some(info);
                     view.info_at = Some(Instant::now());
                 }
+                Some(Follow::Nothing)
+            }
+            Pending::Opened(number) => {
+                view.opened_invite = Some((
+                    number,
+                    match ok {
+                        true => Ok(plain_id(&reply["channelId"], 128)),
+                        false => Err(refusal(reply)),
+                    },
+                ));
                 Some(Follow::Nothing)
             }
             Pending::Page { after, page } => {
@@ -1405,6 +1441,49 @@ mod picture_tests {
                 ..Default::default()
             }),
         }
+    }
+
+    #[test]
+    fn an_invite_is_opened_while_connected() {
+        let (mut view, mut asks) = (Community::default(), Tracker::default());
+        let mut ask = |reply: Value| {
+            let link = crate::invite::Link::new("home", 9987, [1; 32], "AbCdEfGhIjKlMnOpQrSt_-");
+            let request = Request::OpenInvite(7, link.unwrap());
+            assert!(!format!("{request:?}").contains("AbCd"));
+            let (record, pending) = asks.prepare(&mut view, request).unwrap();
+            assert_eq!(
+                record,
+                json!({"op":"invite.open","token":"AbCdEfGhIjKlMnOpQrSt_-"})
+            );
+            asks.sent(7, pending);
+            assert_eq!(asks.reply(&mut view, &reply), Some(Follow::Nothing));
+            // Not among the outcomes, which are told as failed requests.
+            assert_eq!(view.result, None);
+            view.opened_invite.take().unwrap()
+        };
+        assert_eq!(
+            ask(json!({"re":7,"ok":true,"channelId":"c1"})),
+            (7, Ok(Some("c1".into())))
+        );
+        assert_eq!(
+            ask(json!({"re":7,"ok":true,"channelId":null})),
+            (7, Ok(None))
+        );
+        assert_eq!(
+            ask(json!({"re":7,"ok":false,"error":"invite_invalid",
+                "message":"This invite is no longer valid."})),
+            (7, Err("This invite is no longer valid.".into()))
+        );
+        assert_eq!(
+            ask(
+                json!({"re":7,"ok":false,"error":"slow_down","retryAfter":1500,
+                "message":"You're opening invites too quickly."})
+            ),
+            (
+                7,
+                Err("You're opening invites too quickly. Try again in 2 s.".into())
+            )
+        );
     }
 
     #[test]

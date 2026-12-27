@@ -41,8 +41,12 @@ The app's link to one **Voice server**. Several are open at once, one for each *
 _Avoid_: Session, call
 
 **Stay connected**:
-A **Bookmark**'s switch that has the app keep a **Connection** to its server whenever it is running. On for every bookmark until turned off, and kept on this computer only. A server that wants its password, or whose certificate the person hasn't confirmed, waits for them with a mark in the **Server rail**.
+A **Bookmark**'s switch that has the app keep a **Connection** to its server whenever it is running. On for every bookmark until turned off, and kept on this computer only. A server that wants its password and has no **Saved password**, or whose certificate the person hasn't confirmed, waits for them with a mark in the **Server rail**.
 _Avoid_: Connect on startup (an older mark, which only says where a launch goes), auto-connect
+
+**Saved password**:
+A **Voice server**'s password that the person had the app keep, so that it connects without asking. Off for every **Bookmark** until turned on. Encrypted, on this computer only, for one account and one server's identity; never synced or shown.
+_Avoid_: Remembered password, stored login
 
 **Channel**:
 A named place on a **Voice server** where people talk, with its own text chat. A connected person sits in one channel or in none. Where the difference matters it is called a voice channel, as opposed to a **Text channel**.
@@ -169,7 +173,7 @@ A named group of **Bookmarks**, one level deep, kept on this computer only along
 _Avoid_: Group, category (a category groups **Channels**)
 
 **Server rail**:
-The column down the left of the window, in both modes, with Messages, **All servers**, a button for each **Bookmark** in its folders' order, and one to add a server or folder. Each server's button has marks for its unread mentions and its **Connection**, and a sign on the one voice is on. Clicking a server shows it and changes no **Connection**. Only shown while signed in.
+The column down the left of the window, in both modes, with Messages, **All servers**, a button for each **Bookmark** in its folders' order, and one to add a server or folder. Each server's button has marks for its unread mentions, its other unread messages and its **Connection**, and a sign on the one voice is on. Clicking a server shows it and changes no **Connection**. Only shown while signed in.
 _Avoid_: Server list, dock, sidebar (that is the column with a server's **Channels**)
 
 **All servers**:

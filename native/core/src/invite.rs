@@ -912,7 +912,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn saved(host: &str, pin: Option<[u8; 32]>, id: Option<&str>) -> Bookmark {
+    pub(crate) fn saved(host: &str, pin: Option<[u8; 32]>, id: Option<&str>) -> Bookmark {
         Bookmark {
             host: host.into(),
             port: NonZeroU16::new(9987).unwrap(),
@@ -923,7 +923,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn servers(list: Vec<Bookmark>) -> Servers {
+    pub(crate) fn servers(list: Vec<Bookmark>) -> Servers {
         Servers::checked(list, None).unwrap()
     }
 
@@ -1180,7 +1180,17 @@ pub(crate) mod tests {
     );
 
     /// A server's `/api/info` on a local port, and its certificate.
-    pub(crate) async fn server((leaf, key): Pair) -> (u16, [u8; 32]) {
+    pub(crate) async fn server(pair: Pair) -> (u16, [u8; 32]) {
+        // Nobody signs in here.
+        server_with(pair, |body| panic!("a sign-in: {body}")).await
+    }
+
+    /// As `server`, with `login` answering each sign-in's body: the status
+    /// and body to give back.
+    pub(crate) async fn server_with(
+        (leaf, key): Pair,
+        login: impl Fn(Value) -> (u16, Value) + Send + 'static,
+    ) -> (u16, [u8; 32]) {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let leaf = CertificateDer::from_pem_slice(leaf).unwrap();
@@ -1201,17 +1211,37 @@ pub(crate) mod tests {
                 let Ok(mut tls) = acceptor.accept(tcp).await else {
                     continue;
                 };
-                let mut head = [0; 4096];
-                let n = tls.read(&mut head).await.unwrap();
-                let head = String::from_utf8_lossy(&head[..n]).into_owned();
-                // The invite is not shown to a server before the person agrees.
-                assert!(head.starts_with("GET /api/info ") && !head.contains(TOKEN));
-                let body = json!({"protocol":2,"serverId":"srv","passwordRequired":true,
-                    "online":3,"maxUsers":64,"version":"1.7.0","name":"Night\u{202e} Owls",
-                    "features":["invite","invite.member"]})
-                .to_string();
+                let mut asked = Vec::new();
+                let (head, body) = loop {
+                    let mut piece = [0; 4096];
+                    let n = tls.read(&mut piece).await.unwrap();
+                    asked.extend_from_slice(&piece[..n]);
+                    let text = String::from_utf8_lossy(&asked).into_owned();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        assert!(n > 0, "half a request");
+                        continue;
+                    };
+                    let whole = (head.lines())
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .map_or(0, |(_, n)| n.trim().parse().unwrap());
+                    if body.len() >= whole {
+                        break (head.to_owned(), body.to_owned());
+                    }
+                };
+                let (status, body) = if head.starts_with("GET /api/info ") {
+                    // The invite is not shown to a server before the person agrees.
+                    assert!(!head.contains(TOKEN));
+                    let info = json!({"protocol":2,"serverId":"srv","passwordRequired":true,
+                        "online":3,"maxUsers":64,"version":"1.7.0","name":"Night\u{202e} Owls",
+                        "features":["invite","invite.member"]});
+                    (200, info)
+                } else {
+                    login(serde_json::from_str(&body).unwrap())
+                };
+                let body = body.to_string();
                 let reply = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} Answer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = tls.write_all(reply.as_bytes()).await;

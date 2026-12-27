@@ -48,6 +48,9 @@ pub struct Live {
     pub(in crate::screens::voice) not_whispered: u64,
     /// The last password refusal that opened the prompt.
     pub(super) password_asks: u64,
+    /// The password it was opened with, and whether to save it once the
+    /// server took it. Never shown or logged.
+    pub(super) typed: Option<(Zeroizing<String>, bool)>,
     /// The old device to remove once a key reset has connected again.
     pub(super) pending_removal: Option<String>,
     /// What decides the sounds for its changes.
@@ -109,9 +112,15 @@ impl Live {
         (self.now()).map_or(0, |v| v.text.badges.values().map(|b| b.mentions).sum())
     }
 
+    /// Whether a channel the person would see marked in the sidebar has
+    /// something unread: not one they muted, nor any of a muted server.
     fn unread(&self) -> bool {
-        self.now()
-            .is_some_and(|v| v.text.badges.values().any(|b| b.unread > 0))
+        self.now().is_some_and(|v| {
+            (v.channels.iter().filter_map(model::channel)).any(|c| {
+                (v.text.badges.get(c.id)).is_some_and(|b| b.unread > 0 || b.mentions > 0)
+                    && !v.community.notify.muted_in(c.id)
+            })
+        })
     }
 }
 
@@ -150,7 +159,10 @@ pub enum ServerState {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ServerSignal {
     pub state: ServerState,
+    /// Unread mentions of this person: the only thing counted in red.
     pub mentions: usize,
+    /// Something is unread in a channel that isn't muted, a mention or not:
+    /// a quiet dot, never a number and never a notification.
     pub unread: bool,
     /// This person is in voice there.
     pub voice: bool,
@@ -1155,6 +1167,167 @@ mod tests {
             assert_eq!(s.server_signal(STUDY).state, ServerState::Lost);
             s.disconnect(STUDY, cx);
             assert_eq!(s.server_signal(STUDY), ServerSignal::default());
+        });
+    }
+
+    #[gpui::test]
+    fn unread_follows_what_is_muted_and_read(cx: &mut TestAppContext) {
+        use invid_core::voice_settings::{ChannelNotify, ServerNotify};
+        let session = two(cx);
+        session.update(cx, |s, cx| {
+            let id = {
+                let view = view_of(s, STUDY);
+                (view.channels.iter().filter_map(model::channel).next())
+                    .map(|c| c.id.to_owned())
+                    .unwrap()
+            };
+            let unread = |channel: &str, unread, mentions| {
+                let badge = invid_core::text::Badge {
+                    unread,
+                    mentions,
+                    ..Default::default()
+                };
+                Arc::new(HashMap::from([(channel.to_owned(), badge)]))
+            };
+            let told = |s: &VoiceSession| {
+                let signal = s.server_signal(STUDY);
+                (signal.unread, signal.mentions)
+            };
+            changed(s, FNS, cx, |v| v.text.badges = Default::default());
+            changed(s, STUDY, cx, |v| v.text.badges = unread(&id, 4, 0));
+            assert_eq!(told(s), (true, 0));
+            // Nothing the Voice tool, the tray or the title counts.
+            assert_eq!(super::super::signal(s), VoiceSignal::Connected);
+            // Muted after it came: the channel, or the server.
+            let mut channel = ServerNotify::default();
+            channel.set_channel(
+                &id,
+                ChannelNotify {
+                    muted: true,
+                    ..Default::default()
+                },
+            );
+            let server = ServerNotify {
+                muted: true,
+                ..Default::default()
+            };
+            for muted in [channel, server] {
+                changed(s, STUDY, cx, |v| v.community.notify = Arc::new(muted));
+                assert_eq!(told(s), (false, 0));
+            }
+            changed(s, STUDY, cx, |v| v.community.notify = Default::default());
+            assert_eq!(told(s), (true, 0));
+            // Read, or in a channel that is no longer there.
+            changed(s, STUDY, cx, |v| v.text.badges = Default::default());
+            assert_eq!(told(s), (false, 0));
+            changed(s, STUDY, cx, |v| v.text.badges = unread("gone", 4, 0));
+            assert_eq!(told(s), (false, 0));
+            // A mention has the dot beside its count.
+            changed(s, STUDY, cx, |v| v.text.badges = unread(&id, 0, 2));
+            assert_eq!(told(s), (true, 2));
+        });
+    }
+
+    fn secret(text: &str) -> Option<Zeroizing<String>> {
+        Some(Zeroizing::new(text.to_owned()))
+    }
+
+    #[gpui::test]
+    fn a_typed_password_is_saved_once_the_server_took_it(cx: &mut TestAppContext) {
+        let session = two(cx);
+        session.update(cx, |s, cx| {
+            let view = view_of(s, STUDY);
+            let saved = |s: &VoiceSession| std::mem::take(&mut *s.kept_passwords.borrow_mut());
+            let ready = |s: &mut VoiceSession, cx: &mut Context<VoiceSession>| {
+                s.apply(STUDY, Some(Update::Ready(view.clone())), cx);
+            };
+            // Off unless ticked.
+            s.connect(STUDY, secret("one"), None, cx);
+            ready(s, cx);
+            assert!(saved(s).is_empty() && s.bookmarks.password(STUDY).is_none());
+            // Ticked, and refused: nothing is saved, and it stays ticked.
+            s.set_save_typed(true, cx);
+            s.connect(STUDY, secret("two"), None, cx);
+            s.ended(STUDY, Error::WrongPassword, cx);
+            assert!(saved(s).is_empty() && s.saves_typed(STUDY));
+            s.connect(STUDY, secret("three"), None, cx);
+            assert!(saved(s).is_empty());
+            ready(s, cx);
+            assert_eq!(saved(s), [(STUDY.to_owned(), "three".to_owned())]);
+            assert!(s.bookmarks.password(STUDY).is_some());
+            // From then on it is ticked by itself, there only.
+            assert!(s.saves_typed(STUDY) && !s.saves_typed(FNS));
+            // Unticked, the one saved goes.
+            s.set_save_typed(false, cx);
+            s.connect(STUDY, secret("four"), None, cx);
+            ready(s, cx);
+            assert!(saved(s).is_empty() && s.bookmarks.password(STUDY).is_none());
+            // Nowhere to be read.
+            assert!(!format!("{:?} {:?}", s.flow, s.bookmarks).contains("three"));
+        });
+    }
+
+    #[gpui::test]
+    fn a_refused_saved_password_asks_and_is_not_tried_again(cx: &mut TestAppContext) {
+        let session = two(cx);
+        session.update(cx, |s, cx| {
+            s.save_password(STUDY, secret("old").unwrap(), cx);
+            s.drop_connection(STUDY, cx);
+            s.keep_up(cx);
+            assert_eq!(*s.opened.borrow(), [(STUDY.to_owned(), "background")]);
+            s.ended(STUDY, Error::SavedPasswordOver, cx);
+            let ended = s.ended_at(STUDY).unwrap();
+            assert_eq!(ended.why, Ended::Password(model::Asked::Saved));
+            assert!(ended.quiet);
+            assert_eq!(s.server_signal(STUDY).state, ServerState::Needs);
+            // Still saved, and nothing opens it again.
+            assert!(s.bookmarks.password(STUDY).unwrap().refused);
+            s.keep_up(cx);
+            assert_eq!(s.opened.borrow().len(), 1);
+            // Opened by the person it says the same: not sent, but refused.
+            s.connect(STUDY, None, None, cx);
+            s.ended(STUDY, Error::PasswordRequired, cx);
+            let why = s.ended_at(STUDY).unwrap().why.clone();
+            assert_eq!(why, Ended::Password(model::Asked::Saved));
+            // A new one connects it.
+            s.opened.borrow_mut().clear();
+            s.save_password(STUDY, secret("new").unwrap(), cx);
+            assert!(!s.bookmarks.password(STUDY).unwrap().refused);
+            assert_eq!(*s.opened.borrow(), [(STUDY.to_owned(), "background")]);
+        });
+    }
+
+    #[gpui::test]
+    fn a_saved_password_goes_with_its_bookmark(cx: &mut TestAppContext) {
+        let session = two(cx);
+        session.update(cx, |s, cx| {
+            let keep = |s: &mut VoiceSession, cx: &mut Context<VoiceSession>| {
+                s.save_password(STUDY, secret("x").unwrap(), cx);
+                assert!(s.bookmarks.password(STUDY).is_some());
+            };
+            keep(s, cx);
+            s.forget_password(STUDY, cx);
+            assert!(s.bookmarks.password(STUDY).is_none());
+            keep(s, cx);
+            s.forget_identity(STUDY, cx);
+            assert!(s.bookmarks.password(STUDY).is_none());
+            // Leaving the server.
+            keep(s, cx);
+            s.ended(STUDY, Error::Left, cx);
+            assert!(s.bookmarks.password(STUDY).is_none());
+            // Signed out, nobody's are shown.
+            keep(s, cx);
+            s.set_account(Some("ben".into()), cx);
+            assert!(s.bookmarks.password(STUDY).is_some());
+            s.set_account(None, cx);
+            assert!(s.bookmarks.password(STUDY).is_none());
+            keep(s, cx);
+            let moved = "elsewhere:9987";
+            drop(s.edit_bookmark(STUDY.into(), "Study".into(), moved.into(), cx));
+            assert!(s.bookmarks.passwords.is_empty());
+            s.save_password(moved, secret("x").unwrap(), cx);
+            s.remove(moved, cx);
+            assert!(s.bookmarks.passwords.is_empty());
         });
     }
 

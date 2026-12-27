@@ -402,8 +402,12 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
     let (saved, live_now, ended) = match state {
         "voice-empty" => (Vec::new(), None, None),
         "voice-connect" => (Vec::new(), None, None),
+        "voice-connect-password" => (servers(), None, None),
         "voice-saved" => (servers(), None, None),
-        "voice-bookmarks" | "voice-bookmarks-conflict" => {
+        "voice-bookmarks"
+        | "voice-bookmarks-conflict"
+        | "voice-bookmarks-password"
+        | "voice-bookmarks-password-refused" => {
             (bookmarked(), Some(live(Some(server_view()), None)), None)
         }
         "voice-bookmarks-empty" => (Vec::new(), None, None),
@@ -548,6 +552,15 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
     if state == "voice-connect" {
         entity.update(cx, |s, cx| s.open_connect(None, cx));
     }
+    if state == "voice-connect-password" {
+        // The server asked for its password, and saving it is ticked.
+        entity.update(cx, |s, cx| {
+            let address = s.saved[0].address.clone();
+            s.open_connect(Some(&address), cx);
+            s.ended(&address, invid_core::session::Error::PasswordRequired, cx);
+            s.set_save_typed(true, cx);
+        });
+    }
     if state.starts_with("voice-bookmarks") {
         entity.update(cx, |s, _| s.bookmarks = bookmarks(state));
     }
@@ -614,7 +627,7 @@ fn place(name: &str, address: &str, channels: &[(&str, &[&str])]) -> Live {
 }
 
 /// Several servers at once: ben in voice on Invid Comms, two more connected
-/// (one with mentions), one being won back, one wanting its password, and
+/// (one with mentions, one with other unread messages), one being won back, one wanting its password, and
 /// one that doesn't stay connected.
 fn rail_session(state: &str, cx: &mut gpui::Context<VoiceSession>) -> VoiceSession {
     use super::session::checks::Answer;
@@ -729,7 +742,16 @@ fn rail_session(state: &str, cx: &mut gpui::Context<VoiceSession>) -> VoiceSessi
         s.fixture_ended(end(PRACTICE, "Team practice", why, false));
     }
     if !state.starts_with("browse") {
-        s.fixture_live(place("Work", WORK, &[("Stand-up", &["ivy"])]));
+        let mut work = place("Work", WORK, &[("Stand-up", &["ivy"])]);
+        // Unread messages, none of them a mention.
+        if let Some(view) = &mut work.view {
+            let badge = Badge {
+                unread: 4,
+                ..Default::default()
+            };
+            view.text.badges = Arc::new([("Stand-up".to_owned(), badge)].into());
+        }
+        s.fixture_live(work);
     }
     match state {
         "browse-checking" => {}
@@ -865,6 +887,15 @@ fn bookmarks(state: &str) -> super::session::Bookmarks {
         pending,
         signed_in: true,
         account: Some("ben".into()),
+        passwords: match state {
+            "voice-bookmarks-password" | "voice-bookmarks-password-refused" => {
+                vec![invid_core::server_password::SavedPassword {
+                    address: saved[0].address.clone(),
+                    refused: state.ends_with("refused"),
+                }]
+            }
+            _ => Vec::new(),
+        },
     }
 }
 
@@ -984,7 +1015,7 @@ pub(super) fn watch_view(state: &str) -> invid_core::watch::View {
 }
 
 /// The voice states the preview can show.
-pub const STATES: [&str; 40] = [
+pub const STATES: [&str; 43] = [
     "voice-watch",
     "voice-watch-queue",
     "voice-watch-viewer",
@@ -994,7 +1025,10 @@ pub const STATES: [&str; 40] = [
     "voice-bookmarks",
     "voice-bookmarks-conflict",
     "voice-bookmarks-empty",
+    "voice-bookmarks-password",
+    "voice-bookmarks-password-refused",
     "voice-connect",
+    "voice-connect-password",
     "voice-look",
     "voice-look-channel",
     "rail",

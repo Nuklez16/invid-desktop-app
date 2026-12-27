@@ -91,6 +91,17 @@ struct Server {
     remedy: Option<menus::Remedy>,
 }
 
+/// Beside the name of a server with unread messages, none a mention.
+fn unread_dot(address: &str) -> gpui::Div {
+    let selector = format!("browse-unread-{address}");
+    div()
+        .debug_selector(move || selector)
+        .flex_none()
+        .size(sp(8.))
+        .rounded_full()
+        .bg(theme::TEXT)
+}
+
 /// A folder's ID and name, None for the servers in none, and its servers.
 type Group = (Option<(String, String)>, Vec<Server>);
 
@@ -782,7 +793,11 @@ impl VoiceScreen {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(s.name.clone()),
                             )
-                            .when(s.mentions > 0, |d| d.child(Count::new(s.mentions))),
+                            .map(|d| match (s.mentions, signal.unread) {
+                                (0, false) => d,
+                                (0, true) => d.child(unread_dot(&s.address)),
+                                (n, _) => d.child(Count::new(n)),
+                            }),
                     )
                     .child(
                         div()

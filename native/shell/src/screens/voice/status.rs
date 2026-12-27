@@ -94,6 +94,9 @@ pub struct StatusEditor {
     session: Entity<VoiceSession>,
     field: Entity<TextField>,
     emoji: Option<String>,
+    /// The server whose emoji it is, if it is one of a server's: the others
+    /// can't show it, and aren't sent it.
+    emoji_from: Option<String>,
     ends: Ends,
     /// The status the fields were filled from.
     loaded: Option<CustomStatus>,
@@ -127,6 +130,7 @@ impl StatusEditor {
             session,
             field,
             emoji: None,
+            emoji_from: None,
             ends: Ends::of(None),
             loaded: None,
             dialog,
@@ -152,6 +156,7 @@ impl StatusEditor {
         let text = status.as_ref().map_or("", |s| s.text.as_str());
         self.field.update(cx, |f, cx| f.set_value(text, cx));
         self.emoji = status.as_ref().and_then(|s| s.emoji.clone());
+        self.emoji_from = status.as_ref().and_then(|s| s.from.clone());
         self.ends = Ends::of(status.as_ref());
         self.loaded = status;
     }
@@ -160,6 +165,7 @@ impl StatusEditor {
         let loaded = self.loaded.as_ref();
         self.field.read(cx).value() != loaded.map_or("", |s| s.text.as_str())
             || self.emoji != loaded.and_then(|s| s.emoji.clone())
+            || self.emoji_from != loaded.and_then(|s| s.from.clone())
             || self.ends != Ends::of(loaded)
     }
 
@@ -179,7 +185,17 @@ impl StatusEditor {
 
     fn made(&self, cx: &App) -> Result<Option<CustomStatus>, &'static str> {
         let text = self.field.read(cx).value();
-        CustomStatus::new(text, self.emoji.as_deref(), self.ends.until())
+        let made = CustomStatus::new(text, self.emoji.as_deref(), self.ends.until())?;
+        Ok(made.map(|s| s.picked_on(self.emoji_from.as_deref())))
+    }
+
+    /// An emoji picked from what the server on screen offers.
+    fn picked(&mut self, emoji: String, cx: &mut Context<Self>) {
+        self.emoji_from = (self.session.read(cx).connected_view())
+            .filter(|_| invid_core::status::is_custom(&emoji))
+            .map(|v| v.community.server.id.clone());
+        self.emoji = Some(emoji);
+        cx.notify();
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -210,10 +226,7 @@ impl StatusEditor {
         }
         let this = cx.entity();
         let pick = move |emoji: String, cx: &mut App| {
-            this.update(cx, |s, cx| {
-                s.emoji = Some(emoji);
-                cx.notify();
-            });
+            this.update(cx, |s, cx| s.picked(emoji, cx));
         };
         let items = super::chat::emoji_items(&self.session, std::rc::Rc::new(pick), cx);
         context_menu::open(e.position(), items, window, cx);
@@ -226,7 +239,10 @@ impl StatusEditor {
             .ok()
             .flatten();
         let session = self.session.clone();
-        let view = session.read(cx).connected_view().cloned();
+        // Another server's of the same name is another picture.
+        let view = (session.read(cx).connected_view())
+            .filter(|v| (self.emoji_from.as_ref()).is_none_or(|id| *id == v.community.server.id))
+            .cloned();
         let picture = match (&glyph, &view) {
             (Some(s), Some(v)) => line(&session, v, s, cx).picture,
             _ => None,
@@ -331,6 +347,7 @@ impl Render for StatusEditor {
                                 .medium()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.emoji = None;
+                                    this.emoji_from = None;
                                     cx.notify();
                                 })),
                         )
@@ -384,6 +401,31 @@ mod tests {
             let session = crate::screens::voice::fixtures::session("nickname-members", cx);
             VoiceScreen::new(session, window, cx)
         })
+    }
+
+    #[gpui::test]
+    fn a_servers_emoji_is_noted_as_its_own(cx: &mut TestAppContext) {
+        let (screen, cx) = screen(cx);
+        let id = screen.update_in(cx, |s, window, cx| {
+            s.open_ask(Ask::Status, window, cx);
+            let view = s.session.read(cx).connected_view().unwrap();
+            view.community.server.id.clone()
+        });
+        let editor = screen.read_with(cx, |s, _| s.status.clone()).unwrap();
+        editor.update(cx, |e, cx| {
+            let from = |e: &StatusEditor, cx: &App| e.made(cx).unwrap().unwrap().from;
+            assert_eq!(from(e, cx), None);
+            e.picked(":party:".into(), cx);
+            assert_eq!(from(e, cx), Some(id));
+            assert!(e.touched(cx));
+            // Loaded again, it is still that server's.
+            let made = e.made(cx).unwrap();
+            e.load(made, cx);
+            assert!(!e.touched(cx) && from(e, cx).is_some());
+            // A standard one is everyone's.
+            e.picked("🎮".into(), cx);
+            assert_eq!(from(e, cx), None);
+        });
     }
 
     #[gpui::test]

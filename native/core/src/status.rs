@@ -21,6 +21,10 @@ pub struct CustomStatus {
     pub emoji: Option<String>,
     /// When it ends, in ms since the epoch; None until it is cleared.
     pub until: Option<u64>,
+    /// The identity of the server whose own emoji it is. Kept here only, to
+    /// send the emoji to no other (`for_server`). None for a standard emoji,
+    /// for a status read from a server, and for one saved by 1.11.0 or before.
+    pub from: Option<String>,
 }
 
 /// The name in `:name:`, as a server's emoji are named.
@@ -31,6 +35,11 @@ fn custom_name(emoji: &str) -> Option<&str> {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
     .then_some(name)
+}
+
+/// Whether an emoji is one of a server's own.
+pub fn is_custom(emoji: &str) -> bool {
+    custom_name(emoji).is_some()
 }
 
 /// An emoji as far as the app can tell: `:name:`, or one short run of
@@ -80,6 +89,7 @@ impl CustomStatus {
             text: text.to_owned(),
             emoji: picked.and_then(emoji),
             until,
+            from: None,
         };
         Ok((!status.is_empty()).then_some(status))
     }
@@ -97,11 +107,50 @@ impl CustomStatus {
             text: text.trim().to_owned(),
             emoji: value["emoji"].as_str().and_then(emoji),
             until: value["until"].as_u64(),
+            from: None,
         };
         (!status.is_empty()).then_some(status)
     }
 
-    /// As `voice.state` and the settings file hold it.
+    /// Notes the server whose emoji was picked, if it is one of a server's.
+    pub fn picked_on(mut self, server: Option<&str>) -> Self {
+        let custom = self.emoji.as_deref().is_some_and(is_custom);
+        self.from = server.filter(|_| custom).map(str::to_owned);
+        self
+    }
+
+    /// The status to show on one server: the emoji of another is left out,
+    /// and a status that was only that emoji is none there. `known` are the
+    /// server's own, which decide where the status doesn't say whose it is.
+    pub(crate) fn for_server(&self, server: &str, known: &[Emoji]) -> Option<Self> {
+        let theirs = match &self.from {
+            _ if self.glyph().is_some() => true,
+            Some(from) => from == server,
+            None => self.picture(known).is_some(),
+        };
+        let shown = Self {
+            emoji: self.emoji.clone().filter(|_| theirs),
+            ..self.clone()
+        };
+        (!shown.is_empty()).then_some(shown)
+    }
+
+    /// Read from the settings file (`to_saved`).
+    pub(crate) fn read_saved(value: &Value) -> Option<Self> {
+        let from = value["emojiServer"].as_str().filter(|id| id.len() <= 128);
+        Some(Self::read(value)?.picked_on(from))
+    }
+
+    /// As the settings file holds it.
+    pub(crate) fn to_saved(&self) -> Value {
+        let mut value = self.to_json();
+        if let Some(from) = &self.from {
+            value["emojiServer"] = json!(from);
+        }
+        value
+    }
+
+    /// As `voice.state` holds it.
     pub(crate) fn to_json(&self) -> Value {
         let mut value = json!({"text": self.text});
         if let Some(emoji) = &self.emoji {
@@ -279,6 +328,39 @@ mod tests {
         assert_eq!(status.picture(&[]), None);
         assert_eq!(status.words(&[]), "Raiding");
         assert_eq!(status.glyph(), None);
+    }
+
+    #[test]
+    fn a_servers_emoji_is_sent_to_no_other_server() {
+        let made = |text: &str, emoji| CustomStatus::new(text, Some(emoji), Some(9)).unwrap();
+        let party = [Emoji {
+            id: "e1".into(),
+            name: "party".into(),
+        }];
+        let on = |s: &CustomStatus, server: &str| {
+            s.for_server(server, &party)
+                .map(|s| (s.text, s.emoji, s.until))
+        };
+        let own = made("Raiding", ":party:").unwrap().picked_on(Some("x"));
+        let whole = Some(("Raiding".to_owned(), Some(":party:".to_owned()), Some(9)));
+        assert_eq!(on(&own, "x"), whole);
+        // The same name there is another picture.
+        assert_eq!(on(&own, "y"), Some(("Raiding".into(), None, Some(9))));
+        // With nothing else to show, there is no status there.
+        let alone = made("", ":party:").unwrap().picked_on(Some("x"));
+        assert!(on(&alone, "x").is_some());
+        assert_eq!(on(&alone, "y"), None);
+        // A standard one goes everywhere.
+        let game = made("Raiding", "🎮").unwrap().picked_on(Some("x"));
+        assert_eq!(game.from, None);
+        assert_eq!(on(&game, "y").unwrap().1.as_deref(), Some("🎮"));
+        // One saved before this was kept goes where there is one of its name.
+        let old = made("Raiding", ":party:").unwrap();
+        assert_eq!(on(&old, "x"), whole);
+        assert_eq!(old.for_server("x", &[]).unwrap().emoji, None);
+        // Whose it is stays on this computer.
+        assert!(!own.to_json().to_string().contains("emojiServer"));
+        assert_eq!(CustomStatus::read_saved(&own.to_saved()), Some(own));
     }
 
     #[test]

@@ -676,7 +676,7 @@ impl Discovery {
 
     /// Remove the saved server at `address`, as `address()` gives it. Its own
     /// session must end first (`Busy` otherwise); those to other servers are
-    /// not disturbed. This computer's keys are kept.
+    /// not disturbed. This computer's keys are kept; its password isn't.
     pub fn remove(&self, address: &str) -> impl Future<Output = Result<(), Failure>> + use<> {
         let profile = self.profile.clone();
         let (connections, edits) = (self.connections.clone(), self.edits.clone());
@@ -867,8 +867,9 @@ impl Discovery {
         async move { job.await.map_err(|_| AddError::Busy)? }
     }
 
-    /// Forgets the certificate and identity of the bookmark at `address`:
-    /// its next connection asks about it as a new server.
+    /// Forgets the certificate and identity of the bookmark at `address`,
+    /// and its saved password: its next connection asks about it as a new
+    /// server.
     pub fn forget(&self, address: &str) -> impl Future<Output = Result<(), Failure>> + use<> {
         let profile = self.profile.clone();
         let edits = self.edits.clone();
@@ -880,9 +881,66 @@ impl Discovery {
                 .at(&address)
                 .ok_or(Failure::InvalidBookmark)
                 .and_then(|i| servers.forgotten(i).map_err(|_| Failure::InvalidBookmark))?;
+            // Its password was for the server that was there. The next one to
+            // answer may be another.
+            (profile.forget_password(&address, None)).map_err(|_| Failure::Storage)?;
             profile.replace_servers(next).map_err(|_| Failure::Storage)
         });
         async move { job.await.map_err(|_| Failure::Transport)? }
+    }
+
+    /// Saves the password of the bookmark at `address`, on this computer and
+    /// for the signed-in account only: "Save password". `server` is the
+    /// identity of the server that took it, where one did. Connections made
+    /// from then on use it whenever they were given none.
+    pub fn save_password(
+        &self,
+        address: String,
+        server: Option<String>,
+        password: zeroize::Zeroizing<String>,
+    ) -> impl Future<Output = Result<(), Failure>> + use<> {
+        let (profile, edits) = (self.profile.clone(), self.edits.clone());
+        let job = self.runtime.spawn(async move {
+            let _edit = edits.lock_owned().await;
+            let user = profile.remembered().await.ok().flatten();
+            let user = user.ok_or(Failure::Storage)?.id;
+            let servers = profile.servers();
+            let index = servers.at(&address).ok_or(Failure::InvalidBookmark)?;
+            let server = (servers.bookmarks()[index].server_id.clone()).or(server);
+            profile
+                .keep_password(&address, user, server.as_deref(), &password)
+                .map_err(|_| Failure::Storage)
+        });
+        async move { job.await.map_err(|_| Failure::Transport)? }
+    }
+
+    /// Deletes the password the signed-in account saved for a bookmark.
+    pub fn forget_password(
+        &self,
+        address: String,
+    ) -> impl Future<Output = Result<(), Failure>> + use<> {
+        let profile = self.profile.clone();
+        let job = self.runtime.spawn(async move {
+            let user = profile.remembered().await.ok().flatten();
+            let user = user.ok_or(Failure::Storage)?.id;
+            (profile.forget_password(&address, Some(user))).map_err(|_| Failure::Storage)
+        });
+        async move { job.await.map_err(|_| Failure::Transport)? }
+    }
+
+    /// The bookmarks the signed-in account saved a password for. Not what
+    /// they are: nothing shows a saved password.
+    pub fn saved_passwords(
+        &self,
+    ) -> impl Future<Output = Vec<crate::server_password::SavedPassword>> + use<> {
+        let profile = self.profile.clone();
+        let job = self.runtime.spawn(async move {
+            match profile.remembered().await {
+                Ok(Some(user)) => profile.saved_passwords(user.id),
+                _ => Vec::new(),
+            }
+        });
+        async move { job.await.unwrap_or_default() }
     }
 
     /// Bookmarks changed here and on another device, and how many from

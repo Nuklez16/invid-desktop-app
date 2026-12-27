@@ -74,6 +74,12 @@ pub struct Manager {
     pub search: Entity<TextField>,
     pub name: Entity<TextField>,
     pub address: Entity<TextField>,
+    /// A password to save for the selected bookmark; empty unless being
+    /// typed. A saved one is never shown.
+    pub password: Entity<TextField>,
+    /// The bookmark whose password is being typed: "Save password" was
+    /// turned on, or Replace was pressed.
+    typing_password: Option<String>,
     pub folder_name: Entity<TextField>,
     /// The folder whose name is being edited.
     pub renaming: Option<String>,
@@ -110,6 +116,13 @@ impl Manager {
                 .label("Address")
                 .placeholder("voice.example.com or 203.0.113.10")
         });
+        let password = cx.new(|cx| {
+            TextField::new(cx)
+                .chrome(FieldChrome::Large)
+                .label("Server password")
+                .placeholder("Server password")
+                .secret()
+        });
         let cancelled = Rc::new(Cell::new(false));
         let escape = cancelled.clone();
         let folder_name = cx.new(|cx| {
@@ -137,6 +150,14 @@ impl Manager {
                 },
             ));
         }
+        subscriptions.push(cx.subscribe(
+            &password,
+            |this: &mut VoiceScreen, _, e: &FieldEvent, cx| match e {
+                FieldEvent::Submit => this.save_password(cx),
+                FieldEvent::Changed => cx.notify(),
+                _ => {}
+            },
+        ));
         subscriptions.push(cx.subscribe_in(
             &folder_name,
             window,
@@ -153,6 +174,8 @@ impl Manager {
             search,
             name,
             address,
+            password,
+            typing_password: None,
             folder_name,
             renaming: None,
             rename_cancelled: cancelled,
@@ -282,6 +305,7 @@ impl VoiceScreen {
         m.draft = false;
         m.loaded = None;
         m.target = None;
+        self.drop_typed_password(cx);
         self.browse.open = false;
         self.settle_page(cx);
         window.focus(&self.manager.tree_focus, cx);
@@ -303,6 +327,7 @@ impl VoiceScreen {
         self.manager.open = false;
         self.manager.draft = false;
         self.manager.renaming = None;
+        self.drop_typed_password(cx);
         let selected = self.manager.selected.clone();
         self.session.update(cx, |s, cx| {
             if s.bookmarks.layout.selected != selected && selected.is_some() {
@@ -339,6 +364,7 @@ impl VoiceScreen {
         if self.manager.selected.as_ref() != Some(&address) || self.manager.draft {
             self.manager.selected = Some(address);
             self.manager.draft = false;
+            self.drop_typed_password(cx);
         }
         window.focus(&self.manager.tree_focus, cx);
         cx.notify();
@@ -362,6 +388,144 @@ impl VoiceScreen {
 
     // ---- Changes ---------------------------------------------------------------
 
+    /// What was typed for a bookmark's password is gone unless saved.
+    fn drop_typed_password(&mut self, cx: &mut Context<Self>) {
+        self.manager.typing_password = None;
+        self.manager.password.update(cx, |f, cx| f.clear(cx));
+    }
+
+    /// "Save password" turned on, or Replace: asks for the password.
+    fn type_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_typed_password(cx);
+        self.manager.typing_password = self.manager.selected.clone();
+        let handle = self.manager.password.focus_handle(cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    /// "Save password" turned off, or Remove.
+    fn forget_password(&mut self, cx: &mut Context<Self>) {
+        self.drop_typed_password(cx);
+        if let Some(address) = self.manager.selected.clone() {
+            self.session.update(cx, |s, cx| {
+                if s.bookmarks.password(&address).is_some() {
+                    s.forget_password(&address, cx);
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    /// Saves the password typed.
+    fn save_password(&mut self, cx: &mut Context<Self>) {
+        let typed = zeroize::Zeroizing::new(self.manager.password.read(cx).value().to_owned());
+        let Some(address) = self.manager.typing_password.clone() else {
+            return;
+        };
+        if typed.is_empty() {
+            return;
+        }
+        self.drop_typed_password(cx);
+        self.session
+            .update(cx, |s, cx| s.save_password(&address, typed, cx));
+        cx.notify();
+    }
+
+    /// "Save password": the switch, and under it the field for one, or that
+    /// one is saved.
+    fn password_setting(&self, address: &str, cx: &Context<Self>) -> AnyElement {
+        let session = self.session.read(cx);
+        let signed_in = session.bookmarks.signed_in;
+        let saved = session.bookmarks.password(address).cloned();
+        let typing = self.manager.typing_password.as_deref() == Some(address);
+        let this = cx.entity().downgrade();
+        let switch = Switch::new("bm-password", saved.is_some() || typing, "Save password")
+            .hint(
+                "Connects without asking for this server's password. It is kept on this computer only, encrypted, and never synced.",
+            )
+            .disabled(address.is_empty() || !signed_in)
+            .on_change(move |on, window, cx| {
+                let _ = this.update(cx, |this, cx| match on {
+                    true => this.type_password(window, cx),
+                    false => this.forget_password(cx),
+                });
+            });
+        let row = || {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(sp(8.))
+                .mt(sp(12.))
+        };
+        let under = match (typing, saved) {
+            (true, saved) => Some(
+                row()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(sp(200.))
+                            .max_w(sp(400.))
+                            .child(self.manager.password.clone()),
+                    )
+                    .child(
+                        Button::new("bm-password-save", "Save")
+                            .primary()
+                            .disabled(self.manager.password.read(cx).value().is_empty())
+                            .on_click(on(cx, |this, _, cx| this.save_password(cx))),
+                    )
+                    .when(saved.is_some(), |d| {
+                        d.child(
+                            Button::new("bm-password-cancel", "Cancel")
+                                .ghost()
+                                .on_click(on(cx, |this, _, cx| {
+                                    this.drop_typed_password(cx);
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            ),
+            (false, Some(saved)) => {
+                let (icon, colour, words) = if saved.refused {
+                    (
+                        "warning",
+                        theme::WARN,
+                        "The server didn't accept the saved password. Replace it with the new one.",
+                    )
+                } else {
+                    ("lock", theme::TEXT_3, "A password is saved.")
+                };
+                Some(
+                    row()
+                        .child(Icon::new(icon).size(sp(18.)).color(colour))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(sp(160.))
+                                .text_size(theme::TEXT_CONTROL)
+                                .text_color(theme::TEXT_2)
+                                .child(words),
+                        )
+                        .child(
+                            Button::new("bm-password-replace", "Replace")
+                                .small()
+                                .on_click(on(cx, |this, window, cx| {
+                                    this.type_password(window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("bm-password-remove", "Remove")
+                                .small()
+                                .danger(true)
+                                .on_click(on(cx, |this, _, cx| this.forget_password(cx))),
+                        ),
+                )
+            }
+            (false, None) => None,
+        };
+        div().child(switch).children(under).into_any_element()
+    }
+
     fn add_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.session.read(cx).saved.len() >= MAX {
             return;
@@ -370,6 +534,7 @@ impl VoiceScreen {
         m.draft = true;
         m.selected = None;
         m.loaded = None;
+        self.drop_typed_password(cx);
         cx.notify();
         // Filled on the next render; Name takes the focus now.
         self.manager.name.update(cx, |f, cx| f.set_value("", cx));
@@ -1687,7 +1852,7 @@ impl VoiceScreen {
                             .mt(sp(-4.))
                             .text_size(theme::TEXT_META)
                             .text_color(theme::TEXT_3)
-                            .child("The server sees your name and picture, never your password or session. Only the name and address sync to your other devices."),
+                            .child("The server sees your name and picture, never your Invid password or session. Only the name and address sync to your other devices."),
                     ),
             )
             .into_any_element(),
@@ -1718,7 +1883,7 @@ impl VoiceScreen {
             let this = cx.entity().downgrade();
             Switch::new("bm-stays", stays, "Stay connected")
                 .hint(
-                    "Shows who is in voice, new messages and mentions while you look at another server. A server's password is never kept, so it is asked for after a restart.",
+                    "Shows who is in voice, new messages and mentions while you look at another server. If the server has a password, save it too, or you're asked for it after a restart.",
                 )
                 .disabled(saved.is_none())
                 .on_change(move |on, _, cx| {
@@ -1730,6 +1895,7 @@ impl VoiceScreen {
                     });
                 })
         };
+        let password = self.password_setting(&address, cx);
         out.push(
             card(
                 "When you connect",
@@ -1754,6 +1920,14 @@ impl VoiceScreen {
                             .border_t_1()
                             .border_color(theme::BORDER)
                             .child(stays_switch),
+                    )
+                    .child(
+                        div()
+                            .mt(sp(16.))
+                            .pt(sp(16.))
+                            .border_t_1()
+                            .border_color(theme::BORDER)
+                            .child(password),
                     ),
             )
             .into_any_element(),
@@ -1946,6 +2120,54 @@ mod tests {
             s.commit_fields(window, cx);
         });
         frame(cx);
+    }
+
+    #[gpui::test]
+    fn a_password_is_saved_replaced_and_removed(cx: &mut TestAppContext) {
+        let (screen, cx) = open(cx, "voice-bookmarks");
+        const COMMS: &str = "voice.invid.au:9987";
+        let kept = |screen: &Entity<VoiceScreen>, cx: &mut VisualTestContext| {
+            screen.read_with(cx, |s, cx| s.session.read(cx).kept_passwords.take())
+        };
+        let saved = |screen: &Entity<VoiceScreen>, cx: &mut VisualTestContext| {
+            screen.read_with(cx, |s, cx| {
+                s.session.read(cx).bookmarks.password(COMMS).is_some()
+            })
+        };
+        // Turned on it asks for one, and saves nothing yet.
+        screen.update_in(cx, |s, window, cx| s.type_password(window, cx));
+        frame(cx);
+        cx.simulate_input("hush");
+        assert!(!saved(&screen, cx) && kept(&screen, cx).is_empty());
+        // Gone to another bookmark, it is dropped.
+        screen.update_in(cx, |s, window, cx| {
+            s.select("work.example:9987".into(), window, cx);
+            assert_eq!(s.manager.typing_password, None);
+            assert_eq!(s.manager.password.read(cx).value(), "");
+            s.select(COMMS.into(), window, cx);
+            s.type_password(window, cx);
+        });
+        frame(cx);
+        // Enter with nothing typed saves nothing.
+        cx.simulate_keystrokes("enter");
+        assert!(!saved(&screen, cx));
+        cx.simulate_input("hush");
+        cx.simulate_keystrokes("enter");
+        frame(cx);
+        assert_eq!(kept(&screen, cx), [(COMMS.to_owned(), "hush".to_owned())]);
+        assert!(saved(&screen, cx));
+        // Replace starts empty: the saved one is never shown.
+        screen.update_in(cx, |s, window, cx| {
+            assert_eq!(s.manager.typing_password, None);
+            s.type_password(window, cx);
+            assert_eq!(s.manager.password.read(cx).value(), "");
+        });
+        cx.simulate_input("shush");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(kept(&screen, cx), [(COMMS.to_owned(), "shush".to_owned())]);
+        // Off, or Remove.
+        screen.update(cx, |s, cx| s.forget_password(cx));
+        assert!(!saved(&screen, cx));
     }
 
     #[gpui::test]

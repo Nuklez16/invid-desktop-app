@@ -109,6 +109,22 @@ impl Rail {
             })
     }
 
+    /// Something unread on a server that isn't on screen: a small light dot
+    /// at the window's edge, where the bar of the one on screen is. It says
+    /// no more than that; a red count is for mentions alone.
+    fn unread_dot(address: &str) -> gpui::Div {
+        let selector = format!("rail-unread-{address}");
+        div()
+            .debug_selector(move || selector)
+            .absolute()
+            .left(sp(-14.))
+            .top(sp(17.))
+            .w(sp(5.))
+            .h(sp(8.))
+            .rounded_r(sp(4.))
+            .bg(theme::TEXT)
+    }
+
     /// Messages and All servers: an icon with no box until pointed at.
     #[allow(clippy::too_many_arguments)]
     fn tab(
@@ -152,6 +168,7 @@ impl Rail {
         let lit = screen.read(cx).shows(&address, cx);
         let key: SharedString = format!("rail-server-{address}").into();
         let open = context_menu::opened(&key, cx);
+        let dot = (signal.unread && !lit).then(|| Self::unread_dot(&address));
         let (shown, asked, keyed) = (screen.clone(), screen.clone(), screen.clone());
         let (to_show, to_ask, to_key) = (address.clone(), address.clone(), address);
         let opener = key.clone();
@@ -178,6 +195,7 @@ impl Rail {
                     .tracking(0.04),
             )
             .children(server_mark(&signal, theme::CANVAS))
+            .children(dot)
             .when(signal.mentions > 0, |d| d.child(RailBadge(signal.mentions)))
             .on_click(cx.listener(move |_, _, _, cx| {
                 shown.update(cx, |s, cx| s.go_to_server(&to_show, cx));
@@ -537,7 +555,7 @@ mod tests {
         assert_eq!(words(cx, SCRIMS), "reconnecting");
         assert_eq!(words(cx, PRACTICE), "needs password");
         assert_eq!(words(cx, HOME), "not connected");
-        assert_eq!(words(cx, WORK), "connected");
+        assert_eq!(words(cx, WORK), "connected, unread messages");
         frame.session.read_with(cx, |s, _| {
             let state = |a| s.server_signal(a).state;
             assert_eq!(state(COMMS), ServerState::Connected);
@@ -575,6 +593,49 @@ mod tests {
                 .read_with(cx, |s, _| menus::state_words(s, WORK));
             assert_eq!(said, says);
         }
+    }
+
+    #[gpui::test]
+    fn unread_messages_are_a_dot_and_mentions_a_count(cx: &mut TestAppContext) {
+        let (frame, cx) = open("rail", cx);
+        let dots = |at: &str, cx: &mut VisualTestContext| {
+            let all = [COMMS, CUP, SCRIMS, PRACTICE, HOME, WORK];
+            all.into_iter()
+                .filter(|a| {
+                    let key: &'static str = Box::leak(format!("{at}{a}").into_boxed_str());
+                    cx.debug_bounds(key).is_some()
+                })
+                .collect::<Vec<_>>()
+        };
+        // One with mentions has the dot as well as its count.
+        assert_eq!(dots("rail-unread-", cx), [CUP, WORK]);
+        let signal = |cx: &mut VisualTestContext, a: &str| {
+            frame.session.read_with(cx, |s, _| s.server_signal(a))
+        };
+        assert_eq!(
+            (signal(cx, CUP).mentions, signal(cx, WORK).mentions),
+            (3, 0)
+        );
+        // At the window's edge, level with its button's middle.
+        let button = cx.debug_bounds("rail-server-work.example").unwrap();
+        let dot = cx.debug_bounds("rail-unread-work.example").unwrap();
+        assert!(dot.left() >= gpui::px(-0.5) && dot.right() < button.left());
+        assert!((dot.center().y - button.center().y).as_f32().abs() <= 1.);
+        // The bar takes its place on screen, and gives it back.
+        click(&format!("rail-server-{WORK}"), cx);
+        assert_eq!(dots("rail-unread-", cx), [CUP]);
+        // All servers: only the one without a count has a dot there.
+        click("rail-browse", cx);
+        assert_eq!(dots("rail-unread-", cx), [CUP, WORK]);
+        assert_eq!(dots("browse-unread-", cx), [WORK]);
+        // Read: gone from both.
+        frame.session.update(cx, |s, cx| {
+            s.fixture_view(WORK).unwrap().text.badges = Default::default();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(dots("rail-unread-", cx), [CUP]);
+        assert_eq!(dots("browse-unread-", cx), [""; 0]);
     }
 
     #[gpui::test]
