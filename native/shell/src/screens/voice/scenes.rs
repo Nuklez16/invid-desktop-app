@@ -121,6 +121,8 @@ pub const SCENES: &[&str] = &[
     "viewer-paging",
     // No 1.0.0 pictures: text formatting and the unread line (after desktop 1.6.1).
     "voice-chat-formatting",
+    // A code block pointed at: its copy button, and the toolbar above it.
+    "voice-code-copy",
     // After desktop 1.7.0: the "Jump to present" pill over a list scrolled back.
     "voice-jump",
     // After desktop 1.7.0: a picture on its way, and one that couldn't be sent.
@@ -523,7 +525,7 @@ fn formatting_view() -> View {
         message(
             64,
             cara,
-            "```rust\nfn main() {\n    println!(\"gg\");\n}\n```",
+            "```rust\nfn main() { println!(\"gg\"); } // well played\n```\n```diff\n-old_map\n+new_map\n```",
             7,
             false,
         ),
@@ -541,16 +543,92 @@ fn formatting_view() -> View {
             5,
             true,
         ),
+        // Under the same author line, so its code starts at the row's top.
+        message(
+            67,
+            cara,
+            "```json\n{ \"name\": \"Lobby\", \"slots\": 12, \"locked\": false }\n```",
+            4,
+            false,
+        ),
     ]);
     view.text.last_read = 61;
     view.text.badges = Arc::new(std::collections::HashMap::from([(
         "lobby".to_owned(),
         invid_core::text::Badge {
-            unread: 5,
+            unread: 6,
             ..Default::default()
         },
     )]));
     as_me(&mut view, BEN);
+    view
+}
+
+/// Code in more languages, all of it read. The pointer is left over the
+/// grouped one-line block (`fixtures::pointer`).
+fn code_view() -> View {
+    let mut view = formatting_view();
+    let cara = (CARA, "cara");
+    let ana = (ANA, "ana");
+    let block = |lang: &str, code: &str| format!("```{lang}\n{code}\n```");
+    view.text.messages = Arc::new(vec![
+        message(
+            70,
+            ana,
+            &block(
+                "python",
+                "@cache\ndef pick(self, maps: list, count=3):\n    \"\"\"The next maps.\"\"\"\n    return random.sample(maps, count)  # no repeats",
+            ),
+            9,
+            false,
+        ),
+        message(
+            71,
+            ana,
+            &block(
+                "bash",
+                "sudo systemctl restart \"$SERVICE\" # then try again",
+            ),
+            9,
+            false,
+        ),
+        message(
+            72,
+            cara,
+            &block(
+                "yaml",
+                "# the bot\nserver:\n  port: 9987\n  name: \"Modes\"\n  public: true",
+            ),
+            7,
+            false,
+        ),
+        message(
+            73,
+            cara,
+            &block(
+                "html",
+                "<a class=\"map\" href=\"/harbour\">Harbour &amp; docks</a> <!-- soon -->",
+            ),
+            7,
+            false,
+        ),
+        message(
+            74,
+            ana,
+            &block("css", ".map:hover {\n  color: #ff5c78;\n  padding: 4px;\n}"),
+            5,
+            false,
+        ),
+        message(
+            75,
+            ana,
+            &block("", "no language: let it = \"plain\";"),
+            5,
+            false,
+        ),
+    ]);
+    view.text.last_read = 75;
+    view.text.badges = Default::default();
     view
 }
 
@@ -2059,6 +2137,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
             (fns(), Some(live(poll_view(state), None)), None)
         }
         "voice-chat-formatting" => (fns(), Some(live(formatting_view(), None)), None),
+        "voice-code-copy" => (fns(), Some(live(code_view(), None)), None),
         "voice-link-preview" | "voice-link-preview-composer" => {
             (fns(), Some(live(link_preview_view(state), None)), None)
         }

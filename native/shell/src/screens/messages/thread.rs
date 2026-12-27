@@ -2153,7 +2153,10 @@ impl ThreadView {
                         .on_click(cx.listener(move |t, _, _, cx| t.react(id, emoji.clone(), cx)))
                 }))
         });
-        let toolbar = (hovered && usable && !blocked).then(|| self.toolbar(i, &entry, window, cx));
+        let toolbar = (hovered && usable && !blocked).then(|| {
+            let bar = self.toolbar(i, &entry, window, cx);
+            context_menu::raised(bar, context_menu::TOOLBAR_RAISE, 0.)
+        });
         let hover_key = key.clone();
         div()
             .id(SharedString::from(format!("message-{key}")))
@@ -2183,6 +2186,7 @@ impl ThreadView {
                     t,
                     |t| &mut t.hovered,
                     hover_key.clone(),
+                    context_menu::Over::Row,
                     *on,
                     cx,
                 );
@@ -2253,7 +2257,18 @@ impl ThreadView {
             .unwrap_or_default();
         let id = m.id;
         let (reply, edit) = (m.clone(), m.clone());
+        let row = key_of(entry);
         crate::ui::context_menu::message_toolbar()
+            .on_hover(cx.listener(move |t, on: &bool, _, cx| {
+                context_menu::MessageHover::changed(
+                    t,
+                    |t| &mut t.hovered,
+                    row.clone(),
+                    context_menu::Over::Toolbar,
+                    *on,
+                    cx,
+                );
+            }))
             .children(reactions.into_iter().enumerate().map(|(r, emoji)| {
                 let pick = emoji.clone();
                 // Tab stops, as 1.0.0's buttons were (17-message-keyboard).

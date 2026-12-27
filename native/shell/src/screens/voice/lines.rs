@@ -223,7 +223,11 @@ pub enum Part {
         quote: bool,
         runs: Vec<(Style, Vec<Piece>)>,
     },
-    Code(String),
+    Code {
+        /// The language it says it is in, in lower case.
+        lang: Option<String>,
+        text: String,
+    },
 }
 
 /// The body's formatting, with mentions and emoji read inside each styled
@@ -253,7 +257,7 @@ pub fn formatted(body: &str, custom: &dyn Fn(&str) -> bool) -> Vec<Part> {
                 quote: true,
                 runs: runs(spans),
             },
-            markup::Block::Code(text) => Part::Code(text),
+            markup::Block::Code { lang, text } => Part::Code { lang, text },
         })
         .collect()
 }
@@ -264,7 +268,7 @@ pub fn read_pieces(parts: &[Part]) -> impl Iterator<Item = &Piece> {
         .iter()
         .flat_map(|p| match p {
             Part::Inline { runs, .. } => runs.as_slice(),
-            Part::Code(_) => &[],
+            Part::Code { .. } => &[],
         })
         .filter(|(style, _)| !style.code)
         .flat_map(|(_, pieces)| pieces)
@@ -581,7 +585,13 @@ mod tests {
         };
         assert!(runs[0].0.code);
         assert_eq!(runs[0].1, vec![Piece::Text("<@12> :fire:".into())]);
-        assert_eq!(parts[1], Part::Code("@here".into()));
+        assert_eq!(
+            parts[1],
+            Part::Code {
+                lang: None,
+                text: "@here".into()
+            }
+        );
         assert!(!read_pieces(&parts).any(|p| matches!(p, Piece::Here | Piece::User(_))));
     }
 

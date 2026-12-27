@@ -40,6 +40,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// How far a message's toolbar stands above a row that begins with a code
+/// block: its 34px less the 4px over the block, so it covers neither the
+/// code nor its copy button.
+const CODE_RAISE: f32 = 30.;
+/// How far to the left it goes when there is no room for that: past the
+/// copy button.
+const CODE_ASIDE: f32 = 28.;
+
 /// Where pasted pictures wait to be sent: a folder per run of the app,
 /// in the system's temporary folder.
 fn pasted_folder() -> PathBuf {
@@ -163,6 +171,7 @@ impl Pick {
     }
 }
 
+mod code;
 pub(super) mod kept_log;
 mod pending;
 mod poll;
@@ -2636,7 +2645,19 @@ impl Chat {
         let poll = m.poll.as_ref().map(|p| self.poll_card(m, p, &view, cx));
         let reactions = self.reactions(m, &view, cx);
         let actionable = !matches!(m.content, Content::Deleted);
-        let tools = (hovered && actionable).then(|| self.tools(m, &view, cx));
+        // The toolbar stays clear of a code block's own button.
+        let coded = parts.iter().any(|p| matches!(p, lines::Part::Code { .. }));
+        let first = matches!(parts.first(), Some(lines::Part::Code { .. }));
+        let raise = if first && grouped && m.poll.is_none() {
+            CODE_RAISE
+        } else {
+            crate::ui::context_menu::TOOLBAR_RAISE
+        };
+        let aside = if coded { CODE_ASIDE } else { 0. };
+        let tools = (hovered && actionable).then(|| {
+            let bar = self.tools(m, &view, cx);
+            crate::ui::context_menu::raised(bar, raise, aside)
+        });
         let message = m.clone();
         let line = div()
             .id(("vline", id))
@@ -2671,6 +2692,7 @@ impl Chat {
                     this,
                     |this| &mut this.hovered,
                     id,
+                    crate::ui::context_menu::Over::Row,
                     *on,
                     cx,
                 );
@@ -2936,37 +2958,13 @@ impl Chat {
                             text
                         }
                     }
-                    lines::Part::Code(code) => {
-                        let mono = TextRun {
-                            len: code.len(),
-                            font: style::mono_font(),
-                            color: theme::colour(theme::TEXT_2),
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        };
-                        let styled = StyledText::new(code.clone()).with_runs(vec![mono]);
-                        let layout = styled.layout().clone();
-                        div()
-                            .my(theme::sp(2.))
-                            .px(theme::sp(10.))
-                            .py(theme::sp(6.))
-                            .rounded(theme::RADIUS_CONTROL)
-                            .border_1()
-                            .border_color(theme::BORDER)
-                            .bg(theme::SURFACE)
-                            .text_size(theme::sp(13.))
-                            .line_height(theme::sp(19.))
-                            .child(crate::ui::selectable(
-                                key,
-                                layout,
-                                styled,
-                                code.clone(),
-                                Vec::new(),
-                                &self.selection,
-                            ))
-                            .into_any_element()
+                    lines::Part::Code { lang, text } => code::CodeBlock {
+                        key,
+                        lang: lang.clone(),
+                        text: text.clone(),
+                        selection: self.selection.clone(),
                     }
+                    .into_any_element(),
                 }
             })
             .collect();
@@ -3803,6 +3801,17 @@ impl Chat {
     fn tools(&mut self, m: &Message, view: &View, cx: &mut Context<Self>) -> AnyElement {
         let mut bar = crate::ui::context_menu::message_toolbar();
         bar = bar.child(crate::ui::cover::cover(theme::RADIUS_CONTROL));
+        let row = m.id;
+        bar = bar.on_hover(cx.listener(move |this, on: &bool, _, cx| {
+            crate::ui::context_menu::MessageHover::changed(
+                this,
+                |this| &mut this.hovered,
+                row,
+                crate::ui::context_menu::Over::Toolbar,
+                *on,
+                cx,
+            );
+        }));
         let id = m.id as usize;
         if view.text.can_react {
             for (i, emoji) in lines::QUICK_REACTIONS.iter().enumerate() {
@@ -6655,7 +6664,7 @@ mod tests {
             // The window holds every message: laid out, the newest shows,
             // so the channel is read, and the line stays.
             assert!(c.list.is_following_tail());
-            assert_eq!(c.marked, Some(("lobby".into(), 66)));
+            assert_eq!(c.marked, Some(("lobby".into(), 67)));
         });
         // In a window too short for them all, the list opens at the line
         // (message 62 is item 3, after the start row), not at the newest.
@@ -6673,7 +6682,7 @@ mod tests {
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
                 let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
-                text.last_read = 66;
+                text.last_read = 67;
                 cx.notify();
             })
         });
@@ -6705,7 +6714,7 @@ mod tests {
         wheel(&chat, -40., cx);
         chat.read_with(cx, |c, _| {
             assert!(c.list.is_following_tail());
-            assert_eq!(c.marked, Some(("lobby".into(), 66)));
+            assert_eq!(c.marked, Some(("lobby".into(), 67)));
         });
     }
 
@@ -6727,7 +6736,7 @@ mod tests {
             panic!("the wheel never got back to the newest message");
         };
         to_the_end(&chat, cx);
-        chat.read_with(cx, |c, _| assert_eq!(c.marked, Some(("lobby".into(), 66))));
+        chat.read_with(cx, |c, _| assert_eq!(c.marked, Some(("lobby".into(), 67))));
         // Away from the end, new messages are counted, not read.
         wheel(&chat, 200., cx);
         chat.read_with(cx, |c, _| assert!(!c.list.is_following_tail()));
@@ -6735,8 +6744,8 @@ mod tests {
             c.session.update(cx, |s, cx| {
                 let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
                 let mut messages = (*text.messages).clone();
-                messages.push(message(67, (ANA, "ana"), "one", 0, false));
-                messages.push(message(68, (ANA, "ana"), "two", 0, false));
+                messages.push(message(68, (ANA, "ana"), "one", 0, false));
+                messages.push(message(69, (ANA, "ana"), "two", 0, false));
                 text.messages = Arc::new(messages);
                 cx.notify();
             })
@@ -6744,13 +6753,13 @@ mod tests {
         frame(cx);
         chat.read_with(cx, |c, _| {
             assert_eq!(c.unseen, 2);
-            assert_eq!(c.marked, Some(("lobby".into(), 66)));
+            assert_eq!(c.marked, Some(("lobby".into(), 67)));
         });
         // Back at the end, they are read.
         to_the_end(&chat, cx);
         chat.read_with(cx, |c, _| {
             assert_eq!(c.unseen, 0);
-            assert_eq!(c.marked, Some(("lobby".into(), 68)));
+            assert_eq!(c.marked, Some(("lobby".into(), 69)));
         });
     }
 
@@ -6857,7 +6866,7 @@ mod tests {
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, _| {
                 let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
-                text.last_read = 66;
+                text.last_read = 67;
             })
         });
         switch_to(&chat, "gaming", cx);
@@ -7671,6 +7680,125 @@ mod tests {
         assert_eq!(wider, narrower);
         assert!(!wider[0] && wider[13]);
         assert!(wider.is_sorted());
+    }
+
+    /// Messages from ana with these bodies, their ids from 1 up.
+    fn says_all(chat: &Entity<Chat>, bodies: &[&str], cx: &mut VisualTestContext) {
+        use super::super::fixtures::{ANA, message};
+        change(chat, cx, |v| {
+            let all = (1..).zip(bodies);
+            let all = all.map(|(id, body)| message(id, (ANA, "ana"), body, 0, false));
+            v.text.messages = Arc::new(all.collect());
+        });
+        frame(cx);
+    }
+
+    fn point_at(at: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext) {
+        cx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+        frame(cx);
+    }
+
+    #[gpui::test]
+    fn a_code_block_copies_its_code_alone_and_keeps_the_selection(cx: &mut TestAppContext) {
+        let (chat, cx) = open_sized("voice-server", (1000., 700.), 1., cx);
+        let code = "let x = 1; // é";
+        says_all(&chat, &[&format!("```rust\n{code}\n```")], cx);
+        let copied = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()))
+        };
+        chat.update(cx, |c, _| c.selection.select_all_of(text_key(1, 0)));
+        press("vcode-copy", cx);
+        assert_eq!(copied(cx).as_deref(), Some(code));
+        chat.read_with(cx, |c, _| {
+            assert_eq!(c.selection.text().as_deref(), Some(code));
+        });
+        // A check for a moment, then the button as it was.
+        assert!(cx.debug_bounds("copy-done").is_some());
+        cx.executor().advance_clock(Duration::from_millis(1400));
+        frame(cx);
+        assert!(cx.debug_bounds("copy-done").is_some());
+        cx.executor().advance_clock(Duration::from_millis(200));
+        frame(cx);
+        assert!(cx.debug_bounds("copy-done").is_none());
+        // Tab reaches it with nothing pointed at, and Enter copies.
+        cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new())));
+        cx.simulate_keystrokes("shift");
+        let reached = (0..60).any(|_| {
+            cx.update(|window, cx| window.focus_next(cx));
+            frame(cx);
+            cx.debug_bounds("vcode-copy-focused").is_some()
+        });
+        assert!(reached);
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        assert_eq!(copied(cx).as_deref(), Some(code));
+    }
+
+    #[gpui::test]
+    fn the_message_buttons_stand_clear_of_a_code_block(cx: &mut TestAppContext) {
+        for scale in [0.8, 1., 1.5] {
+            let (chat, cx) = open_sized("voice-server", (1300., 900.), scale, cx);
+            let mut bodies = vec!["a line"; 40];
+            bodies[9] = "```\ncode\n```";
+            says_all(&chat, &bodies, cx);
+            let hovered = |id: u64, cx: &mut VisualTestContext| {
+                chat.read_with(cx, |c, _| c.hovered.contains(&id))
+            };
+            let later = |cx: &mut VisualTestContext| {
+                cx.executor().advance_clock(Duration::from_millis(400));
+                frame(cx);
+            };
+            let show = |item: usize, cx: &mut VisualTestContext| {
+                chat.update(cx, |c, cx| c.scroll_to_for_test(item, 0., cx));
+                frame(cx);
+            };
+            // Message 10, item 10, with rows above it.
+            show(5, cx);
+            let copy = cx.debug_bounds("vcode-copy").expect("the block's button");
+            point_at(copy.center(), cx);
+            assert!(hovered(10, cx));
+            let bar = cx.debug_bounds("message-actions").expect("the toolbar");
+            assert!(bar.bottom() <= copy.top(), "{bar:?} {copy:?} at {scale}");
+            // Over the row above, the toolbar keeps the pointer.
+            let on_bar = gpui::point(bar.left() + gpui::px(2.), bar.top() + gpui::px(2.));
+            point_at(on_bar, cx);
+            later(cx);
+            assert!(hovered(10, cx));
+            assert_eq!(cx.debug_bounds("message-actions"), Some(bar));
+            // The wheel still scrolls the messages under it.
+            let before = chat.read_with(cx, |c, _| c.list.logical_scroll_top());
+            cx.simulate_event(gpui::ScrollEvent {
+                position: on_bar,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-5.))),
+                ..Default::default()
+            });
+            let after = chat.read_with(cx, |c, _| c.list.logical_scroll_top());
+            assert_ne!(
+                (before.item_ix, before.offset_in_item),
+                (after.item_ix, after.offset_in_item)
+            );
+            show(5, cx);
+            // Back on the row, then off it beside the toolbar.
+            point_at(copy.center(), cx);
+            later(cx);
+            assert!(hovered(10, cx));
+            point_at(gpui::point(bar.left() - gpui::px(60.), bar.top()), cx);
+            assert!(hovered(9, cx));
+            // An ordinary row's toolbar is half over the row above.
+            let bar = cx.debug_bounds("message-actions").expect("the toolbar");
+            assert!((bar.size.height.as_f32() - 34. * scale).abs() < 2.);
+            // The list's first row: whole, and beside the button.
+            show(10, cx);
+            let copy = cx.debug_bounds("vcode-copy").expect("the block's button");
+            point_at(copy.center(), cx);
+            assert!(hovered(10, cx));
+            let bar = cx.debug_bounds("message-actions").expect("the toolbar");
+            let list = cx.update(|_, cx| chat.read(cx).list.viewport_bounds());
+            assert!(bar.top() >= list.top(), "{bar:?} {list:?} at {scale}");
+            assert!(bar.right() <= copy.left(), "{bar:?} {copy:?} at {scale}");
+        }
     }
 
     #[gpui::test]
