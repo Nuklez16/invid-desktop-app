@@ -1,9 +1,10 @@
 //! The state behind Voice mode (1.0.0's `useVoiceUi` and the parts of
 //! `VoiceClient` the screens read): saved servers, the server on screen, the
-//! live connection and its view from the core, why a connection ended, the
+//! live Connections and their views from the core, why one ended, the
 //! connect dialog's steps, drafts, pictures, sounds and notifications.
 //! One per window, so it survives switching to Messages and back. Views
 //! observe it; nothing here blocks the UI thread.
+pub mod checks;
 pub mod connections;
 pub mod links;
 
@@ -19,7 +20,7 @@ use invid_core::{
     bookmark_layout::{Channel as LayoutChannel, Layout, Tree},
     bookmarks_sync::{Conflict, Pending},
     community::{Request, Service},
-    discovery::{BookmarkInfo, Discovery, Failure, Open},
+    discovery::{BookmarkInfo, Discovery, Failure, Open, Status},
     migration::NativeProfile,
     session::{Error, Feed, Needs, Remote, Update, View},
     sidebar::Row,
@@ -77,6 +78,8 @@ pub struct Flow {
     pub busy: bool,
     pub error: Option<String>,
     pub keys_failed: bool,
+    /// The voice channel to join there, through every step.
+    pub channel: Option<String>,
 }
 
 struct Backend {
@@ -133,6 +136,9 @@ pub enum SessionEvent {
     },
     /// An invite link was opened: its dialog is in Voice mode.
     LinkOpened,
+    /// A Connection the person asked for is being opened: its server is the
+    /// one on screen.
+    Opening,
 }
 
 /// How often the activity rules are checked.
@@ -170,6 +176,11 @@ pub struct VoiceSession {
     hotkeys_on: Option<String>,
     /// The channel whose text is shown on each server, by address.
     selected: HashMap<String, String>,
+    /// The voice channel chosen on a server that isn't connected, to join
+    /// once it is: the server's address and the channel.
+    wanted: Option<(String, String)>,
+    /// What the servers that aren't connected said of themselves.
+    checks: checks::Checks,
     pub flow: Option<Flow>,
     /// The invite link opened, and one waiting.
     links: links::Links,
@@ -199,6 +210,9 @@ pub struct VoiceSession {
     /// The Connections opened, for tests: the server, and for whom.
     #[cfg(test)]
     pub opened: std::cell::RefCell<Vec<(String, &'static str)>>,
+    /// The servers being checked, to be answered by the test.
+    #[cfg(test)]
+    pub asks: std::cell::RefCell<Vec<Ask>>,
     /// The sounds for changes on each server, for tests.
     #[cfg(test)]
     pub heard: std::cell::RefCell<Vec<(String, &'static str)>>,
@@ -260,6 +274,13 @@ pub struct VoiceSession {
     pub previews: std::cell::RefCell<Vec<bool>>,
 }
 
+/// A check a test answers: the server asked, and where its answer goes.
+#[cfg(test)]
+pub type Ask = (
+    String,
+    futures_channel::oneshot::Sender<Result<Status, Failure>>,
+);
+
 impl EventEmitter<SessionEvent> for VoiceSession {}
 
 /// What a link is called in Watch together's queue, for everyone: what its
@@ -314,6 +335,8 @@ impl VoiceSession {
             synced: false,
             hotkeys_on: None,
             selected: HashMap::new(),
+            wanted: None,
+            checks: Default::default(),
             flow: None,
             links: Default::default(),
             drafts: HashMap::new(),
@@ -330,6 +353,8 @@ impl VoiceSession {
             remembered: None,
             #[cfg(test)]
             opened: Default::default(),
+            #[cfg(test)]
+            asks: Default::default(),
             #[cfg(test)]
             heard: Default::default(),
             #[cfg(test)]
@@ -390,10 +415,15 @@ impl VoiceSession {
             this.fixture_live(live);
         }
         if let Some(ended) = ended {
-            this.ended.insert(ended.address.clone(), ended);
+            this.fixture_ended(ended);
         }
         this.frozen = Some(Instant::now());
         this
+    }
+
+    /// Has a Connection of a fixture session be over.
+    pub fn fixture_ended(&mut self, ended: EndedAt) {
+        self.ended.insert(ended.address.clone(), ended);
     }
 
     /// Adds a Connection to a fixture session: to its first saved server
@@ -485,6 +515,7 @@ impl VoiceSession {
         self.viewed = self.viewed.take().filter(known);
         self.ended.retain(|address, _| known(address));
         self.closed.retain(known);
+        self.checks.retain(known);
         self.remembered = self.remembered.take().filter(|(a, _)| known(a));
         self.saved = saved;
     }
@@ -520,13 +551,42 @@ impl VoiceSession {
         cx.notify();
     }
 
+    /// Chooses a voice channel of a server from the last visit there, to
+    /// join once the server is connected. It connects nothing itself.
+    pub fn want_channel(&mut self, address: &str, channel: String, cx: &mut Context<Self>) {
+        self.view_server(address, cx);
+        self.selected.insert(address.to_owned(), channel.clone());
+        if self.connection(address).is_none() {
+            self.wanted = Some((address.to_owned(), channel));
+        }
+        cx.notify();
+    }
+
+    /// The channel chosen on the server on screen while it isn't connected.
+    pub fn wanted_here(&self) -> Option<&LayoutChannel> {
+        let (address, channel) = self.wanted.as_ref()?;
+        if *address != self.viewed_address() || self.here() {
+            return None;
+        }
+        self.last_channels(address)
+            .iter()
+            .find(|c| c.id == *channel)
+    }
+
+    /// A server's voice channels, as they were at the last visit.
+    pub fn last_channels(&self, address: &str) -> &[LayoutChannel] {
+        (self.bookmarks.layout.seen.get(address)).map_or(&[], Vec::as_slice)
+    }
+
     /// Puts a saved server on screen, with the channel that was open there.
     /// It connects, leaves and joins nothing. One that is still connecting
-    /// is tried now, ahead of the others. Chosen while on screen already, it
-    /// goes to the channel the person is in.
+    /// is tried now, ahead of the others; one that isn't is asked how many
+    /// people are on it. Chosen while on screen already, it goes to the
+    /// channel the person is in.
     pub fn view_server(&mut self, address: &str, cx: &mut Context<Self>) {
         let already = self.viewed_address() == address;
         self.viewed = Some(address.to_owned());
+        self.wanted = self.wanted.take().filter(|(a, _)| a == address);
         if let Some(live) = self.connections.get(address) {
             if already && let Some(channel) = live.channel() {
                 self.selected.insert(address.to_owned(), channel.to_owned());
@@ -534,6 +594,8 @@ impl VoiceSession {
             if !live.connected() {
                 self.retry_now();
             }
+        } else if !already && self.ended_at(address).is_none() {
+            self.check_one(address, false, cx);
         }
         self.settle_voice(cx);
         cx.notify();
@@ -666,7 +728,7 @@ impl VoiceSession {
     }
 
     /// Connects to a saved server because the person asked; a password and a
-    /// channel to go to are optional. The others stay connected.
+    /// voice channel to join there are optional. The others stay connected.
     pub fn connect(
         &mut self,
         address: &str,
@@ -675,8 +737,17 @@ impl VoiceSession {
         cx: &mut Context<Self>,
     ) {
         if self.saved.iter().any(|s| s.address == address) {
-            let how = Open::Person { password, channel };
+            // The core's own channel is one it goes back to: not while in
+            // voice elsewhere, and without asking for its password. This one
+            // is joined as any other, once connected.
+            let how = Open::Person {
+                password,
+                channel: None,
+            };
             self.open(address.to_owned(), how, cx);
+            if let Some(live) = self.connections.get_mut(address) {
+                live.go_to = channel;
+            }
         }
     }
 
@@ -708,9 +779,11 @@ impl VoiceSession {
         let address = live.address.clone();
         self.link_replaced(&address);
         self.ended.remove(&address);
+        self.checks.stop(&address);
         if !live.background {
             self.closed.remove(&address);
             self.viewed = Some(address.clone());
+            cx.emit(SessionEvent::Opening);
             // The Connected sound is moments away: decode it and open the
             // output.
             if let Some(s) = &self.sounds {
@@ -763,7 +836,12 @@ impl VoiceSession {
 
     /// One update from the core about the server at `address`. Returns
     /// whether to keep following.
-    fn apply(&mut self, address: &str, update: Option<Update>, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn apply(
+        &mut self,
+        address: &str,
+        update: Option<Update>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let shown_before = self.server_signal(address);
         let had_voice = self.in_voice().is_some_and(|l| l.address == address);
         let loud = self.loud(address);
@@ -858,8 +936,21 @@ impl VoiceSession {
         }
         self.refresh_saved();
         self.link_joined(address, cx);
-        let land = (self.connections.get_mut(address)).is_some_and(|l| std::mem::take(&mut l.land));
-        if land
+        let (land, go_to) = (self.connections.get_mut(address))
+            .map(|l| (std::mem::take(&mut l.land), l.go_to.take()))
+            .unwrap_or_default();
+        self.wanted = self.wanted.take().filter(|(a, _)| a != address);
+        // The channel the person chose, if it is still there.
+        let go_to = go_to.filter(|id| self.may_join(address, id));
+        if let Some(channel) = go_to {
+            self.selected.insert(address.to_owned(), channel.clone());
+            let asks = (self.connection(address).and_then(Live::now))
+                .is_some_and(|v| model::needs_password(v, &channel));
+            self.join_on(address, channel, cx);
+            if let Some(live) = self.connections.get_mut(address).filter(|_| !asks) {
+                live.sequence.expect_join();
+            }
+        } else if land
             && self
                 .land_on_invite(address, cx)
                 .unwrap_or_else(|| self.land(address))
@@ -884,6 +975,15 @@ impl VoiceSession {
         if self.hotkeys.push_muted() {
             self.push_mute(true);
         }
+    }
+
+    /// Whether a voice channel is there and open to this person.
+    fn may_join(&self, address: &str, channel: &str) -> bool {
+        (self.connection(address).and_then(Live::now)).is_some_and(|v| {
+            v.community.service == Service::Running
+                && (v.channels.iter().filter_map(model::channel))
+                    .any(|c| c.voice && c.allowed && c.id == channel)
+        })
     }
 
     /// Lands in the default channel after a fresh connect, unless this
@@ -1346,38 +1446,6 @@ impl VoiceSession {
         }
     }
 
-    pub fn set_startup(&mut self, address: &str, on: bool, cx: &mut Context<Self>) {
-        let Some(b) = &self.backend else {
-            if let Some(s) = self.saved.iter_mut().find(|s| s.address == address) {
-                s.startup = on;
-            }
-            cx.notify();
-            return;
-        };
-        let job = b.discovery.set_startup(on.then(|| address.to_owned()));
-        cx.spawn(async move |this, cx| {
-            let result = job.await;
-            let _ = this.update(cx, |session, cx| {
-                if let Err(failure) = result {
-                    toast::show(
-                        Toast::danger(
-                            "Couldn't save",
-                            discovery_error(
-                                cx,
-                                "Cannot save to the protected profile.",
-                                "set_startup",
-                                failure,
-                            ),
-                        ),
-                        cx,
-                    );
-                }
-                session.saved_servers_changed(cx);
-            });
-        })
-        .detach();
-    }
-
     // ---- Bookmarks --------------------------------------------------------------
 
     /// Who is signed in to Invid.au, if anyone.
@@ -1612,6 +1680,7 @@ impl VoiceSession {
         self.ended.remove(old);
         self.closed.remove(old);
         self.seen.remove(old);
+        self.checks.retain(|a| a != old);
         if let Some(channel) = self.selected.remove(old) {
             self.selected.insert(new.to_owned(), channel);
         }
@@ -1714,6 +1783,16 @@ impl VoiceSession {
     /// Opens the connect dialog: for a new address, or for a saved server,
     /// which connects at once.
     pub fn open_connect(&mut self, server: Option<&str>, cx: &mut Context<Self>) {
+        self.open_connect_to(server, None, cx);
+    }
+
+    /// As `open_connect`, to join a voice channel there once connected.
+    pub fn open_connect_to(
+        &mut self,
+        server: Option<&str>,
+        channel: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.flow = Some(Flow {
             server: server.map(Into::into),
             address: server.unwrap_or_default().to_owned(),
@@ -1722,9 +1801,10 @@ impl VoiceSession {
             busy: server.is_some(),
             error: None,
             keys_failed: false,
+            channel: channel.clone(),
         });
         if let Some(address) = server {
-            self.connect(address, None, None, cx);
+            self.connect(address, None, channel, cx);
         }
         cx.notify();
     }
@@ -1789,9 +1869,14 @@ impl VoiceSession {
         flow.error = None;
         flow.keys_failed = false;
         if let Some(address) = known {
+            // The channel was of the server the dialog was opened for.
+            if flow.server.as_ref() != Some(&address) {
+                flow.channel = None;
+            }
             flow.server = Some(address.clone());
             flow.address = address.clone();
-            self.connect(&address, password, None, cx);
+            let channel = flow.channel.clone();
+            self.connect(&address, password, channel, cx);
             return;
         }
         let Some(b) = &self.backend else { return };
@@ -1809,6 +1894,7 @@ impl VoiceSession {
                         if let Some(flow) = session.flow.as_mut() {
                             flow.server = Some(address.clone());
                             flow.address = address.clone();
+                            flow.channel = None;
                         }
                         // Known by another way of writing its address.
                         if session.connection(&address).is_some_and(Live::connected) {
@@ -1844,9 +1930,13 @@ impl VoiceSession {
         password: Option<Zeroizing<String>>,
         cx: &mut Context<Self>,
     ) {
-        let Some(b) = &self.backend else { return };
-        let job = b.discovery.trust(address, fingerprint);
         let address = address.to_owned();
+        let Some(b) = &self.backend else {
+            // A fixture has nothing to save it to.
+            self.trusted(&address, password, cx);
+            return;
+        };
+        let job = b.discovery.trust(&address, fingerprint);
         if let Some(flow) = self.flow.as_mut() {
             flow.busy = true;
             flow.error = None;
@@ -1861,7 +1951,7 @@ impl VoiceSession {
                 match result {
                     Ok(_) => {
                         session.refresh_saved();
-                        session.connect(&address, password, None, cx);
+                        session.trusted(&address, password, cx);
                     }
                     Err(failure) => {
                         let words = match failure {
@@ -1890,6 +1980,28 @@ impl VoiceSession {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Its certificate is trusted now: connects, to the channel the person
+    /// was joining if there was one.
+    fn trusted(
+        &mut self,
+        address: &str,
+        password: Option<Zeroizing<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let channel = match &self.flow {
+            Some(flow) => flow.channel.clone(),
+            None => self.wanted_at(address),
+        };
+        self.connect(address, password, channel, cx);
+    }
+
+    /// The channel chosen on a server that isn't connected.
+    pub fn wanted_at(&self, address: &str) -> Option<String> {
+        (self.wanted.as_ref())
+            .filter(|(a, _)| a == address)
+            .map(|(_, channel)| channel.clone())
     }
 
     /// Gives this computer a new device on a server: disconnect, forget the
@@ -1969,6 +2081,7 @@ impl VoiceSession {
         let Some(b) = &self.backend else {
             self.saved.retain(|s| s.address != address);
             self.closed.remove(&address);
+            self.checks.retain(|a| *a != address);
             self.viewed = self.viewed.take().filter(|a| *a != address);
             cx.notify();
             return;
@@ -2248,6 +2361,47 @@ mod tests {
         view.voice.channel = channel.map(Into::into);
         view.voice.joining = joining;
         Some(Update::Ready(view))
+    }
+
+    #[gpui::test]
+    fn the_channel_chosen_is_joined_through_a_password_and_a_new_certificate(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::super::fixtures::{self, COMMS, HOME};
+        for stop in [
+            None,
+            Some(Error::PasswordRequired),
+            Some(Error::Discovery(Failure::Untrusted([3; 32]))),
+        ] {
+            let session = cx.update(|cx| fixtures::session("voice-look-channel", cx));
+            session.update(cx, |s, cx| {
+                let channel = s.wanted_here().map(|c| c.id.clone());
+                assert_eq!(channel.as_deref(), Some("lounge"));
+                s.open_connect_to(Some(HOME), channel, cx);
+                let password = matches!(stop, Some(Error::PasswordRequired));
+                if let Some(error) = &stop {
+                    s.apply(HOME, Some(Update::Ended(error.clone())), cx);
+                    assert!(s.joins.borrow().is_empty());
+                    if password {
+                        let typed = Some(Zeroizing::new("open sesame".to_owned()));
+                        s.submit_connect(HOME.into(), typed, cx);
+                    } else {
+                        s.trust(HOME, [3; 32], None, cx);
+                    }
+                }
+                // Voice stays where it is until the server is open.
+                assert!(s.server_signal(COMMS).voice);
+                let mut view = s.connection(COMMS).unwrap().view.clone().unwrap();
+                view.channels = Arc::new(vec![
+                    fixtures::voice_row("hall", "Hall", true),
+                    fixtures::voice_row("lounge", "Lounge", false),
+                ]);
+                view.voice.channel = None;
+                s.apply(HOME, Some(Update::Ready(view)), cx);
+                assert_eq!(*s.joins.borrow(), ["lounge"], "{stop:?}");
+                assert!(s.flow.is_none());
+            });
+        }
     }
 
     #[gpui::test]

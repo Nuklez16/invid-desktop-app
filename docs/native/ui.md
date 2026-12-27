@@ -8,17 +8,22 @@ per-element measurements in JSON, are in `native/target/reference-100/`.
 
 ## Layout of the code
 
-- `src/root.rs`: the window's root view. It draws the title bar, the screen
-  for the current mode, toasts and the right-click menu, gives Escape to the
+- `src/root.rs`: the window's root view. It draws the title bar, the
+  server rail (signed in), the screen for the current mode, toasts and the right-click menu, gives Escape to the
   newest layer and owns the resize edges. `root::window_options` makes the
   frameless 1280x800 window (minimum 940x600).
 - `src/state.rs`: `AppState`, what the frame shows (mode, signed in, unread
-  counts, the Voice tool's signal). Views observe it; a screen's own state
+  counts, voice's signal). Views observe it; a screen's own state
   lives in the screen's entities, so typing redraws only that screen.
 - `src/titlebar.rs`: the 64px bar. On Windows the system drags and runs the
   buttons through `window_control_area`; on Linux the app does, and hides its
   buttons when GPUI reports server decorations. The notifications popover's
   content is a view handed to `TitleBar::set_notifications`.
+- `src/rail.rs`: the 72px server rail on the left in both modes. It is given
+  the voice screen by `Root::set_voice`, and shows a server through
+  `VoiceScreen::go_to_server`; it never connects or joins. What each button
+  says comes from `VoiceSession::server_signal`, drawn by
+  `voice::style::server_mark` and worded by `voice::menus::state_words`.
 - `src/screens/messages/*` and `src/screens/voice/*`: one module per screen.
   The messages side and the voice side never touch each other's files.
 - `src/theme.rs`: every token. Screens use these and never colour or size
@@ -73,11 +78,12 @@ Call `ui::init(cx)` once, after `Application::with_assets(Assets)`.
 | `Segmented::new(id, options, selected)` | `.compact()` for the share popover's size |
 | `chips_box(focused)` with `Chip` | the New message recipient box; put a `Bare` field inside |
 | `Avatar::new(name)` | `.picture(src)`, `.size`, `.round(true)`, `.icon(name)`, `.presence(Some(Presence::Online))`, `.surface(colour under the dot)` |
-| `Count::new(n)`, `ToolBadge::new(n)` | pill counts; the title bar tool's corner badge |
+| `Count::new(n)`, `ToolBadge::new(n)`, `RailBadge(n)` | pill counts; the corner badge on a title bar tool and on a rail button |
 | `tooltip(text)` | for `.tooltip(..)` on any stateful element |
 | `Popover::new(id, open, trigger, on_dismiss)` | `.content(popover_surface().child(menu_list()..))`, `.placement`, `.gap`; outside clicks and Escape dismiss |
 | `MenuRow::new(id, label)` | rows for popover menus: `.icon`, `.checked`, `.danger`, `.small()` |
-| `context_menu::open(pos, items, w, cx)` | right-click menu: `Item::action(label, run)` with `.icon .hint .danger .disabled`, `Item::Separator`, `Item::reactions(..)`, `Item::custom(..)`; `open_from_keyboard` for Shift+F10 |
+| `context_menu::open(pos, items, w, cx)` | right-click menu: `Item::action(label, run)` with `.icon .hint .danger .disabled`, `Item::Separator`, `Item::reactions(..)`, `Item::custom(..)`; `open_from_keyboard` for Shift+F10. `Item::heading`, `Item::submenu(label, items)` (its rows take the menu's place), `.ticked(b)`, `.tooltip(text)` |
+| `context_menu::press(key, side, click, items, w, cx)` | a button's menu, 264px wide, beside or below it: opens it, or closes the one it opened. Put `context_menu::place(key)` in the button, which must be `.relative()`; `open_beside_button` for its menu key, `open_wide` for a right-click |
 | `context_menu::message_toolbar()` | a hovered message's buttons. Draw it with `raised(bar, TOOLBAR_RAISE, 0.)`, which stands it over the row's top edge (inside the row for the first one in sight), and tell `MessageHover::changed` about `Over::Row` from the row and `Over::Toolbar` from the bar |
 | `Dialog::new(id, title, on_close)` | `.child`, `.footer`, `.autofocus(&handle)`, `.width`; scrim below the title bar, focus trap, focus return |
 | `ConfirmDialog::new(id, Confirm, on_close, on_confirm)` | delete confirmations; `.busy(b)` |

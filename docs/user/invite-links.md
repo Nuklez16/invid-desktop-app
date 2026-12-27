@@ -6,9 +6,9 @@ An invite link, such as `https://voice.invid.au/invite/hT7kQm4x`, lets someone j
 
 You need the **Create invites** permission, which only Admins have to start with. Choose **Invite people…** in one of these places:
 
-- the server menu, at the top of the channel list
+- the server menu: press the server's name at the top of the channel list
 - the right-click menu of a voice or text channel, which picks that channel for you
-- the menu of the server's bookmark, while you're connected to it
+- the same menu on the server's button in the rail, its row in **All servers** or its bookmark, while you're connected to it
 
 Then set:
 
@@ -32,7 +32,7 @@ The link opens a page in the browser that shows the server's address, with an **
 
 When a page or another program opens a link, the app first asks **Open this invite?** and shows the address and port the link leads to. It connects to nothing until you press **Continue**; **Cancel** drops the link. A link you paste yourself skips this step: for a short link the app asks the Invid website which server it leads to, and then goes on as below.
 
-The app then asks the server who it is, shows its name, its address and how many people are online, and joins only when you press **Join**. If you're connected to another server, joining leaves it.
+The app then asks the server who it is, shows its name, its address and how many people are online, and joins only when you press **Join**. You stay connected to your other servers. If the invite leads to a voice channel, joining it leaves the one you're in on another server.
 
 If you already have the server saved, there is nothing to join: **Open server** (or pasting the link) opens it as its bookmark does and takes you to the invite's channel. If you're a member of the server, that uses up nothing on the invite. An invite that no longer works still opens the server, but not the channel. The app recognises the server by the address in the link and the identity saved with the bookmark. If you saved it under another address, the app has to ask the server who it is first. If you're connected to the server already, the link only shows it.
 

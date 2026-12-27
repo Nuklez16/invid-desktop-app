@@ -88,8 +88,17 @@ pub fn build(
     });
     screen.update(cx, |s, cx| {
         s.set_account(account.into(), cx);
-        if name == "voice-switcher" || name == "voice-switcher-bookmarks" {
-            s.switcher = true;
+        if name.starts_with("browse") {
+            s.open_browse(window, cx);
+        }
+        if name == "browse" {
+            let opened = &mut s.browse.opened;
+            opened.insert(fixtures::COMMS.into());
+            opened.insert(fixtures::HOME.into());
+        }
+        if name == "browse-no-match" {
+            let search = s.browse.search.clone();
+            search.update(cx, |f, cx| f.set_value("chess", cx));
         }
         if name.starts_with("voice-bookmarks") {
             s.open_bookmarks(window, cx);

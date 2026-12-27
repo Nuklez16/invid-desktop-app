@@ -2005,6 +2005,7 @@ impl Chat {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let search_focused = self.search.read(cx).is_focused(window);
+        let narrow = window.viewport_size().width < theme::scaled(1100., window);
         let mine = view.voice.channel.as_deref() == Some(channel.id);
         let offline = view.community.service != invid_core::community::Service::Running;
         let locked = channel.voice && !channel.allowed;
@@ -2261,12 +2262,17 @@ impl Chat {
                     .gap(theme::sp(2.))
                     .child(
                         // `.vsearch`: 200px, 280px with the soft ring while
-                        // it has the focus.
+                        // it has the focus. Beside a narrow chat's name,
+                        // 140px.
                         div()
                             .flex()
                             .items_center()
                             .gap(theme::sp(6.))
-                            .w(theme::sp(if search_focused { 280. } else { 200. }))
+                            .w(theme::sp(match (search_focused, narrow) {
+                                (true, false) => 280.,
+                                (true, true) | (false, false) => 200.,
+                                (false, true) => 140.,
+                            }))
                             .flex_shrink(1.)
                             .min_w(theme::sp(120.))
                             .h(theme::sp(32.))
@@ -3675,8 +3681,11 @@ impl Chat {
                         .on_click(cx.listener(move |this, _, _, cx| this.play(key, cx))),
                     )
                     .child(
+                        // In the narrowest chat the times go before a button.
                         div()
-                            .flex_none()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .text_size(theme::TEXT_CONTROL)
                             .text_color(theme::TEXT)
                             .child(format!("{} / {}", model::clock(at), model::clock(length))),
@@ -5803,7 +5812,7 @@ mod tests {
             div()
                 .relative()
                 .size_full()
-                .pl(theme::SIDEBAR_WIDTH)
+                .pl(theme::RAIL_WIDTH + theme::SIDEBAR_WIDTH)
                 .pt(theme::NAV_HEIGHT)
                 .child(div().size_full().min_w_0().child(self.0.clone()))
                 .child(toasts)
@@ -7837,7 +7846,7 @@ mod tests {
 
     #[gpui::test]
     fn a_narrow_chat_scales_a_video_down_and_twitch_waits_for_room(cx: &mut TestAppContext) {
-        let (chat, cx) = open_sized("voice-server", (700., 800.), 1., cx);
+        let (chat, cx) = open_sized("voice-server", (772., 800.), 1., cx);
         says(&chat, 950, VIDEO, None, cx);
         press("vplay", cx);
         let size = inline(&chat, cx).0.size;
@@ -7850,13 +7859,13 @@ mod tests {
         // Why, in its place, and no web view over the words.
         assert!(cx.debug_bounds("pane-notice").is_some());
         assert_eq!(inline(&chat, cx).1, None);
-        cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(800.)));
+        cx.simulate_resize(gpui::size(gpui::px(1072.), gpui::px(800.)));
         frame(cx);
         assert!(cx.debug_bounds("pane-notice").is_none());
         let area = inline(&chat, cx).1.expect("room again");
         assert_eq!(area.size, gpui::size(gpui::px(534.), gpui::px(300.)));
         // Low, but as wide: its own size, partly out of sight.
-        cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(300.)));
+        cx.simulate_resize(gpui::size(gpui::px(1072.), gpui::px(300.)));
         frame(cx);
         assert!(cx.debug_bounds("pane-notice").is_none());
         assert_eq!(inline(&chat, cx).0.size.height, gpui::px(300.));

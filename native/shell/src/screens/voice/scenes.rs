@@ -52,7 +52,6 @@ pub const SCENES: &[&str] = &[
     "vstate-elsewhere",
     "vstate-password-wrong",
     "vstate-voice-offline",
-    "voice-saved-servers",
     "voice-bar-menu",
     "voice-share-popover",
     "voice-sharing",
@@ -227,7 +226,6 @@ pub const SCENES: &[&str] = &[
     "invite-site-down",
     "invite-list",
     "invite-revoke",
-    "invite-menu",
     "invite-channel-menu",
 ];
 
@@ -1725,7 +1723,6 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         | "voice-files-finishing"
         | "voice-files-queued"
         | "voice-files-failed"
-        | "voice-saved-servers"
         | "voice-bar-menu"
         | "voice-share-popover"
         | "voice-sharing"
@@ -1754,7 +1751,6 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                 | "voice-files-failed"
                 | "voice-bar-menu" => (BEN, 98),
                 "voice-share-popover" | "voice-sharing" | "voice-share-from-picker" => (BEN, 98),
-                "voice-saved-servers" => (CARA, 98),
                 _ => (ANA, 98),
             };
             let mut view = modes_view(me, stage);
@@ -1866,11 +1862,6 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                     files(&mut view, "files-room", list);
                     log_badge(&mut view, if state == "voice-files-failed" { 3 } else { 2 });
                 }
-                "voice-saved-servers" => {
-                    people(&mut view, &[(CARA, "cara", lobby)], &[CARA]);
-                    as_me(&mut view, CARA);
-                    log_badge(&mut view, 2);
-                }
                 "voice-bar-menu" | "voice-share-popover" | "voice-sharing" => {
                     let speaking: &[u64] = match state {
                         "voice-bar-menu" => &[BEN],
@@ -1959,9 +1950,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                 "polish-drag-line-up" => view.voice.speaking = vec![BEN],
                 _ => {}
             }
-            let saved = if state == "voice-saved-servers" {
-                modes()
-            } else if matches!(
+            let saved = if matches!(
                 state,
                 "voice-create-category"
                     | "voice-category-folded"
@@ -2290,7 +2279,6 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
             | "polish-badge-2-digits"
             | "polish-drag-line-up" => &[ANA, BEN],
             "voice-channel-full" => &[ANA, BEN, CARA],
-            "voice-saved-servers" => &[CARA],
             "voice-category-member" | "polish-reply-file" | "polish-reply-picture" => &[ANA],
             _ => &[],
         };
@@ -2864,7 +2852,17 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             s.drag.over = Some("raid-night".into());
             s.drag.still = Some(Some(("ben".into(), point(px(62.), px(354.)))));
         }
-        "voice-saved-servers" | "invite-menu" => s.switcher = true,
+        "server-menu" | "server-menu-connected" => {
+            let address = if state == "server-menu" {
+                super::fixtures::HOME
+            } else {
+                super::fixtures::COMMS
+            };
+            let items = super::menus::server_items(s, &cx.entity(), address, cx);
+            let key = format!("rail-server-{address}").into();
+            let side = crate::ui::context_menu::Side::Beside;
+            crate::ui::context_menu::open_beside_button(key, side, items, false, window, cx);
+        }
         "invite-new" | "invite-list" => s.open_ask(Ask::Invite(None), window, cx),
         "invite-made" | "invite-made-local" | "invite-made-direct" => {
             s.open_ask(Ask::Invite(Some("lobby".into())), window, cx);

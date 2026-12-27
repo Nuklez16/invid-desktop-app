@@ -1,9 +1,11 @@
-//! The window's root view: the title bar, the screen for the current mode,
+//! The window's root view: the title bar, the server rail, the screen for the current mode,
 //! and everything that floats over them (toasts, the right-click menu; the
 //! screens draw their own dialogs and popovers through `deferred`). It also
 //! owns the window frame: resize edges for a client-decorated window, and
 //! the Escape that closes the newest layer.
+use crate::rail::Rail;
 use crate::screens::messages::screen::MessagesScreen;
+use crate::screens::voice::VoiceScreen;
 use crate::state::{AppState, Mode};
 use crate::titlebar::TitleBar;
 use crate::window_state::Tracker;
@@ -18,6 +20,7 @@ use gpui::{
 pub struct Root {
     state: Entity<AppState>,
     titlebar: Entity<TitleBar>,
+    rail: Entity<Rail>,
     messages: AnyView,
     voice: Option<AnyView>,
     focus_messages: Option<ui::Handler>,
@@ -104,11 +107,13 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Self {
         let titlebar = cx.new(|cx| TitleBar::new(state.clone(), cx));
+        let rail = cx.new(|cx| Rail::new(state.clone(), cx));
         cx.observe(&state, |_, _, cx| cx.notify()).detach();
         Self::follow_settings(&messages, cx);
         Self {
             state,
             titlebar,
+            rail,
             messages,
             voice: None,
             focus_messages: None,
@@ -120,6 +125,10 @@ impl Root {
     }
 
     pub fn set_voice(&mut self, view: AnyView, cx: &mut Context<Self>) {
+        // The rail shows the voice screen's servers.
+        if let Ok(screen) = view.clone().downcast::<VoiceScreen>() {
+            self.rail.update(cx, |r, cx| r.set_voice(screen, cx));
+        }
         self.voice = Some(view);
         cx.notify();
     }
@@ -345,6 +354,7 @@ impl Render for Root {
             });
         }
         let content = self.content(cx);
+        let signed_in = self.state.read(cx).signed_in;
         let settings = self.voice_settings(cx);
         let menu = ui::context_menu::render_host(window, cx);
         let toasts = ui::toast::render_host(window, cx);
@@ -373,7 +383,9 @@ impl Render for Root {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .child(content)
+                    // Signed out there is only what the screen shows.
+                    .children(signed_in.then(|| self.rail.clone()))
+                    .child(div().flex().flex_1().min_w_0().h_full().child(content))
                     .children(settings),
             )
             .child(toasts)

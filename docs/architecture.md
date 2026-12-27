@@ -69,7 +69,7 @@ docs/
   deployment/                Windows updates, installers and release flow
   native/                    Native app notes, release notes and the release guide
 native/                      The Cargo workspace (Rust version in rust-toolchain.toml)
-  shell/                     The app: window, title bar, tray, screens, components, theme;
+  shell/                     The app: window, title bar, server rail, tray, screens, components, theme;
                              assets/ is generated from assets-source/
   core/                      Account, inbox, voice sessions, text, moderation, share,
                              settings, the protected profile; tests/ has end-to-end scripts

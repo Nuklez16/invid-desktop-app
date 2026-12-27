@@ -16,6 +16,7 @@ use std::rc::Rc;
 
 type Run = crate::ui::Handler;
 type Build = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
+type Items = Rc<dyn Fn(&mut Window, &mut App) -> Vec<Item>>;
 
 pub struct Action {
     pub label: SharedString,
@@ -23,12 +24,19 @@ pub struct Action {
     pub hint: Option<SharedString>,
     pub danger: bool,
     pub disabled: bool,
+    /// On or off, with a tick at the row's end while on.
+    pub ticked: Option<bool>,
+    pub tooltip: Option<SharedString>,
+    /// Shows these in the menu's place instead of running anything.
+    opens: Option<Items>,
     pub run: Run,
 }
 
 pub enum Item {
     Action(Action),
     Separator,
+    /// What the menu, or the items under it, are about.
+    Heading(SharedString),
     /// A row the caller draws, such as the quick reactions above a message's items.
     Custom(Build),
 }
@@ -44,8 +52,31 @@ impl Item {
             hint: None,
             danger: false,
             disabled: false,
+            ticked: None,
+            tooltip: None,
+            opens: None,
             run: Rc::new(run),
         })
+    }
+
+    pub fn heading(text: impl Into<SharedString>) -> Self {
+        Item::Heading(text.into())
+    }
+
+    /// A row that shows more items in the menu's place, which stays open.
+    /// Its `›` goes with [`Item::submenu`]; the way back has none.
+    pub fn leads_to(
+        label: impl Into<SharedString>,
+        items: impl Fn(&mut Window, &mut App) -> Vec<Item> + 'static,
+    ) -> Self {
+        Self::action(label, |_, _| {}).with(|a| a.opens = Some(Rc::new(items)))
+    }
+
+    pub fn submenu(
+        label: impl Into<SharedString>,
+        items: impl Fn(&mut Window, &mut App) -> Vec<Item> + 'static,
+    ) -> Self {
+        Self::leads_to(label, items).hint(MORE)
     }
 
     pub fn custom(build: impl Fn(&mut Window, &mut App) -> AnyElement + 'static) -> Self {
@@ -127,17 +158,153 @@ impl Item {
         self.with(|a| a.disabled = disabled)
     }
 
+    pub fn ticked(self, on: bool) -> Self {
+        self.with(|a| a.ticked = Some(on))
+    }
+
+    pub fn tooltip(self, text: impl Into<SharedString>) -> Self {
+        let text = text.into();
+        self.with(|a| a.tooltip = Some(text))
+    }
+
+    /// What the row is called, for tests.
+    #[cfg(test)]
+    pub fn label(&self) -> Option<&str> {
+        match self {
+            Item::Action(a) => Some(&a.label),
+            Item::Heading(text) => Some(text),
+            _ => None,
+        }
+    }
+
     fn enabled(&self) -> bool {
         matches!(self, Item::Action(a) if !a.disabled)
     }
+}
+
+/// The hint of a row that opens more items, drawn as a chevron.
+const MORE: &str = "\u{203a}";
+
+/// How a menu's rows are spaced.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Look {
+    #[default]
+    Plain,
+    /// Discord's composer menu spacing: taller rows, larger icons.
+    Roomy,
+    /// A server's menu: 264px wide whatever it holds, with taller rows.
+    Wide,
 }
 
 pub struct ContextMenu {
     items: Vec<Item>,
     focus: FocusHandle,
     active: Option<usize>,
-    /// Discord's composer menu spacing: taller rows, larger icons.
-    roomy: bool,
+    look: Look,
+    scroll: gpui::ScrollHandle,
+}
+
+thread_local! {
+    /// Where the buttons that open a menu were last drawn, by their key.
+    static PLACES: std::cell::RefCell<std::collections::HashMap<SharedString, gpui::Bounds<Pixels>>> =
+        std::cell::RefCell::default();
+}
+
+/// Laid inside a relatively positioned button that opens its menu with
+/// [`press`]: keeps the button's bounds for it.
+pub fn place(opener: impl Into<SharedString>) -> impl IntoElement {
+    let opener = opener.into();
+    gpui::canvas(
+        move |bounds, _, _| {
+            PLACES.with_borrow_mut(|p| p.insert(opener, bounds));
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full()
+}
+
+/// Which side of its button a menu opens on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    /// Under it, left edges aligned.
+    Below,
+    /// Under it, right edges aligned, as a "More" (⋯) button's menu.
+    BelowEnd,
+    /// To its right, top edges aligned.
+    Beside,
+}
+
+/// A click on a button that opens a [wide](open_wide) menu: opens it, or
+/// closes it when it is open (see [`toggle`]). The button holds [`place`].
+pub fn press(
+    opener: impl Into<SharedString>,
+    side: Side,
+    click: &gpui::ClickEvent,
+    items: impl FnOnce(&mut Window, &mut App) -> Vec<Item>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let opener = opener.into();
+    if !toggle(opener.clone(), click, window, cx) {
+        return;
+    }
+    let keyboard = matches!(click, gpui::ClickEvent::Keyboard(_));
+    let items = items(window, cx);
+    open_beside_button(opener, side, items, keyboard, window, cx);
+}
+
+/// As [`press`] for the context-menu key and Shift+F10 on the button.
+pub fn open_beside_button(
+    opener: SharedString,
+    side: Side,
+    items: Vec<Item>,
+    keyboard: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let place = PLACES
+        .with_borrow(|p| p.get(&opener).copied())
+        .unwrap_or_else(|| gpui::Bounds::new(window.mouse_position(), Default::default()));
+    let gap = |n: f32| sp(n).to_pixels(window.rem_size());
+    let (at, corner) = match side {
+        Side::Below => (
+            gpui::point(place.left(), place.bottom() + gap(4.)),
+            gpui::Anchor::TopLeft,
+        ),
+        Side::BelowEnd => (
+            gpui::point(place.right(), place.bottom() + gap(4.)),
+            gpui::Anchor::TopRight,
+        ),
+        Side::Beside => (
+            gpui::point(place.right() + gap(8.), place.top()),
+            gpui::Anchor::TopLeft,
+        ),
+    };
+    open_wide(at, items, keyboard, window, cx);
+    if let Some(open) = cx.default_global::<Host>().open.as_mut() {
+        open.corner = corner;
+        open.opener = Some(opener);
+    }
+}
+
+/// Opens a menu 264px wide with roomy rows, as a server's is.
+pub fn open_wide(
+    position: Point<Pixels>,
+    items: Vec<Item>,
+    keyboard: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let menu = show(position, items, keyboard, None, window, cx);
+    menu.update(cx, |m, _| m.look = Look::Wide);
+}
+
+/// Whether a key press asks for the menu of what has the focus: the
+/// context-menu key or Shift+F10.
+pub fn asked_by_key(event: &KeyDownEvent) -> bool {
+    let k = &event.keystroke;
+    k.key == "menu" || (k.key == "f10" && k.modifiers.shift)
 }
 
 #[derive(Default)]
@@ -459,7 +626,8 @@ fn show(
         items,
         focus: focus.clone(),
         active,
-        roomy: false,
+        look: Look::default(),
+        scroll: Default::default(),
     });
     window.focus(&focus, cx);
     cx.default_global::<Host>().open = Some(Open {
@@ -497,7 +665,7 @@ pub fn open_above(
         window,
         cx,
     );
-    menu.update(cx, |m, _| m.roomy = true);
+    menu.update(cx, |m, _| m.look = Look::Roomy);
     if let Some(open) = cx.default_global::<Host>().open.as_mut() {
         open.corner = gpui::Anchor::BottomLeft;
     }
@@ -606,6 +774,17 @@ impl ContextMenu {
         if action.disabled {
             return;
         }
+        if let Some(opens) = action.opens.clone() {
+            self.items = opens(window, cx);
+            self.active = if window.last_input_was_keyboard() {
+                next_enabled(&self.items, None, true)
+            } else {
+                None
+            };
+            self.scroll.set_offset(Default::default());
+            cx.notify();
+            return;
+        }
         let run = action.run.clone();
         close(window, cx);
         run(window, cx);
@@ -625,23 +804,36 @@ impl ContextMenu {
             "escape" | "tab" => close(window, cx),
             _ => return,
         }
+        if let Some(active) = self.active {
+            self.scroll.scroll_to_item(active);
+        }
         cx.stop_propagation();
         cx.notify();
     }
 }
 
 impl Render for ContextMenu {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let roomy = self.roomy;
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let roomy = self.look == Look::Roomy;
+        let wide = self.look == Look::Wide;
         let rows = self
             .items
             .iter()
             .enumerate()
             .map(|(index, item)| match item {
                 Item::Separator => div()
+                    .flex_none()
                     .h(sp(1.))
                     .my(sp(4.))
                     .bg(theme::BORDER)
+                    .into_any_element(),
+                Item::Heading(text) => div()
+                    .flex_none()
+                    .px(sp(10.))
+                    .pt(sp(6.))
+                    .pb(sp(4.))
+                    .overflow_hidden()
+                    .child(crate::ui::overline(text.clone()))
                     .into_any_element(),
                 // Its own id, so rows built alike (the picker's rows of
                 // emoji) keep their buttons apart: a click is tracked by id.
@@ -673,22 +865,43 @@ impl Render for ContextMenu {
                     div()
                         .id(index)
                         .group("context-row")
-                        .role(gpui::Role::MenuItem)
+                        .map(|d| match action.ticked {
+                            Some(on) => d
+                                .role(gpui::Role::MenuItemCheckBox)
+                                .aria_toggled(gpui::Toggled::from(on)),
+                            None => d.role(gpui::Role::MenuItem),
+                        })
                         .aria_label(action.label.clone())
+                        .debug_selector({
+                            let label = action.label.clone();
+                            move || format!("menu-{label}")
+                        })
                         .flex()
+                        .flex_none()
                         .items_center()
-                        .gap(sp(if roomy { 12. } else { 10. }))
+                        .gap(sp(if roomy || wide { 12. } else { 10. }))
                         .w_full()
-                        .min_h(if roomy {
+                        .min_h(if roomy || wide {
                             sp(36.)
                         } else {
                             theme::CONTROL_SM + sp(4.)
                         })
                         .px(sp(if roomy { 8. } else { 10. }))
                         .rounded(theme::RADIUS_CONTROL)
-                        .text_size(theme::TEXT_CONTROL)
+                        .text_size(if wide {
+                            theme::TEXT_BODY
+                        } else {
+                            theme::TEXT_CONTROL
+                        })
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(text)
+                        .text_color(if wide && !action.disabled && !action.danger {
+                            theme::TEXT
+                        } else {
+                            text
+                        })
+                        .when_some(action.tooltip.clone(), |d, tip| {
+                            d.tooltip(crate::ui::tooltip(tip))
+                        })
                         .when(active && !action.disabled, |d| d.bg(highlight))
                         .when(!action.disabled, |d| {
                             d.cursor_pointer()
@@ -718,7 +931,13 @@ impl Render for ContextMenu {
                                 .truncate()
                                 .child(action.label.clone()),
                         )
-                        .when_some(action.hint.clone(), |d, hint| {
+                        .when(action.ticked == Some(true), |d| {
+                            d.child(Icon::new("check").size(sp(18.)).color(theme::ACCENT_TEXT))
+                        })
+                        .when(action.hint.as_deref() == Some(MORE), |d| {
+                            d.child(Icon::new("chevron_right").size(sp(18.)).color(icon))
+                        })
+                        .when_some(action.hint.clone().filter(|h| h != MORE), |d, hint| {
                             d.child(
                                 div()
                                     .text_size(theme::TEXT_OVERLINE)
@@ -747,8 +966,18 @@ impl Render for ContextMenu {
                     .map(|key| (key, e.position));
                 close(window, cx)
             }))
-            .min_w(sp(if roomy { 220. } else { 208. }))
-            .max_w(sp(280.))
+            .map(|d| {
+                if wide {
+                    // Taller than the smallest window at a large interface
+                    // size: it scrolls.
+                    d.w(sp(264.))
+                        .max_h(window.viewport_size().height - gpui::px(16.))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
+                } else {
+                    d.min_w(sp(if roomy { 220. } else { 208. })).max_w(sp(280.))
+                }
+            })
             .border_1()
             .border_color(theme::CONTROL_BORDER)
             .rounded(theme::RADIUS_PANEL)

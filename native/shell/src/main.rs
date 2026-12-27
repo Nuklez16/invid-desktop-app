@@ -347,7 +347,7 @@ fn wire_messages(
         root.on_voice_shown(
             move |window, cx| {
                 if let Some(voice) = voice.upgrade() {
-                    window.focus(&gpui::Focusable::focus_handle(voice.read(cx), cx), cx);
+                    voice.update(cx, |v, cx| v.take_focus(window, cx));
                 }
             },
             window,

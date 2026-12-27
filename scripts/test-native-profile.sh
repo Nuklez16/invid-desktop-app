@@ -116,7 +116,7 @@ paint() {
 }
 differ() { if compare -metric AE "target/profile-$1.png" "target/profile-$2.png" null:; then exit 1; fi; }
 same() { compare -metric AE "target/profile-$1.png" "target/profile-$2.png" null:; }
-# Signed out, Ctrl+2 opens the voice screen. Tab reaches the server switcher
+# Signed out, Ctrl+2 opens the voice screen. Tab reaches the server menu
 # and Connect to a server, in both directions.
 xdotool windowfocus "$id" key ctrl+2
 paint voice
@@ -129,11 +129,11 @@ differ voice-first voice-second
 xdotool key shift+Tab
 paint voice-first-again
 same voice-first voice-first-again
-# The switcher opens with Enter and closes with Escape, then the connect
+# The server menu opens with Enter and closes with Escape, then the connect
 # dialog takes an address and Escape leaves nothing behind.
 xdotool key Return
-paint voice-switcher
-differ voice-first voice-switcher
+paint voice-server-menu
+differ voice-first voice-server-menu
 xdotool key Escape
 sleep 0.3
 xdotool key ctrl+1 ctrl+2 Tab Tab

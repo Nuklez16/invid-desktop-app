@@ -396,11 +396,14 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
     if let Some(scene) = super::scenes::session(state, cx) {
         return scene;
     }
+    if RAIL_STATES.contains(&state) {
+        return cx.new(|cx| rail_session(state, cx));
+    }
     let (saved, live_now, ended) = match state {
         "voice-empty" => (Vec::new(), None, None),
         "voice-connect" => (Vec::new(), None, None),
         "voice-saved" => (servers(), None, None),
-        "voice-bookmarks" | "voice-bookmarks-conflict" | "voice-switcher-bookmarks" => {
+        "voice-bookmarks" | "voice-bookmarks-conflict" => {
             (bookmarked(), Some(live(Some(server_view()), None)), None)
         }
         "voice-bookmarks-empty" => (Vec::new(), None, None),
@@ -418,9 +421,7 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
             view.text.badges = Arc::new(badges);
             (servers(), Some(live(Some(view), None)), None)
         }
-        "voice-server" | "voice-switcher" => {
-            (servers(), Some(live(Some(server_view()), None)), None)
-        }
+        "voice-server" => (servers(), Some(live(Some(server_view()), None)), None),
         "voice-bar-muted"
         | "voice-bar-muted-hover"
         | "voice-bar-deafened"
@@ -547,25 +548,224 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
     if state == "voice-connect" {
         entity.update(cx, |s, cx| s.open_connect(None, cx));
     }
-    if state.starts_with("voice-bookmarks") || state == "voice-switcher-bookmarks" {
+    if state.starts_with("voice-bookmarks") {
         entity.update(cx, |s, _| s.bookmarks = bookmarks(state));
     }
     entity
 }
 
-/// The bookmarks in the design: three folders, one connected and on
-/// startup, one changed on two devices, one never connected.
-fn bookmarked() -> Vec<Saved> {
+/// The states of the server rail and All servers.
+const RAIL_STATES: [&str; 12] = [
+    "voice-look",
+    "voice-look-channel",
+    "rail",
+    "rail-20-bookmarks",
+    "rail-lost",
+    "browse",
+    "browse-checking",
+    "browse-problems",
+    "browse-empty",
+    "browse-no-match",
+    "server-menu",
+    "server-menu-connected",
+];
+
+/// The servers of the design, by address.
+pub const COMMS: &str = "voice.invid.au";
+pub const CUP: &str = "cup.voice.invid.au";
+pub const SCRIMS: &str = "scrims.example.net";
+pub const PRACTICE: &str = "203.0.113.24";
+pub const HOME: &str = "home.example";
+pub const WORK: &str = "work.example";
+
+/// A connected server with these voice channels and the people in them, me
+/// being ben where he is in one.
+fn place(name: &str, address: &str, channels: &[(&str, &[&str])]) -> Live {
+    let mut view = server_view();
+    (view.community.server.id, view.community.server.name) = (address.into(), name.into());
+    let (mut rows, mut people, mut mine) = (Vec::new(), Vec::new(), None);
+    for (i, (channel, who)) in channels.iter().enumerate() {
+        rows.push(voice_row(channel, channel, i == 0));
+        for person in *who {
+            let id = if *person == "ben" {
+                mine = Some((*channel).to_owned());
+                BEN
+            } else {
+                100 + people.len() as u64
+            };
+            people.push(member(id, person, Some(channel)));
+        }
+    }
+    if mine.is_none() {
+        people.push(member(BEN, "ben", None));
+        view.board.log = Default::default();
+    }
+    view.voice = Voice {
+        channel: mine.clone(),
+        secured: mine.is_some(),
+        ..Default::default()
+    };
+    view.community.quality.clear();
+    view.text.channel = mine;
+    (view.channels, view.members) = (Arc::new(rows), Arc::new(people));
+    let mut live = live(Some(view), None);
+    live.address = address.into();
+    live
+}
+
+/// Several servers at once: ben in voice on Invid Comms, two more connected
+/// (one with mentions), one being won back, one wanting its password, and
+/// one that doesn't stay connected.
+fn rail_session(state: &str, cx: &mut gpui::Context<VoiceSession>) -> VoiceSession {
+    use super::session::checks::Answer;
+    use invid_core::{
+        bookmark_layout::{Channel, Spot},
+        discovery::Failure,
+        text::Badge,
+    };
+    if state == "browse-empty" {
+        return VoiceSession::fixture(Vec::new(), None, None, cx);
+    }
     let mut list = vec![
+        saved("Invid Comms", COMMS),
+        saved("Dota 2 Launch Cup", CUP),
+        saved("Scrim server", SCRIMS),
+        saved("Team practice", PRACTICE),
+        saved("Home", HOME),
+        saved("Work", WORK),
+    ];
+    if state == "rail-20-bookmarks" {
+        for i in list.len()..super::bookmarks::MAX {
+            list.push(saved(&format!("Clan {i}"), &format!("clan{i}.example")));
+        }
+    }
+    let addresses: Vec<String> = list.iter().map(|s| s.address.clone()).collect();
+    let mut s = VoiceSession::fixture(list, None, None, cx);
+    let layout = &mut s.bookmarks.layout;
+    for (name, members) in [
+        ("Invid events", &addresses[0..2]),
+        ("Teams & scrims", &addresses[2..4]),
+        ("Friends", &addresses[4..5]),
+    ] {
+        let id = layout.add_folder(name).unwrap_or_default();
+        for a in members {
+            layout.move_bookmark(a, Spot::End(Some(id.clone())), &addresses);
+        }
+    }
+    let channels = |names: &[&str]| -> Vec<Channel> {
+        (names.iter())
+            .map(|n| Channel {
+                id: n.to_lowercase(),
+                name: (*n).into(),
+            })
+            .collect()
+    };
+    layout.saw(SCRIMS, channels(&["Team A", "Team B"]));
+    layout.saw(HOME, channels(&["Lounge", "Quiet corner"]));
+    layout.saw(WORK, channels(&["Stand-up"]));
+    layout.set_stays(HOME, false);
+    if state.starts_with("browse") {
+        layout.set_stays(WORK, false);
+    }
+
+    let end = |address: &str, name: &str, why, voice: bool| EndedAt {
+        name: name.into(),
+        address: address.into(),
+        why,
+        quiet: !voice,
+        voice,
+    };
+    if state == "rail-lost" {
+        let why = Ended::GaveUp("The connection timed out.".into());
+        s.fixture_ended(end(COMMS, "Invid Comms", why, true));
+    } else {
+        let mut comms = place(
+            "Invid Comms",
+            COMMS,
+            &[
+                ("Lobby", &["ana", "ben"]),
+                ("Team A", &["cara", "dev"]),
+                ("Casters", &[]),
+            ],
+        );
+        if let Some(view) = &mut comms.view {
+            view.board.standing.admin = true;
+            view.board.standing.permissions = ["role.manage", "member.ban", "invite.create"]
+                .map(String::from)
+                .into();
+            view.community.server.features.push("invite".into());
+        }
+        s.fixture_live(comms);
+    }
+    let mut cup = place(
+        "Dota 2 Launch Cup",
+        CUP,
+        &[
+            ("Captains", &["eli", "finn"]),
+            ("Match 1", &[]),
+            ("Match 2", &[]),
+        ],
+    );
+    if let Some(view) = &mut cup.view {
+        let badge = Badge {
+            unread: 5,
+            mentions: 3,
+            ..Default::default()
+        };
+        view.text.badges = Arc::new([("Match 1".to_owned(), badge)].into());
+    }
+    s.fixture_live(cup);
+    let mut scrims = place("Scrim server", SCRIMS, &[("Team A", &["gus", "hana"])]);
+    scrims.phase = Some(Phase::Reconnecting(Reconnect {
+        attempt: 2,
+        trying: true,
+        offline: false,
+        restarting: None,
+        rejoin: None,
+    }));
+    s.fixture_live(scrims);
+    let why = Ended::Password(super::model::Asked::Needed);
+    if state != "browse-problems" {
+        s.fixture_ended(end(PRACTICE, "Team practice", why, false));
+    }
+    if !state.starts_with("browse") {
+        s.fixture_live(place("Work", WORK, &[("Stand-up", &["ivy"])]));
+    }
+    match state {
+        "browse-checking" => {}
+        "browse-problems" => {
+            s.fixture_check(PRACTICE, Answer::Failed(Failure::Untrusted([1; 32])));
+            s.fixture_check(HOME, Answer::Failed(Failure::Changed([2; 32])));
+            s.fixture_check(WORK, Answer::Failed(Failure::Timeout));
+        }
+        _ => {
+            s.fixture_check(HOME, Answer::Online { online: 4, of: 10 });
+            s.fixture_check(WORK, Answer::Online { online: 0, of: 50 });
+        }
+    }
+    let on_screen = if state.starts_with("voice-look") {
+        HOME
+    } else {
+        COMMS
+    };
+    s.view_server(on_screen, cx);
+    if state == "voice-look-channel" {
+        s.want_channel(HOME, "lounge".into(), cx);
+    }
+    s
+}
+
+/// The bookmarks in the design: three folders, one connected, one
+/// changed on two devices, one never connected.
+fn bookmarked() -> Vec<Saved> {
+    vec![
         saved("Invid Comms", "voice.invid.au:9987"),
         saved("Dota 2 Launch Cup", "cup.voice.invid.au:9987"),
         saved("Scrim server", "scrims.example.net:9987"),
         saved("Team practice", "203.0.113.24:9987"),
         saved("Home", "home.example:9987"),
         saved("Work", "work.example:9987"),
-    ];
-    list[0].startup = true;
-    list
+    ]
 }
 
 fn bookmarks(state: &str) -> super::session::Bookmarks {
@@ -784,7 +984,7 @@ pub(super) fn watch_view(state: &str) -> invid_core::watch::View {
 }
 
 /// The voice states the preview can show.
-pub const STATES: [&str; 30] = [
+pub const STATES: [&str; 40] = [
     "voice-watch",
     "voice-watch-queue",
     "voice-watch-viewer",
@@ -794,11 +994,21 @@ pub const STATES: [&str; 30] = [
     "voice-bookmarks",
     "voice-bookmarks-conflict",
     "voice-bookmarks-empty",
-    "voice-switcher-bookmarks",
     "voice-connect",
+    "voice-look",
+    "voice-look-channel",
+    "rail",
+    "rail-20-bookmarks",
+    "rail-lost",
+    "browse",
+    "browse-checking",
+    "browse-problems",
+    "browse-empty",
+    "browse-no-match",
+    "server-menu",
+    "server-menu-connected",
     "voice-saved",
     "voice-server",
-    "voice-switcher",
     "voice-share",
     "voice-members",
     "voice-bar-muted",
