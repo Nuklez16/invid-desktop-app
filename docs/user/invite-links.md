@@ -20,7 +20,9 @@ Press **Create link**, then **Copy**, and send it to the people you want to invi
 
 The app gets the link from the Invid website, so making one needs a connection to it. If the website can't be reached, the app says so and gives you the **direct link** instead: a longer one that starts with `invid://`. **Copy direct link** gives you that one at any time. See [Short and direct links](#short-and-direct-links).
 
-The link uses the address you're connected with. If that is an address on your own network, such as 192.168.1.20 or `nas.local`, people elsewhere can't use it, and the app says so. Connect with the server's public address first to invite them.
+The link uses the address the server's owner has set for it: its **Public address**, or the domain its certificate is for. You can then invite people from elsewhere even while you're connected over your own network.
+
+If the owner has set neither, or on an older voice server, the link uses the address you're connected with. If that is an address on your own network, such as 192.168.1.20 or `nas.local`, people elsewhere can't use it, and the app says so. Connect with the server's public address first to invite them, or ask the owner to set one.
 
 For such an address the app doesn't ask the website for a short link. It shows the direct link, and the website isn't told about your server. **Get a short link anyway** asks for one: it gives the website the address, the certificate's fingerprint and the invite, and still only works on your network. The app goes by how the address is written, so it can't tell that a public name leads to a private address.
 
@@ -54,7 +56,7 @@ The same dialog lists the invites with who made them, how often they were used a
 
 A link keeps working after the person who made it leaves the server, until it expires or is revoked. It stops working while they are banned or may no longer create invites. Then the list says **Not working** with the reason, and there is no link to copy. It works again once that changes, so revoke it if it shouldn't.
 
-Each working invite has two buttons, for copying its invite link and its direct link. On your own network the first copies the direct link, and the second is **Get a short link anyway**. An invite has one short link for each address, however often you copy it.
+Each working invite has two buttons, for copying its invite link and its direct link. For a link that only works on your own network, the first copies the direct link, and the second is **Get a short link anyway**. An invite has one short link for each address, however often you copy it.
 
 **Revoke** stops a link at once. The app also takes the short link off the website if it made that link. People who joined with it stay on the server, but if it has a password they need it to connect again.
 

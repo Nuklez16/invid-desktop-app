@@ -284,7 +284,25 @@ pub(crate) fn invites(value: &Value) -> Vec<Invite> {
         .collect()
 }
 
-/// Where this session reached its server: what a link names besides the token.
+/// The public address a server's owner set (the feature `server.address`),
+/// for people to reach it by from anywhere.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicAddress {
+    pub host: String,
+    pub port: u16,
+}
+
+impl PublicAddress {
+    /// Reads `{ "host", "port" }`; None for one that no link could carry.
+    pub(crate) fn read(v: &Value) -> Option<Self> {
+        let host = v["host"].as_str()?.to_ascii_lowercase();
+        crate::valid_endpoint(&host)?;
+        let port = v["port"].as_u64().and_then(|p| u16::try_from(p).ok())?;
+        (port != 0).then_some(Self { host, port })
+    }
+}
+
+/// How people reach a server: what a link names besides the token.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reached {
     pub host: String,
@@ -293,6 +311,18 @@ pub struct Reached {
 }
 
 impl Reached {
+    /// The same server at the public address it gave, if it gave one.
+    pub(crate) fn at(&self, public: Option<&PublicAddress>) -> Self {
+        match public {
+            Some(PublicAddress { host, port }) => Self {
+                host: host.clone(),
+                port: *port,
+                fingerprint: self.fingerprint,
+            },
+            None => self.clone(),
+        }
+    }
+
     /// The link for one of this server's invites.
     pub fn link(&self, token: &str) -> Option<Link> {
         Link::new(&self.host, self.port, self.fingerprint, token)
@@ -1067,6 +1097,72 @@ pub(crate) mod tests {
             assert_eq!(reached.is_local(), local, "{host}");
             assert_eq!(reached.link(TOKEN).unwrap().is_local(), local, "{host}");
             assert!(reached.link("no").is_none());
+        }
+    }
+
+    #[test]
+    fn a_link_uses_the_public_address_the_server_gave() {
+        use crate::community::Community;
+        let mut view = Community::default();
+        assert_eq!(view.invite_address(), None);
+        view.reached = Some(Reached {
+            host: "192.168.1.20".into(),
+            port: 9987,
+            fingerprint: FP,
+        });
+        let link = |view: &Community| {
+            let at = view.invite_address().unwrap();
+            let link = at.link(TOKEN).unwrap();
+            // Never one the app would refuse to open.
+            assert_eq!(Link::parse(&link.url()).as_ref(), Some(&link));
+            assert_eq!((link.fingerprint, link.token()), (FP, TOKEN));
+            assert_eq!(at.is_local(), link.is_local());
+            (link.address(), link.is_local())
+        };
+        // An older server gives none: the address dialled, as before.
+        assert_eq!(link(&view), ("192.168.1.20:9987".into(), true));
+        for (given, address) in [
+            (
+                json!({"host":"Voice.Example.com","port":9987}),
+                "voice.example.com:9987",
+            ),
+            (json!({"host":"203.0.113.10","port":1}), "203.0.113.10:1"),
+            (
+                json!({"host":"2001:db8::1","port":65535}),
+                "2001:db8::1:65535",
+            ),
+        ] {
+            view.server.address = PublicAddress::read(&given);
+            assert_eq!(link(&view), (address.into(), false), "{given}");
+        }
+        // Its owner knows best where a server on a private network is.
+        view.server.address = PublicAddress::read(&json!({"host":"100.64.0.7","port":9987}));
+        assert_eq!(link(&view), ("100.64.0.7:9987".into(), true));
+        view.server.address = None;
+        assert_eq!(link(&view), ("192.168.1.20:9987".into(), true));
+    }
+
+    #[test]
+    fn a_public_address_no_link_could_use_is_ignored() {
+        for bad in [
+            json!(null),
+            json!("voice.example.com:9987"),
+            json!({}),
+            json!({"host":"voice.example.com"}),
+            json!({"host":"voice.example.com","port":0}),
+            json!({"host":"voice.example.com","port":65536}),
+            json!({"host":"voice.example.com","port":-1}),
+            json!({"host":"voice.example.com","port":"9987"}),
+            json!({"host":7,"port":9987}),
+            json!({"host":"","port":9987}),
+            json!({"host":"voice.example.com:9987","port":9987}),
+            json!({"host":"voice.example.com/x","port":9987}),
+            json!({"host":"voice.example.com&t=x","port":9987}),
+            json!({"host":"voice\u{202E}.example.com","port":9987}),
+            json!({"host":"[2001:db8::1]","port":9987}),
+            json!({"host":"a.".repeat(200),"port":9987}),
+        ] {
+            assert_eq!(PublicAddress::read(&bad), None, "{bad}");
         }
     }
 

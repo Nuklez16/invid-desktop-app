@@ -29,7 +29,7 @@ each answer.
 | 1.0.0 feature | Core |
 | --- | --- |
 | Online members, avatar, away message, time-out | `View::members` (`Member::avatar`, `away_message`, `timeout_until`) |
-| Everyone incl. offline, last seen | `Request::ListMembers` → `Community::known` (kept current by member events) |
+| Everyone incl. offline, last seen | `Community::known`: asked for with each connection to a server that lists `members.list`, and kept current by member events |
 | Roles (colour, hoist, position, mentionable, permissions) | `Community::roles`, `role(id)`, `name_colour`, `hoisted`, `author_colour` |
 | Role create/update/delete/reorder | `Request::CreateRole`, `UpdateRole`, `DeleteRole`, `ReorderRoles` |
 | Member roles, Admin | `Request::MemberRoles`, `MemberAdmin` |

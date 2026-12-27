@@ -173,7 +173,7 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     assert!(!a.view.community.roles.is_empty());
 
     // Everyone the server knows, the one who never connected too.
-    a.feed.voice(Command::Community(Request::ListMembers));
+    // The app asks as it connects.
     a.until("the member list", 20, |v| {
         v.community.known.as_ref().is_some_and(|k| {
             [admin, member, third, fixture.offline]

@@ -1968,6 +1968,32 @@ mod members_panel_tests {
     }
 
     #[test]
+    fn known_members_who_are_not_connected_are_offline() {
+        let members = [live(1, "ana", false)];
+        let list = [
+            known(1, "ana", &[]),
+            known(2, "ben", &[]),
+            known(3, "cara", &["admin"]),
+        ];
+        let groups = group_users(Some(&list), &members, &[]);
+        let offline: Vec<_> = (groups[2].iter())
+            .map(|e| (e.name.as_str(), e.presence, e.admin, e.last_seen))
+            .collect();
+        assert_eq!(
+            offline,
+            [
+                ("cara", Presence::Offline, true, Some(0)),
+                ("ben", Presence::Offline, false, Some(0)),
+            ]
+        );
+        let sections = member_sections(&groups, &[], false, "");
+        let labels: Vec<_> = sections.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, ["Online", "Offline"]);
+        // Until the list is in, only who is connected.
+        assert!(group_users(None, &members, &[])[2].is_empty());
+    }
+
+    #[test]
     fn last_seen_reads_like_1_0_0() {
         let minute = 60_000;
         assert_eq!(last_seen_label(0, 30_000), "Last seen just now");

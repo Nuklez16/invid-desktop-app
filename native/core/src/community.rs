@@ -298,6 +298,8 @@ pub struct ServerInfo {
     pub name_colour: Option<String>,
     /// Optional abilities, such as `members.list`, `member.leave`, `categories`.
     pub features: Vec<String>,
+    /// The public address its owner set (`server.address`), or None.
+    pub address: Option<crate::invite::PublicAddress>,
 }
 
 impl ServerInfo {
@@ -313,6 +315,7 @@ impl ServerInfo {
         self.name = display(&v["name"], 100);
         self.version = display(&v["version"], 64);
         self.name_colour = colour(&v["nameColour"]);
+        self.address = crate::invite::PublicAddress::read(&v["address"]);
     }
 }
 
@@ -512,7 +515,8 @@ pub struct Community {
     pub server: ServerInfo,
     /// Every role, bottom (everyone) to top (Admin).
     pub roles: Vec<Role>,
-    /// Everyone the server knows, once listed; None before `ListMembers`.
+    /// Everyone the server knows, asked for with each connection to a server
+    /// that lists `members.list`; None until the list is in.
     pub known: Option<Vec<KnownMember>>,
     pub listing: bool,
     /// The ban list, once listed (and kept current for those who may ban).
@@ -549,7 +553,8 @@ pub struct Community {
     pub invites: Option<Vec<crate::invite::Invite>>,
     /// The invite last made here.
     pub made_invite: Option<crate::invite::Invite>,
-    /// Where this session reached the server, for making links.
+    /// Where this session reached the server. Links are made with
+    /// [`Community::invite_address`].
     pub reached: Option<crate::invite::Reached>,
     /// The channel the link just used leads to, in the first session after
     /// joining with one. It may be gone, or not for this person to see.
@@ -559,6 +564,12 @@ pub struct Community {
 }
 
 impl Community {
+    /// Where links to this server lead: the public address it gave, else the
+    /// one this session reached it by.
+    pub fn invite_address(&self) -> Option<crate::invite::Reached> {
+        Some(self.reached.as_ref()?.at(self.server.address.as_ref()))
+    }
+
     /// Who is typing in a channel now (not this person).
     pub fn typing_in(&self, channel: &str) -> Vec<u64> {
         let now = Instant::now();
@@ -701,6 +712,9 @@ pub(crate) struct Tracker {
 /// The longest wait before a status refused for a time-out is tried again.
 const STATUS_AGAIN_MAX: Duration = Duration::from_secs(24 * 3600);
 
+/// The server feature for the member list.
+const MEMBERS: &str = "members.list";
+
 fn known_upsert(list: &mut Vec<KnownMember>, member: KnownMember) {
     if let Some(old) = list.iter_mut().find(|m| m.user_id == member.user_id) {
         let timeout = old.timeout_until;
@@ -809,6 +823,21 @@ fn keys(list: &[String]) -> Result<Vec<String>, &'static str> {
 }
 
 impl Tracker {
+    /// The member list, asked for as a connection opens: Members shows who is
+    /// offline from it, and names, roles and whispers look people up in it.
+    pub(crate) fn opening(&mut self, view: &mut Community) -> Option<(Value, Pending)> {
+        if !view.server.has(MEMBERS) {
+            return None;
+        }
+        self.prepare(view, Request::ListMembers)
+    }
+
+    /// Whether a change to the member list needs the whole list again, there
+    /// being none to change: the last one asked for was refused.
+    fn unlisted(&self, view: &Community) -> bool {
+        view.known.is_none() && self.paging.is_none() && view.server.has(MEMBERS)
+    }
+
     /// The outcome of a request answered here, not by the server.
     pub(crate) fn local(&mut self, view: &mut Community, kind: Kind, ok: bool, message: &str) {
         self.finish(view, kind, ok, message.into(), None);
@@ -1221,7 +1250,10 @@ impl Tracker {
                 }
                 match view.known.as_mut() {
                     Some(list) => known_upsert(list, member),
-                    None => return false,
+                    None => {
+                        *relist |= self.unlisted(view);
+                        return false;
+                    }
                 }
             }
             "member.forgotten" => {
@@ -1237,9 +1269,7 @@ impl Tracker {
                 }
             }
             "member.refresh" => {
-                if view.known.is_some() && self.paging.is_none() {
-                    *relist = true;
-                }
+                *relist |= self.unlisted(view) || (view.known.is_some() && self.paging.is_none());
                 return false;
             }
             _ => return false,
@@ -1269,16 +1299,19 @@ impl Tracker {
         after: &[crate::session::Member],
         now_ms: u64,
     ) {
-        let Some(known) = view.known.as_mut() else {
-            return;
-        };
-        for gone in before
-            .iter()
-            .filter(|b| !after.iter().any(|a| a.id == b.id))
+        // The list being fetched too: its page with them may be in already.
+        for known in [self.paging.as_mut(), view.known.as_mut()]
+            .into_iter()
+            .flatten()
         {
-            if let Some(entry) = known.iter_mut().find(|k| k.user_id == gone.id) {
-                entry.last_seen = Some(now_ms);
-                entry.timeout_until = gone.timeout_until;
+            for gone in before
+                .iter()
+                .filter(|b| !after.iter().any(|a| a.id == b.id))
+            {
+                if let Some(entry) = known.iter_mut().find(|k| k.user_id == gone.id) {
+                    entry.last_seen = Some(now_ms);
+                    entry.timeout_until = gone.timeout_until;
+                }
             }
         }
     }
@@ -1774,6 +1807,125 @@ mod tests {
         assert_eq!(view.known.as_ref().unwrap().len(), 2);
         t.event(&mut view, &json!({"event":"member.refresh"}), &mut relist);
         assert!(relist);
+    }
+
+    #[test]
+    fn a_connection_lists_everyone_the_server_knows() {
+        let hello = |features: Value| {
+            json!({"server":{"id":"s","name":"Home","version":"1.8.0"},
+                "features":features,"roles":[],"emojis":[]})
+        };
+        // One that doesn't list the feature isn't asked.
+        let mut t = Tracker::default();
+        let mut view = Community::default();
+        t.hello(&mut view, &hello(json!(["member.leave"])));
+        assert!(t.opening(&mut view).is_none());
+        let mut relist = false;
+        let known = |id: u64, name: &str| {
+            json!({"event":"member.known",
+                "member":{"userId":id,"name":name,"roleIds":[],"lastSeen":null}})
+        };
+        t.event(&mut view, &known(9, "Late"), &mut relist);
+        t.event(&mut view, &json!({"event":"member.refresh"}), &mut relist);
+        assert!(!relist);
+
+        // Each connection starts afresh and asks.
+        for _ in 0..2 {
+            let mut t = Tracker::default();
+            let mut view = Community::default();
+            t.hello(&mut view, &hello(json!(["members.list"])));
+            let (record, pending) = t.opening(&mut view).unwrap();
+            assert_eq!(record, json!({"op":"member.list"}));
+            assert!(view.listing);
+            t.sent(1, pending);
+            // Someone new, and someone who leaves, before the list is in.
+            t.event(&mut view, &known(9, "Late"), &mut relist);
+            assert_eq!((view.known.as_ref(), relist), (None, false));
+            let sam = crate::session::Member {
+                id: 5,
+                username: "Sam".into(),
+                ..Default::default()
+            };
+            let list = json!({"ok":true,"more":false,"members":[
+                {"userId":5,"name":"Sam","roleIds":[],"lastSeen":1000},
+                {"userId":7,"name":"Ana","roleIds":["mods"],"lastSeen":2000}]});
+            reply(&mut t, &mut view, 1, list);
+            let ids: Vec<_> = (view.known.iter().flatten())
+                .map(|m| (m.user_id, m.last_seen))
+                .collect();
+            assert_eq!(ids, [(5, Some(1000)), (7, Some(2000)), (9, None)]);
+            t.presence(&mut view, &[sam], &[], 3000);
+            assert_eq!(view.known.as_ref().unwrap()[0].last_seen, Some(3000));
+        }
+    }
+
+    #[test]
+    fn a_change_asks_again_for_a_member_list_that_was_refused() {
+        let mut t = Tracker::default();
+        let mut view = Community::default();
+        view.server.features = vec!["members.list".into()];
+        let (_, p) = t.opening(&mut view).unwrap();
+        t.sent(1, p);
+        reply(
+            &mut t,
+            &mut view,
+            1,
+            json!({"ok":false,"error":"unavailable"}),
+        );
+        assert!(view.known.is_none() && !view.listing);
+        let ana = json!({"event":"member.known","member":{"userId":7,"name":"Ana","roleIds":[],"lastSeen":null}});
+        let mut relist = false;
+        t.event(&mut view, &ana, &mut relist);
+        assert!(relist);
+        // Once: the change is kept with the list on its way.
+        let (_, p) = t.prepare(&mut view, Request::ListMembers).unwrap();
+        t.sent(2, p);
+        relist = false;
+        t.event(&mut view, &ana, &mut relist);
+        assert!(!relist);
+        reply(
+            &mut t,
+            &mut view,
+            2,
+            json!({"ok":true,"more":false,"members":[]}),
+        );
+        assert_eq!(view.known.unwrap()[0].name, "Ana");
+    }
+
+    #[test]
+    fn the_public_address_follows_the_server() {
+        let mut t = Tracker::default();
+        let mut view = Community::default();
+        let mut relist = false;
+        let at =
+            |view: &Community| (view.server.address.as_ref()).map(|a| (a.host.clone(), a.port));
+        t.hello(
+            &mut view,
+            &json!({"server":{"id":"s","name":"Home","version":"1.9.0",
+                "address":{"host":"voice.example.com","port":9987}},"features":["server.address"]}),
+        );
+        assert_eq!(at(&view), Some(("voice.example.com".into(), 9987)));
+        let mut told = |view: &mut Community, address: Value| {
+            let mut server = json!({"id":"s","name":"Home","version":"1.9.0"});
+            if !address.is_null() {
+                server["address"] = address;
+            }
+            t.event(
+                view,
+                &json!({"event":"server","server":server}),
+                &mut relist,
+            )
+        };
+        assert!(told(&mut view, json!({"host":"2001:DB8::1","port":4000})));
+        assert_eq!(at(&view), Some(("2001:db8::1".into(), 4000)));
+        // A bad one is as good as none, and the rest is still read.
+        told(&mut view, json!({"host":"not a host","port":4000}));
+        assert_eq!((at(&view), view.server.name.as_str()), (None, "Home"));
+        told(&mut view, json!({"host":"203.0.113.10","port":9987}));
+        assert_eq!(at(&view), Some(("203.0.113.10".into(), 9987)));
+        // Cleared by the owner.
+        told(&mut view, Value::Null);
+        assert_eq!(at(&view), None);
     }
 
     #[test]
