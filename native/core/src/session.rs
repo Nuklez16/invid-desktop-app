@@ -45,6 +45,9 @@ pub enum Error {
     /// The server wants its password now: the invite that stood in for it
     /// no longer works.
     InviteOver,
+    /// As `InviteOver`, for the password saved on this computer: the server
+    /// has another one now.
+    SavedPasswordOver,
 }
 
 #[derive(Serialize)]
@@ -592,7 +595,8 @@ impl Run {
 /// One in the background says so quietly with this instead of asking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Needs {
-    /// The server's password, which is never kept: "Needs password".
+    /// The server's password, where none that works is saved: "Needs
+    /// password".
     Password,
     /// To confirm the certificate with this fingerprint: "Not trusted yet".
     Trust([u8; 32]),
@@ -1052,9 +1056,10 @@ impl Error {
     /// that is what stopped it.
     pub fn needs(&self) -> Option<Needs> {
         match self {
-            Self::PasswordRequired | Self::WrongPassword | Self::InviteOver => {
-                Some(Needs::Password)
-            }
+            Self::PasswordRequired
+            | Self::WrongPassword
+            | Self::InviteOver
+            | Self::SavedPasswordOver => Some(Needs::Password),
             Self::Discovery(Failure::Untrusted(shown)) => Some(Needs::Trust(*shown)),
             Self::Discovery(Failure::Changed(shown)) => Some(Needs::Changed(*shown)),
             Self::Discovery(Failure::Identity(_)) | Self::Identity => Some(Needs::Identity),
@@ -1258,6 +1263,7 @@ mod tests {
             (Error::PasswordRequired, Some(Needs::Password)),
             (Error::WrongPassword, Some(Needs::Password)),
             (Error::InviteOver, Some(Needs::Password)),
+            (Error::SavedPasswordOver, Some(Needs::Password)),
             (
                 Error::Discovery(Failure::Changed([1; 32])),
                 Some(Needs::Changed([1; 32])),

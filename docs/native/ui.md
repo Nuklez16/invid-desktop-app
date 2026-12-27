@@ -68,7 +68,7 @@ Call `ui::init(cx)` once, after `Application::with_assets(Assets)`.
 | --- | --- |
 | `Button::new(id, label)` | `.primary()`, `.ghost()`, `.danger(true)`, `.small()`, `.large()`, `.icon(name)`, `.square()`, `.block()`, `.disabled(b)`, `.title(tooltip)`, `.on_click` |
 | `IconButton::new(id, icon, label)` | 28px; `.medium()` for 36px, `.active(b)`, `.outlined()`, `.fill(b)`, `.expanded(b)`, `.child(badge)` |
-| `CopyButton::new(id, label, text)` | copies `text` and shows a check for 1.5s; `.track_focus`. A press on it leaves the selection around it alone |
+| `CopyButton::new(id, label, text)` | copies `text` and shows a check for 1.5s, while its name says "Copied" and a `Role::Status` element announces it; `.track_focus`. A press on it leaves the selection around it alone |
 | `Icon::new(name)` | `.size`, `.fill(true)`, `.color`, `.hover_color(group, c)`. Names are Material Symbols; `assets::has_icon` checks one |
 | `TextField` (entity) | `cx.new(\|cx\| TextField::new(cx).placeholder(..))`; `.secret()`, `.multiline(max_h)`, `.chrome(FieldChrome::Large/Bare)`, `.leading_icon`, `.on_key(\|FieldKey, w, cx\| handled)` for Enter, Up, Escape; `.on_context_menu` for extra right-click items; `set_underlines(ranges)`; subscribe to `FieldEvent` (`Moved` when only the caret did) |
 | `spelling::attach(&field, cx)` | checks the spelling in a `TextField` of prose: underlines, suggestions, Add to dictionary and Ignore, following the one Check spelling switch. Every box shares one speller, loaded once off the UI thread. Never attach it to names, passwords, searches or addresses |
@@ -212,6 +212,15 @@ Whispers: `whisper-lists`, `whisper-lists-end`, `whisper-editor` and
 Formatting in the chat: `voice-chat-formatting`, and `voice-code-copy` for
 code in more languages, one block pointed at so that its copy button and the
 raised toolbar show.
+
+Server passwords: `voice-connect-password` (the connect dialog asked for one,
+with saving it ticked), `voice-bookmarks-password` (one saved) and
+`voice-bookmarks-password-refused`. In `rail`, Work has unread messages and
+Dota 2 Launch Cup unread mentions.
+
+The chat's header sheds what a narrow pane has no room for
+(`model::HeaderFit`), and never the channel's name. Look at `voice-server` and
+`voice-two-servers` at 940x600 with `INVID_PREVIEW_SCALE=150` after changing it.
 
 Spelling: `voice-spelling` and `voice-spelling-menu`. The saved Server log:
 `voice-log-kept`, `voice-log-kept-menu` and `voice-log-kept-clear` are the

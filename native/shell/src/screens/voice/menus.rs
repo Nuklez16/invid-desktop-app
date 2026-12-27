@@ -497,7 +497,7 @@ pub fn header_items(screen: &VoiceScreen, this: &Entity<VoiceScreen>, cx: &App) 
 }
 
 /// How a server is, in words that follow its name: "connected, in voice, 3
-/// unread mentions".
+/// unread mentions", or "unread messages" where none is a mention.
 pub fn state_words(session: &session::VoiceSession, address: &str) -> String {
     use model::Ended;
     let signal = session.server_signal(address);
@@ -525,6 +525,8 @@ pub fn state_words(session: &session::VoiceSession, address: &str) -> String {
     if signal.mentions > 0 {
         let s = if signal.mentions == 1 { "" } else { "s" };
         words.push_str(&format!(", {} unread mention{s}", signal.mentions));
+    } else if signal.unread {
+        words.push_str(", unread messages");
     }
     words
 }

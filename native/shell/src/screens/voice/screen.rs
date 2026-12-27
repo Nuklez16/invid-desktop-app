@@ -13,8 +13,8 @@ use crate::{
     state::{AppState, Mode},
     theme,
     ui::{
-        Button, Confirm, ConfirmDialog, Dialog, EmptyState, FieldChrome, FieldEvent, Icon,
-        TextField, Toast, dialog::dialog_text, toast,
+        Button, Checkbox, Confirm, ConfirmDialog, Dialog, EmptyState, FieldChrome, FieldEvent,
+        Icon, TextField, Toast, dialog::dialog_text, toast,
     },
 };
 use gpui::{
@@ -1472,7 +1472,8 @@ impl VoiceScreen {
                         .gap(theme::sp(6.))
                         .text_left()
                         .child(field_label("Server password"))
-                        .child(self.fields.pane_password.clone()),
+                        .child(self.fields.pane_password.clone())
+                        .child(self.save_box("vpane-save", &address, cx)),
                 )
             })
             .child(
@@ -1533,6 +1534,24 @@ impl VoiceScreen {
         // Over the rest: it came from outside.
         out.extend(super::invites::join_dialog(self, cx));
         out
+    }
+
+    /// "Save password on this computer", under a server password's field.
+    fn save_box(&self, id: &'static str, address: &str, cx: &Context<Self>) -> impl IntoElement {
+        let this = cx.entity().downgrade();
+        let on = self.session.read(cx).saves_typed(address);
+        div()
+            .debug_selector(move || id.into())
+            .mt(theme::sp(4.))
+            .child(
+                Checkbox::new(id, on, "Save password on this computer")
+                    .hint(Some("Encrypted, and never synced.".into()))
+                    .on_change(move |on, _, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.session.update(cx, |s, cx| s.set_save_typed(on, cx));
+                        });
+                    }),
+            )
     }
 
     fn connect_dialog(
@@ -1659,7 +1678,12 @@ impl VoiceScreen {
                                 .flex_col()
                                 .gap(theme::sp(6.))
                                 .child(field_label("Server password"))
-                                .child(self.fields.password.clone()),
+                                .child(self.fields.password.clone())
+                                .child(self.save_box(
+                                    "vconnect-save",
+                                    flow.server.as_deref().unwrap_or_default(),
+                                    cx,
+                                )),
                         )
                     })
                     .children(error)
@@ -1683,7 +1707,7 @@ impl VoiceScreen {
                         div()
                             .text_size(theme::TEXT_META)
                             .text_color(theme::TEXT_3)
-                            .child("You connect as your Invid account. The server sees your name and picture, never your password or session."),
+                            .child("You connect as your Invid account. The server sees your name and picture, never your Invid password or session."),
                     ),
             )
             .footer(close_btn("vconnect-cancel", "Cancel"))

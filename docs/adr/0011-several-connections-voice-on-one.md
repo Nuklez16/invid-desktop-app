@@ -16,7 +16,7 @@ The app had one Connection at a time: opening a server closed the last one, and 
 
 **"Stay connected" is on for every bookmark**, and can be turned off for each. It is kept in the file with the folders and order, on this computer: the bookmark record refuses fields it doesn't know, so an older version could not read a list with one more. Only the bookmarks switched off are written, so an installation from before has them all on. The older "connect on startup" mark is still read, kept to one bookmark and synced with as before. It limits nothing now; it only says where a launch goes when there is no place to go back to.
 
-**Server passwords are still not kept.** A server with one connects by itself only with a kept invite. Otherwise it waits for the person after each launch, and wins its Connection back by itself while the app runs.
+**A server password is kept only if the person asks.** "Save password" is off for each bookmark until turned on. A saved one is sealed on this computer, apart from the bookmarks so that it never syncs, and bound to the account and the server's identity; it is sent only after the certificate is checked, and not again in that run once refused. A server with a password connects by itself only with that or a kept invite. Otherwise it waits for the person after each launch, and wins its Connection back by itself while the app runs.
 
 ## Considered options
 

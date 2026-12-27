@@ -129,11 +129,17 @@ pub enum Ended {
 /// Said where a server wants its password from someone an invite let in.
 pub const INVITE_OVER: &str = "Your invite to this server no longer works. Enter the server's password, or ask for a new invite.";
 
+/// The password saved for a server was refused.
+pub const SAVED_OVER: &str =
+    "The password saved on this computer no longer works. Enter the new one to connect.";
+
 /// Why a server's password is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Asked {
-    /// Not entered since the app opened: it is never kept.
+    /// Not entered since the app opened, and not saved here.
     Needed,
+    /// The one saved here was refused. It stays saved until another is.
+    Saved,
     Changed,
     Wrong,
     InviteOver,
@@ -294,13 +300,14 @@ pub fn connection_view(
                 Tone::Warn,
                 match asked {
                     Asked::InviteOver | Asked::Needed => "Password needed",
-                    Asked::Changed | Asked::Wrong => "Password changed",
+                    Asked::Changed | Asked::Wrong | Asked::Saved => "Password changed",
                 },
                 "password",
                 "password",
                 match asked {
                     Asked::Wrong => format!("{name} didn't accept that password"),
                     Asked::Changed => format!("{name} needs its new password"),
+                    Asked::Saved => format!("{name} didn't accept the saved password"),
                     Asked::InviteOver | Asked::Needed => format!("{name} needs its password"),
                 },
                 "Disconnected",
@@ -528,8 +535,9 @@ pub fn pane_text(phase: Option<&Phase>, ended: Option<&Ended>, name: &str) -> Pa
             Ended::Password(asked) => {
                 t.note = match asked {
                     Asked::Needed => {
-                        "Invid Desktop never keeps a server's password, so it asks for it again after a restart."
+                        "Invid Desktop asks for it again after a restart, unless you save it on this computer."
                     }
+                    Asked::Saved => SAVED_OVER,
                     Asked::Wrong => "Check the password with the server's owner and try again.",
                     Asked::Changed => {
                         "The password was changed while you were connected. Ask the server's owner for the new one."
@@ -1477,6 +1485,120 @@ pub fn voice_status_label(v: &invid_core::voice::Voice) -> String {
     .into()
 }
 
+/// Where the header says what joining voice leaves on another server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leaves {
+    /// Beside the button.
+    Beside,
+    /// Under the channel's name, in the topic's place.
+    Under,
+    /// In the button's tooltip only, which always has it.
+    Tip,
+}
+
+/// What of the chat's header has room, by how much there is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeaderFit {
+    pub leaves: Leaves,
+    pub topic: bool,
+    /// The search box, rather than a button that opens it.
+    pub search: bool,
+    /// The words on Leave voice or Join voice, and of voice's state.
+    pub voice_words: bool,
+    /// Members and Channel info as buttons, rather than in the menu.
+    pub panels: bool,
+}
+
+/// What the header holds besides the channel's name.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HeaderHas {
+    pub members: bool,
+    /// Leave voice or Join voice.
+    pub voice: bool,
+    /// How many letters say how voice is, before Leave voice.
+    pub status: usize,
+    /// How many letters say what joining leaves.
+    pub leaves: usize,
+}
+
+impl HeaderFit {
+    /// The least the channel's icon and name are given while anything can
+    /// still make room for them.
+    const NAME: f32 = 96.;
+    /// The least worth a second line of words under the name.
+    const LINE: f32 = 116.;
+
+    /// `width` is the header's, in 100% pixels. In order: the line on what
+    /// joining leaves goes under the name, the topic goes, the search box
+    /// and then the voice button shrink to their icons, and at last Members
+    /// and Channel info go into the menu.
+    pub fn of(width: f32, has: HeaderHas) -> Self {
+        // Whichever step: the padding, and the gaps between the parts.
+        let room = |search: f32, words: bool, leaves: bool, panels: bool| {
+            let letters = |n: usize| 6.5 * n as f32;
+            let status = match (has.status, words) {
+                (0, _) => 0.,
+                (_, false) => 8. + 10.,
+                (n, true) => 8. + 6. + letters(n) + 10.,
+            };
+            let voice = match has.voice {
+                true => 12. + 13. + status + if words { 122. } else { 38. },
+                false => 0.,
+            };
+            let leaves = match has.leaves {
+                n if n > 0 && leaves => letters(n).min(300.) + 10.,
+                _ => 0.,
+            };
+            let panels = match (panels, has.members) {
+                (false, _) => 0.,
+                (true, false) => 30.,
+                (true, true) => 60.,
+            };
+            width - 36. - 12. - (search + 6.) - panels - 32. - voice - leaves
+        };
+        const BOX: f32 = 140.;
+        const ICON: f32 = 28.;
+        let all = Self {
+            leaves: Leaves::Beside,
+            topic: true,
+            search: true,
+            voice_words: true,
+            panels: true,
+        };
+        if room(BOX, true, true, true) >= Self::LINE {
+            return all;
+        }
+        let under = |room: f32| {
+            if has.leaves > 0 && room >= Self::LINE {
+                Leaves::Under
+            } else {
+                Leaves::Tip
+            }
+        };
+        let boxed = room(BOX, true, false, true);
+        if boxed >= Self::NAME {
+            return Self {
+                leaves: under(boxed),
+                topic: boxed >= Self::LINE,
+                ..all
+            };
+        }
+        for (voice_words, panels) in [(true, true), (false, true), (false, false)] {
+            let left = room(ICON, voice_words, false, panels);
+            if left >= Self::NAME || !panels {
+                return Self {
+                    leaves: under(left),
+                    topic: false,
+                    search: false,
+                    voice_words,
+                    panels,
+                };
+            }
+        }
+        unreachable!("the last step takes any width")
+    }
+}
+
 /// Slow mode as the header shows it: "30s", "2m", "1h", "1m 30s".
 pub fn slowmode_label(seconds: u32) -> String {
     const CHOICES: [(u32, &str); 14] = [
@@ -2197,6 +2319,14 @@ mod tests {
         assert_eq!(v.status, "You were banned from Squad");
         let v = connection_view(None, Some(&Ended::Password(Asked::Wrong)), "Squad", "a").unwrap();
         assert_eq!(v.status, "Squad didn't accept that password");
+        let saved = Ended::Password(Asked::Saved);
+        let v = connection_view(None, Some(&saved), "Squad", "a").unwrap();
+        assert_eq!(v.status, "Squad didn't accept the saved password");
+        let t = pane_text(None, Some(&saved), "Squad");
+        assert_eq!(
+            (t.note.as_str(), t.primary),
+            (SAVED_OVER, Some(PaneAction::Connect))
+        );
         let over = Ended::Password(Asked::InviteOver);
         let v = connection_view(None, Some(&over), "Squad", "a").unwrap();
         assert_eq!(v.status, "Squad needs its password");
@@ -2308,6 +2438,46 @@ mod tests {
         assert_eq!(drop_target(&g, "b", "a", Edge::After), None);
         assert_eq!(drop_target(&g, "b", "c", Edge::Before), None);
         assert_eq!(group_of(&rows(), "v2"), ["v1", "v2", "v4"]);
+    }
+
+    #[test]
+    fn the_header_sheds_in_order_and_keeps_the_name() {
+        let has = HeaderHas {
+            members: true,
+            voice: true,
+            status: 0,
+            leaves: 40,
+        };
+        let steps = |has: HeaderHas| {
+            let mut steps: Vec<HeaderFit> =
+                (250..1400).map(|w| HeaderFit::of(w as f32, has)).collect();
+            steps.dedup();
+            steps.reverse();
+            steps
+        };
+        let shown = |f: &HeaderFit| (f.leaves, f.topic, f.search, f.voice_words, f.panels);
+        use Leaves::{Beside, Tip, Under};
+        assert_eq!(
+            steps(has).iter().map(shown).collect::<Vec<_>>(),
+            [
+                (Beside, true, true, true, true),
+                (Under, true, true, true, true),
+                (Tip, false, true, true, true),
+                // The box gone leaves more room than it needed.
+                (Under, false, false, true, true),
+                (Tip, false, false, true, true),
+                (Under, false, false, false, true),
+                (Tip, false, false, false, true),
+                (Under, false, false, false, false),
+                (Tip, false, false, false, false),
+            ]
+        );
+        // A text channel in the smallest window at 100% keeps everything.
+        let text = HeaderHas {
+            members: true,
+            ..Default::default()
+        };
+        assert!(HeaderFit::of(568., text).topic && HeaderFit::of(568., text).search);
     }
 
     #[test]

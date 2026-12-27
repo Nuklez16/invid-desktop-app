@@ -961,10 +961,11 @@ impl Session<'_> {
         if !community.server.has("member.status") {
             return Ok(());
         }
+        let status = community.status_here();
         let v = &self.view.voice;
         let id = self.request(
             json!({"op":"voice.state","muted":v.muted,"deafened":v.deafened,
-            "status":community.status.as_ref().map(|s| s.to_json())}),
+            "status":status.map(|s| s.to_json())}),
         )?;
         let pending = if asked {
             crate::community::Pending::Plain(crate::community::Kind::Status)
@@ -1526,9 +1527,11 @@ impl Session<'_> {
                         Some("The notification settings could not be saved.".into());
                     return self.publish();
                 }
+                self.view.community.notify = std::sync::Arc::new(settings.clone());
                 if let Some(text) = self.text.as_mut() {
                     text.notify(settings);
                 }
+                return self.publish();
             }
             Command::Search(input) => {
                 let channels = self
@@ -1968,10 +1971,12 @@ impl Session<'_> {
     }
 
     /// After `member.leave`: delete this computer's device and text keys
-    /// for the account on this server, as 1.0.0's `forgetAccount` did.
+    /// for the account on this server, as 1.0.0's `forgetAccount` did, and
+    /// the password saved for it.
     fn forget_account(&mut self) {
         if let (Some(profile), Some(pins)) = (self.profile, self.pins.as_deref()) {
             let _ = profile.forget_account(pins.server(), self.me);
+            let _ = profile.forget_password(pins.server(), Some(self.me));
         }
     }
 
@@ -3145,6 +3150,8 @@ impl Connected {
             session.watch_requests.insert(id);
         }
         if let Some(profile) = session.profile {
+            let id = &session.view.community.server.id;
+            session.view.community.notify = std::sync::Arc::new(profile.server_notify(id));
             let saved = profile.voice_settings();
             session.view.community.away_message = saved.away_message;
             // One that ended meanwhile is forgotten.
@@ -3173,7 +3180,7 @@ impl Connected {
         } else if muted || deafened {
             session.request(json!({"op":"voice.state","muted":muted,"deafened":deafened}))?;
         }
-        if session.view.community.status.is_some() {
+        if session.view.community.status_here().is_some() {
             session.tell_status(false)?;
         }
         // Back where this device was before the first view is shown, so

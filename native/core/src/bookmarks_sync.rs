@@ -865,6 +865,7 @@ mod tests {
             }
             // Trust never crosses the API.
             assert!(body.get("pin").is_none() && body.get("startup").is_none());
+            assert!(!body.to_string().contains("hush"));
             let revision = format!("{:036}", self.log.lock().unwrap().len());
             let row = Public {
                 server_id: id,
@@ -919,6 +920,9 @@ mod tests {
             .into(),
             log: Default::default(),
         };
+        // A saved password stays here.
+        (profile.keep_password("home.example:9987", 7, Some("home-server-id-0001"), "hush"))
+            .unwrap();
         assert_eq!(profile.sync_servers(&site, Vec::new).await, Ok(true));
         assert_eq!(*site.log.lock().unwrap(), ["PUT home-server-id-0001"]);
         assert_eq!(profile.server_names(), ["Home", "No identity yet", "Work"]);

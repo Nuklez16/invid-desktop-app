@@ -1,5 +1,6 @@
 //! `CopyButton`: a 28px [`IconButton`] that puts a text on the clipboard and
-//! shows a check for a moment, for a block of code.
+//! shows a check for a moment, for a block of code. Meanwhile it is named
+//! "Copied", and a screen reader is told.
 use crate::ui::IconButton;
 use gpui::{
     App, ClipboardItem, ElementId, FocusHandle, IntoElement, MouseButton, RenderOnce, SharedString,
@@ -43,11 +44,20 @@ impl CopyButton {
     }
 }
 
+/// The icon, and the name and tooltip.
+fn face(label: SharedString, done: bool) -> (&'static str, SharedString) {
+    match done {
+        true => ("check", "Copied".into()),
+        false => ("content_copy", label),
+    }
+}
+
 impl RenderOnce for CopyButton {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let copied = window.use_keyed_state(self.id.clone(), cx, |_, _| Copied::default());
         let done = copied.read(cx).0.is_some();
-        let icon = if done { "check" } else { "content_copy" };
+        let (icon, label) = face(self.label, done);
+        let said = ElementId::from((self.id.clone(), "said"));
         let text = self.text;
         div()
             .debug_selector(move || if done { "copy-done" } else { "copy" }.into())
@@ -55,7 +65,7 @@ impl RenderOnce for CopyButton {
             // clear what is selected there.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
-                IconButton::new(self.id, icon, self.label)
+                IconButton::new(self.id, icon, label)
                     .icon_size(crate::theme::sp(18.))
                     .when_some(self.focus, |b, handle| b.track_focus(&handle))
                     .on_click(move |_, _, cx| {
@@ -72,5 +82,25 @@ impl RenderOnce for CopyButton {
                         });
                     }),
             )
+            // Stays in the accessibility tree, as the toasts' region does,
+            // so that its words are announced when they come.
+            .child(
+                div()
+                    .id(said)
+                    .role(gpui::Role::Status)
+                    .when(done, |d| d.aria_label("Copied")),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_is_named_copied_while_the_check_shows() {
+        let named = |done| face("Copy code".into(), done);
+        assert_eq!(named(false), ("content_copy", "Copy code".into()));
+        assert_eq!(named(true), ("check", "Copied".into()));
     }
 }

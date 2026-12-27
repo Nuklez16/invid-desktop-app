@@ -18,6 +18,7 @@ The marks on a server's button:
 | Mark | Meaning |
 | --- | --- |
 | A red number, top right | Unread messages that mention you |
+| A small white mark at the window's edge | Unread messages. Channels and servers you muted don't count |
 | Green sound bars | You're in voice on this server |
 | Green dot | Connected |
 | Amber dot | Connecting or reconnecting, or the server needs something from you: its password, or for you to check its certificate |
@@ -35,7 +36,19 @@ To turn it off, right-click the server in the rail and choose **Stay connected**
 
 **Disconnect from this server**, in the same menu, closes one connection until you connect again or the app is next opened. It isn't there while you're in voice on that server: leave voice first, in the bar at the bottom.
 
-After you open the app, a server with a password waits for you to enter it, because the app never keeps passwords. If you joined with an invite link that still works, the app uses that instead. A server whose certificate you haven't confirmed, or whose certificate changed, also waits for you. Press **Enter password** or **Check certificate** in its menu.
+After you open the app, a server with a password waits for you to enter it, unless you saved the password (see below) or joined with an invite link that still works. A server whose certificate you haven't confirmed, or whose certificate changed, also waits for you. Press **Enter password** or **Check certificate** in its menu.
+
+### Saving a server's password
+
+Tick **Save password on this computer** when you enter a server's password, or turn on **Save password** for the server in **Manage bookmarks…**. The app then connects without asking. It's off until you turn it on, for each server.
+
+- The password is encrypted and kept on this computer only. It never syncs to your other devices, and the app never shows it again.
+- The app sends it only to the server you saved it for, after checking the server's certificate as always. Another server at the same address doesn't get it.
+- If you tick the box, the password is saved once the server has accepted it.
+- If the server stops accepting it, the server waits for you with **Enter password**. The app stops sending the old password until you replace it or open the app again.
+- Signing out keeps the saved password, for the next time you sign in with the same account on this computer.
+
+To delete it, turn **Save password** off or press **Remove**. It's also deleted when you remove the bookmark, change its address, leave the server or forget its identity.
 
 With many bookmarks it can take a minute or two after the app opens until all of them are connected.
 

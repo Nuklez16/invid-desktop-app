@@ -137,6 +137,10 @@ const MAYBE_CHANNEL: &str =
 /// Said of the one that is open now.
 const HERE: &str = "You're connected to this server now, so this only shows it.";
 
+/// Said of one that is open now and tells where the invite leads.
+const HERE_LEADS: &str =
+    "You're connected to this server now. This opens the invite's channel, if it's for one.";
+
 /// Which channel the invite is for isn't known before it is opened.
 fn leaving((channel, server): &(String, String)) -> String {
     format!("If the invite is for a voice channel, you'll leave {channel} on {server}.")
@@ -240,7 +244,12 @@ pub(super) fn join_dialog(
         Step::Offered if let Some(saved) = known => {
             let mut rows = vec![server(&saved, format!("Saved here as {saved}."))];
             rows.push(quiet(
-                if lands.is_some() { HERE } else { MAYBE_CHANNEL }.into(),
+                match lands {
+                    Some(true) => HERE_LEADS,
+                    Some(false) => HERE,
+                    None => MAYBE_CHANNEL,
+                }
+                .into(),
             ));
             if let Some(leaves) = &leaves {
                 rows.push(quiet(leaving(leaves)));
@@ -286,7 +295,7 @@ pub(super) fn join_dialog(
                 );
             }
             rows.push(quiet(
-                "You join as your Invid account. The server sees your name and picture, never your password or session.".into(),
+                "You join as your Invid account. The server sees your name and picture, never your Invid password or session.".into(),
             ));
             dialog(ask(&p.name))
                 .child(body(rows))

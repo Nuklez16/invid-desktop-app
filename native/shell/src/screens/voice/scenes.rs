@@ -2370,6 +2370,12 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
     let server = (screen.read(cx).session.read(cx)).viewed_address();
     let here = |key: &str| super::pictures::on_server(&server, key);
     use crate::ui::toast::{self, Toast};
+    if state == "voice-connect-password" {
+        screen.update(cx, |s, cx| {
+            (s.fields.address).update(cx, |f, cx| f.set_value(&server, cx));
+            (s.fields.password).update(cx, |f, cx| f.set_value("a password", cx));
+        });
+    }
     if state == "voice-members"
         || state.starts_with("polish-") && !state.starts_with("polish-badge")
     {
