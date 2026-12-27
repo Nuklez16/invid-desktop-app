@@ -499,21 +499,111 @@ pub(crate) fn members(value: &serde_json::Value) -> Result<std::sync::Arc<Vec<Me
 pub enum Update {
     Ready(View),
     Synchronising,
-    /// The session was lost and attempt `n` of 15 to reopen it is due.
+    /// The session was lost and attempt `n` to reopen it is due: of 15, or
+    /// of any number for a Connection that is kept (`discovery::Open`).
     Reconnecting(u8),
     Ended(Error),
 }
 
 /// When a feed tries again after a failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Retry {
-    /// Never: the first failure ends it.
-    Never,
-    /// Only a session that was open and is then lost.
-    Lost,
-    /// Also a first connection that couldn't reach the server, as on
-    /// launch at sign-in, when the network is often not up yet.
+pub(crate) struct Retry {
+    first: First,
+    /// A session that was open and is then lost is reopened.
+    lost: bool,
+    /// Tries for as long as the feed is wanted, ever less often, rather
+    /// than giving up after the last of the 15 attempts.
+    endless: bool,
+}
+
+/// Which failures of a first connection are tried again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum First {
+    None,
+    /// The server couldn't be reached, as on launch at sign-in, when the
+    /// network is often not up yet.
     Unreachable,
+    /// Whatever may pass by itself: also a server that is full or closing.
+    Passing,
+}
+
+impl Retry {
+    /// Never: the first failure ends it.
+    pub(crate) const NEVER: Self = Self {
+        first: First::None,
+        lost: false,
+        endless: false,
+    };
+    /// Only a session that was open and is then lost.
+    pub(crate) const LOST: Self = Self {
+        lost: true,
+        ..Self::NEVER
+    };
+    /// Also a first connection that couldn't reach the server.
+    pub(crate) const UNREACHABLE: Self = Self {
+        first: First::Unreachable,
+        ..Self::LOST
+    };
+    /// A Connection nobody waits for, kept for as long as the app runs.
+    pub(crate) const BACKGROUND: Self = Self {
+        first: First::Passing,
+        lost: true,
+        endless: true,
+    };
+
+    pub(crate) fn endless(self, endless: bool) -> Self {
+        Self { endless, ..self }
+    }
+
+    fn again(self, opened: bool, error: &Error) -> bool {
+        match self.first {
+            _ if opened => self.lost && error.retryable(),
+            First::None => false,
+            First::Unreachable => error.unreachable(),
+            First::Passing => error.retryable(),
+        }
+    }
+}
+
+/// How a feed is run: see `Feed::start`.
+pub(crate) struct Run {
+    pub(crate) place: crate::connections::Place,
+    pub(crate) retry: Retry,
+    /// The voice channel to go to once connected.
+    pub(crate) rejoin: Option<String>,
+    /// Whether a person waits for the next sign-in. The feed keeps it up to
+    /// date; `login` hands it to the sign-in queue.
+    pub(crate) urgent: std::sync::Arc<crate::logins::Urgent>,
+}
+
+impl Run {
+    /// One that shares nothing with other sessions.
+    fn alone(retry: Retry, rejoin: Option<String>) -> Self {
+        Self {
+            place: crate::connections::Connections::default().place(None),
+            retry,
+            rejoin,
+            urgent: Default::default(),
+        }
+    }
+}
+
+/// What a Connection waits for from the person, when that is why it ended.
+/// One in the background says so quietly with this instead of asking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Needs {
+    /// The server's password, which is never kept: "Needs password".
+    Password,
+    /// To confirm the certificate with this fingerprint: "Not trusted yet".
+    Trust([u8; 32]),
+    /// The certificate is not the one trusted. The one presented:
+    /// "Certificate changed".
+    Changed([u8; 32]),
+    /// The server says it is another one than was trusted, or is one saved
+    /// at another address: "Identity changed".
+    Identity,
+    /// To sign in to Invid.au.
+    SignIn,
 }
 
 /// When the next attempt to reopen a lost session is due, and a way to
@@ -526,6 +616,20 @@ pub(crate) struct Waits {
     restarting: std::sync::Mutex<Option<String>>,
     /// While reconnecting: the system says there is no network.
     offline: std::sync::atomic::AtomicBool,
+    /// See `Run::urgent`.
+    urgent: std::sync::Arc<crate::logins::Urgent>,
+}
+
+impl Waits {
+    /// Forgets a "Try now" that came while an attempt was under way: it was
+    /// for that one.
+    async fn settle(&self) {
+        tokio::select! {
+            biased;
+            _ = self.now.notified() => {}
+            _ = std::future::ready(()) => {}
+        }
+    }
 }
 
 /// The lists whose whisper keys are held: see `Remote::whisper`.
@@ -588,8 +692,11 @@ impl Remote {
         self.2.offline.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Try to reconnect now instead of waiting for the next attempt.
+    /// Try to connect now instead of waiting for the next attempt, ahead of
+    /// sign-ins to other servers that nobody waits for: "Try now", and what
+    /// a person does by opening a server that is still connecting.
     pub fn retry_now(&self) {
+        self.2.urgent.send_replace(true);
         self.2.now.notify_one();
     }
 
@@ -673,10 +780,7 @@ impl Feed {
     {
         Self::start(
             &tokio::runtime::Handle::current(),
-            Default::default(),
-            None,
-            Retry::Lost,
-            None,
+            Run::alone(Retry::LOST, None),
             login,
         )
     }
@@ -691,27 +795,52 @@ impl Feed {
     {
         Self::start(
             &tokio::runtime::Handle::current(),
-            Default::default(),
-            None,
-            Retry::Unreachable,
-            channel,
+            Run::alone(Retry::UNREACHABLE, channel),
             login,
         )
     }
 
-    /// `login` is called for the first connection and again for each
-    /// reconnection, so every attempt signs in afresh with a new pass.
-    /// With `retry`, a session that was open and is then lost is reopened
-    /// on the retry schedule; any refusal ends the feed, and so does a
-    /// failure before the first session unless `retry` is `Unreachable`.
-    pub(crate) fn start<L, F>(
-        runtime: &tokio::runtime::Handle,
-        slot: std::sync::Arc<tokio::sync::Mutex<()>>,
-        stopping: Option<tokio::sync::watch::Receiver<bool>>,
-        retry: Retry,
-        rejoin: Option<String>,
+    /// As `open`, one of several `connections` of this run, as
+    /// `Discovery::open` makes them: a server has one at a time, sign-ins
+    /// take turns, and voice is on one of them. A `background` one tries for
+    /// as long as it is wanted.
+    pub fn open_in<L, F>(
+        connections: &crate::connections::Connections,
+        address: &str,
+        background: bool,
         mut login: L,
     ) -> Self
+    where
+        L: FnMut() -> F + Send + 'static,
+        F: Future<Output = Result<Connected, Error>> + Send + 'static,
+    {
+        let urgent = std::sync::Arc::new(crate::logins::Urgent::new(!background));
+        let run = Run {
+            place: connections.place(Some(address)),
+            retry: if background {
+                Retry::BACKGROUND
+            } else {
+                Retry::LOST
+            },
+            rejoin: None,
+            urgent: urgent.clone(),
+        };
+        let logins = connections.logins().clone();
+        Self::start(&tokio::runtime::Handle::current(), run, move || {
+            let (logins, urgent, login) = (logins.clone(), urgent.clone(), login());
+            async move {
+                let _turn = logins.turn(&urgent).await;
+                login.await
+            }
+        })
+    }
+
+    /// `login` is called for the first connection and again for each
+    /// reconnection, so every attempt signs in afresh with a new pass.
+    /// What fails is tried again on the retry schedule as `retry` says; any
+    /// refusal ends the feed. A feed that is told to stop (the app quits,
+    /// the account signs out) ends without a last update.
+    pub(crate) fn start<L, F>(runtime: &tokio::runtime::Handle, run: Run, mut login: L) -> Self
     where
         L: FnMut() -> F + Send + 'static,
         F: Future<Output = Result<Connected, Error>> + Send + 'static,
@@ -722,30 +851,36 @@ impl Feed {
         let keys = Keys::default();
         let mut held = keys.held();
         let (commands, mut requests) = tokio::sync::mpsc::channel(16);
-        let retries = std::sync::Arc::new(Waits::default());
+        let Run {
+            place,
+            retry,
+            mut rejoin,
+            urgent,
+        } = run;
+        let retries = std::sync::Arc::new(Waits {
+            urgent,
+            ..Default::default()
+        });
         let waits = retries.clone();
-        let mut rejoin = rejoin;
+        let (stop, turn, mut voice, listed) = place.split();
+        if rejoin.is_some() {
+            voice.choose();
+        }
         let mut rejoin_password = None;
         // Mute and deafen as the last session left them, for the next.
         let mut kept = None;
         // The Server log goes on from one session to the next.
         let mut carried = None;
         let job = runtime.spawn(async move {
-            let stop = async move {
-                let Some(mut stopping) = stopping else {
-                    return std::future::pending::<()>().await;
-                };
-                if !*stopping.borrow_and_update() {
-                    let _ = stopping.changed().await;
-                }
-            };
+            let _listed = listed;
+            let stop = stop.wait();
             tokio::pin!(stop);
-            // Never overlap two live sessions during a rapid server switch.
+            // Never overlap two live sessions on one server.
             let _guard = tokio::select! {
                 biased;
                 _ = &mut stop=>return,
                 _ = tx.closed()=>return,
-                guard=slot.lock_owned()=>guard,
+                guard=turn.take()=>guard,
             };
             let mut opened = false;
             let mut cycle: Option<Retries> = None;
@@ -767,6 +902,7 @@ impl Feed {
                         }
                         peer.first = !opened;
                         opened = true;
+                        waits.urgent.send_replace(false);
                         waits.offline.store(false, std::sync::atomic::Ordering::Relaxed);
                         *waits.restarting.lock().unwrap_or_else(|p| p.into_inner()) = None;
                         peer.rejoin = rejoin.take();
@@ -777,7 +913,7 @@ impl Feed {
                             biased;
                             _ = &mut stop=>Ok(()),
                             _ = tx.closed()=>Ok(()),
-                            result = peer.follow(&tx, &mut requests, &mut held, &mut away)=>result,
+                            result = peer.follow(&tx, &mut requests, &mut held, &mut away, &mut voice)=>result,
                         };
                         peer.transport.shutdown().await;
                         rejoin = peer.rejoin.take();
@@ -790,13 +926,10 @@ impl Feed {
                         }
                     }
                 };
-                let again = match retry {
-                    Retry::Never => false,
-                    Retry::Lost => opened && error.retryable(),
-                    Retry::Unreachable => {
-                        (opened && error.retryable()) || (!opened && error.unreachable())
-                    }
-                };
+                let again = retry.again(opened, &error);
+                // Going back to voice is worth going first for.
+                waits.urgent.send_replace(rejoin.is_some());
+                waits.settle().await;
                 match attempt.take() {
                     Some(token) => {
                         let outcome = if again {
@@ -809,7 +942,8 @@ impl Feed {
                     None if again => {
                         let offline = !network_online().await;
                         waits.offline.store(offline, std::sync::atomic::Ordering::Relaxed);
-                        cycle = Some(Retries::new(Instant::now(), offline));
+                        let begun = Retries::new(Instant::now(), offline);
+                        cycle = Some(if retry.endless { begun.endless() } else { begun });
                     }
                     None => {}
                 }
@@ -817,6 +951,9 @@ impl Feed {
                 let Some(waiting) = cycle.as_mut() else {
                     break error;
                 };
+                if let Some(seconds) = error.held_back() {
+                    waiting.not_before(Instant::now() + Duration::from_secs(seconds));
+                }
                 // Kept through later failed attempts, as 1.0.0 kept saying so.
                 if let Error::Closing(message) = &error {
                     *waits.restarting.lock().unwrap_or_else(|p| p.into_inner()) =
@@ -872,11 +1009,20 @@ impl Feed {
 /// How often a reconnecting session looks at the system's network.
 const NETWORK_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// `crate::network::online` off the async threads.
+/// `crate::network::online` off the async threads. An answer serves every
+/// session that asks within a second: many wait at once without a network.
 async fn network_online() -> bool {
-    tokio::task::spawn_blocking(crate::network::online)
+    use std::time::Instant;
+    static LAST: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
+    let last = *LAST.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((_, online)) = last.filter(|(at, _)| at.elapsed() < Duration::from_secs(1)) {
+        return online;
+    }
+    let online = tokio::task::spawn_blocking(crate::network::online)
         .await
-        .unwrap_or(true)
+        .unwrap_or(true);
+    *LAST.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), online));
+    online
 }
 
 impl Error {
@@ -893,6 +1039,30 @@ impl Error {
         )
     }
 
+    /// How long the website said to wait before asking it again, in seconds.
+    fn held_back(&self) -> Option<u64> {
+        use crate::account::Error as Account;
+        match self {
+            Self::Account(Account::TooMany(s) | Account::Limited(_, s)) => Some(*s),
+            _ => None,
+        }
+    }
+
+    /// What the person has to do before this server can be connected, when
+    /// that is what stopped it.
+    pub fn needs(&self) -> Option<Needs> {
+        match self {
+            Self::PasswordRequired | Self::WrongPassword | Self::InviteOver => {
+                Some(Needs::Password)
+            }
+            Self::Discovery(Failure::Untrusted(shown)) => Some(Needs::Trust(*shown)),
+            Self::Discovery(Failure::Changed(shown)) => Some(Needs::Changed(*shown)),
+            Self::Discovery(Failure::Identity(_)) | Self::Identity => Some(Needs::Identity),
+            Self::Account(crate::account::Error::Expired) => Some(Needs::SignIn),
+            _ => None,
+        }
+    }
+
     /// Whether a lost session may be reopened without asking the person:
     /// the network or the server went away. A refusal, a changed identity
     /// or removal by a moderator never is.
@@ -906,7 +1076,9 @@ impl Error {
                 | Self::Unavailable
                 | Self::SlowDown
                 | Self::Full
-                | Self::Account(Account::Network)
+                // The website's limit on passes, which many servers coming
+                // back together can meet.
+                | Self::Account(Account::Network | Account::TooMany(_) | Account::Limited(..))
                 | Self::Discovery(Failure::Transport | Failure::Timeout)
         )
     }
@@ -917,10 +1089,7 @@ impl Connected {
     pub fn follow_channels(self) -> Feed {
         Feed::start(
             &tokio::runtime::Handle::current(),
-            Default::default(),
-            None,
-            Retry::Never,
-            None,
+            Run::alone(Retry::NEVER, None),
             {
                 let mut peer = Some(self);
                 move || std::future::ready(peer.take().ok_or(Error::Transport))
@@ -968,6 +1137,7 @@ pub(crate) fn apply_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connections::Connections;
     use serde_json::json;
 
     #[test]
@@ -978,48 +1148,142 @@ mod tests {
         assert_eq!(hello["emojis"], json!([{"id":"e1","name":"topkek"}]));
     }
 
-    #[tokio::test]
-    async fn cancelling_a_waiting_connection_never_starts_login() {
-        let slot = std::sync::Arc::new(tokio::sync::Mutex::new(()));
-        let guard = slot.lock().await;
-        let feed = Feed::start(
-            &tokio::runtime::Handle::current(),
-            slot.clone(),
-            None,
-            Retry::Lost,
-            None,
-            || async { panic!("cancelled login ran") },
-        );
-        tokio::task::yield_now().await;
-        timeout(Duration::from_secs(1), feed.disconnect())
-            .await
-            .unwrap()
-            .unwrap();
-        drop(guard);
+    fn run(connections: &Connections, address: &str, retry: Retry) -> Run {
+        Run {
+            place: connections.place(Some(address)),
+            retry,
+            rejoin: None,
+            urgent: Default::default(),
+        }
+    }
+
+    fn start<L, F>(run: Run, login: L) -> Feed
+    where
+        L: FnMut() -> F + Send + 'static,
+        F: Future<Output = Result<Connected, Error>> + Send + 'static,
+    {
+        Feed::start(&tokio::runtime::Handle::current(), run, login)
+    }
+
+    /// Whether a feed to `address` gets as far as signing in.
+    async fn signs_in(connections: &Connections, address: &str) -> (Feed, bool) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut tx = Some(tx);
+        let feed = start(run(connections, address, Retry::LOST), move || {
+            let _ = tx.take().map(|tx| tx.send(()));
+            std::future::pending()
+        });
+        let began = matches!(timeout(Duration::from_millis(50), rx).await, Ok(Ok(())));
+        (feed, began)
     }
 
     #[tokio::test]
-    async fn application_shutdown_releases_the_active_slot() {
-        let (stop, rx) = tokio::sync::watch::channel(false);
-        let slot = std::sync::Arc::new(tokio::sync::Mutex::new(()));
-        let mut feed = Feed::start(
-            &tokio::runtime::Handle::current(),
-            slot.clone(),
-            Some(rx),
-            Retry::Lost,
-            None,
-            std::future::pending,
+    async fn sessions_overlap_on_different_servers_and_never_on_one() {
+        let all = Connections::default();
+        let (home, began) = signs_in(&all, "home:9987").await;
+        assert!(began);
+        let (work, began) = signs_in(&all, "work:9987").await;
+        assert!(began);
+        // Another to the first waits for it, and given up never signs in.
+        let (waiting, began) = signs_in(&all, "HOME:9987").await;
+        assert!(!began);
+        timeout(Duration::from_secs(1), waiting.disconnect())
+            .await
+            .unwrap()
+            .unwrap();
+        // Dropping the first gives its place to the next.
+        drop(home);
+        let (home, began) = signs_in(&all, "home:9987").await;
+        assert!(began);
+        drop((home, work));
+    }
+
+    #[tokio::test]
+    async fn quitting_and_signing_out_end_every_session() {
+        for quits in [true, false] {
+            let all = Connections::default();
+            let mut feeds = Vec::new();
+            for address in ["home:1", "work:1", "home:1"] {
+                feeds.push(start(run(&all, address, Retry::LOST), std::future::pending));
+            }
+            // One that waits to try again.
+            feeds.push(start(run(&all, "off:1", Retry::BACKGROUND), || {
+                std::future::ready(Err(Error::Transport))
+            }));
+            assert!(matches!(
+                feeds[3].next().await,
+                Some(Update::Reconnecting(1))
+            ));
+            if quits {
+                all.shutdown(Duration::from_secs(1)).await;
+            } else {
+                assert!(all.end_all(Duration::from_secs(1)).await.is_some());
+            }
+            for feed in &mut feeds {
+                let last = timeout(Duration::from_secs(1), feed.next()).await.unwrap();
+                assert!(last.is_none());
+            }
+            // Its server is free again.
+            assert!(all.alone("home:1", Duration::ZERO).await.is_some());
+            assert_eq!(signs_in(&all, "home:1").await.1, !quits);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_background_connection_waits_out_what_passes_and_tells_what_it_needs() {
+        use crate::account::{Error as Account, Limit};
+        // Whatever may pass is tried again, long after 15 attempts.
+        let mut left = 40;
+        let mut feed = start(
+            run(&Connections::default(), "home:1", Retry::BACKGROUND),
+            move || {
+                left -= 1;
+                std::future::ready(Err(match left {
+                    0 => Error::Discovery(Failure::Untrusted([7; 32])),
+                    n if n % 3 == 0 => Error::Full,
+                    n if n % 3 == 1 => Error::Closing(String::new()),
+                    _ => Error::Discovery(Failure::Timeout),
+                }))
+            },
         );
-        tokio::task::yield_now().await;
-        assert!(slot.try_lock().is_err());
-        stop.send(true).unwrap();
-        assert!(
-            timeout(Duration::from_secs(1), feed.next())
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(slot.try_lock().is_ok());
+        let error = loop {
+            match feed.next().await {
+                Some(Update::Reconnecting(_)) => {}
+                Some(Update::Ended(error)) => break error,
+                _ => panic!("an unexpected update"),
+            }
+        };
+        assert_eq!(error.needs(), Some(Needs::Trust([7; 32])));
+        for (error, needs) in [
+            (Error::PasswordRequired, Some(Needs::Password)),
+            (Error::WrongPassword, Some(Needs::Password)),
+            (Error::InviteOver, Some(Needs::Password)),
+            (
+                Error::Discovery(Failure::Changed([1; 32])),
+                Some(Needs::Changed([1; 32])),
+            ),
+            (Error::Identity, Some(Needs::Identity)),
+            (
+                Error::Discovery(Failure::Identity(crate::IdentityError::ClaimedElsewhere)),
+                Some(Needs::Identity),
+            ),
+            (Error::Account(Account::Expired), Some(Needs::SignIn)),
+            (Error::Banned(String::new()), None),
+            (Error::Kicked(String::new()), None),
+            (Error::Replaced, None),
+        ] {
+            assert_eq!(error.needs(), needs, "{error:?}");
+            // None of these is tried again: it ends at once, without asking.
+            let again = error.clone();
+            let mut feed = start(
+                run(&Connections::default(), "home:1", Retry::BACKGROUND),
+                move || std::future::ready(Err(again.clone())),
+            );
+            assert!(matches!(feed.next().await, Some(Update::Ended(e)) if e == error));
+        }
+        // The website's own wait is kept to.
+        let limited = Error::Account(Account::Limited(Limit::Voice, 45));
+        assert!(limited.retryable() && limited.held_back() == Some(45));
     }
 
     #[test]
@@ -1056,10 +1320,7 @@ mod tests {
         let seen = calls.clone();
         let mut feed = Feed::start(
             &tokio::runtime::Handle::current(),
-            Default::default(),
-            None,
-            Retry::Lost,
-            None,
+            Run::alone(Retry::LOST, None),
             move || {
                 seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 std::future::ready(Err(Error::Transport))
@@ -1088,10 +1349,7 @@ mod tests {
             let error = first.clone();
             let mut feed = Feed::start(
                 &tokio::runtime::Handle::current(),
-                Default::default(),
-                None,
-                Retry::Unreachable,
-                None,
+                Run::alone(Retry::UNREACHABLE, None),
                 move || {
                     // Then the server answers, with a refusal.
                     let n = seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

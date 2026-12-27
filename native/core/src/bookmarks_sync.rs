@@ -369,6 +369,42 @@ fn valid(remote: &[Public]) -> bool {
         })
 }
 
+/// Leaves out servers new here that no longer fit beside the connected ones
+/// that stay: more than the list holds, or at the same address. They arrive
+/// in a later round. Says how many.
+fn make_room(servers: &Servers, result: &mut Vec<Public>, base: &mut Vec<Public>) -> usize {
+    let here = |x: &Public| {
+        (servers.bookmarks().iter()).any(|b| b.server_id.as_deref() == Some(x.server_id.as_str()))
+    };
+    let mut left_out: Vec<String> = Vec::new();
+    for (i, x) in result.iter().enumerate() {
+        let clash = |(j, other): (usize, &Public)| {
+            i != j && here(other) && other.host == x.host && other.port == x.port
+        };
+        if !here(x) && result.iter().enumerate().any(clash) {
+            left_out.push(x.server_id.clone());
+        }
+    }
+    // Those without an identity stay in the list too, beside the result.
+    let own = servers
+        .bookmarks()
+        .iter()
+        .filter(|b| b.server_id.is_none())
+        .count();
+    for x in result.iter().rev().filter(|x| !here(x)) {
+        if result.len() + own - left_out.len() <= MAX {
+            break;
+        }
+        if !left_out.contains(&x.server_id) {
+            left_out.push(x.server_id.clone());
+        }
+    }
+    for list in [result, base] {
+        list.retain(|x| !left_out.contains(&x.server_id));
+    }
+    left_out.len()
+}
+
 /// What the last round left for the person: conflicts to settle, and how
 /// many servers from another device did not fit.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -410,11 +446,13 @@ impl NativeProfile {
         save(&self.root, &stored)
     }
 
-    /// One round. Keep a remotely removed active bookmark until its session ends.
+    /// One round. `connected` are the addresses with a session: a bookmark
+    /// of theirs that was removed on another device stays until it ends
+    /// (`NativeProfile::kept_open` lists them).
     pub(crate) async fn sync_servers(
         self: &Arc<Self>,
         api: &impl Api,
-        active_address: impl FnOnce() -> Option<Arc<String>>,
+        connected: impl FnOnce() -> Vec<String>,
     ) -> Result<bool, SyncError> {
         let user = self.remembered().await?.ok_or(SyncError::SignedOut)?;
         let root = self.root.clone();
@@ -444,7 +482,7 @@ impl NativeProfile {
             mut result,
             mut base,
             conflicts,
-            skipped,
+            mut skipped,
         } = plan(&publics(&servers), &stored.base, &remote, &stored.choices);
         for step in steps {
             match step {
@@ -490,17 +528,23 @@ impl NativeProfile {
         if !Arc::ptr_eq(&servers, &self.servers()) {
             return Ok(false);
         }
-        if let Some(address) = active_address()
-            && let Some(bookmark) = servers
+        let mut kept_open = Vec::new();
+        for address in connected() {
+            if let Some(bookmark) = servers
                 .at(&address)
                 .and_then(|i| servers.bookmarks().get(i))
-            && let Some(id) = &bookmark.server_id
-            && !result.iter().any(|server| server.server_id == *id)
-            && let Some(previous) = stored.base.iter().find(|server| server.server_id == *id)
-        {
-            // Keep the old sync base too, so the next pass doesn't re-upload it.
-            result.push(previous.clone());
-            base.push(previous.clone());
+                && let Some(id) = &bookmark.server_id
+                && !result.iter().any(|server| server.server_id == *id)
+                && let Some(previous) = stored.base.iter().find(|server| server.server_id == *id)
+            {
+                kept_open.push(address);
+                // Keep the old sync base too, so the next pass doesn't re-upload it.
+                result.push(previous.clone());
+                base.push(previous.clone());
+            }
+        }
+        if !kept_open.is_empty() {
+            skipped += make_room(&servers, &mut result, &mut base);
         }
         let next = servers
             .synced(result.iter().map(|x| {
@@ -540,6 +584,7 @@ impl NativeProfile {
         .await
         .map_err(|_| SyncError::Storage)?
         .map_err(|_| SyncError::Storage)?;
+        *self.kept_open.lock().unwrap_or_else(|p| p.into_inner()) = kept_open;
         Ok(changed)
     }
 }
@@ -570,6 +615,34 @@ mod tests {
         );
         assert_eq!(plan.steps, [Step::Put(home.clone())]);
         assert_eq!(plan.result, [home, work]);
+    }
+
+    #[test]
+    fn a_connected_server_that_stays_pushes_new_ones_out_and_nothing_else() {
+        let servers = Servers::read(
+            br#"[{"host":"old","port":9987,"name":"Old","serverId":"old"},
+                {"host":"two","port":9987,"name":"Two","serverId":"two"},
+                {"host":"own","port":9987,"name":"No identity"}]"#,
+            None,
+        )
+        .unwrap();
+        // Rebuilt at the address of one that stays, and enough new ones to
+        // fill the list.
+        let mut result = vec![entry("two", "Two", "two", Some("t1"))];
+        result.push(entry("rebuilt", "Old", "old", Some("r1")));
+        result.extend((0..17).map(|n| entry(&format!("n{n}"), "New", &format!("n{n}"), Some("n"))));
+        result.push(entry("old", "Old", "old", Some("o1")));
+        let mut base = result.clone();
+        assert_eq!(make_room(&servers, &mut result, &mut base), 1);
+        assert_eq!((result.len(), result == base), (19, true));
+        assert!(!result.iter().any(|x| x.server_id == "rebuilt"));
+        result.insert(1, entry("more", "New", "more", Some("n")));
+        assert_eq!(make_room(&servers, &mut result, &mut base), 1);
+        assert_eq!((result.len(), base.len()), (19, 18));
+        assert!(!result.iter().any(|x| x.server_id == "n16"));
+        for kept in ["old", "two", "more"] {
+            assert!(result.iter().any(|x| x.server_id == kept), "{kept}");
+        }
     }
 
     #[test]
@@ -829,7 +902,7 @@ mod tests {
         let profile = Arc::new(NativeProfile::open(root).unwrap());
         // A voice session can hold its slot throughout bookmark sync.
         let discovery = profile.discovery().unwrap();
-        let held = discovery.hold();
+        let held = discovery.hold("work.example:9987");
         // An old opt-out must merge on upgrade without treating entries as deleted.
         let sync_root = profile.root.clone();
         tokio::task::spawn_blocking(move || save(&sync_root, &Stored::default()))
@@ -846,7 +919,7 @@ mod tests {
             .into(),
             log: Default::default(),
         };
-        assert_eq!(profile.sync_servers(&site, || None).await, Ok(true));
+        assert_eq!(profile.sync_servers(&site, Vec::new).await, Ok(true));
         assert_eq!(*site.log.lock().unwrap(), ["PUT home-server-id-0001"]);
         assert_eq!(profile.server_names(), ["Home", "No identity yet", "Work"]);
         let servers = profile.servers();
@@ -854,7 +927,7 @@ mod tests {
         assert!(servers.bookmarks()[0].startup);
         assert!(servers.bookmarks()[2].pin.is_none());
         // Settled: another round changes nothing.
-        assert_eq!(profile.sync_servers(&site, || None).await, Ok(false));
+        assert_eq!(profile.sync_servers(&site, Vec::new).await, Ok(false));
         assert_eq!(site.log.lock().unwrap().len(), 1);
         // A removal here reaches the account; one made there reaches here.
         profile
@@ -864,29 +937,24 @@ mod tests {
             .lock()
             .unwrap()
             .retain(|x| x.server_id != "work-server-id-0001");
-        let active = Arc::new("work.example:9987".to_string());
-        assert_eq!(
-            profile.sync_servers(&site, || Some(active.clone())).await,
-            Ok(false)
-        );
+        let active = || vec!["lan:9000".to_owned(), "work.example:9987".to_owned()];
+        assert_eq!(profile.sync_servers(&site, active).await, Ok(false));
+        assert_eq!(*profile.kept_open.lock().unwrap(), ["work.example:9987"]);
         assert_eq!(site.log.lock().unwrap()[1], "DELETE home-server-id-0001");
         assert!(site.rows.lock().unwrap().is_empty());
         assert_eq!(profile.server_names(), ["No identity yet", "Work"]);
-        assert_eq!(
-            profile.sync_servers(&site, || Some(active)).await,
-            Ok(false)
-        );
+        assert_eq!(profile.sync_servers(&site, active).await, Ok(false));
         assert_eq!(site.log.lock().unwrap().len(), 2);
         drop(held);
         tokio::task::spawn_blocking(move || drop(discovery))
             .await
             .unwrap();
-        assert_eq!(profile.sync_servers(&site, || None).await, Ok(true));
+        assert_eq!(profile.sync_servers(&site, Vec::new).await, Ok(true));
         assert_eq!(profile.server_names(), ["No identity yet"]);
         // A server added here has no identity, so it waits; once its first
         // connection is trusted it is uploaded like any other new server.
         profile.add_server("new.example:9000", "New").unwrap();
-        assert_eq!(profile.sync_servers(&site, || None).await, Ok(false));
+        assert_eq!(profile.sync_servers(&site, Vec::new).await, Ok(false));
         assert_eq!(site.log.lock().unwrap().len(), 2);
         let index = profile.server_names().len() - 1;
         profile
@@ -897,12 +965,12 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
-        assert_eq!(profile.sync_servers(&site, || None).await, Ok(false));
+        assert_eq!(profile.sync_servers(&site, Vec::new).await, Ok(false));
         assert_eq!(site.log.lock().unwrap()[2], "PUT new-server-id-00001");
         drop(profile);
         // The last synced list survives a restart.
         let profile = Arc::new(NativeProfile::open(root).unwrap());
-        assert_eq!(profile.sync_servers(&site, || None).await, Ok(false));
+        assert_eq!(profile.sync_servers(&site, Vec::new).await, Ok(false));
         assert_eq!(site.log.lock().unwrap().len(), 3);
     }
 }

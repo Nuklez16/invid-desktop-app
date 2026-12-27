@@ -1967,7 +1967,6 @@ impl VoiceSession {
         if self.ended.as_ref().is_some_and(|e| e.index == index) {
             self.ended = None;
         }
-        let elsewhere = self.live.is_some();
         let Some(b) = &self.backend else {
             self.saved.remove(index);
             self.closed_up(index);
@@ -1975,17 +1974,9 @@ impl VoiceSession {
             return;
         };
         let discovery = b.discovery.clone();
-        let timer = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            // A session being left gives up its place within moments.
-            let mut result = discovery.remove(&address, elsewhere).await;
-            for _ in 0..30 {
-                if result != Err(Failure::Busy) {
-                    break;
-                }
-                timer.timer(Duration::from_millis(100)).await;
-                result = discovery.remove(&address, elsewhere).await;
-            }
+            // Waits for its own session, if one is being left.
+            let result = discovery.remove(&address).await;
             let removed = result.is_ok();
             let _ = this.update(cx, |session, cx| {
                 match result {

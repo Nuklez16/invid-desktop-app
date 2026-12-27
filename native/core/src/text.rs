@@ -2904,12 +2904,18 @@ impl Shared {
             let Some(open) = state.open.as_mut().filter(|o| o.channel == channel) else {
                 drop(state);
                 let _publishing = self.publishing.lock().unwrap_or_else(|e| e.into_inner());
-                let badges = self.lock().activity.badges.clone();
+                // The alert goes along: with no channel open, or on a server
+                // nobody looks at, nothing else would tell of it.
+                let (badges, alert) = {
+                    let activity = &self.lock().activity;
+                    (activity.badges.clone(), activity.alert.clone())
+                };
                 self.view.send_if_modified(|v| {
-                    if v.badges == badges {
+                    let told = |a: &Option<Arc<Alert>>| a.as_ref().map(|a| a.seq);
+                    if v.badges == badges && told(&v.alert) == told(&alert) {
                         return false;
                     }
-                    v.badges = badges;
+                    (v.badges, v.alert) = (badges, alert);
                     true
                 });
                 return;

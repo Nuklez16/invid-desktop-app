@@ -983,40 +983,27 @@ impl NativeProfile {
         }
     }
 
-    // Serialize refresh and authenticated requests. A completed rotation must
-    // reach the protected store even if the UI drops the connection attempt.
+    /// A pass for one voice server. Like any other request it holds the
+    /// account's lock only while the sign-in is read or renewed, so a slow
+    /// answer holds up neither messages nor another server's pass. The
+    /// caller runs it as a task of its own: a rotation that starts has to
+    /// reach the protected store even if the connection is given up.
     async fn voice_pass(
         &self,
         api: &impl Api,
         user: u64,
         server: &str,
     ) -> Result<Zeroizing<String>, Error> {
-        let mut state = self.account.lock().await;
-        self.restore(&mut state).await?;
-        let active = state
-            .active
-            .as_ref()
-            .filter(|a| a.stored.user.id == user)
-            .ok_or(Error::Expired)?;
-        if active.access.is_empty() {
-            self.rotate(&mut state, api).await?;
-        }
-        for attempt in 0..2 {
-            let active = state.active.as_ref().ok_or(Error::Expired)?;
-            match api
-                .post(
-                    "/voice/pass",
-                    json!({"serverId":server}),
-                    Some(&active.access),
-                )
-                .await
-            {
-                Err(Error::Refused) if attempt == 0 => self.rotate(&mut state, api).await?,
-                Err(error) => return Err(error),
-                Ok(value) => return Ok(Zeroizing::new(field(&value, "pass")?)),
-            }
-        }
-        Err(Error::Refused)
+        let value = self
+            .authorised(
+                api,
+                user,
+                hyper::Method::POST,
+                "/voice/pass".into(),
+                Some(json!({"serverId":server})),
+            )
+            .await?;
+        Ok(Zeroizing::new(field(&value, "pass")?))
     }
 
     /// An authenticated request for the signed-in account, refreshing the
@@ -1201,6 +1188,7 @@ impl NativeProfile {
     {
         let profile = self.clone();
         async move {
+            profile.logins.pass();
             tokio::spawn(async move { profile.voice_pass(&Site, user, &server).await })
                 .await
                 .map_err(|_| crate::session::Error::Credential)?
@@ -1646,16 +1634,28 @@ mod tests {
                         json!({"accessToken":format!("access-{n}"),"refreshToken":format!("fixture-{}",n+1)}),
                     )
                 }
-                "/voice/pass" => {
-                    assert_eq!(body, json!({"serverId":"srv"}));
-                    if access == Some("access-0") {
-                        return Err(Error::Refused);
-                    }
-                    assert_eq!(access, Some("access-1"));
-                    Ok(json!({"pass":"fixture-pass"}))
-                }
                 _ => panic!("unexpected endpoint"),
             }
+        }
+
+        async fn call(
+            &self,
+            method: hyper::Method,
+            path: String,
+            body: Option<Value>,
+            access: &str,
+        ) -> Result<Value, Error> {
+            assert_eq!(
+                (method, path.as_str()),
+                (hyper::Method::POST, "/voice/pass")
+            );
+            assert_eq!(body, Some(json!({"serverId":"srv"})));
+            tokio::task::yield_now().await;
+            if access == "access-0" {
+                return Err(Error::Refused);
+            }
+            assert_eq!(access, "access-1");
+            Ok(json!({"pass":"fixture-pass"}))
         }
     }
 

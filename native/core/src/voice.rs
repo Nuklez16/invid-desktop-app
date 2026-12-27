@@ -527,6 +527,8 @@ struct Session<'a> {
     /// Where decrypted file names come back from.
     named: mpsc::Sender<Named>,
     away: &'a mut crate::away::Away,
+    /// Whether voice is here or on another server.
+    place: &'a mut crate::connections::VoicePlace,
     hold: Option<bool>,
     /// The push-to-mute key is held.
     push_mute: bool,
@@ -638,6 +640,13 @@ impl Session<'_> {
         if (self.recorder.channel()).is_some_and(|c| Some(c) != self.view.voice.channel.as_deref())
         {
             self.end_recording(Why::Left)?;
+        }
+        if self.view.voice.channel.is_some() {
+            // Where a later choice has voice this changes nothing: that
+            // change is on its way here, and has this session leave.
+            self.place.hold();
+        } else if self.asked.is_none() && self.rejoin.is_none() {
+            self.place.release();
         }
         *self.view.voice.recording = self.recorder.view(self.may(RECORD));
         self.view.voice.can_priority = self.may(PRIORITY);
@@ -903,12 +912,43 @@ impl Session<'_> {
         self.publish()
     }
 
+    /// Before going into voice: mute, deafen and the audio choices as they
+    /// were last set in this run, on whatever server that was.
+    fn catch_up(&mut self) -> Result<(), Error> {
+        let Some(profile) = self.profile else {
+            return Ok(());
+        };
+        let (mute, audio) = profile.voice_now();
+        let voice = &mut self.view.voice;
+        if let Some(audio) = audio {
+            *voice.audio = audio;
+        }
+        if let Some((muted, deafened)) = mute
+            && !self.away.locked()
+            && (voice.muted, voice.deafened) != (muted, deafened)
+        {
+            (voice.muted, voice.deafened) = (muted, deafened);
+            self.request(json!({"op":"voice.state","muted":muted,"deafened":deafened}))?;
+        }
+        Ok(())
+    }
+
     /// Keep the custom status for the next connection.
     fn save_status(&self) {
         if let Some(profile) = self.profile {
-            let mut saved = profile.voice_settings();
-            saved.status = self.view.community.status.clone();
-            let _ = profile.save_voice_settings(&saved);
+            let status = self.view.community.status.clone();
+            let _ = profile.change_voice_settings(|saved| saved.status = status);
+        }
+    }
+
+    /// Forget the saved custom status once its time passed. Another server's
+    /// session may have saved a newer one, which stays.
+    fn drop_status(&self) {
+        if let Some(profile) = self.profile {
+            let now = crate::community::now_ms();
+            let _ = profile.change_voice_settings(|saved| {
+                saved.status.take_if(|s| s.over(now));
+            });
         }
     }
 
@@ -943,7 +983,7 @@ impl Session<'_> {
             .is_some()
         {
             self.community.status_settled();
-            self.save_status();
+            self.drop_status();
             self.publish()?;
         }
         Ok(())
@@ -1257,6 +1297,9 @@ impl Session<'_> {
                     return self.publish();
                 }
                 self.let_go();
+                if self.view.voice.channel.is_none() {
+                    self.catch_up()?;
+                }
                 // The engine has its settings before any roster can arrive.
                 self.configure(&channel)?;
                 let id = self.request(join_record(
@@ -1683,10 +1726,8 @@ impl Session<'_> {
                 if let (crate::community::Request::AwayMessage(text), Some(profile)) =
                     (&request, self.profile)
                 {
-                    let mut saved = profile.voice_settings();
-                    saved.away_message =
-                        crate::inbox::display_text(text.trim(), crate::community::AWAY_MAX);
-                    let _ = profile.save_voice_settings(&saved);
+                    let text = crate::inbox::display_text(text.trim(), crate::community::AWAY_MAX);
+                    let _ = profile.change_voice_settings(|saved| saved.away_message = text);
                 }
                 if let Some((record, pending)) =
                     self.community.prepare(&mut self.view.community, request)
@@ -2207,6 +2248,9 @@ impl Session<'_> {
             }
             self.view.voice.channel = Some(channel);
             self.view.voice.secured = false;
+            if !self.place.hold() {
+                return self.command(Command::Leave);
+            }
             return self.publish();
         }
         // Not let in: whatever came for that channel isn't ours to show.
@@ -2935,7 +2979,13 @@ impl Connected {
         commands: &mut mpsc::Receiver<Command>,
         held: &mut Held,
         away: &mut crate::away::Away,
+        place: &mut crate::connections::VoicePlace,
     ) -> Result<(), Error> {
+        // Voice went to another server meanwhile: it isn't taken back.
+        if place.elsewhere() {
+            self.rejoin = None;
+            self.rejoin_password = None;
+        }
         let initial = std::mem::take(&mut self.initial_events);
         let me = self.hello["me"]["id"].as_u64().ok_or(Error::Invalid)?;
         let server = (self.hello["server"]["id"].as_str())
@@ -2982,6 +3032,7 @@ impl Connected {
             reorder: None,
             change: None,
             away,
+            place,
             hold: None,
             // Held through a reconnection, it still closes the microphone.
             push_mute: *held.push_mute.borrow_and_update(),
@@ -3100,7 +3151,7 @@ impl Connected {
             let over = (saved.status.as_ref()).is_some_and(|s| s.over(crate::community::now_ms()));
             session.view.community.status = saved.status.filter(|_| !over);
             if over {
-                session.save_status();
+                session.drop_status();
             }
             session.view.community.developer_on = saved.developer_stats;
         }
@@ -3211,8 +3262,21 @@ impl Connected {
                     Some(event) = recordings.recv() => session.record_event(event)?,
                     Some(done) = whisper_work.recv() => session.whisper_done(done)?,
                     Some(named) = named_rx.recv() => session.files_named(named)?,
+                    _ = session.place.changed() => {
+                        // On one server at a time: a later choice took voice.
+                        let here = session.view.voice.channel.is_some() || session.rejoin.is_some();
+                        if here && session.place.elsewhere() {
+                            session.command(Command::Leave)?;
+                            session.publish()?;
+                        }
+                    }
                     command = commands.recv() => match command {
-                        Some(command) => session.command(command)?,
+                        Some(command) => {
+                            if matches!(command, Command::Join(..)) {
+                                session.place.choose();
+                            }
+                            session.command(command)?
+                        }
                         None => break Ok(()),
                     },
                     _ = async { tokio::time::sleep_until(wake.unwrap_or_else(Instant::now)).await }, if wake.is_some() => {
