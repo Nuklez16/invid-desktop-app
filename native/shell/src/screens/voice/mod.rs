@@ -1,7 +1,9 @@
-//! Voice mode (`src/features/voice` in 1.0.0): the session with one voice
-//! server at a time, its screen, the voice bar shown on every screen, and
-//! the voice tabs of Settings.
+//! Voice mode (`src/features/voice` in 1.0.0): the Connections to every
+//! Bookmark that stays connected, with voice on one of them at a time; the
+//! screen that shows one server, All servers or the bookmark manager; the
+//! voice bar shown on every screen; and the voice tabs of Settings.
 pub mod bookmarks;
+pub mod browse;
 pub mod channel_form;
 pub mod channels;
 pub mod chat;
@@ -70,6 +72,7 @@ pub fn session(
 ) -> Entity<VoiceSession> {
     crate::spelling::install(profile.clone(), cx);
     crate::link_previews::install(profile.clone(), cx);
+    crate::formatting::install(profile.clone(), cx);
     profile.start_server_logs();
     let session = cx.new(|cx| VoiceSession::new(profile, discovery, cx));
     let signal_state = state.clone();
@@ -114,7 +117,11 @@ pub fn start(
 ) -> Entity<VoiceScreen> {
     let active = window.is_window_active();
     session.update(cx, |s, _| s.focused = active);
-    let screen = cx.new(|cx| VoiceScreen::new(session, window, cx));
+    let screen = cx.new(|cx| {
+        let mut screen = VoiceScreen::new(session, window, cx);
+        screen.follow_app(state.clone(), cx);
+        screen
+    });
     let mode_state = state.clone();
     let bar = screen.read(cx).bar().clone();
     cx.subscribe(

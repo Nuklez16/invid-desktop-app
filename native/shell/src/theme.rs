@@ -52,6 +52,17 @@ pub const WARN_TINT: Rgba = alpha(0xfbbf24, 0.12);
 pub const ONLINE: Rgba = hex(0x4ade80);
 pub const ONLINE_TINT: Rgba = alpha(0x4ade80, 0.12);
 
+// Code in a message, on `SURFACE`: each at least 4.5:1 there.
+pub const SYNTAX_KEYWORD: Rgba = hex(0xc4a1ff);
+pub const SYNTAX_STRING: Rgba = hex(0xa5d97a);
+pub const SYNTAX_NUMBER: Rgba = hex(0xf5a56b);
+pub const SYNTAX_COMMENT: Rgba = TEXT_3;
+pub const SYNTAX_NAME: Rgba = INFO;
+pub const SYNTAX_TYPE: Rgba = hex(0x5fd3d8);
+pub const SYNTAX_ADDED: Rgba = ONLINE;
+pub const SYNTAX_REMOVED: Rgba = DANGER_TEXT;
+pub const SYNTAX_HEADING: Rgba = WARN;
+
 // Lines.
 pub const BORDER: Rgba = hex(0x232325);
 pub const CONTROL_BORDER: Rgba = hex(0x2e2e31);
@@ -107,6 +118,8 @@ pub const PANE_HEAD: Rems = sp(72.);
 pub const CONTROL_SM: Rems = sp(28.);
 pub const CONTROL: Rems = sp(36.);
 pub const CONTROL_LG: Rems = sp(44.);
+/// The server rail, left of every screen.
+pub const RAIL_WIDTH: Rems = sp(72.);
 pub const SIDEBAR_WIDTH: Rems = sp(300.);
 pub const DETAILS_WIDTH: Rems = sp(300.);
 pub const DIALOG_WIDTH: Rems = sp(520.);
@@ -268,4 +281,46 @@ pub fn inset_left(colour_value: Rgba) -> Vec<BoxShadow> {
         spread_radius: px(0.),
         inset: true,
     }]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WCAG's contrast between two solid colours.
+    fn contrast(a: Rgba, b: Rgba) -> f32 {
+        let light = |c: Rgba| {
+            let part = |v: f32| {
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * part(c.r) + 0.7152 * part(c.g) + 0.0722 * part(c.b) + 0.05
+        };
+        let (a, b) = (light(a), light(b));
+        a.max(b) / a.min(b)
+    }
+
+    #[test]
+    fn code_is_readable_on_its_block() {
+        assert!((contrast(WHITE, hex(0)) - 21.).abs() < 0.01);
+        for (name, colour) in [
+            ("plain", TEXT_2),
+            ("keyword", SYNTAX_KEYWORD),
+            ("string", SYNTAX_STRING),
+            ("number", SYNTAX_NUMBER),
+            ("comment", SYNTAX_COMMENT),
+            ("name", SYNTAX_NAME),
+            ("type", SYNTAX_TYPE),
+            ("added", SYNTAX_ADDED),
+            ("removed", SYNTAX_REMOVED),
+            ("heading", SYNTAX_HEADING),
+        ] {
+            let ratio = contrast(colour, SURFACE);
+            println!("{name}: {ratio:.1}");
+            assert!(ratio >= 4.5, "{name}: {ratio}");
+        }
+    }
 }

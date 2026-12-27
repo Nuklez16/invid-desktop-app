@@ -44,6 +44,10 @@ pub const SCENES: &[&str] = &[
     // Desktop 1.10: spelling in the message box, and its right-click menu.
     "voice-spelling",
     "voice-spelling-menu",
+    // After desktop 1.11: formatting shown in the message box as it is
+    // typed, and with the setting off.
+    "voice-composer-formatting",
+    "voice-composer-formatting-off",
     "voice-files-uploading",
     "voice-files-finishing",
     "voice-files-queued",
@@ -52,7 +56,6 @@ pub const SCENES: &[&str] = &[
     "vstate-elsewhere",
     "vstate-password-wrong",
     "vstate-voice-offline",
-    "voice-saved-servers",
     "voice-bar-menu",
     "voice-share-popover",
     "voice-sharing",
@@ -121,6 +124,11 @@ pub const SCENES: &[&str] = &[
     "viewer-paging",
     // No 1.0.0 pictures: text formatting and the unread line (after desktop 1.6.1).
     "voice-chat-formatting",
+    // A code block pointed at: its copy button, and the toolbar above it.
+    "voice-code-copy",
+    // Several connections: Study Hall on screen while in voice on Friday
+    // Night Squad, which the voice bar names.
+    "voice-two-servers",
     // After desktop 1.7.0: the "Jump to present" pill over a list scrolled back.
     "voice-jump",
     // After desktop 1.7.0: a picture on its way, and one that couldn't be sent.
@@ -222,7 +230,6 @@ pub const SCENES: &[&str] = &[
     "invite-site-down",
     "invite-list",
     "invite-revoke",
-    "invite-menu",
     "invite-channel-menu",
 ];
 
@@ -523,7 +530,7 @@ fn formatting_view() -> View {
         message(
             64,
             cara,
-            "```rust\nfn main() {\n    println!(\"gg\");\n}\n```",
+            "```rust\nfn main() { println!(\"gg\"); } // well played\n```\n```diff\n-old_map\n+new_map\n```",
             7,
             false,
         ),
@@ -541,16 +548,92 @@ fn formatting_view() -> View {
             5,
             true,
         ),
+        // Under the same author line, so its code starts at the row's top.
+        message(
+            67,
+            cara,
+            "```json\n{ \"name\": \"Lobby\", \"slots\": 12, \"locked\": false }\n```",
+            4,
+            false,
+        ),
     ]);
     view.text.last_read = 61;
     view.text.badges = Arc::new(std::collections::HashMap::from([(
         "lobby".to_owned(),
         invid_core::text::Badge {
-            unread: 5,
+            unread: 6,
             ..Default::default()
         },
     )]));
     as_me(&mut view, BEN);
+    view
+}
+
+/// Code in more languages, all of it read. The pointer is left over the
+/// grouped one-line block (`fixtures::pointer`).
+fn code_view() -> View {
+    let mut view = formatting_view();
+    let cara = (CARA, "cara");
+    let ana = (ANA, "ana");
+    let block = |lang: &str, code: &str| format!("```{lang}\n{code}\n```");
+    view.text.messages = Arc::new(vec![
+        message(
+            70,
+            ana,
+            &block(
+                "python",
+                "@cache\ndef pick(self, maps: list, count=3):\n    \"\"\"The next maps.\"\"\"\n    return random.sample(maps, count)  # no repeats",
+            ),
+            9,
+            false,
+        ),
+        message(
+            71,
+            ana,
+            &block(
+                "bash",
+                "sudo systemctl restart \"$SERVICE\" # then try again",
+            ),
+            9,
+            false,
+        ),
+        message(
+            72,
+            cara,
+            &block(
+                "yaml",
+                "# the bot\nserver:\n  port: 9987\n  name: \"Modes\"\n  public: true",
+            ),
+            7,
+            false,
+        ),
+        message(
+            73,
+            cara,
+            &block(
+                "html",
+                "<a class=\"map\" href=\"/harbour\">Harbour &amp; docks</a> <!-- soon -->",
+            ),
+            7,
+            false,
+        ),
+        message(
+            74,
+            ana,
+            &block("css", ".map:hover {\n  color: #ff5c78;\n  padding: 4px;\n}"),
+            5,
+            false,
+        ),
+        message(
+            75,
+            ana,
+            &block("", "no language: let it = \"plain\";"),
+            5,
+            false,
+        ),
+    ]);
+    view.text.last_read = 75;
+    view.text.badges = Default::default();
     view
 }
 
@@ -1262,23 +1345,16 @@ fn polish_view(me: u64) -> View {
 }
 
 fn live(view: View, phase: Option<Phase>) -> Live {
-    Live {
-        index: 0,
-        phase,
-        view: Some(view),
-        remote: None,
-        opened: true,
-        land: false,
-        launch: false,
-    }
+    Live::fixture(Some(view), phase)
 }
 
 fn outage_ended(why: Ended) -> EndedAt {
     EndedAt {
-        index: 0,
         name: "Outage Server".into(),
         address: "127.0.0.1:37589".into(),
         why,
+        quiet: false,
+        voice: false,
     }
 }
 
@@ -1590,10 +1666,11 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
             fns(),
             None,
             Some(EndedAt {
-                index: 0,
                 name: "Friday Night Squad".into(),
                 address: "127.0.0.1:44531".into(),
                 why: Ended::Kicked("afk".into()),
+                quiet: false,
+                voice: true,
             }),
         ),
         "voice-roles" | "voice-member-roles" => {
@@ -1646,11 +1723,12 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         | "voice-log-kept-clear"
         | "voice-spelling"
         | "voice-spelling-menu"
+        | "voice-composer-formatting"
+        | "voice-composer-formatting-off"
         | "voice-files-uploading"
         | "voice-files-finishing"
         | "voice-files-queued"
         | "voice-files-failed"
-        | "voice-saved-servers"
         | "voice-bar-menu"
         | "voice-share-popover"
         | "voice-sharing"
@@ -1672,14 +1750,15 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                 | "voice-log-kept-menu"
                 | "voice-log-kept-clear"
                 | "voice-spelling"
-                | "voice-spelling-menu" => (ANA, 96),
+                | "voice-spelling-menu"
+                | "voice-composer-formatting"
+                | "voice-composer-formatting-off" => (ANA, 96),
                 "voice-files-uploading"
                 | "voice-files-finishing"
                 | "voice-files-queued"
                 | "voice-files-failed"
                 | "voice-bar-menu" => (BEN, 98),
                 "voice-share-popover" | "voice-sharing" | "voice-share-from-picker" => (BEN, 98),
-                "voice-saved-servers" => (CARA, 98),
                 _ => (ANA, 98),
             };
             let mut view = modes_view(me, stage);
@@ -1729,7 +1808,9 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                 | "voice-log-kept-menu"
                 | "voice-log-kept-clear"
                 | "voice-spelling"
-                | "voice-spelling-menu" => {
+                | "voice-spelling-menu"
+                | "voice-composer-formatting"
+                | "voice-composer-formatting-off" => {
                     people(
                         &mut view,
                         &[(ANA, "ana", lobby), (BEN, "ben", None)],
@@ -1790,11 +1871,6 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                     };
                     files(&mut view, "files-room", list);
                     log_badge(&mut view, if state == "voice-files-failed" { 3 } else { 2 });
-                }
-                "voice-saved-servers" => {
-                    people(&mut view, &[(CARA, "cara", lobby)], &[CARA]);
-                    as_me(&mut view, CARA);
-                    log_badge(&mut view, 2);
                 }
                 "voice-bar-menu" | "voice-share-popover" | "voice-sharing" => {
                     let speaking: &[u64] = match state {
@@ -1884,9 +1960,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                 "polish-drag-line-up" => view.voice.speaking = vec![BEN],
                 _ => {}
             }
-            let saved = if state == "voice-saved-servers" {
-                modes()
-            } else if matches!(
+            let saved = if matches!(
                 state,
                 "voice-create-category"
                     | "voice-category-folded"
@@ -1898,6 +1972,8 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                     | "voice-log-kept-clear"
                     | "voice-spelling"
                     | "voice-spelling-menu"
+                    | "voice-composer-formatting"
+                    | "voice-composer-formatting-off"
                     | "voice-share-ended"
                     | "voice-old-server"
                     | "voice-channel-drag"
@@ -2058,7 +2134,9 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         | "voice-poll-voters" | "voice-note-message" | "viewer-paging" => {
             (fns(), Some(live(poll_view(state), None)), None)
         }
+        "voice-two-servers" => (fns(), Some(live(server_view(), None)), None),
         "voice-chat-formatting" => (fns(), Some(live(formatting_view(), None)), None),
+        "voice-code-copy" => (fns(), Some(live(code_view(), None)), None),
         "voice-link-preview" | "voice-link-preview-composer" => {
             (fns(), Some(live(link_preview_view(state), None)), None)
         }
@@ -2213,7 +2291,6 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
             | "polish-badge-2-digits"
             | "polish-drag-line-up" => &[ANA, BEN],
             "voice-channel-full" => &[ANA, BEN, CARA],
-            "voice-saved-servers" => &[CARA],
             "voice-category-member" | "polish-reply-file" | "polish-reply-picture" => &[ANA],
             _ => &[],
         };
@@ -2221,6 +2298,15 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         signal_bars(view, bars);
     }
     let entity = cx.new(|cx| VoiceSession::fixture(saved, live_now, ended, cx));
+    if state == "voice-two-servers" {
+        entity.update(cx, |s, cx| {
+            let study = "203.0.113.10:4443";
+            let mut second = live(super::fixtures::study_view(), None);
+            second.address = study.into();
+            s.fixture_live(second);
+            s.view_server(study, cx);
+        });
+    }
     if let Some(step) = invite_step(state) {
         let host = match state {
             "invite-offered-local" => "192.168.1.20",
@@ -2292,7 +2378,16 @@ pub fn press_soon(
 
 /// Opens what a scene shows over the screen: a dialog, panel or menu.
 pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, cx: &mut App) {
+    // A server's own pictures are kept by its address.
+    let server = (screen.read(cx).session.read(cx)).viewed_address();
+    let here = |key: &str| super::pictures::on_server(&server, key);
     use crate::ui::toast::{self, Toast};
+    if state == "voice-connect-password" {
+        screen.update(cx, |s, cx| {
+            (s.fields.address).update(cx, |f, cx| f.set_value(&server, cx));
+            (s.fields.password).update(cx, |f, cx| f.set_value("a password", cx));
+        });
+    }
     if state == "voice-members"
         || state.starts_with("polish-") && !state.starts_with("polish-badge")
     {
@@ -2365,6 +2460,7 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         screen.update(cx, |s, cx| {
             s.open_ask(
                 Ask::Password {
+                    server: "127.0.0.1:44531".into(),
                     channel: "den".into(),
                     error: Some("That password isn't right.".into()),
                 },
@@ -2464,7 +2560,7 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
     if state.starts_with("nickname-") || state.starts_with("status-") {
         let pictures = screen.read(cx).session.read(cx).pictures.clone();
         pictures.update(cx, |p, _| {
-            p.insert("emoji:e1".into(), solid(32, 32, [0x2b, 0xb3, 0xf4, 0xff]))
+            p.insert(here("emoji:e1"), solid(32, 32, [0x2b, 0xb3, 0xf4, 0xff]))
         });
         let chat = screen.read(cx).chat().clone();
         chat.update(cx, |c, cx| c.open_panel(Panel::Users, cx));
@@ -2475,8 +2571,8 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
     if state == "voice-custom-emoji" {
         let pictures = screen.read(cx).session.read(cx).pictures.clone();
         pictures.update(cx, |p, _| {
-            p.insert("emoji:e1".into(), solid(32, 32, [0x2b, 0xb3, 0xf4, 0xff]));
-            p.insert("emoji:e2".into(), solid(64, 32, [0x5e, 0xde, 0x4a, 0xff]));
+            p.insert(here("emoji:e1"), solid(32, 32, [0x2b, 0xb3, 0xf4, 0xff]));
+            p.insert(here("emoji:e2"), solid(64, 32, [0x5e, 0xde, 0x4a, 0xff]));
         });
         let chat = screen.read(cx).chat().clone();
         chat.update(cx, |c, cx| {
@@ -2613,7 +2709,7 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         // the width of the message box.
         let pictures = screen.read(cx).session.read(cx).pictures.clone();
         pictures.update(cx, |p, _| {
-            p.insert("emoji:e1".into(), solid(32, 32, [0x2b, 0xb3, 0xf4, 0xff]));
+            p.insert(here("emoji:e1"), solid(32, 32, [0x2b, 0xb3, 0xf4, 0xff]));
         });
         let chat = screen.read(cx).chat().clone();
         chat.update(cx, |c, cx| c.type_for_test(":pa", cx));
@@ -2623,7 +2719,7 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         let pictures = screen.read(cx).session.read(cx).pictures.clone();
         pictures.update(cx, |p, _| {
             p.insert(
-                format!("category:{ICONIC_PICTURE}"),
+                here(&format!("category:{ICONIC_PICTURE}")),
                 solid(32, 32, [0x14, 0x0c, 0x8b, 0xff]),
             )
         });
@@ -2704,6 +2800,22 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
                 press_soon(point(px(518.), px(862.)), gpui::MouseButton::Right, window);
             }
         }
+        #[cfg(feature = "preview")]
+        "voice-composer-formatting" | "voice-composer-formatting-off" => {
+            crate::formatting::set(state == "voice-composer-formatting", cx);
+            let text = "**bold** *italic* __underline__ ~~struck~~ ***both*** ||spoiler|| \
+                        `inline code` \\*as typed\\*\n\
+                        > a quote with **bold** in it\n\
+                        ```rust\n\
+                        // Hit points left.\n\
+                        let hp: u32 = 42;\n\
+                        ```\n\
+                        and **not closed";
+            s.chat().update(cx, |c, cx| {
+                c.fixture_draft(text, cx);
+                c.focus_composer(window, cx);
+            });
+        }
         "voice-log" => s.chat().update(cx, |c, cx| {
             use invid_core::moderation::LogKind;
             c.open_panel(Panel::Log, cx);
@@ -2774,7 +2886,17 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             s.drag.over = Some("raid-night".into());
             s.drag.still = Some(Some(("ben".into(), point(px(62.), px(354.)))));
         }
-        "voice-saved-servers" | "invite-menu" => s.switcher = true,
+        "server-menu" | "server-menu-connected" => {
+            let address = if state == "server-menu" {
+                super::fixtures::HOME
+            } else {
+                super::fixtures::COMMS
+            };
+            let items = super::menus::server_items(s, &cx.entity(), address, cx);
+            let key = format!("rail-server-{address}").into();
+            let side = crate::ui::context_menu::Side::Beside;
+            crate::ui::context_menu::open_beside_button(key, side, items, false, window, cx);
+        }
         "invite-new" | "invite-list" => s.open_ask(Ask::Invite(None), window, cx),
         "invite-made" | "invite-made-local" | "invite-made-direct" => {
             s.open_ask(Ask::Invite(Some("lobby".into())), window, cx);

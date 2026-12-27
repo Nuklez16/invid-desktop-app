@@ -37,6 +37,10 @@ pub struct Layout {
     /// The bookmark last selected in the manager.
     #[serde(default)]
     pub selected: Option<String>,
+    /// The bookmarks whose "Stay connected" is off. Every other one is
+    /// connected for as long as the app runs, a new one too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub apart: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,6 +169,19 @@ impl Layout {
                 .map(|(a, c)| (a.clone(), c.clone()))
                 .collect(),
             selected: self.selected.clone().filter(kept),
+            apart: self.apart.iter().filter(|a| kept(a)).cloned().collect(),
+        }
+    }
+
+    /// Whether a bookmark stays connected ("Stay connected").
+    pub fn stays(&self, address: &str) -> bool {
+        !self.apart.iter().any(|a| a == address)
+    }
+
+    pub fn set_stays(&mut self, address: &str, on: bool) {
+        self.apart.retain(|a| a != address);
+        if !on {
+            self.apart.push(address.to_owned());
         }
     }
 
@@ -345,6 +362,9 @@ impl Layout {
         if self.selected.as_deref() == Some(old) {
             self.selected = Some(new.to_owned());
         }
+        for a in self.apart.iter_mut().filter(|a| *a == old) {
+            *a = new.to_owned();
+        }
     }
 
     /// Remembers the channels a server has now, for its default-channel picker.
@@ -404,6 +424,27 @@ impl NativeProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_bookmark_stays_connected_unless_switched_off() {
+        // Arranged before there was a switch: everything is on.
+        let mut layout: Layout =
+            serde_json::from_str(r#"{"places":[{"address":"home:1"}],"selected":"home:1"}"#)
+                .unwrap();
+        assert!(layout.stays("home:1") && layout.stays("new:1"));
+        layout.set_stays("home:1", false);
+        layout.set_stays("home:1", false);
+        assert_eq!(layout.apart, ["home:1"]);
+        let saved = serde_json::to_string(&layout).unwrap();
+        assert_eq!(serde_json::from_str::<Layout>(&saved).unwrap(), layout);
+        // It follows the bookmark to another address, and goes with it.
+        layout.readdress("home:1", "den:1");
+        assert!(layout.stays("home:1") && !layout.stays("den:1"));
+        assert_eq!(layout.arranged(&["den:1".into()]).apart, ["den:1"]);
+        assert!(layout.arranged(&["work:1".into()]).apart.is_empty());
+        layout.set_stays("den:1", true);
+        assert!(layout.stays("den:1"));
+    }
 
     fn list(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| format!("{n}:9987")).collect()

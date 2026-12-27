@@ -741,7 +741,7 @@ pub fn render(
                 .child(grid)
                 .child(hint(format!(
                     "Everyone on {} sees this category. Add channels to it with its + button.",
-                    screen.session.read(cx).live_name()
+                    screen.session.read(cx).viewed_name()
                 )))
                 // Set only in the server's panel; the icon chosen here shows
                 // wherever the picture can't.

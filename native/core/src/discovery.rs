@@ -233,17 +233,61 @@ enum Opening {
     Saved(crate::invite::Link),
 }
 
+/// Who a Connection is opened for, and so what it does by itself.
+pub enum Open {
+    /// A person who waits for it. Its sign-in goes ahead of the others, and
+    /// a first connection that fails says so at once.
+    Person {
+        password: Option<zeroize::Zeroizing<String>>,
+        /// The voice channel to join once connected, if still allowed.
+        channel: Option<String>,
+    },
+    /// Going back on launch to where voice was. As for a person, but a first
+    /// connection that can't reach the server (the network is often not up
+    /// yet at sign-in) is tried again.
+    Launch { channel: Option<String> },
+    /// Keeping a bookmark connected. It joins no channel, opens no sound
+    /// device and asks for nothing: what only the person can give ends it
+    /// with an error that says so (`session::Error::needs`). Anything that
+    /// may pass is tried again for as long as the feed is wanted.
+    Background,
+}
+
+/// A feed's first connection, and how the later ones are made.
+struct Opened {
+    address: Option<String>,
+    password: Option<zeroize::Zeroizing<String>>,
+    channel: Option<String>,
+    retry: crate::session::Retry,
+    urgent: bool,
+    link: Option<Opening>,
+}
+
+impl Opened {
+    fn new(address: Option<String>, retry: crate::session::Retry) -> Self {
+        Self {
+            address,
+            password: None,
+            channel: None,
+            retry,
+            urgent: true,
+            link: None,
+        }
+    }
+}
+
+/// How long a change to one server waits for its session to close.
+const CLOSING: Duration = Duration::from_secs(3);
+
 /// A single background runtime for user-initiated checks. Dropping the caller's
 /// future cancels both the request and its connection driver.
 pub struct Discovery {
     runtime: tokio::runtime::Runtime,
     profile: Arc<crate::migration::NativeProfile>,
-    /// Held by a session for as long as it is open.
-    slot: Arc<tokio::sync::Mutex<()>>,
-    /// Held while the saved list is changed.
+    /// The sessions of this run, one per server at a time.
+    connections: crate::connections::Connections,
+    /// Held while the saved list is changed (`NativeProfile::edits`).
     edits: Arc<tokio::sync::Mutex<()>>,
-    active: Arc<std::sync::Mutex<std::sync::Weak<String>>>,
-    stopping: tokio::sync::watch::Sender<bool>,
     avatars: crate::avatars::Avatars,
     previews: crate::profile_preview::Cache,
 }
@@ -251,17 +295,17 @@ pub struct Discovery {
 impl Discovery {
     pub(crate) fn new(profile: Arc<crate::migration::NativeProfile>) -> std::io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
+            // Two, so that a sign-in or a busy server on one of many
+            // Connections doesn't hold up the one with voice.
+            .worker_threads(2)
             .enable_all()
             .build()?;
         let avatars = crate::avatars::Avatars::new(runtime.handle().clone());
         Ok(Self {
             runtime,
+            connections: crate::connections::Connections::new(profile.logins.clone()),
+            edits: profile.edits.clone(),
             profile,
-            slot: Default::default(),
-            edits: Default::default(),
-            active: Default::default(),
-            stopping: tokio::sync::watch::channel(false).0,
             avatars,
             previews: Default::default(),
         })
@@ -272,10 +316,15 @@ impl Discovery {
         self.runtime.block_on(job)
     }
 
-    /// The place an open session holds.
+    /// What an open session to `address` holds.
     #[cfg(test)]
-    pub(crate) fn hold(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        self.slot.clone().try_lock_owned().unwrap()
+    pub(crate) fn hold(&self, address: &str) -> impl Sized + use<> {
+        let (_, turn, _, listed) = self.connections.place(Some(address)).split();
+        let held = self.runtime.handle().spawn(turn.take());
+        while !held.is_finished() {
+            std::thread::yield_now();
+        }
+        (listed, held)
     }
 
     /// Called by the desktop outside the runtime after its window loop ends.
@@ -293,11 +342,46 @@ impl Discovery {
 
     /// Call after the application event loop exits, outside the runtime.
     pub fn shutdown(&self) {
-        self.stopping.send_replace(true);
-        self.runtime.block_on(async {
-            let _ = tokio::time::timeout(Duration::from_secs(3), self.slot.lock()).await;
-        });
+        self.runtime.block_on(self.connections.shutdown(CLOSING));
     }
+
+    /// Opens a Connection to the bookmark at `address`, as `address()` gives
+    /// it, beside those to other servers. Each is a feed of its own, and
+    /// dropping it disconnects; another to the same server first waits for
+    /// that. Voice is on one of them: joining a channel on one server leaves
+    /// the channel on any other.
+    ///
+    /// While the bookmark's "Stay connected" is on, one that is lost is won
+    /// back however long that takes, rather than given up after 15 attempts.
+    pub fn open(&self, address: String, how: Open) -> crate::session::Feed {
+        use crate::session::Retry;
+        let stays = self.stay_connected(&address);
+        let mut opened = Opened::new(Some(address), Retry::LOST.endless(stays));
+        match how {
+            Open::Person { password, channel } => {
+                (opened.password, opened.channel) = (password, channel);
+            }
+            Open::Launch { channel } => {
+                opened.channel = channel;
+                opened.retry = if stays {
+                    Retry::BACKGROUND
+                } else {
+                    Retry::UNREACHABLE
+                };
+            }
+            Open::Background => {
+                opened.urgent = false;
+                opened.retry = Retry::BACKGROUND;
+            }
+        }
+        self.open_feed(opened)
+    }
+
+    /// The servers with a feed now: connected, connecting or reconnecting.
+    pub fn connected(&self) -> Vec<String> {
+        self.connections.addresses()
+    }
+
     /// Sign in explicitly and run the session on the core runtime. A
     /// session that is lost is reopened with a fresh sign-in, and returns
     /// to the voice channel it was in if that is still allowed.
@@ -317,12 +401,11 @@ impl Discovery {
         password: Option<zeroize::Zeroizing<String>>,
         channel: Option<String>,
     ) -> crate::session::Feed {
-        self.open_feed(
-            self.address(index),
+        self.open_feed(Opened {
             password,
             channel,
-            crate::session::Retry::Lost,
-        )
+            ..Opened::new(self.address(index), crate::session::Retry::LOST)
+        })
     }
 
     pub fn connect_address(
@@ -331,24 +414,21 @@ impl Discovery {
         password: Option<zeroize::Zeroizing<String>>,
         channel: Option<String>,
     ) -> crate::session::Feed {
-        self.open_feed(
-            Some(address),
+        self.open_feed(Opened {
             password,
             channel,
-            crate::session::Retry::Lost,
-        )
+            ..Opened::new(Some(address), crate::session::Retry::LOST)
+        })
     }
 
     /// As `connect_to`, for going back on launch: a first connection that
     /// can't reach the server (the network is often not up yet at sign-in)
     /// keeps trying on the reconnect schedule. Refusals still end it.
     pub fn connect_on_launch(&self, index: usize, channel: Option<String>) -> crate::session::Feed {
-        self.open_feed(
-            self.address(index),
-            None,
+        self.open_feed(Opened {
             channel,
-            crate::session::Retry::Unreachable,
-        )
+            ..Opened::new(self.address(index), crate::session::Retry::UNREACHABLE)
+        })
     }
 
     /// Asks the server an invite link leads to who it is. See
@@ -409,91 +489,102 @@ impl Discovery {
     /// Joins the server a link leads to, once the person agreed. The invite
     /// is sent once; a session lost later is reopened as any other is.
     pub fn join(&self, preview: crate::invite::Preview) -> crate::session::Feed {
-        self.open_feed_with(
-            Some(preview.address()),
-            None,
-            None,
-            crate::session::Retry::Lost,
-            Some(Opening::Join(preview)),
-        )
+        let address = preview.address();
+        let stays = self.stay_connected(&address);
+        self.open_feed(Opened {
+            link: Some(Opening::Join(preview)),
+            ..Opened::new(Some(address), crate::session::Retry::LOST.endless(stays))
+        })
     }
 
     /// Connects to the saved server at `address` for a link that leads to
     /// it. See `NativeProfile::connect_opened`.
     pub fn open_saved(&self, address: String, link: crate::invite::Link) -> crate::session::Feed {
-        self.open_feed_with(
-            Some(address),
-            None,
-            None,
-            crate::session::Retry::Lost,
-            Some(Opening::Saved(link)),
-        )
+        let stays = self.stay_connected(&address);
+        self.open_feed(Opened {
+            link: Some(Opening::Saved(link)),
+            ..Opened::new(Some(address), crate::session::Retry::LOST.endless(stays))
+        })
     }
 
-    fn open_feed(
-        &self,
-        address: Option<String>,
-        password: Option<zeroize::Zeroizing<String>>,
-        channel: Option<String>,
-        retry: crate::session::Retry,
-    ) -> crate::session::Feed {
-        self.open_feed_with(address, password, channel, retry, None)
-    }
-
-    fn open_feed_with(
-        &self,
-        address: Option<String>,
-        password: Option<zeroize::Zeroizing<String>>,
-        channel: Option<String>,
-        retry: crate::session::Retry,
-        mut link: Option<Opening>,
-    ) -> crate::session::Feed {
+    fn open_feed(&self, opened: Opened) -> crate::session::Feed {
         use crate::session::Error;
+        let Opened {
+            address,
+            password,
+            channel,
+            retry,
+            urgent,
+            mut link,
+        } = opened;
         let profile = self.profile.clone();
+        let place = self.connections.place(address.as_deref());
         // A session outlives changes to the list: find its server by address
         // each time it reconnects, never by its old place.
         let address = address.map(Arc::new);
-        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = address
-            .as_ref()
-            .map_or_else(Default::default, Arc::downgrade);
-        let edits = self.edits.clone();
-        crate::session::Feed::start(
-            self.runtime.handle(),
-            self.slot.clone(),
-            Some(self.stopping.subscribe()),
+        let urgent = Arc::new(crate::logins::Urgent::new(urgent));
+        let run = crate::session::Run {
+            place,
             retry,
-            channel,
-            move || {
-                let (profile, password) = (profile.clone(), password.clone());
-                let address = address.clone();
-                let edits = edits.clone();
-                // Only for the first connection: a failure of that one ends
-                // the feed.
-                let link = link.take();
-                async move {
-                    let user = profile
-                        .remembered()
-                        .await
-                        .map_err(Error::Account)?
-                        .ok_or(Error::Account(crate::account::Error::Expired))?;
-                    // Keep the bookmark stable through the connection attempt.
-                    let _edit = edits.lock_owned().await;
-                    if let Some(Opening::Join(preview)) = &link {
-                        return profile.connect_account_link(preview, user.id).await;
-                    }
-                    let index = address
-                        .as_deref()
-                        .and_then(|a| profile.servers().at(a))
-                        .ok_or(Error::Invalid)?;
-                    if let Some(Opening::Saved(link)) = &link {
-                        return profile.connect_account_opened(index, user.id, link).await;
-                    }
+            rejoin: channel,
+            urgent: urgent.clone(),
+        };
+        let logins = self.connections.logins().clone();
+        crate::session::Feed::start(self.runtime.handle(), run, move || {
+            let (profile, password) = (profile.clone(), password.clone());
+            let (address, logins, urgent) = (address.clone(), logins.clone(), urgent.clone());
+            // Only for the first connection: a failure of that one ends
+            // the feed.
+            let link = link.take();
+            async move {
+                let user = profile
+                    .remembered()
+                    .await
+                    .map_err(Error::Account)?
+                    .ok_or(Error::Account(crate::account::Error::Expired))?;
+                let address = address.as_deref().map(String::as_str);
+                let find = || {
+                    let servers = profile.servers();
+                    let index = address.and_then(|a| servers.at(a)).ok_or(Error::Invalid)?;
+                    let b = &servers.bookmarks()[index];
+                    Ok::<_, Error>((index, b.pin, b.server_id.clone()))
+                };
+                let waited_for = *urgent.borrow();
+                if link.is_none() && !waited_for {
+                    // A server that doesn't answer, or needs the person, takes
+                    // no turn from those that would connect.
                     profile
-                        .connect_account(index, user.id, password.as_ref().map(|p| p.as_str()))
-                        .await
+                        .worth_connecting(find()?.0, user.id, password.is_some())
+                        .await?;
                 }
-            },
-        )
+                let _turn = logins.turn(&urgent).await;
+                if let Some(Opening::Join(preview)) = &link {
+                    return profile.connect_account_link(preview, user.id).await;
+                }
+                loop {
+                    let used = find()?;
+                    let peer = match &link {
+                        Some(Opening::Saved(link)) => {
+                            (profile.connect_account_opened(used.0, user.id, link)).await?
+                        }
+                        _ => {
+                            let password = password.as_ref().map(|p| p.as_str());
+                            profile.connect_account(used.0, user.id, password).await?
+                        }
+                    };
+                    // Nothing keeps the list as it is meanwhile. Where the
+                    // bookmark went, or its trust was forgotten, this isn't
+                    // a connection to what is saved now.
+                    match find() {
+                        Ok(now) if (now.1, &now.2) == (used.1, &used.2) => return Ok(peer),
+                        gone => {
+                            peer.transport.shutdown().await;
+                            gone?;
+                        }
+                    }
+                }
+            }
+        })
     }
 
     pub fn check(&self, index: usize) -> impl Future<Output = Result<Status, Failure>> + use<> {
@@ -517,14 +608,27 @@ impl Discovery {
         fingerprint: [u8; 32],
     ) -> impl Future<Output = Result<Status, Failure>> + use<> {
         let profile = self.profile.clone();
-        let (slot, edits) = (self.slot.clone(), self.edits.clone());
+        let (connections, edits) = (self.connections.clone(), self.edits.clone());
         let address = address.to_owned();
         let job = self.runtime.spawn(async move {
-            let _guard = slot.try_lock_owned().map_err(|_| Failure::Busy)?;
+            // Its own session may still be closing.
+            let _guard = (connections.alone(&address, CLOSING).await).ok_or(Failure::Busy)?;
+            let asked = profile.servers();
+            let index = asked.at(&address).ok_or(Failure::InvalidBookmark)?;
+            let seen = asked.verify_trusting(index, Some(fingerprint)).await?;
+            // The server had as long as it liked to answer: only now is the
+            // list held, and looked at again.
             let _edit = edits.lock_owned().await;
             let servers = profile.servers();
             let index = servers.at(&address).ok_or(Failure::InvalidBookmark)?;
-            let seen = servers.verify_trusting(index, Some(fingerprint)).await?;
+            servers
+                .verify_identity(
+                    &servers.bookmarks()[index],
+                    &seen.fingerprint,
+                    &seen.id,
+                    Some(&fingerprint),
+                )
+                .map_err(Failure::Identity)?;
             let next = servers
                 .trusted(index, seen.fingerprint, &seen.id, &seen.name)
                 .map_err(|_| Failure::InvalidBookmark)?;
@@ -533,7 +637,9 @@ impl Discovery {
                 .map_err(|_| Failure::Storage)?;
             // Now it has an identity the account can hold: upload it. Failing
             // or being signed out changes nothing here; the next round retries.
-            let _ = profile.sync_servers(&crate::account::Site, || None).await;
+            let _ = (profile)
+                .sync_servers(&crate::account::Site, || connections.addresses())
+                .await;
             let servers = profile.servers();
             if servers
                 .at(&address)
@@ -569,22 +675,14 @@ impl Discovery {
     }
 
     /// Remove the saved server at `address`, as `address()` gives it. Its own
-    /// session must end first; `elsewhere` says the open one is another
-    /// server's, which is not disturbed. This computer's keys are kept.
-    pub fn remove(
-        &self,
-        address: &str,
-        elsewhere: bool,
-    ) -> impl Future<Output = Result<(), Failure>> + use<> {
+    /// session must end first (`Busy` otherwise); those to other servers are
+    /// not disturbed. This computer's keys are kept; its password isn't.
+    pub fn remove(&self, address: &str) -> impl Future<Output = Result<(), Failure>> + use<> {
         let profile = self.profile.clone();
-        let (slot, edits) = (self.slot.clone(), self.edits.clone());
+        let (connections, edits) = (self.connections.clone(), self.edits.clone());
         let address = address.to_owned();
         let job = self.runtime.spawn(async move {
-            let _guard = match slot.try_lock_owned() {
-                Ok(guard) => Some(guard),
-                Err(_) if elsewhere => None,
-                Err(_) => return Err(Failure::Busy),
-            };
+            let _guard = (connections.alone(&address, CLOSING).await).ok_or(Failure::Busy)?;
             let _edit = edits.lock_owned().await;
             let servers = profile.servers();
             let index = servers.at(&address).ok_or(Failure::InvalidBookmark)?;
@@ -603,22 +701,76 @@ impl Discovery {
         async move { job.await.map_err(|_| Failure::Transport)? }
     }
 
-    /// Sync saved servers independently of the voice connection.
+    /// Sync saved servers, whatever is connected. A bookmark another device
+    /// removed stays here while it has a session: `removed_elsewhere`.
     pub fn sync(
         &self,
     ) -> impl Future<Output = Result<bool, crate::bookmarks_sync::SyncError>> + use<> {
         use crate::bookmarks_sync::SyncError;
         let profile = self.profile.clone();
-        let (active, edits) = (self.active.clone(), self.edits.clone());
+        let (connections, edits) = (self.connections.clone(), self.edits.clone());
         let job = self.runtime.spawn(async move {
             let _edit = edits.lock_owned().await;
             profile
-                .sync_servers(&crate::account::Site, || {
-                    active.lock().unwrap_or_else(|e| e.into_inner()).upgrade()
-                })
+                .sync_servers(&crate::account::Site, || connections.addresses())
                 .await
         });
         async move { job.await.map_err(|_| SyncError::Network)? }
+    }
+
+    /// The bookmarks (by address) that another device removed and the last
+    /// sync kept, because they were connected. One goes with the first sync
+    /// after its feed is dropped.
+    pub fn removed_elsewhere(&self) -> Vec<String> {
+        (self
+            .profile
+            .kept_open
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()))
+        .clone()
+    }
+
+    /// Whether the bookmark at `address` stays connected, as every one does
+    /// until the person turns "Stay connected" off for it.
+    pub fn stay_connected(&self, address: &str) -> bool {
+        self.profile.bookmark_layout().stays(address)
+    }
+
+    /// Turns "Stay connected" on or off for a bookmark, on this computer
+    /// only. Opening or dropping its feed is the caller's. One that keeps a
+    /// `Layout` of its own sets it there too (`Layout::set_stays`), or its
+    /// next `save_layout` puts the old choice back.
+    pub fn set_stay_connected(
+        &self,
+        address: String,
+        on: bool,
+    ) -> impl Future<Output = Result<(), Failure>> + use<> {
+        let (profile, edits) = (self.profile.clone(), self.edits.clone());
+        let job = self.runtime.spawn(async move {
+            let _edit = edits.lock_owned().await;
+            if profile.servers().at(&address).is_none() {
+                return Err(Failure::InvalidBookmark);
+            }
+            let mut layout = profile.bookmark_layout();
+            layout.set_stays(&address, on);
+            profile
+                .save_bookmark_layout(&layout)
+                .map_err(|_| Failure::Storage)
+        });
+        async move { job.await.map_err(|_| Failure::Transport)? }
+    }
+
+    /// The bookmarks (by address) to keep connected, in the order shown:
+    /// what a launch opens in the background.
+    pub fn staying(&self) -> Vec<String> {
+        let layout = self.profile.bookmark_layout();
+        let all: Vec<String> = (self.profile.servers().bookmarks().iter())
+            .map(|b| format!("{}:{}", b.host, b.port))
+            .collect();
+        (layout.tree(&all).order().into_iter())
+            .map(|i| all[i].clone())
+            .filter(|a| layout.stays(a))
+            .collect()
     }
 
     /// How bookmarks are arranged on this computer.
@@ -715,8 +867,9 @@ impl Discovery {
         async move { job.await.map_err(|_| AddError::Busy)? }
     }
 
-    /// Forgets the certificate and identity of the bookmark at `address`:
-    /// its next connection asks about it as a new server.
+    /// Forgets the certificate and identity of the bookmark at `address`,
+    /// and its saved password: its next connection asks about it as a new
+    /// server.
     pub fn forget(&self, address: &str) -> impl Future<Output = Result<(), Failure>> + use<> {
         let profile = self.profile.clone();
         let edits = self.edits.clone();
@@ -728,9 +881,66 @@ impl Discovery {
                 .at(&address)
                 .ok_or(Failure::InvalidBookmark)
                 .and_then(|i| servers.forgotten(i).map_err(|_| Failure::InvalidBookmark))?;
+            // Its password was for the server that was there. The next one to
+            // answer may be another.
+            (profile.forget_password(&address, None)).map_err(|_| Failure::Storage)?;
             profile.replace_servers(next).map_err(|_| Failure::Storage)
         });
         async move { job.await.map_err(|_| Failure::Transport)? }
+    }
+
+    /// Saves the password of the bookmark at `address`, on this computer and
+    /// for the signed-in account only: "Save password". `server` is the
+    /// identity of the server that took it, where one did. Connections made
+    /// from then on use it whenever they were given none.
+    pub fn save_password(
+        &self,
+        address: String,
+        server: Option<String>,
+        password: zeroize::Zeroizing<String>,
+    ) -> impl Future<Output = Result<(), Failure>> + use<> {
+        let (profile, edits) = (self.profile.clone(), self.edits.clone());
+        let job = self.runtime.spawn(async move {
+            let _edit = edits.lock_owned().await;
+            let user = profile.remembered().await.ok().flatten();
+            let user = user.ok_or(Failure::Storage)?.id;
+            let servers = profile.servers();
+            let index = servers.at(&address).ok_or(Failure::InvalidBookmark)?;
+            let server = (servers.bookmarks()[index].server_id.clone()).or(server);
+            profile
+                .keep_password(&address, user, server.as_deref(), &password)
+                .map_err(|_| Failure::Storage)
+        });
+        async move { job.await.map_err(|_| Failure::Transport)? }
+    }
+
+    /// Deletes the password the signed-in account saved for a bookmark.
+    pub fn forget_password(
+        &self,
+        address: String,
+    ) -> impl Future<Output = Result<(), Failure>> + use<> {
+        let profile = self.profile.clone();
+        let job = self.runtime.spawn(async move {
+            let user = profile.remembered().await.ok().flatten();
+            let user = user.ok_or(Failure::Storage)?.id;
+            (profile.forget_password(&address, Some(user))).map_err(|_| Failure::Storage)
+        });
+        async move { job.await.map_err(|_| Failure::Transport)? }
+    }
+
+    /// The bookmarks the signed-in account saved a password for. Not what
+    /// they are: nothing shows a saved password.
+    pub fn saved_passwords(
+        &self,
+    ) -> impl Future<Output = Vec<crate::server_password::SavedPassword>> + use<> {
+        let profile = self.profile.clone();
+        let job = self.runtime.spawn(async move {
+            match profile.remembered().await {
+                Ok(Some(user)) => profile.saved_passwords(user.id),
+                _ => Vec::new(),
+            }
+        });
+        async move { job.await.unwrap_or_default() }
     }
 
     /// Bookmarks changed here and on another device, and how many from
@@ -1048,6 +1258,9 @@ impl Discovery {
         async move { job.await.map_err(|_| crate::account::Error::Cancelled)? }
     }
 
+    /// Signs in or out. The account isn't replaced or cleared underneath a
+    /// voice session, so all of them are ended first; their feeds end
+    /// without a last update.
     pub fn account(
         &self,
         request: AccountRequest,
@@ -1055,17 +1268,18 @@ impl Discovery {
     {
         use crate::account::{Error, Login};
         let profile = self.profile.clone();
-        let slot = self.slot.clone();
+        let connections = self.connections.clone();
         let job = self.runtime.spawn(async move {
-            let _guard = if matches!(&request, AccountRequest::Logout) {
-                // The voice task releases this asynchronously after Disconnect.
-                tokio::time::timeout(Duration::from_secs(5), slot.lock_owned())
-                    .await
-                    .map_err(|_| Error::Cancelled)?
-            } else {
-                slot.try_lock_owned().map_err(|_| Error::Cancelled)?
-            };
-            // Do not replace or clear an account underneath a voice session.
+            // Nothing ends for a sign-in that can't be.
+            if matches!(&request, AccountRequest::Login(..))
+                && profile.remembered().await?.is_some()
+            {
+                return Err(Error::AlreadySignedIn);
+            }
+            let _guard = connections
+                .end_all(Duration::from_secs(5))
+                .await
+                .ok_or(Error::Cancelled)?;
             let result = match request {
                 AccountRequest::Login(username, password, remember) => {
                     if profile.remembered().await?.is_some() {
@@ -1114,6 +1328,92 @@ mod tests {
             });
             assert_eq!(found, result, "{host}:{port}");
         }
+    }
+
+    /// The servers here answer `/api/info` and panic at anything else, so
+    /// none of these gets as far as a voice pass or a sign-in.
+    #[test]
+    #[ignore = "requires disposable OS keyring"]
+    fn background_connections_stop_quietly_at_what_the_person_must_give() {
+        use crate::{
+            account::Error as Account,
+            session::{Needs, Update},
+        };
+        use invid_engine::handoff;
+        use serde_json::json;
+        let hex = |pin: [u8; 32]| pin.map(|b| format!("{b:02X}")).join(":");
+        let dir = tempfile::tempdir().unwrap();
+        // The bookmarks come after the servers, whose ports they need.
+        let setup = tokio::runtime::Runtime::new().unwrap();
+        let servers: Vec<_> = (0..4).map(|_| setup.block_on(server(PRIVATE))).collect();
+        let own = servers[0].1;
+        let mark = |port: u16, pin: Option<[u8; 32]>, id: Option<&str>| {
+            let mut mark = json!({"host":"127.0.0.1","port":port,"name":format!("{port}")});
+            if let Some(pin) = pin {
+                mark["pin"] = json!(hex(pin));
+            }
+            if let Some(id) = id {
+                mark["serverId"] = json!(id);
+            }
+            mark
+        };
+        let saved = json!([
+            mark(servers[0].0, None, None),
+            mark(servers[1].0, Some(FP), None),
+            mark(servers[2].0, Some(own), Some("another")),
+            mark(servers[3].0, Some(own), None),
+            // Nobody there.
+            mark(1, Some(own), None),
+        ]);
+        let mut raw = serde_json::to_vec(&json!({"schema":1,"source":"1.0.0","preferences":{
+            "invid.session":json!({"user":{"id":7,"username":"Sam"},"refreshToken":"x"}).to_string(),
+            "invid.voice.servers":saved.to_string()},"records":[],"packs":[]}))
+        .unwrap();
+        std::fs::write(
+            dir.path().join(handoff::FILE),
+            handoff::seal(&mut raw).unwrap(),
+        )
+        .unwrap();
+        let profile = Arc::new(crate::migration::NativeProfile::open(dir.path()).unwrap());
+        let discovery = profile.discovery().unwrap();
+        // Nobody chose for any of them: all stay connected.
+        let all = discovery.staying();
+        assert_eq!(all.len(), 5);
+        let mut feeds: Vec<_> = (all.iter())
+            .map(|address| discovery.open(address.clone(), Open::Background))
+            .collect();
+        for (feed, needs) in feeds.iter_mut().zip([
+            Needs::Trust(own),
+            Needs::Changed(own),
+            Needs::Identity,
+            Needs::Password,
+        ]) {
+            let Some(Update::Ended(error)) = discovery.block_on(feed.next()) else {
+                panic!("it went on without {needs:?}");
+            };
+            assert_eq!(error.needs(), Some(needs));
+        }
+        assert!(matches!(
+            discovery.block_on(feeds[4].next()),
+            Some(Update::Reconnecting(1))
+        ));
+        assert_eq!(discovery.connected(), [all[4].clone()]);
+        // One that still has a session is busy.
+        assert_eq!(
+            discovery.block_on(discovery.remove(&all[4])),
+            Err(Failure::Busy)
+        );
+        // A sign-in that can't be ends nothing.
+        let again = AccountRequest::Login("Sam".into(), "x".to_owned().into(), true);
+        assert!(matches!(
+            discovery.block_on(discovery.account(again)),
+            Err(Account::AlreadySignedIn)
+        ));
+        assert_eq!(discovery.connected().len(), 1);
+        // Quitting does.
+        discovery.shutdown();
+        while discovery.block_on(feeds[4].next()).is_some() {}
+        assert!(discovery.connected().is_empty());
     }
 
     #[tokio::test]

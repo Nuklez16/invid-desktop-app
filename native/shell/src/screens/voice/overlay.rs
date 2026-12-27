@@ -257,9 +257,7 @@ impl VoiceSession {
         let mut overlay = self.overlay;
         overlay.on = !overlay.on;
         if let Some(profile) = self.profile() {
-            let mut settings = profile.voice_settings();
-            settings.overlay = overlay;
-            let _ = profile.save_voice_settings(&settings);
+            let _ = profile.change_voice_settings(|settings| settings.overlay = overlay);
         }
         self.set_overlay(overlay, cx);
     }
@@ -399,7 +397,7 @@ impl Overlay {
         let session = self.session.read(cx);
         let prefs = session.overlay;
         let in_channel = session
-            .connected_view()
+            .voice_view()
             .is_some_and(|v| v.voice.channel.is_some());
         if self.shut || !prefs.on || !in_channel {
             self.failed = false;
@@ -584,7 +582,7 @@ impl OverlayView {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
         let prefs = session.overlay;
-        let everyone = session.connected_view().map(people).unwrap_or_default();
+        let everyone = session.voice_view().map(people).unwrap_or_default();
         let now = Instant::now();
         self.heard
             .retain(|_, at| now.saturating_duration_since(*at) < LINGER);
@@ -868,7 +866,7 @@ mod tests {
         let channel = |channel: Option<&str>, cx: &mut TestAppContext| {
             let channel = channel.map(str::to_owned);
             session.update(cx, |s, cx| {
-                let view = s.live.as_mut().and_then(|l| l.view.as_mut());
+                let view = s.live_mut().and_then(|l| l.view.as_mut());
                 view.expect("a view").voice.channel = channel;
                 cx.notify();
             });
@@ -961,7 +959,7 @@ mod tests {
         let shown = |cx: &mut TestAppContext| view.read_with(cx, |v, _| ids(&v.rows));
         assert_eq!(shown(cx), [fixtures::ANA, fixtures::BEN]);
         session.update(cx, |s, cx| {
-            let voice = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().voice;
+            let voice = &mut s.live_mut().unwrap().view.as_mut().unwrap().voice;
             voice.speaking.clear();
             cx.notify();
         });

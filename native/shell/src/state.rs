@@ -11,8 +11,9 @@ pub enum Mode {
     Voice,
 }
 
-/// The Voice tool's corner: a dot while a server is connected or trying,
-/// or the count of unread mentions on it.
+/// How voice is altogether: the server voice acts on, or the unread mentions
+/// on every connected server. Each server's own is
+/// `VoiceSession::server_signal`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VoiceSignal {
     #[default]
@@ -60,7 +61,8 @@ impl TrayVoice {
 #[derive(Default)]
 pub struct AppState {
     pub mode: Mode,
-    /// Signed in to Invid.au: the title bar shows its tools.
+    /// Signed in to Invid.au: the title bar shows its tools, and the server rail
+    /// shows.
     pub signed_in: bool,
     pub messages_unread: usize,
     pub notifications_unread: usize,

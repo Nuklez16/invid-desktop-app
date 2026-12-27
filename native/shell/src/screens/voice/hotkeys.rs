@@ -753,7 +753,7 @@ impl VoiceSession {
             }
             _ => {}
         }
-        let Some(view) = super::mute::live_view(self).cloned() else {
+        let Some(view) = self.voice_view().cloned() else {
             return;
         };
         let voice = &view.voice;
@@ -861,17 +861,32 @@ impl VoiceSession {
                     false,
                 ));
             }
-            HotkeyAction::Disconnect => self.disconnect(cx),
+            HotkeyAction::Disconnect => self.leave_voice(cx),
             HotkeyAction::ToggleOverlay => self.toggle_overlay(cx),
             HotkeyAction::ToggleRecording => self.toggle_recording(cx),
         }
     }
 
-    /// Binds the hotkeys the saved settings name.
+    /// Binds the hotkeys the saved settings name, and gives every server its
+    /// whisper lists: each has its own, and who may whisper to this person
+    /// is told to all.
     pub fn bind_hotkeys(&mut self, cx: &mut Context<Self>) {
+        if let Some(settings) = self.profile().map(|p| p.voice_settings()) {
+            for live in self.connections() {
+                if let Some(view) = &live.view {
+                    let plan = settings.whisper_plan(&view.community.server.id);
+                    self.send_to(&live.address, Command::Whispers(plan));
+                }
+            }
+        }
+        self.bind_keys(cx);
+    }
+
+    /// The binding alone, also as voice goes to another server.
+    pub(super) fn bind_keys(&mut self, cx: &mut Context<Self>) {
         // Only while connected: nothing listens for keys, or keeps Caps
-        // Lock from its lock, once the server is left.
-        if !self.connecting_or_connected() {
+        // Lock from its lock, once no server is connected.
+        if self.connections().next().is_none() {
             self.unbind_hotkeys();
             return;
         }
@@ -879,13 +894,13 @@ impl VoiceSession {
             return;
         };
         let settings = profile.voice_settings();
-        // Kept through a reconnect, so that whisper keys are too.
-        let server = self.view().map(|v| v.community.server.id.clone());
-        if let Some(server) = &server {
-            self.send(Command::Whispers(settings.whisper_plan(server)));
-        }
+        // The keys are for the lists of the server with voice. Kept through
+        // a reconnect, so that whisper keys are too.
+        let server = (self.voice_live())
+            .and_then(|l| l.view.as_ref())
+            .map(|v| v.community.server.id.clone());
         let (ptt, activation) = self
-            .connected_view()
+            .voice_view()
             .map(|v| (v.voice.audio.ptt_key.clone(), v.voice.audio.activation))
             .unwrap_or_else(|| {
                 let a = profile.audio_prefs();

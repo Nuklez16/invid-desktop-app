@@ -689,6 +689,11 @@ pub fn follow_frame<T: Owner>(window: &Window, cx: &mut Context<T>) {
     let _ = (window, cx);
 }
 
+/// As `follow_frame`, for a frame `owner` isn't drawn in: its web view hides.
+pub fn follow_frame_of<T: Owner>(owner: &gpui::Entity<T>, window: &Window, cx: &mut gpui::App) {
+    owner.update(cx, |_, cx| follow_frame(window, cx));
+}
+
 /// Windows: shows the web view only while its box is on screen and nothing
 /// is open above it. Frames move it ([`follow_frame`]); this sees what
 /// opens and closes without one.

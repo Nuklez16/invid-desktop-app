@@ -6,9 +6,9 @@ An invite link, such as `https://voice.invid.au/invite/hT7kQm4x`, lets someone j
 
 You need the **Create invites** permission, which only Admins have to start with. Choose **Invite people…** in one of these places:
 
-- the server menu, at the top of the channel list
+- the server menu: press the server's name at the top of the channel list
 - the right-click menu of a voice or text channel, which picks that channel for you
-- the menu of the server's bookmark, while you're connected to it
+- the same menu on the server's button in the rail, its row in **All servers** or its bookmark, while you're connected to it
 
 Then set:
 
@@ -20,7 +20,9 @@ Press **Create link**, then **Copy**, and send it to the people you want to invi
 
 The app gets the link from the Invid website, so making one needs a connection to it. If the website can't be reached, the app says so and gives you the **direct link** instead: a longer one that starts with `invid://`. **Copy direct link** gives you that one at any time. See [Short and direct links](#short-and-direct-links).
 
-The link uses the address you're connected with. If that is an address on your own network, such as 192.168.1.20 or `nas.local`, people elsewhere can't use it, and the app says so. Connect with the server's public address first to invite them.
+The link uses the address the server's owner has set for it: its **Public address**, or the domain its certificate is for. You can then invite people from elsewhere even while you're connected over your own network.
+
+If the owner has set neither, or on an older voice server, the link uses the address you're connected with. If that is an address on your own network, such as 192.168.1.20 or `nas.local`, people elsewhere can't use it, and the app says so. Connect with the server's public address first to invite them, or ask the owner to set one.
 
 For such an address the app doesn't ask the website for a short link. It shows the direct link, and the website isn't told about your server. **Get a short link anyway** asks for one: it gives the website the address, the certificate's fingerprint and the invite, and still only works on your network. The app goes by how the address is written, so it can't tell that a public name leads to a private address.
 
@@ -30,9 +32,9 @@ The link opens a page in the browser that shows the server's address, with an **
 
 When a page or another program opens a link, the app first asks **Open this invite?** and shows the address and port the link leads to. It connects to nothing until you press **Continue**; **Cancel** drops the link. A link you paste yourself skips this step: for a short link the app asks the Invid website which server it leads to, and then goes on as below.
 
-The app then asks the server who it is, shows its name, its address and how many people are online, and joins only when you press **Join**. If you're connected to another server, joining leaves it.
+The app then asks the server who it is, shows its name, its address and how many people are online, and joins only when you press **Join**. You stay connected to your other servers. If the invite leads to a voice channel, joining it leaves the one you're in on another server.
 
-If you already have the server saved, there is nothing to join: **Open server** (or pasting the link) opens it as its bookmark does and takes you to the invite's channel. If you're a member of the server, that uses up nothing on the invite. An invite that no longer works still opens the server, but not the channel. The app recognises the server by the address in the link and the identity saved with the bookmark. If you saved it under another address, the app has to ask the server who it is first. If you're connected to the server already, the link only shows it.
+If you already have the server saved, there is nothing to join: **Open server** (or pasting the link) opens it as its bookmark does and takes you to the invite's channel. If you're a member of the server, that uses up nothing on the invite. An invite that no longer works still opens the server, but not the channel. The app recognises the server by the address in the link and the identity saved with the bookmark. If you saved it under another address, the app has to ask the server who it is first. If you're connected to the server already, the link takes you to the invite's channel too, and the app asks first if that means leaving voice on another server. An older voice server doesn't tell the app which channel that is; there the link only shows the server.
 
 A server that counts a use for members too doesn't take you to the channel: there the app uses the invite only if the server would otherwise ask you for its password, or if you joined with this same invite. The app says so before it opens the server if it has asked it already.
 
@@ -54,7 +56,7 @@ The same dialog lists the invites with who made them, how often they were used a
 
 A link keeps working after the person who made it leaves the server, until it expires or is revoked. It stops working while they are banned or may no longer create invites. Then the list says **Not working** with the reason, and there is no link to copy. It works again once that changes, so revoke it if it shouldn't.
 
-Each working invite has two buttons, for copying its invite link and its direct link. On your own network the first copies the direct link, and the second is **Get a short link anyway**. An invite has one short link for each address, however often you copy it.
+Each working invite has two buttons, for copying its invite link and its direct link. For a link that only works on your own network, the first copies the direct link, and the second is **Get a short link anyway**. An invite has one short link for each address, however often you copy it.
 
 **Revoke** stops a link at once. The app also takes the short link off the website if it made that link. People who joined with it stay on the server, but if it has a password they need it to connect again.
 

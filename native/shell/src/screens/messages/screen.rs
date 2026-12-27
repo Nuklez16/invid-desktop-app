@@ -218,11 +218,7 @@ impl MessagesScreen {
     fn sign_out(&mut self, cx: &mut Context<Self>) {
         self.confirm_sign_out = false;
         if let Some(voice) = &self.voice {
-            voice.update(cx, |voice, cx| {
-                if voice.live.is_some() {
-                    voice.disconnect(cx);
-                }
-            });
+            voice.update(cx, |voice, cx| voice.end_all(cx));
         }
         if let Some(account) = &self.account {
             account.update(cx, |account, cx| account.sign_out(cx));
@@ -302,7 +298,7 @@ impl MessagesScreen {
                     if this
                         .voice
                         .as_ref()
-                        .is_some_and(|v| v.read(cx).live.is_some())
+                        .is_some_and(|v| v.read(cx).in_voice().is_some())
                     {
                         this.confirm_sign_out = true;
                         this.state
@@ -546,7 +542,7 @@ impl Render for MessagesScreen {
                 "sign-out-confirm",
                 Confirm {
                     title: "Sign out?".into(),
-                    body: "Signing out will also disconnect you from this voice server.".into(),
+                    body: "Signing out will also disconnect you from your voice servers.".into(),
                     label: "Sign out".into(),
                 },
                 move |_, cx| {

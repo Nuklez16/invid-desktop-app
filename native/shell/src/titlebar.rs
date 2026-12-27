@@ -1,18 +1,18 @@
 //! The title bar (`TitleBar.tsx`, `window.tsx`, `.titlebar` in shell.css):
-//! the brand, a drag area, the tools group with its badges, and the window
-//! controls. Double-clicking the drag area maximises, unless the window has
+//! the brand, a drag area, Notifications with its badge, and the window
+//! controls; Messages and the servers are in the rail (`rail.rs`). Double-clicking the drag area maximises, unless the window has
 //! a fixed size (setup's), which has no maximise button either.
 //!
 //! On Windows the system does the dragging and the buttons through
 //! `window_control_area`. On Linux the app moves the window itself and draws
 //! its own buttons, unless GPUI reports the system's own frame (X11 without
 //! a compositor), where the buttons are left to that frame.
-use crate::state::{AppState, ClosedToTray, Mode, StateEvent, VoiceSignal, close_to_tray};
+use crate::state::{AppState, ClosedToTray, Mode, StateEvent, close_to_tray};
 use crate::theme;
 use crate::theme::sp;
 use crate::ui::{Icon, Popover, Spaced, ToolBadge, focus, popover::Placement, tooltip::tooltip};
 use gpui::{
-    AnyView, App, Context, Decorations, Entity, FontWeight, IntoElement, MouseButton, Render, Rgba,
+    AnyView, App, Context, Decorations, Entity, FontWeight, IntoElement, MouseButton, Render,
     SharedString, Window, WindowControlArea, div, img, prelude::*,
 };
 
@@ -83,79 +83,7 @@ impl TitleBar {
         if !state.signed_in {
             return None;
         }
-        let (mode, unread, notes, voice, open) = (
-            state.mode,
-            state.messages_unread,
-            state.notifications_unread,
-            state.voice,
-            state.notifications_open,
-        );
-        let messages = Self::tool(
-            "tool-messages",
-            "chat_bubble",
-            "Messages",
-            "Messages (Ctrl+1)".into(),
-            mode == Mode::Messages,
-            window,
-            cx,
-        )
-        .when(unread > 0, |d| d.child(ToolBadge::new(unread)))
-        .on_click(cx.listener(|bar, _, _, cx| {
-            // As the brand does: back to the conversation list.
-            bar.state.update(cx, |s, cx| {
-                s.set_mode(Mode::Messages, cx);
-                cx.emit(StateEvent::Home);
-            })
-        }));
-        let voice_tool = voice.map(|signal| {
-            let status = match signal {
-                VoiceSignal::Lost => " · connection lost",
-                VoiceSignal::Offline => " · waiting for internet",
-                VoiceSignal::Waiting => " · connecting",
-                _ => "",
-            };
-            let title: SharedString = match signal {
-                VoiceSignal::Mentions(n) => format!(
-                    "Voice (Ctrl+2): {n} unread {}",
-                    if n == 1 { "mention" } else { "mentions" }
-                )
-                .into(),
-                _ => format!("Voice (Ctrl+2){status}").into(),
-            };
-            let dot: Option<Rgba> = match signal {
-                VoiceSignal::Connected => Some(theme::ONLINE),
-                VoiceSignal::Waiting => Some(theme::WARN),
-                VoiceSignal::Offline => Some(theme::TEXT_3),
-                VoiceSignal::Lost => Some(theme::DANGER_TEXT),
-                VoiceSignal::Idle | VoiceSignal::Mentions(_) => None,
-            };
-            Self::tool(
-                "tool-voice",
-                "lan",
-                "Voice",
-                title,
-                mode == Mode::Voice,
-                window,
-                cx,
-            )
-            .map(|d| match signal {
-                VoiceSignal::Mentions(n) => d.child(ToolBadge::new(n)),
-                _ => d.children(dot.map(|colour| {
-                    div()
-                        .absolute()
-                        .top(sp(5.))
-                        .right(sp(5.))
-                        .size(sp(12.))
-                        .border_2()
-                        .border_color(theme::SUNKEN)
-                        .rounded(theme::RADIUS_PILL)
-                        .bg(colour)
-                })),
-            })
-            .on_click(cx.listener(|bar, _, _, cx| {
-                bar.state.update(cx, |s, cx| s.set_mode(Mode::Voice, cx))
-            }))
-        });
+        let (notes, open) = (state.notifications_unread, state.notifications_open);
         let bell = Self::tool(
             "tool-notifications",
             "notifications",
@@ -196,8 +124,6 @@ impl TitleBar {
                 .border_color(theme::BORDER)
                 .rounded(theme::RADIUS_CONTROL)
                 .bg(theme::SUNKEN)
-                .child(messages)
-                .children(voice_tool)
                 .child(bell),
         )
     }
@@ -446,7 +372,7 @@ impl Render for TitleBar {
             .flex_none()
             .items_center()
             .h(theme::NAV_HEIGHT)
-            .pl(sp(24.))
+            .pl(sp(18.))
             .border_b_1()
             .border_color(theme::BORDER)
             .bg(theme::CANVAS)

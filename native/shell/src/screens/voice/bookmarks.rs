@@ -19,7 +19,7 @@ use gpui::{
     InteractiveElement, IntoElement, MouseButton, ParentElement, Render, ScrollHandle,
     SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::*,
 };
-use invid_core::bookmark_layout::{Channel, Layout, NameError, Spot};
+use invid_core::bookmark_layout::{Channel, Folder, Layout, NameError, Spot};
 use std::{cell::Cell, rc::Rc};
 
 /// The most bookmarks kept, as the account keeps.
@@ -74,6 +74,12 @@ pub struct Manager {
     pub search: Entity<TextField>,
     pub name: Entity<TextField>,
     pub address: Entity<TextField>,
+    /// A password to save for the selected bookmark; empty unless being
+    /// typed. A saved one is never shown.
+    pub password: Entity<TextField>,
+    /// The bookmark whose password is being typed: "Save password" was
+    /// turned on, or Replace was pressed.
+    typing_password: Option<String>,
     pub folder_name: Entity<TextField>,
     /// The folder whose name is being edited.
     pub renaming: Option<String>,
@@ -110,6 +116,13 @@ impl Manager {
                 .label("Address")
                 .placeholder("voice.example.com or 203.0.113.10")
         });
+        let password = cx.new(|cx| {
+            TextField::new(cx)
+                .chrome(FieldChrome::Large)
+                .label("Server password")
+                .placeholder("Server password")
+                .secret()
+        });
         let cancelled = Rc::new(Cell::new(false));
         let escape = cancelled.clone();
         let folder_name = cx.new(|cx| {
@@ -137,6 +150,14 @@ impl Manager {
                 },
             ));
         }
+        subscriptions.push(cx.subscribe(
+            &password,
+            |this: &mut VoiceScreen, _, e: &FieldEvent, cx| match e {
+                FieldEvent::Submit => this.save_password(cx),
+                FieldEvent::Changed => cx.notify(),
+                _ => {}
+            },
+        ));
         subscriptions.push(cx.subscribe_in(
             &folder_name,
             window,
@@ -153,6 +174,8 @@ impl Manager {
             search,
             name,
             address,
+            password,
+            typing_password: None,
             folder_name,
             renaming: None,
             rename_cancelled: cancelled,
@@ -282,18 +305,29 @@ impl VoiceScreen {
         m.draft = false;
         m.loaded = None;
         m.target = None;
-        self.switcher = false;
+        self.drop_typed_password(cx);
+        self.browse.open = false;
+        self.settle_page(cx);
         window.focus(&self.manager.tree_focus, cx);
         cx.notify();
     }
 
     pub fn close_bookmarks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.leave_bookmarks(cx) {
+            window.focus(&self.focus_handle(cx), cx);
+        }
+    }
+
+    /// Closes the manager, leaving the keyboard where it is. Whether it was
+    /// open.
+    pub(super) fn leave_bookmarks(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.manager.open {
-            return;
+            return false;
         }
         self.manager.open = false;
         self.manager.draft = false;
         self.manager.renaming = None;
+        self.drop_typed_password(cx);
         let selected = self.manager.selected.clone();
         self.session.update(cx, |s, cx| {
             if s.bookmarks.layout.selected != selected && selected.is_some() {
@@ -302,8 +336,21 @@ impl VoiceScreen {
                 s.save_layout(layout, cx);
             }
         });
-        window.focus(&self.focus_handle(cx), cx);
+        self.settle_page(cx);
         cx.notify();
+        true
+    }
+
+    /// Opens the manager with a bookmark selected.
+    pub(super) fn edit_bookmark(
+        &mut self,
+        address: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.come_forward(cx);
+        self.open_bookmarks(window, cx);
+        self.select(address.to_owned(), window, cx);
     }
 
     /// The selected bookmark's place in the list, if it is still saved.
@@ -317,27 +364,167 @@ impl VoiceScreen {
         if self.manager.selected.as_ref() != Some(&address) || self.manager.draft {
             self.manager.selected = Some(address);
             self.manager.draft = false;
+            self.drop_typed_password(cx);
         }
         window.focus(&self.manager.tree_focus, cx);
         cx.notify();
     }
 
-    fn connect_bookmark(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn connect_bookmark(&mut self, address: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.close_bookmarks(window, cx);
         self.session.update(cx, |s, cx| {
-            s.view_server(index, cx);
-            if s.live.as_ref().is_none_or(|l| l.index != index) {
-                s.ended = None;
-                s.connect(index, None, None, cx);
+            s.view_server(address, cx);
+            // One that needs something says so on its page.
+            let needs = s.server_signal(address).state == super::session::ServerState::Needs;
+            if s.connection(address).is_none() && !needs {
+                s.connect(address, None, None, cx);
             }
         });
     }
 
-    fn disconnect_bookmark(&mut self, cx: &mut Context<Self>) {
-        self.session.update(cx, |s, cx| s.disconnect(cx));
+    fn disconnect_bookmark(&mut self, address: &str, cx: &mut Context<Self>) {
+        self.session.update(cx, |s, cx| s.disconnect(address, cx));
     }
 
     // ---- Changes ---------------------------------------------------------------
+
+    /// What was typed for a bookmark's password is gone unless saved.
+    fn drop_typed_password(&mut self, cx: &mut Context<Self>) {
+        self.manager.typing_password = None;
+        self.manager.password.update(cx, |f, cx| f.clear(cx));
+    }
+
+    /// "Save password" turned on, or Replace: asks for the password.
+    fn type_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_typed_password(cx);
+        self.manager.typing_password = self.manager.selected.clone();
+        let handle = self.manager.password.focus_handle(cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    /// "Save password" turned off, or Remove.
+    fn forget_password(&mut self, cx: &mut Context<Self>) {
+        self.drop_typed_password(cx);
+        if let Some(address) = self.manager.selected.clone() {
+            self.session.update(cx, |s, cx| {
+                if s.bookmarks.password(&address).is_some() {
+                    s.forget_password(&address, cx);
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    /// Saves the password typed.
+    fn save_password(&mut self, cx: &mut Context<Self>) {
+        let typed = zeroize::Zeroizing::new(self.manager.password.read(cx).value().to_owned());
+        let Some(address) = self.manager.typing_password.clone() else {
+            return;
+        };
+        if typed.is_empty() {
+            return;
+        }
+        self.drop_typed_password(cx);
+        self.session
+            .update(cx, |s, cx| s.save_password(&address, typed, cx));
+        cx.notify();
+    }
+
+    /// "Save password": the switch, and under it the field for one, or that
+    /// one is saved.
+    fn password_setting(&self, address: &str, cx: &Context<Self>) -> AnyElement {
+        let session = self.session.read(cx);
+        let signed_in = session.bookmarks.signed_in;
+        let saved = session.bookmarks.password(address).cloned();
+        let typing = self.manager.typing_password.as_deref() == Some(address);
+        let this = cx.entity().downgrade();
+        let switch = Switch::new("bm-password", saved.is_some() || typing, "Save password")
+            .hint(
+                "Connects without asking for this server's password. It is kept on this computer only, encrypted, and never synced.",
+            )
+            .disabled(address.is_empty() || !signed_in)
+            .on_change(move |on, window, cx| {
+                let _ = this.update(cx, |this, cx| match on {
+                    true => this.type_password(window, cx),
+                    false => this.forget_password(cx),
+                });
+            });
+        let row = || {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(sp(8.))
+                .mt(sp(12.))
+        };
+        let under = match (typing, saved) {
+            (true, saved) => Some(
+                row()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(sp(200.))
+                            .max_w(sp(400.))
+                            .child(self.manager.password.clone()),
+                    )
+                    .child(
+                        Button::new("bm-password-save", "Save")
+                            .primary()
+                            .disabled(self.manager.password.read(cx).value().is_empty())
+                            .on_click(on(cx, |this, _, cx| this.save_password(cx))),
+                    )
+                    .when(saved.is_some(), |d| {
+                        d.child(
+                            Button::new("bm-password-cancel", "Cancel")
+                                .ghost()
+                                .on_click(on(cx, |this, _, cx| {
+                                    this.drop_typed_password(cx);
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            ),
+            (false, Some(saved)) => {
+                let (icon, colour, words) = if saved.refused {
+                    (
+                        "warning",
+                        theme::WARN,
+                        "The server didn't accept the saved password. Replace it with the new one.",
+                    )
+                } else {
+                    ("lock", theme::TEXT_3, "A password is saved.")
+                };
+                Some(
+                    row()
+                        .child(Icon::new(icon).size(sp(18.)).color(colour))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(sp(160.))
+                                .text_size(theme::TEXT_CONTROL)
+                                .text_color(theme::TEXT_2)
+                                .child(words),
+                        )
+                        .child(
+                            Button::new("bm-password-replace", "Replace")
+                                .small()
+                                .on_click(on(cx, |this, window, cx| {
+                                    this.type_password(window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("bm-password-remove", "Remove")
+                                .small()
+                                .danger(true)
+                                .on_click(on(cx, |this, _, cx| this.forget_password(cx))),
+                        ),
+                )
+            }
+            (false, None) => None,
+        };
+        div().child(switch).children(under).into_any_element()
+    }
 
     fn add_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.session.read(cx).saved.len() >= MAX {
@@ -347,6 +534,7 @@ impl VoiceScreen {
         m.draft = true;
         m.selected = None;
         m.loaded = None;
+        self.drop_typed_password(cx);
         cx.notify();
         // Filled on the next render; Name takes the focus now.
         self.manager.name.update(cx, |f, cx| f.set_value("", cx));
@@ -413,7 +601,7 @@ impl VoiceScreen {
         };
         let session = self.session.read(cx);
         let saved = session.saved[index].clone();
-        let live = session.live.as_ref().is_some_and(|l| l.index == index);
+        let in_voice = (session.in_voice()).is_some_and(|l| l.address == saved.address);
         let same_address = invid_core::parse_address(&address)
             .is_some_and(|(h, p)| format!("{h}:{p}") == saved.address);
         if name == saved.name && same_address {
@@ -422,8 +610,10 @@ impl VoiceScreen {
             cx.notify();
             return;
         }
-        if live && !same_address {
-            self.manager.address_error = Some("Disconnect to change its address.".into());
+        // Its Connection closes and another opens to the new address: not
+        // under someone's voice.
+        if in_voice && !same_address {
+            self.manager.address_error = Some("Leave voice to change its address.".into());
             addr_f.update(cx, |f, cx| f.set_value(&saved.address, cx));
             cx.notify();
             return;
@@ -467,7 +657,7 @@ impl VoiceScreen {
         cx.notify();
     }
 
-    fn add_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn add_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut id = None;
         self.change_layout(cx, |layout, _| {
             let name = layout.new_folder_name();
@@ -550,8 +740,9 @@ impl VoiceScreen {
         self.change_layout(cx, |layout, _| layout.delete_folder(&id));
     }
 
-    fn ask_forget(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(saved) = self.session.read(cx).saved.get(index).cloned() else {
+    fn ask_forget(&mut self, address: &str, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let Some(saved) = session.saved.iter().find(|s| s.address == address).cloned() else {
             return;
         };
         self.open_confirm(
@@ -564,12 +755,12 @@ impl VoiceScreen {
                 .into(),
                 label: "Forget".into(),
             },
-            ConfirmRun::ForgetIdentity(index),
+            ConfirmRun::ForgetIdentity(saved.address),
             cx,
         );
     }
 
-    fn move_to(&mut self, address: String, spot: Spot, cx: &mut Context<Self>) {
+    pub(super) fn move_to(&mut self, address: String, spot: Spot, cx: &mut Context<Self>) {
         self.change_layout(cx, |layout, addresses| {
             layout.move_bookmark(&address, spot, addresses)
         });
@@ -620,110 +811,6 @@ impl VoiceScreen {
         self.change_layout(cx, |layout, addresses| {
             layout.nudge(&address, up, addresses);
         });
-    }
-
-    fn bookmark_menu(
-        &mut self,
-        index: usize,
-        at: gpui::Point<gpui::Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        use context_menu::Item;
-        let session = self.session.read(cx);
-        let Some(saved) = session.saved.get(index).cloned() else {
-            return;
-        };
-        let live = session.live.as_ref().is_some_and(|l| l.index == index);
-        let invite = (session.live.as_ref())
-            .filter(|l| l.connected())
-            .and_then(|l| l.view.as_ref())
-            .is_some_and(super::invites::may_invite);
-        let folders = session.bookmarks.layout.folders.clone();
-        let current = session
-            .tree()
-            .folders
-            .iter()
-            .find(|(_, items)| items.contains(&index))
-            .map(|(f, _)| f.id.clone());
-        let mut items = vec![if live {
-            Item::action(
-                "Disconnect",
-                act(cx, |this, _, cx| this.disconnect_bookmark(cx)),
-            )
-            .icon("call_end")
-        } else {
-            Item::action(
-                "Connect",
-                act(cx, move |this, window, cx| {
-                    this.connect_bookmark(index, window, cx)
-                }),
-            )
-            .icon("link")
-        }];
-        if live && invite {
-            items.push(
-                Item::action(
-                    "Invite people…",
-                    act(cx, |this, window, cx| {
-                        this.open_ask(super::screen::Ask::Invite(None), window, cx)
-                    }),
-                )
-                .icon("person_add"),
-            );
-        }
-        items.push(Item::Separator);
-        for folder in folders {
-            let (address, id) = (saved.address.clone(), folder.id.clone());
-            items.push(
-                Item::action(
-                    format!("Move to {}", folder.name),
-                    act(cx, move |this, _, cx| {
-                        this.move_to(address.clone(), Spot::End(Some(id.clone())), cx)
-                    }),
-                )
-                .icon("folder")
-                .disabled(current.as_deref() == Some(folder.id.as_str())),
-            );
-        }
-        if current.is_some() {
-            let address = saved.address.clone();
-            items.push(
-                Item::action(
-                    "Move out of the folder",
-                    act(cx, move |this, _, cx| {
-                        this.move_to(address.clone(), Spot::End(None), cx)
-                    }),
-                )
-                .icon("folder_open"),
-            );
-        }
-        items.push(Item::Separator);
-        let on_startup = saved.startup;
-        items.push(
-            Item::action(
-                "Connect on startup",
-                act(cx, move |this, _, cx| {
-                    this.session
-                        .update(cx, |s, cx| s.set_startup(index, !on_startup, cx))
-                }),
-            )
-            .icon(if on_startup {
-                "check_box"
-            } else {
-                "check_box_outline_blank"
-            }),
-        );
-        items.push(Item::Separator);
-        items.push(
-            Item::action(
-                "Remove bookmark",
-                act(cx, move |this, _, cx| this.ask_remove(index, cx)),
-            )
-            .icon("bookmark_remove")
-            .danger(true),
-        );
-        context_menu::open(at, items, window, cx);
     }
 
     fn folder_menu(
@@ -1193,10 +1280,7 @@ impl VoiceScreen {
         let session = self.session.read(cx);
         let saved = session.saved[i].clone();
         let label = saved.label().to_owned();
-        let live = session
-            .live
-            .as_ref()
-            .is_some_and(|l| l.index == i && l.phase.is_none());
+        let live = (session.connection(&saved.address)).is_some_and(|l| l.phase.is_none());
         let selected =
             !self.manager.draft && self.manager.selected.as_ref() == Some(&saved.address);
         let signed_in = session.bookmarks.signed_in;
@@ -1204,7 +1288,8 @@ impl VoiceScreen {
         let cloud = !conflict && session.bookmarks.synced(&saved.address);
         let before = self.manager.target == Some(Target::Before(saved.address.clone()));
         let after = self.manager.target == Some(Target::After(saved.address.clone()));
-        let (pick, menu, drag_a, over) = (
+        let (open, pick, menu, drag_a, over) = (
+            saved.address.clone(),
             saved.address.clone(),
             saved.address.clone(),
             saved.address.clone(),
@@ -1238,7 +1323,7 @@ impl VoiceScreen {
             .when(after, |d| d.border_b_2().border_color(theme::ACCENT))
             .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                 if e.click_count() >= 2 {
-                    this.connect_bookmark(i, window, cx);
+                    this.connect_bookmark(&open, window, cx);
                 } else {
                     this.select(pick.clone(), window, cx);
                 }
@@ -1247,7 +1332,8 @@ impl VoiceScreen {
                 MouseButton::Right,
                 cx.listener(move |this, e: &gpui::MouseDownEvent, window, cx| {
                     this.select(menu.clone(), window, cx);
-                    this.bookmark_menu(i, e.position, window, cx);
+                    let items = super::menus::server_items(this, &cx.entity(), &menu, cx);
+                    context_menu::open_wide(e.position, items, false, window, cx);
                     cx.stop_propagation();
                 }),
             )
@@ -1321,9 +1407,6 @@ impl VoiceScreen {
                             .child(saved.address.clone()),
                     ),
             )
-            .when(saved.startup, |d| {
-                d.child(mark("bolt", theme::WARN, "Connects on startup", "startup"))
-            })
             .when(conflict, |d| {
                 d.child(mark(
                     "warning",
@@ -1442,8 +1525,9 @@ impl VoiceScreen {
             .as_ref()
             .map(|s| s.label().to_owned())
             .unwrap_or_else(|| "Untitled bookmark".into());
-        let live = index.is_some_and(|i| session.live.as_ref().is_some_and(|l| l.index == i));
-        let connected = live && session.live.as_ref().is_some_and(|l| l.phase.is_none());
+        let live = session.connection(&address).is_some();
+        let connected = (session.connection(&address)).is_some_and(|l| l.phase.is_none());
+        let stays = session.stays(&address);
         let info = session.bookmarks.info(&address).cloned();
         let synced = saved.is_some() && session.bookmarks.synced(&address);
         let conflict = if session.bookmarks.signed_in {
@@ -1451,7 +1535,6 @@ impl VoiceScreen {
         } else {
             None
         };
-        let startup = saved.as_ref().is_some_and(|s| s.startup);
         let layout = &session.bookmarks.layout;
         let tree = session.tree();
         let folder_at = index.and_then(|i| {
@@ -1529,26 +1612,21 @@ impl VoiceScreen {
                 theme::CONTROL_BORDER,
             ));
         }
-        if startup {
-            badges = badges.child(badge(
-                "On startup",
-                theme::WARN,
-                theme::WARN_TINT,
-                gpui::rgba(0xfbbf2473),
-            ));
-        }
-        let cta = index.map(|i| {
+        let cta = index.map(|_| {
+            let address = address.clone();
             if live {
                 Button::new("bm-disconnect", "Disconnect")
                     .primary()
                     .icon("call_end")
-                    .on_click(on(cx, |this, _, cx| this.disconnect_bookmark(cx)))
+                    .on_click(on(cx, move |this, _, cx| {
+                        this.disconnect_bookmark(&address, cx)
+                    }))
             } else {
                 Button::new("bm-connect", "Connect")
                     .primary()
                     .icon("link")
                     .on_click(on(cx, move |this, window, cx| {
-                        this.connect_bookmark(i, window, cx)
+                        this.connect_bookmark(&address, window, cx)
                     }))
             }
         });
@@ -1774,7 +1852,7 @@ impl VoiceScreen {
                             .mt(sp(-4.))
                             .text_size(theme::TEXT_META)
                             .text_color(theme::TEXT_3)
-                            .child("The server sees your name and picture, never your password or session. Only the name and address sync to your other devices."),
+                            .child("The server sees your name and picture, never your Invid password or session. Only the name and address sync to your other devices."),
                     ),
             )
             .into_any_element(),
@@ -1801,21 +1879,23 @@ impl VoiceScreen {
                     }
                 });
             }));
-        let startup_switch = {
+        let stays_switch = {
             let this = cx.entity().downgrade();
-            Switch::new("bm-startup", startup, "Connect on startup")
+            Switch::new("bm-stays", stays, "Stay connected")
                 .hint(
-                    "One bookmark can open with the app. Turning this on moves it from any other.",
+                    "Shows who is in voice, new messages and mentions while you look at another server. If the server has a password, save it too, or you're asked for it after a restart.",
                 )
                 .disabled(saved.is_none())
                 .on_change(move |on, _, cx| {
                     let _ = this.update(cx, |this, cx| {
-                        if let Some(i) = this.selected_index(cx) {
-                            this.session.update(cx, |s, cx| s.set_startup(i, on, cx));
+                        if let Some(address) = this.manager.selected.clone() {
+                            this.session
+                                .update(cx, |s, cx| s.set_stays(&address, on, cx));
                         }
                     });
                 })
         };
+        let password = self.password_setting(&address, cx);
         out.push(
             card(
                 "When you connect",
@@ -1839,7 +1919,15 @@ impl VoiceScreen {
                             .pt(sp(16.))
                             .border_t_1()
                             .border_color(theme::BORDER)
-                            .child(startup_switch),
+                            .child(stays_switch),
+                    )
+                    .child(
+                        div()
+                            .mt(sp(16.))
+                            .pt(sp(16.))
+                            .border_t_1()
+                            .border_color(theme::BORDER)
+                            .child(password),
                     ),
             )
             .into_any_element(),
@@ -1871,7 +1959,7 @@ impl VoiceScreen {
                 .child(text)
                 .into_any_element()
         };
-        let forget_index = index;
+        let (forgets, removes) = (saved.clone(), saved.clone());
         out.push(
             card(
                 "Trust",
@@ -1923,10 +2011,10 @@ impl VoiceScreen {
                                 Button::new("bm-forget", "Forget this server's identity")
                                     .ghost()
                                     .icon("gpp_maybe")
-                                    .disabled(fresh || forget_index.is_none())
+                                    .disabled(fresh || forgets.is_none())
                                     .on_click(on(cx, move |this, _, cx| {
-                                        if let Some(i) = forget_index {
-                                            this.ask_forget(i, cx);
+                                        if let Some(s) = &forgets {
+                                            this.ask_forget(&s.address, cx);
                                         }
                                     })),
                             )
@@ -1937,8 +2025,8 @@ impl VoiceScreen {
                                     .icon("bookmark_remove")
                                     .disabled(index.is_none())
                                     .on_click(on(cx, move |this, _, cx| {
-                                        if let Some(i) = index {
-                                            this.ask_remove(i, cx);
+                                        if let Some(s) = &removes {
+                                            this.ask_remove(&s.address, cx);
                                         }
                                     })),
                             ),
@@ -1961,15 +2049,16 @@ fn on_index(
     }
 }
 
-/// The bookmarks in the server menu, in the manager's order: each folder's
-/// under its name, then the loose ones.
-pub fn menu_groups(session: &VoiceSession) -> Vec<(Option<String>, Vec<usize>)> {
+/// The bookmarks as the server rail and All servers show them, in the
+/// manager's order: each folder's under it, then the loose ones. Empty
+/// folders are left out.
+pub fn groups(session: &VoiceSession) -> Vec<(Option<Folder>, Vec<usize>)> {
     let tree = session.tree();
-    let mut out: Vec<(Option<String>, Vec<usize>)> = tree
+    let mut out: Vec<(Option<Folder>, Vec<usize>)> = tree
         .folders
         .into_iter()
         .filter(|(_, items)| !items.is_empty())
-        .map(|(f, items)| (Some(f.name), items))
+        .map(|(f, items)| (Some(f), items))
         .collect();
     if !tree.loose.is_empty() {
         out.push((None, tree.loose));
@@ -2034,6 +2123,54 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_password_is_saved_replaced_and_removed(cx: &mut TestAppContext) {
+        let (screen, cx) = open(cx, "voice-bookmarks");
+        const COMMS: &str = "voice.invid.au:9987";
+        let kept = |screen: &Entity<VoiceScreen>, cx: &mut VisualTestContext| {
+            screen.read_with(cx, |s, cx| s.session.read(cx).kept_passwords.take())
+        };
+        let saved = |screen: &Entity<VoiceScreen>, cx: &mut VisualTestContext| {
+            screen.read_with(cx, |s, cx| {
+                s.session.read(cx).bookmarks.password(COMMS).is_some()
+            })
+        };
+        // Turned on it asks for one, and saves nothing yet.
+        screen.update_in(cx, |s, window, cx| s.type_password(window, cx));
+        frame(cx);
+        cx.simulate_input("hush");
+        assert!(!saved(&screen, cx) && kept(&screen, cx).is_empty());
+        // Gone to another bookmark, it is dropped.
+        screen.update_in(cx, |s, window, cx| {
+            s.select("work.example:9987".into(), window, cx);
+            assert_eq!(s.manager.typing_password, None);
+            assert_eq!(s.manager.password.read(cx).value(), "");
+            s.select(COMMS.into(), window, cx);
+            s.type_password(window, cx);
+        });
+        frame(cx);
+        // Enter with nothing typed saves nothing.
+        cx.simulate_keystrokes("enter");
+        assert!(!saved(&screen, cx));
+        cx.simulate_input("hush");
+        cx.simulate_keystrokes("enter");
+        frame(cx);
+        assert_eq!(kept(&screen, cx), [(COMMS.to_owned(), "hush".to_owned())]);
+        assert!(saved(&screen, cx));
+        // Replace starts empty: the saved one is never shown.
+        screen.update_in(cx, |s, window, cx| {
+            assert_eq!(s.manager.typing_password, None);
+            s.type_password(window, cx);
+            assert_eq!(s.manager.password.read(cx).value(), "");
+        });
+        cx.simulate_input("shush");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(kept(&screen, cx), [(COMMS.to_owned(), "shush".to_owned())]);
+        // Off, or Remove.
+        screen.update(cx, |s, cx| s.forget_password(cx));
+        assert!(!saved(&screen, cx));
+    }
+
+    #[gpui::test]
     fn escape_goes_back_to_voice(cx: &mut TestAppContext) {
         let (screen, cx) = open(cx, "voice-bookmarks");
         assert!(screen.read_with(cx, |s, _| s.manager.open));
@@ -2078,7 +2215,7 @@ mod tests {
             assert_eq!(s.manager.selected.as_deref(), Some("cup.example:9000"));
             assert_eq!(s.session.read(cx).tree().folders[0].1, [0, 1]);
         });
-        // The connected one keeps its address while connected.
+        // The one voice is on keeps its address until voice leaves.
         screen.update_in(cx, |s, window, cx| {
             s.select("voice.invid.au:9987".into(), window, cx)
         });
@@ -2087,7 +2224,7 @@ mod tests {
         screen.read_with(cx, |s, cx| {
             assert_eq!(
                 s.manager.address_error.as_deref(),
-                Some("Disconnect to change its address.")
+                Some("Leave voice to change its address.")
             );
             assert_eq!(s.session.read(cx).saved[0].address, "voice.invid.au:9987");
         });
@@ -2185,19 +2322,86 @@ mod tests {
         );
     }
 
+    /// The screen with the window's menus, as the app's root shows them.
+    struct Host(Entity<VoiceScreen>);
+
+    impl gpui::Render for Host {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(self.0.clone())
+                .children(context_menu::render_host(window, cx))
+        }
+    }
+
     #[gpui::test]
-    fn the_server_menu_follows_the_folders(cx: &mut TestAppContext) {
+    fn an_open_menu_acts_on_its_server_after_the_list_changes(cx: &mut TestAppContext) {
+        const STUDY: &str = "203.0.113.10:4443";
         cx.update(crate::ui::init);
-        let session =
-            cx.update(|cx| super::super::fixtures::session("voice-switcher-bookmarks", cx));
-        let groups = session.read_with(cx, |s, _| menu_groups(s));
-        let names: Vec<Option<String>> = groups.iter().map(|(f, _)| f.clone()).collect();
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let session = super::super::fixtures::session("voice-two-servers", cx);
+            Host(cx.new(|cx| VoiceScreen::new(session, window, cx)))
+        });
+        let screen = host.read_with(cx, |h, _| h.0.clone());
+        screen.update_in(cx, |s, window, cx| {
+            let items = super::super::menus::server_items(s, &cx.entity(), STUDY, cx);
+            context_menu::open_wide(gpui::Point::default(), items, false, window, cx)
+        });
+        // A sync puts another in front while the menu is open.
+        screen.update(cx, |s, cx| {
+            s.session.update(cx, |s, cx| {
+                let new = super::super::session::saved("New", "new.example:9987");
+                s.saved.insert(0, new);
+                cx.notify();
+            })
+        });
+        frame(cx);
+        // The last but one: Disconnect from this server.
+        cx.simulate_keystrokes("up up enter");
+        frame(cx);
+        screen.read_with(cx, |s, cx| {
+            let session = s.session.read(cx);
+            assert!(session.connection(STUDY).is_none());
+            assert_eq!(session.connections().count(), 1);
+            assert!(session.in_voice().is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn the_rail_follows_the_folders_with_loose_ones_last(cx: &mut TestAppContext) {
+        cx.update(crate::ui::init);
+        let session = cx.update(|cx| super::super::fixtures::session("voice-bookmarks", cx));
+        let shown = |cx: &mut TestAppContext| {
+            session.read_with(cx, |s, _| {
+                (groups(s).into_iter())
+                    .map(|(f, items)| (f.map(|f| f.name), items))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let folder = |name: &str| Some(name.to_owned());
         assert_eq!(
-            names,
+            shown(cx),
             [
-                Some("Invid events".to_owned()),
-                Some("Teams & scrims".to_owned()),
-                Some("Friends".to_owned())
+                (folder("Invid events"), vec![0, 1]),
+                (folder("Teams & scrims"), vec![2, 3]),
+                (folder("Friends"), vec![4, 5]),
+            ]
+        );
+        // One moved out of its folder comes last, and the emptied one goes.
+        session.update(cx, |s, cx| {
+            let all = s.addresses();
+            let mut layout = s.bookmarks.layout.clone();
+            for i in [0, 1] {
+                layout.move_bookmark(&all[i], Spot::End(None), &all);
+            }
+            s.save_layout(layout, cx);
+        });
+        assert_eq!(
+            shown(cx),
+            [
+                (folder("Teams & scrims"), vec![2, 3]),
+                (folder("Friends"), vec![4, 5]),
+                (None, vec![0, 1]),
             ]
         );
     }

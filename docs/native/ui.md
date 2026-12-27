@@ -8,17 +8,22 @@ per-element measurements in JSON, are in `native/target/reference-100/`.
 
 ## Layout of the code
 
-- `src/root.rs`: the window's root view. It draws the title bar, the screen
-  for the current mode, toasts and the right-click menu, gives Escape to the
+- `src/root.rs`: the window's root view. It draws the title bar, the
+  server rail (signed in), the screen for the current mode, toasts and the right-click menu, gives Escape to the
   newest layer and owns the resize edges. `root::window_options` makes the
   frameless 1280x800 window (minimum 940x600).
 - `src/state.rs`: `AppState`, what the frame shows (mode, signed in, unread
-  counts, the Voice tool's signal). Views observe it; a screen's own state
+  counts, voice's signal). Views observe it; a screen's own state
   lives in the screen's entities, so typing redraws only that screen.
 - `src/titlebar.rs`: the 64px bar. On Windows the system drags and runs the
   buttons through `window_control_area`; on Linux the app does, and hides its
   buttons when GPUI reports server decorations. The notifications popover's
   content is a view handed to `TitleBar::set_notifications`.
+- `src/rail.rs`: the 72px server rail on the left in both modes. It is given
+  the voice screen by `Root::set_voice`, and shows a server through
+  `VoiceScreen::go_to_server`; it never connects or joins. What each button
+  says comes from `VoiceSession::server_signal`, drawn by
+  `voice::style::server_mark` and worded by `voice::menus::state_words`.
 - `src/screens/messages/*` and `src/screens/voice/*`: one module per screen.
   The messages side and the voice side never touch each other's files.
 - `src/theme.rs`: every token. Screens use these and never colour or size
@@ -63,8 +68,10 @@ Call `ui::init(cx)` once, after `Application::with_assets(Assets)`.
 | --- | --- |
 | `Button::new(id, label)` | `.primary()`, `.ghost()`, `.danger(true)`, `.small()`, `.large()`, `.icon(name)`, `.square()`, `.block()`, `.disabled(b)`, `.title(tooltip)`, `.on_click` |
 | `IconButton::new(id, icon, label)` | 28px; `.medium()` for 36px, `.active(b)`, `.outlined()`, `.fill(b)`, `.expanded(b)`, `.child(badge)` |
+| `CopyButton::new(id, label, text)` | copies `text` and shows a check for 1.5s, while its name says "Copied" and a `Role::Status` element announces it; `.track_focus`. A press on it leaves the selection around it alone |
 | `Icon::new(name)` | `.size`, `.fill(true)`, `.color`, `.hover_color(group, c)`. Names are Material Symbols; `assets::has_icon` checks one |
-| `TextField` (entity) | `cx.new(\|cx\| TextField::new(cx).placeholder(..))`; `.secret()`, `.multiline(max_h)`, `.chrome(FieldChrome::Large/Bare)`, `.leading_icon`, `.on_key(\|FieldKey, w, cx\| handled)` for Enter, Up, Escape; `.on_context_menu` for extra right-click items; `set_underlines(ranges)`; subscribe to `FieldEvent` (`Moved` when only the caret did) |
+| `TextField` (entity) | `cx.new(\|cx\| TextField::new(cx).placeholder(..))`; `.secret()`, `.multiline(max_h)`, `.chrome(FieldChrome::Large/Bare)`, `.leading_icon`, `.on_key(\|FieldKey, w, cx\| handled)` for Enter, Up, Escape; `.on_context_menu` for extra right-click items; `set_underlines(ranges)`; `set_styles(ranges with a FieldStyle)` draws stretches in another font, weight, colour or background without changing the value, for the value as it is now: set them again on every `FieldEvent::Changed`; `set_newline_rule(\|text before the caret\| bool)` for where Enter adds a line rather than submitting; subscribe to `FieldEvent` (`Moved` when only the caret did) |
+| `formatting::attach(&field, cx)` | shows Formatting in a voice channel chat box as it is typed, following the one Show formatting as you type switch, and makes Enter add a line in a code block left open (whatever the switch). What is formatted comes from `markup::marks`, the same pass as the sent message's `markup::parse`. Never attach it to a direct message's box: they have no formatting |
 | `spelling::attach(&field, cx)` | checks the spelling in a `TextField` of prose: underlines, suggestions, Add to dictionary and Ignore, following the one Check spelling switch. Every box shares one speller, loaded once off the UI thread. Never attach it to names, passwords, searches or addresses |
 | `Switch`, `Checkbox` | `::new(id, checked, label).on_change(\|bool, w, cx\|)` |
 | `Slider::new(id, value, min, max)` | `.step`, `.label`, `.on_change(\|f32, ..\|)`; drag, click and keys |
@@ -72,11 +79,13 @@ Call `ui::init(cx)` once, after `Application::with_assets(Assets)`.
 | `Segmented::new(id, options, selected)` | `.compact()` for the share popover's size |
 | `chips_box(focused)` with `Chip` | the New message recipient box; put a `Bare` field inside |
 | `Avatar::new(name)` | `.picture(src)`, `.size`, `.round(true)`, `.icon(name)`, `.presence(Some(Presence::Online))`, `.surface(colour under the dot)` |
-| `Count::new(n)`, `ToolBadge::new(n)` | pill counts; the title bar tool's corner badge |
+| `Count::new(n)`, `ToolBadge::new(n)`, `RailBadge(n)` | pill counts; the corner badge on a title bar tool and on a rail button |
 | `tooltip(text)` | for `.tooltip(..)` on any stateful element |
 | `Popover::new(id, open, trigger, on_dismiss)` | `.content(popover_surface().child(menu_list()..))`, `.placement`, `.gap`; outside clicks and Escape dismiss |
 | `MenuRow::new(id, label)` | rows for popover menus: `.icon`, `.checked`, `.danger`, `.small()` |
-| `context_menu::open(pos, items, w, cx)` | right-click menu: `Item::action(label, run)` with `.icon .hint .danger .disabled`, `Item::Separator`, `Item::reactions(..)`, `Item::custom(..)`; `open_from_keyboard` for Shift+F10 |
+| `context_menu::open(pos, items, w, cx)` | right-click menu: `Item::action(label, run)` with `.icon .hint .danger .disabled`, `Item::Separator`, `Item::reactions(..)`, `Item::custom(..)`; `open_from_keyboard` for Shift+F10. `Item::heading`, `Item::submenu(label, items)` (its rows take the menu's place), `.ticked(b)`, `.tooltip(text)` |
+| `context_menu::press(key, side, click, items, w, cx)` | a button's menu, 264px wide, beside or below it: opens it, or closes the one it opened. Put `context_menu::place(key)` in the button, which must be `.relative()`; `open_beside_button` for its menu key, `open_wide` for a right-click |
+| `context_menu::message_toolbar()` | a hovered message's buttons. Draw it with `raised(bar, TOOLBAR_RAISE, 0.)`, which stands it over the row's top edge (inside the row for the first one in sight), and tell `MessageHover::changed` about `Over::Row` from the row and `Over::Toolbar` from the bar |
 | `Dialog::new(id, title, on_close)` | `.child`, `.footer`, `.autofocus(&handle)`, `.width`; scrim below the title bar, focus trap, focus return |
 | `ConfirmDialog::new(id, Confirm, on_close, on_confirm)` | delete confirmations; `.busy(b)` |
 | `toast::show(Toast::info/danger/done(..).action(..), cx)` | one at a time, 5s (8s with a button) |
@@ -200,6 +209,21 @@ Whispers: `whisper-lists`, `whisper-lists-end`, `whisper-editor` and
 `whisper-editor-role` are the lists in Settings; `whisper-own`,
 `whisper-other`, `whisper-both` and `whisper-refused` the voice screen; and
 `whisper-overlay` the overlay with someone who whispers from another channel.
+
+Formatting in the chat: `voice-chat-formatting`, and `voice-code-copy` for
+code in more languages, one block pointed at so that its copy button and the
+raised toolbar show. `voice-composer-formatting` is the message box with a
+draft that has every kind, and `voice-composer-formatting-off` the same draft
+with the setting off.
+
+Server passwords: `voice-connect-password` (the connect dialog asked for one,
+with saving it ticked), `voice-bookmarks-password` (one saved) and
+`voice-bookmarks-password-refused`. In `rail`, Work has unread messages and
+Dota 2 Launch Cup unread mentions.
+
+The chat's header sheds what a narrow pane has no room for
+(`model::HeaderFit`), and never the channel's name. Look at `voice-server` and
+`voice-two-servers` at 940x600 with `INVID_PREVIEW_SCALE=150` after changing it.
 
 Spelling: `voice-spelling` and `voice-spelling-menu`. The saved Server log:
 `voice-log-kept`, `voice-log-kept-menu` and `voice-log-kept-clear` are the

@@ -188,7 +188,7 @@ impl SharePanel {
             .unwrap_or_default();
         let sharing = session
             .read(cx)
-            .connected_view()
+            .voice_view()
             .is_some_and(|v| matches!(v.voice.share.local, Local::Sharing { .. }));
         session.read(cx).send(Command::ShareSources);
         let refresh = cx.spawn({
@@ -211,7 +211,7 @@ impl SharePanel {
         let observe = cx.observe(&session, |this: &mut Self, session, cx| {
             let sharing = session
                 .read(cx)
-                .connected_view()
+                .voice_view()
                 .is_some_and(|v| matches!(v.voice.share.local, Local::Sharing { .. }));
             // A share that ends leaves the live view.
             if !sharing && this.pane == Pane::Live {
@@ -253,7 +253,7 @@ impl SharePanel {
             && self
                 .session
                 .read(cx)
-                .connected_view()
+                .voice_view()
                 .is_some_and(|v| matches!(v.voice.share.local, Local::Sharing { .. }))
     }
 
@@ -309,11 +309,11 @@ impl SharePanel {
 
     fn save_prefs(&self, cx: &App) {
         if let Some(profile) = self.session.read(cx).profile() {
-            let mut s = profile.voice_settings();
-            s.share_height = self.height;
-            s.share_fps = self.fps;
-            s.share_audio = self.audio;
-            let _ = profile.save_voice_settings(&s);
+            let _ = profile.change_voice_settings(|s| {
+                s.share_height = self.height;
+                s.share_fps = self.fps;
+                s.share_audio = self.audio;
+            });
         }
     }
 
@@ -366,13 +366,13 @@ impl Render for SharePanel {
         let _ = window;
         let session = self.session.read(cx);
         let share = session
-            .connected_view()
+            .voice_view()
             .map(|v| (*v.voice.share).clone())
             .unwrap_or_default();
         let sharing = matches!(share.local, Local::Sharing { .. });
-        let me = session.connected_view().map_or(0, |v| v.board.standing.me);
+        let me = session.voice_view().map_or(0, |v| v.board.standing.me);
         let watchers = session
-            .connected_view()
+            .voice_view()
             .and_then(|v| super::viewers::watching(v, me));
         let heading = if self.pane == Pane::Live {
             "You're sharing"
@@ -870,7 +870,7 @@ impl Render for SharePanel {
                     let sources = this
                         .session
                         .read(cx)
-                        .connected_view()
+                        .voice_view()
                         .and_then(|v| v.voice.share.sources.clone());
                     this.go(sources.as_ref(), window, cx)
                 })),
@@ -1002,13 +1002,7 @@ mod tests {
         };
         assert_eq!(previews(cx), [true]);
         let me = panel.read_with(cx, |p, cx| {
-            p.session
-                .read(cx)
-                .connected_view()
-                .unwrap()
-                .board
-                .standing
-                .me
+            p.session.read(cx).voice_view().unwrap().board.standing.me
         });
         // Each new picture of it redraws the popover.
         let drawn = std::rc::Rc::new(std::cell::Cell::new(0));

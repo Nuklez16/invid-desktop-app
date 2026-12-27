@@ -4,11 +4,13 @@
 pub mod assets;
 pub mod debug;
 pub mod diagnostics;
+pub mod formatting;
 pub mod idle;
 pub mod link_previews;
 pub mod lock_keys;
 pub mod outbox;
 pub mod prompt;
+pub mod rail;
 pub mod root;
 pub mod screens;
 pub mod spelling;

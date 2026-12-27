@@ -1,6 +1,6 @@
 # Formatting text in channel chat
 
-In a voice server's channel chat you can make words bold, hide a spoiler or share a piece of code by typing a few symbols around them, as in Discord. Invid Desktop shows the result once the message is sent. The message box itself shows the symbols as you type them.
+In a voice server's channel chat you can make words bold, hide a spoiler or share a piece of code by typing a few symbols around them, as in Discord. The message box shows the formatting as you type, and the sent message shows it without the symbols.
 
 ## What you can type
 
@@ -24,9 +24,55 @@ fn main() {
 ```
 ````
 
-A word straight after the opening backticks, such as `rust`, is taken as the code's language and isn't shown. You can also write ```` ```code``` ```` on one line.
+You can also write ```` ```code``` ```` on one line.
+
+Until you type the closing backticks, **Enter** adds a line to the code instead of sending the message. Once the block is closed, **Enter** after it sends the message as usual. With the cursor back inside the block, it adds a line again. **Shift+Enter** always adds a line, and the send button always sends.
+
+Point at a block of code to see its copy button in the top right corner. It copies all of the code, without the backticks and the language.
+
+### Colours for a language
+
+Write a language straight after the opening backticks, such as ```` ```rust ````, and the code is shown in colour. The word itself isn't shown. Without one, or with one that isn't listed here, the code stays in one colour.
+
+| Language | Type |
+|---|---|
+| AsciiDoc | `asciidoc`, `adoc` |
+| AutoHotkey | `autohotkey`, `ahk` |
+| Bash and other shells | `bash`, `sh`, `shell`, `zsh` |
+| C and C++ | `c`, `cpp`, `c++`, `cc`, `cxx`, `h`, `h++`, `hpp`, `hxx` |
+| C# | `cs`, `csharp`, `c#` |
+| CoffeeScript | `coffeescript`, `coffee` |
+| CSS | `css` |
+| Diff | `diff`, `patch` |
+| FIX | `fix` |
+| GLSL | `glsl` |
+| Go | `go`, `golang` |
+| INI and TOML | `ini`, `toml` |
+| Java | `java` |
+| JavaScript and TypeScript | `js`, `javascript`, `jsx`, `mjs`, `cjs`, `ts`, `typescript`, `tsx` |
+| JSON | `json`, `jsonc`, `json5` |
+| Markdown | `md`, `markdown`, `mkd` |
+| OCaml | `ml`, `ocaml` |
+| PostScript | `ps`, `postscript` |
+| PowerShell | `powershell`, `pwsh`, `ps1` |
+| Prolog | `prolog` |
+| Python | `py`, `python` |
+| Rust | `rust`, `rs` |
+| SQL | `sql` |
+| TeX and LaTeX | `tex`, `latex` |
+| XL | `xl` |
+| XML and HTML | `xml`, `html`, `xhtml`, `svg`, `rss`, `plist` |
+| YAML | `yaml`, `yml` |
 
 You can combine them: `**bold *and italic***`, or `||**a bold spoiler**||`. Mentions, emoji and links still work inside bold, italic, underline, strikethrough, spoilers and quotes. Nothing inside code is changed: a mention or an emoji shortcut there stays as typed.
+
+## While you type
+
+The message box draws the formatting in place, both in new messages and in ones you edit. Your text doesn't change: the symbols stay where you typed them, in grey, and the words between them turn bold, italic, underlined or struck through. Code is in a fixed-width font on a lighter background, in the colours of its language. A spoiler has a grey background and stays readable. Mentions and emoji shortcuts stay as you typed them.
+
+Nothing is formatted until you type the closing symbol. If it isn't formatted in the box, it won't be in the message.
+
+To see plain text instead, turn off **Settings** › **Messages** › **Show formatting as you type**. Messages are still sent and shown with their formatting, and **Enter** still adds lines inside a block of code.
 
 ## When the symbols stay as typed
 

@@ -150,7 +150,7 @@ fn people(view: &View, chosen: &[u64]) -> Vec<(u64, String, bool)> {
 impl VoicePrefs {
     /// The connected server, whose lists the tab shows.
     pub(super) fn whisper_server(&self, cx: &App) -> Option<String> {
-        let view = crate::screens::voice::mute::live_view(self.session.read(cx))?;
+        let view = self.session.read(cx).voice_view()?;
         Some(view.community.server.id.clone())
     }
 
@@ -163,7 +163,7 @@ impl VoicePrefs {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let session = self.session.read(cx);
-        let view = crate::screens::voice::mute::live_view(session).cloned();
+        let view = session.voice_view().cloned();
         let mut rows: Vec<AnyElement> = Vec::new();
         match view {
             None => rows.push(small(
@@ -174,7 +174,7 @@ impl VoicePrefs {
                     "vs-whisper-none",
                     format!(
                         "{} doesn't have whispers. They need a newer voice server.",
-                        self.session.read(cx).live_name()
+                        self.session.read(cx).voice_name()
                     ),
                 )
                 .kind(AlertKind::Info)
@@ -207,7 +207,7 @@ impl VoicePrefs {
     ) {
         let server = view.community.server.id.clone();
         let lists = settings.whisper_lists(&server);
-        let name = self.session.read(cx).live_name();
+        let name = self.session.read(cx).voice_name();
         out.push(small(format!(
             "For {name}. While you hold a list's key, only its people hear you, whatever channel they are in, and your channel doesn't."
         )));
@@ -439,7 +439,7 @@ impl VoicePrefs {
             self.whispers = None;
             return None;
         }
-        let view = crate::screens::voice::mute::live_view(self.session.read(cx))?.clone();
+        let view = self.session.read(cx).voice_view()?.clone();
         let named = WhisperList::name(editor.name.read(cx).value()).is_some();
         let target = editor.target();
         let choice = match editor.kind {
@@ -681,8 +681,8 @@ mod tests {
         fn voice(&self) -> VoiceSettings {
             self.0.borrow().clone()
         }
-        fn save_voice(&self, settings: &VoiceSettings) {
-            *self.0.borrow_mut() = settings.clone();
+        fn change_voice(&self, change: &mut dyn FnMut(&mut VoiceSettings)) {
+            change(&mut self.0.borrow_mut());
         }
         fn away(&self) -> away::Preferences {
             away::Preferences {
@@ -791,7 +791,7 @@ mod tests {
         let (prefs, session, _) = prefs(cx);
         prefs.update(cx, |p, cx| p.edit_whispers("fns".into(), None, cx));
         assert!(prefs.update(cx, |p, cx| p.whisper_editor(cx).is_some()));
-        session.update(cx, |s, _| s.live = None);
+        session.update(cx, |s, cx| s.end_all(cx));
         prefs.update(cx, |p, cx| {
             assert!(p.whisper_editor(cx).is_none() && p.whispers.is_none());
         });

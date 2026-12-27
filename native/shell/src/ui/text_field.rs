@@ -15,10 +15,11 @@ use crate::theme::sp;
 use crate::ui::{context_menu, icon::Icon};
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontWeight, GlobalElementId,
-    Hsla, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, ScrollHandle, SharedString, Style, Task, TextRun, UTF16Selection, UnderlineStyle,
-    Window, WrappedLine, actions, div, fill, prelude::*, relative, size,
+    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, FontStyle, FontWeight,
+    GlobalElementId, Hsla, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, ScrollHandle, SharedString, StrikethroughStyle, Style, Task,
+    TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, prelude::*,
+    relative, size,
 };
 use std::{ops::Range, rc::Rc, time::Duration};
 
@@ -145,6 +146,50 @@ type PasteHook = Box<dyn Fn(&ClipboardItem, &mut Window, &mut Context<TextField>
 type MenuHook =
     Box<dyn Fn(&TextField, usize, &mut Window, &mut Context<TextField>) -> Vec<context_menu::Item>>;
 
+/// Whether Enter adds a line, given the text before the caret.
+type NewlineRule = Box<dyn Fn(&str) -> bool>;
+
+/// How a stretch of a field's text is drawn, where it differs from the rest.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FieldStyle {
+    pub font: Option<Font>,
+    pub weight: Option<FontWeight>,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
+    pub colour: Option<gpui::Rgba>,
+    /// Behind the text, the height of its lines.
+    pub background: Option<gpui::Rgba>,
+}
+
+impl FieldStyle {
+    fn run(&self, plain: &TextRun) -> TextRun {
+        let mut font = self.font.clone().unwrap_or_else(|| plain.font.clone());
+        if let Some(weight) = self.weight {
+            font.weight = weight;
+        }
+        if self.italic {
+            font.style = FontStyle::Italic;
+        }
+        let color = self.colour.map_or(plain.color, theme::colour);
+        TextRun {
+            len: 0,
+            font,
+            color,
+            background_color: self.background.map(theme::colour),
+            underline: self.underline.then_some(UnderlineStyle {
+                color: Some(color),
+                thickness: gpui::px(1.),
+                wavy: false,
+            }),
+            strikethrough: self.strikethrough.then_some(StrikethroughStyle {
+                color: Some(color),
+                thickness: gpui::px(1.),
+            }),
+        }
+    }
+}
+
 pub struct TextField {
     focus: FocusHandle,
     buffer: Buffer,
@@ -168,6 +213,9 @@ pub struct TextField {
     max_height: Option<gpui::Rems>,
     text_size: Option<gpui::Rems>,
     underlines: Vec<Range<usize>>,
+    styles: Vec<(Range<usize>, FieldStyle)>,
+    /// The value `styles` is for (`Buffer::revision`).
+    styled: Rc<()>,
     /// The last thing that happened here was a change to the text, not the
     /// caret moving or a whole value being set.
     typing: bool,
@@ -175,6 +223,7 @@ pub struct TextField {
     on_key: Option<KeyHook>,
     on_menu: Option<MenuHook>,
     on_paste: Option<PasteHook>,
+    newline: Option<NewlineRule>,
     background: gpui::Rgba,
     layout: Option<Layout>,
     selecting: bool,
@@ -265,11 +314,14 @@ impl TextField {
             max_height: None,
             text_size: None,
             underlines: Vec::new(),
+            styles: Vec::new(),
+            styled: Rc::new(()),
             typing: false,
             label: SharedString::default(),
             on_key: None,
             on_menu: None,
             on_paste: None,
+            newline: None,
             background: theme::SUNKEN,
             layout: None,
             selecting: false,
@@ -413,6 +465,13 @@ impl TextField {
         self.on_paste = Some(Box::new(hook));
     }
 
+    /// Enter adds a line in a multi-line field, rather than submitting,
+    /// where `rule` holds for the text before the caret. [`Self::on_key`]
+    /// comes first.
+    pub fn set_newline_rule(&mut self, rule: impl Fn(&str) -> bool + 'static) {
+        self.newline = Some(Box::new(rule));
+    }
+
     /// `on_context_menu` for a field already made.
     pub fn set_menu_hook(
         &mut self,
@@ -507,6 +566,29 @@ impl TextField {
         }
     }
 
+    /// Draws byte ranges of the value, in order, in styles of their own.
+    /// Only the drawing changes: the value, the caret and the selection stay
+    /// as they are. The styles are for the value as it is now, and stop
+    /// being drawn when it changes: set them on every
+    /// [`FieldEvent::Changed`], which comes before the next frame.
+    pub fn set_styles(&mut self, styles: Vec<(Range<usize>, FieldStyle)>, cx: &mut Context<Self>) {
+        self.styled = self.buffer.revision.clone();
+        if self.styles != styles {
+            self.styles = styles;
+            cx.notify();
+        }
+    }
+
+    /// The styles drawn: those given to `set_styles`, unless the value has
+    /// changed since. Never a secret's.
+    pub fn styles(&self) -> &[(Range<usize>, FieldStyle)] {
+        if self.buffer.plain() && Rc::ptr_eq(&self.styled, &self.buffer.revision) {
+            &self.styles
+        } else {
+            &[]
+        }
+    }
+
     /// Where a word may still be being typed: the caret, until it moves
     /// away or the whole value is set. A byte offset into the value.
     pub fn typing_at(&self) -> Option<usize> {
@@ -558,6 +640,12 @@ impl TextField {
             }
             None => false,
         }
+    }
+
+    fn enter_adds_line(&self) -> bool {
+        let b = &self.buffer;
+        let caret = crate::prompt::byte(&b.value, b.selected.start).unwrap_or(0);
+        b.rules.multiline && (self.newline.as_ref()).is_some_and(|rule| rule(&b.value[..caret]))
     }
 
     fn restart_blink(&mut self, cx: &mut Context<Self>) {
@@ -1125,7 +1213,12 @@ impl Render for TextField {
                 })
             }))
             .on_action(cx.listener(|f, _: &Enter, w, cx| {
-                if !f.hook(FieldKey::Enter, w, cx) {
+                if f.hook(FieldKey::Enter, w, cx) {
+                    return;
+                }
+                if f.enter_adds_line() {
+                    f.edit(w, cx, |b| b.edit(None, "\n", false, None));
+                } else {
                     cx.emit(FieldEvent::Submit);
                 }
             }))
@@ -1166,41 +1259,57 @@ struct Prepared {
     underlines: Vec<(Point<Pixels>, Pixels)>,
 }
 
-fn runs(text: &str, window: &Window, colour: Hsla, marked: Option<Range<usize>>) -> Vec<TextRun> {
-    let style = window.text_style();
-    let run = TextRun {
-        len: text.len(),
-        font: style.font(),
-        color: colour,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let Some(marked) = marked.filter(|m| m.end <= text.len()) else {
-        return vec![run];
-    };
-    [
-        TextRun {
-            len: marked.start,
-            ..run.clone()
-        },
-        TextRun {
-            len: marked.end - marked.start,
-            underline: Some(UnderlineStyle {
-                color: Some(colour),
-                thickness: gpui::px(1.),
-                wavy: false,
-            }),
-            ..run.clone()
-        },
-        TextRun {
-            len: text.len() - marked.end,
-            ..run
-        },
-    ]
-    .into_iter()
-    .filter(|run| run.len > 0)
-    .collect()
+/// The runs that draw `text`: `plain` where nothing else is said, `styles`
+/// over it, and what an input method is composing underlined. Styles that
+/// don't fit the text (out of order, past its end, inside a character) are
+/// left out.
+fn runs(
+    text: &str,
+    plain: TextRun,
+    styles: &[(Range<usize>, FieldStyle)],
+    marked: Option<Range<usize>>,
+) -> Vec<TextRun> {
+    let mut parts: Vec<(Range<usize>, TextRun)> = Vec::with_capacity(styles.len() * 2 + 1);
+    let mut at = 0;
+    for (range, style) in styles {
+        if range.start < at || text.get(range.clone()).is_none_or(str::is_empty) {
+            continue;
+        }
+        parts.push((at..range.start, plain.clone()));
+        parts.push((range.clone(), style.run(&plain)));
+        at = range.end;
+    }
+    parts.push((at..text.len(), plain.clone()));
+    let marked = marked.filter(|m| m.end <= text.len()).unwrap_or(0..0);
+    let mut out = Vec::with_capacity(parts.len() + 2);
+    for (range, run) in parts {
+        let composing =
+            marked.start.clamp(range.start, range.end)..marked.end.clamp(range.start, range.end);
+        for (len, underline) in [
+            (composing.start - range.start, run.underline),
+            (
+                composing.len(),
+                Some(UnderlineStyle {
+                    color: Some(run.color),
+                    thickness: gpui::px(1.),
+                    wavy: false,
+                }),
+            ),
+            (range.end - composing.end, run.underline),
+        ] {
+            if len > 0 {
+                out.push(TextRun {
+                    len,
+                    underline,
+                    ..run.clone()
+                });
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(TextRun { len: 0, ..plain });
+    }
+    out
 }
 
 impl TextElement {
@@ -1208,11 +1317,20 @@ impl TextElement {
         &self,
         text: &str,
         colour: Hsla,
+        styles: &[(Range<usize>, FieldStyle)],
         marked: Option<Range<usize>>,
         wrap: Option<Pixels>,
         window: &mut Window,
     ) -> (Vec<WrappedLine>, Vec<usize>) {
-        let runs = runs(text, window, colour, marked);
+        let plain = TextRun {
+            len: 0,
+            font: window.text_style().font(),
+            color: colour,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let runs = runs(text, plain, styles, marked);
         let lines: Vec<WrappedLine> = window
             .text_system()
             .shape_text(
@@ -1299,7 +1417,8 @@ impl Element for TextElement {
             field.text_colour
         });
         let marked = buffer.marked.as_ref().map(|m| buffer.shown_range(m));
-        let (lines, starts) = self.shape(&shown, colour, marked, wrap, window);
+        let styles = if placeholder { &[] } else { field.styles() };
+        let (lines, starts) = self.shape(&shown, colour, styles, marked, wrap, window);
         let focused = field.focus.is_focused(window);
         let mut layout = Layout {
             lines,
@@ -1361,6 +1480,12 @@ impl Element for TextElement {
         if !placeholder && buffer.plain() {
             for range in &field.underlines {
                 if range.end > shown.len() {
+                    continue;
+                }
+                // Nothing in a face of its own (code) is prose.
+                let next = styles.partition_point(|(r, _)| r.end <= range.start);
+                if (styles.get(next)).is_some_and(|(r, s)| s.font.is_some() && r.start < range.end)
+                {
                     continue;
                 }
                 let start = layout.position(range.start);
@@ -1425,23 +1550,24 @@ impl Element for TextElement {
                 }),
             }),
             |window| {
+                let layout = &prepared.layout;
+                let mut top = gpui::px(0.);
+                let mut placed = Vec::with_capacity(layout.lines.len());
+                for line in &layout.lines {
+                    placed.push((line, bounds.origin + gpui::point(-layout.scroll_x, top)));
+                    top += gpui::px(line.wrap_boundaries().len() as f32 + 1.)
+                        * layout.line_height.as_f32();
+                }
+                let (height, left) = (layout.line_height, gpui::TextAlign::Left);
+                // The selection shows over the styles' backgrounds.
+                for (line, origin) in &placed {
+                    let _ = line.paint_background(*origin, height, left, None, window, cx);
+                }
                 for selection in &prepared.selections {
                     window.paint_quad(fill(*selection, theme::colour(theme::SELECTION)));
                 }
-                let layout = &prepared.layout;
-                let mut top = gpui::px(0.);
-                for line in &layout.lines {
-                    let origin = bounds.origin + gpui::point(-layout.scroll_x, top);
-                    let _ = line.paint(
-                        origin,
-                        layout.line_height,
-                        gpui::TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    );
-                    top += gpui::px(line.wrap_boundaries().len() as f32 + 1.)
-                        * layout.line_height.as_f32();
+                for (line, origin) in &placed {
+                    let _ = line.paint(*origin, height, left, None, window, cx);
                 }
                 for (origin, width) in &prepared.underlines {
                     window.paint_underline(
@@ -1469,7 +1595,166 @@ impl Element for TextElement {
             field.scroll_x = layout.scroll_x;
             field.layout = Some(layout);
             if grew && field.buffer.rules.multiline {
-                cx.notify();
+                // After this frame: told during it, GPUI draws no other, and
+                // the box would keep its old height until the caret blinks.
+                let field = cx.weak_entity();
+                cx.defer(move |cx| {
+                    let _ = field.update(cx, |_, cx| cx.notify());
+                });
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    fn plain() -> TextRun {
+        TextRun {
+            len: 0,
+            font: theme::ui_font(FontWeight::NORMAL),
+            color: theme::colour(theme::TEXT),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }
+    }
+
+    fn bold() -> FieldStyle {
+        FieldStyle {
+            weight: Some(FontWeight::BOLD),
+            ..FieldStyle::default()
+        }
+    }
+
+    /// Each run's length, and whether it is bold and underlined.
+    fn drawn(
+        text: &str,
+        styles: &[(Range<usize>, FieldStyle)],
+        marked: Option<Range<usize>>,
+    ) -> Vec<(usize, bool, bool)> {
+        let runs = runs(text, plain(), styles, marked);
+        assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), text.len());
+        (runs.iter())
+            .map(|r| {
+                (
+                    r.len,
+                    r.font.weight == FontWeight::BOLD,
+                    r.underline.is_some(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn runs_cover_the_text_whatever_the_styles() {
+        assert_eq!(drawn("abc", &[], None), [(3, false, false)]);
+        assert_eq!(drawn("", &[(0..2, bold())], None), [(0, false, false)]);
+        assert_eq!(
+            drawn("ab cd", &[(1..2, bold()), (3..5, bold())], None),
+            [
+                (1, false, false),
+                (1, true, false),
+                (1, false, false),
+                (2, true, false)
+            ]
+        );
+        // Past the end, inside a character, out of order: left out.
+        for stale in [2..9, 9..12, 1..2] {
+            assert_eq!(drawn("aé", &[(stale, bold())], None), [(3, false, false)]);
+        }
+        assert_eq!(
+            drawn("abcd", &[(2..3, bold()), (0..1, bold())], None),
+            [(2, false, false), (1, true, false), (1, false, false)]
+        );
+    }
+
+    #[test]
+    fn what_is_being_composed_is_underlined_in_its_style() {
+        assert_eq!(
+            drawn("abcdef", &[(2..4, bold())], Some(1..3)),
+            [
+                (1, false, false),
+                (1, false, true),
+                (1, true, true),
+                (1, true, false),
+                (2, false, false)
+            ]
+        );
+        assert_eq!(drawn("ab", &[], Some(1..9)), [(2, false, false)]);
+    }
+
+    /// A multi-line field with the keyboard.
+    fn open(cx: &mut TestAppContext) -> (Entity<TextField>, &mut VisualTestContext) {
+        cx.update(crate::ui::init);
+        let (field, cx) =
+            cx.add_window_view(|_, cx| TextField::new(cx).multiline(crate::theme::sp(200.)));
+        cx.update(|window, cx| window.focus(&field.focus_handle(cx), cx));
+        cx.run_until_parked();
+        (field, cx)
+    }
+
+    #[gpui::test]
+    fn styles_are_dropped_with_the_value_they_were_for(cx: &mut TestAppContext) {
+        let (field, cx) = open(cx);
+        cx.simulate_input("some text");
+        field.update(cx, |f, cx| f.set_styles(vec![(5..9, bold())], cx));
+        cx.run_until_parked();
+        field.read_with(cx, |f, _| assert_eq!(f.styles().len(), 1));
+        // Nobody sets them again: the next frame has none.
+        cx.simulate_keystrokes("backspace");
+        field.read_with(cx, |f, _| {
+            assert_eq!(f.value(), "some tex");
+            assert!(f.styles().is_empty());
+        });
+        // The caret moving changes no value.
+        field.update(cx, |f, cx| f.set_styles(vec![(5..8, bold())], cx));
+        cx.simulate_keystrokes("left");
+        field.read_with(cx, |f, _| assert_eq!(f.styles().len(), 1));
+    }
+
+    #[gpui::test]
+    fn the_box_grows_with_its_text_at_once(cx: &mut TestAppContext) {
+        let (field, cx) = open(cx);
+        // No blinking caret to draw it again.
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        cx.simulate_input("one");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("shift-enter shift-enter");
+        cx.run_until_parked();
+        field.read_with(cx, |f, _| {
+            let layout = f.layout.as_ref().unwrap();
+            assert_eq!(layout.lines.len(), 3);
+            assert_eq!(layout.bounds.size.height, layout.height());
+        });
+    }
+
+    #[gpui::test]
+    fn styled_text_is_hit_where_it_is_drawn(cx: &mut TestAppContext) {
+        let (field, cx) = open(cx);
+        let mono = FieldStyle {
+            font: Some(theme::mono_font()),
+            background: Some(theme::RAISED),
+            ..FieldStyle::default()
+        };
+        let text = format!("é *bold* and `mono` {}\n\nlast", "word ".repeat(200));
+        field.update(cx, |f, cx| {
+            f.set_value(&text, cx);
+            f.set_styles(vec![(4..8, bold()), (14..18, mono)], cx);
+        });
+        for _ in 0..3 {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+        field.read_with(cx, |f, _| {
+            let layout = f.layout.as_ref().unwrap();
+            assert!(layout.lines[0].wrap_boundaries().len() > 1);
+            for (at, _) in text.char_indices().filter(|(at, _)| *at < 40) {
+                let drawn = layout.bounds.origin + layout.position(at);
+                let inside = drawn + gpui::point(gpui::px(0.5), layout.line_height / 2.);
+                assert_eq!(layout.index(inside), at);
             }
         });
     }

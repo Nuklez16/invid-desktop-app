@@ -30,6 +30,7 @@ impl RenderOnce for EmptyState {
         div()
             .flex()
             .flex_col()
+            .max_w_full()
             .items_center()
             .gap(sp(6.))
             .px(sp(24.))
@@ -43,6 +44,11 @@ impl RenderOnce for EmptyState {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(self.title),
             )
-            .child(div().text_size(theme::TEXT_META).child(self.sub))
+            .child(
+                div()
+                    .max_w_full()
+                    .text_size(theme::TEXT_META)
+                    .child(self.sub),
+            )
     }
 }

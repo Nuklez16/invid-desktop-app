@@ -111,7 +111,7 @@ impl Panes {
 
     /// Makes `live` the large one, if it is open.
     pub fn make_large(&mut self, live: Live, cx: &mut Context<Self>) {
-        if let Some(view) = self.session.read(cx).connected_view().cloned() {
+        if let Some(view) = self.session.read(cx).voice_view().cloned() {
             self.follow(&view, cx);
         }
         self.layout.make_large(live);
@@ -123,7 +123,7 @@ impl Panes {
     /// Opens what a card in the chat or a button in the channel list stands
     /// for, or makes it the large one if it is open already.
     pub fn open(&mut self, live: Live, cx: &mut Context<Self>) {
-        let Some(view) = self.session.read(cx).connected_view() else {
+        let Some(view) = self.session.read(cx).voice_view() else {
             return;
         };
         if open_now(view, self.stage.read(cx)).contains(&live) {
@@ -182,7 +182,7 @@ impl Panes {
     /// Takes in what is open and shares out the column, before a frame is
     /// drawn: how the chat shows, or nothing while nothing is open.
     pub fn arrange(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<Room> {
-        let view = self.session.read(cx).connected_view().cloned()?;
+        let view = self.session.read(cx).voice_view().cloned()?;
         self.follow(&view, cx);
         let Some(large) = self.layout.large() else {
             self.chat_choice = None;
@@ -238,6 +238,13 @@ impl Panes {
         Some(self.room)
     }
 
+    /// Another server's page is on screen: nothing of this is drawn, so
+    /// nothing fills the window either.
+    pub fn set_aside(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settle_full(None, window, cx);
+        super::player::follow_frame_of(&self.together, window, cx);
+    }
+
     /// Whether Watch together is the large one, and in full screen: its
     /// pane covers the chat.
     pub fn covered(&self, cx: &App) -> bool {
@@ -285,11 +292,12 @@ impl Panes {
     }
 
     /// The width inside the pane, in 100% pixels: as last measured, or
-    /// before the pane was ever drawn, what the channel list and the
-    /// pane's padding leave of the window.
+    /// before the pane was ever drawn, what the server rail, the channel
+    /// list and the pane's padding leave of the window.
     fn content_width(&self, window: &Window) -> f32 {
         self.content.get().unwrap_or_else(|| {
             window.viewport_size().width / theme::scaled(1., window)
+                - theme::design(theme::RAIL_WIDTH)
                 - theme::design(theme::SIDEBAR_WIDTH)
                 - 2. * pane::PADDING
         })
@@ -416,7 +424,7 @@ impl Panes {
 
 impl Render for Panes {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let view = self.session.read(cx).connected_view().cloned();
+        let view = self.session.read(cx).voice_view().cloned();
         // While the server can't be reached the layout is kept: that says
         // nothing of what is open.
         self.arrange(window, cx);
@@ -500,7 +508,7 @@ mod tests {
         f: impl FnOnce(&mut View),
     ) {
         session.update(cx, |s, cx| {
-            f(s.live.as_mut().unwrap().view.as_mut().unwrap());
+            f(s.live_mut().unwrap().view.as_mut().unwrap());
             cx.notify();
         });
         frame(cx);

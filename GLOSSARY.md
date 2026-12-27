@@ -37,8 +37,16 @@ A server someone hosts themselves that people connect to from the app to talk, c
 _Avoid_: TeamSpeak server, voice chat, room
 
 **Connection**:
-The app's link to one **Voice server**. A person has at most one at a time, and it lasts until they disconnect, are removed, or quit. A **Connection** that drops is won back automatically, so it survives a loss; it ends when the person is kicked or banned, replaced by another window of the same **Device**, or reconnecting is given up.
+The app's link to one **Voice server**. Several are open at once, one for each **Bookmark** that **Stays connected**, and voice is on one of them at a time: joining a voice **Channel** on another server leaves the one before. It lasts until the person disconnects, is removed, or quits. A **Connection** that drops is won back automatically, so it survives a loss; it ends when the person is kicked or banned, replaced by another window of the same **Device**, or, for one the person opened themselves, reconnecting is given up.
 _Avoid_: Session, call
+
+**Stay connected**:
+A **Bookmark**'s switch that has the app keep a **Connection** to its server whenever it is running. On for every bookmark until turned off, and kept on this computer only. A server that wants its password and has no **Saved password**, or whose certificate the person hasn't confirmed, waits for them with a mark in the **Server rail**.
+_Avoid_: Connect on startup (an older mark, which only says where a launch goes), auto-connect
+
+**Saved password**:
+A **Voice server**'s password that the person had the app keep, so that it connects without asking. Off for every **Bookmark** until turned on. Encrypted, on this computer only, for one account and one server's identity; never synced or shown.
+_Avoid_: Remembered password, stored login
 
 **Channel**:
 A named place on a **Voice server** where people talk, with its own text chat. A connected person sits in one channel or in none. Where the difference matters it is called a voice channel, as opposed to a **Text channel**.
@@ -157,12 +165,20 @@ A link that lets people join a **Voice server** without typing its address, chec
 _Avoid_: Join link, server link, invite code; short link, unless set against the direct one
 
 **Bookmark**:
-A **Voice server** the person keeps so they can return in one click, with its name and address. Up to 20; the name and address sync between one account's devices. Bookmarks sit in **Bookmark folders** or loose below them, and one may connect on startup.
+A **Voice server** the person keeps so they can return in one click, with its name and address. Up to 20; the name and address sync between one account's devices. Bookmarks sit in **Bookmark folders** or loose below them, and each **Stays connected** unless that is turned off.
 _Avoid_: Saved server, favourite
 
 **Bookmark folder**:
 A named group of **Bookmarks**, one level deep, kept on this computer only along with their order and each bookmark's default channel.
 _Avoid_: Group, category (a category groups **Channels**)
+
+**Server rail**:
+The column down the left of the window, in both modes, with Messages, **All servers**, a button for each **Bookmark** in its folders' order, and one to add a server or folder. Each server's button has marks for its unread mentions, its other unread messages and its **Connection**, and a sign on the one voice is on. Clicking a server shows it and changes no **Connection**. Only shown while signed in.
+_Avoid_: Server list, dock, sidebar (that is the column with a server's **Channels**)
+
+**All servers**:
+The page with every **Bookmark** in its folder: how many people are online and which voice **Channels** there are. A connected server's row is live. While the page is on screen the app asks the others for their count, and shows their channels as they were at the last visit.
+_Avoid_: Server browser, directory (it lists only the person's own bookmarks)
 
 **Watch together**:
 A YouTube, SoundCloud or Twitch link played in step for the people in a voice **Channel** who join it, each in the provider's own player. Twitch needs a **Voice server** with that **Feature**, and an app that plays it for everyone watching; a live channel is only played and paused together, as it has no position. One person at a time is in control of play, pause, seeking and the queue; they can hand control to another viewer, and it passes to the earliest viewer when they leave. Only the queue and where playback is are shared, through the **Voice server**, and nothing of it is stored.

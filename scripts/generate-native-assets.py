@@ -44,6 +44,8 @@ GLYPHS = {
     "music_note": '<circle cx="9" cy="17.5" r="3"/><path d="M12 17.5V4h6v4h-6"/>',
     "bookmark_remove": '<path d="M17 12v8l-5.5-2.5L6 20V6a2 2 0 0 1 2-2h4"/><path d="M15 6h6"/>',
     "create_new_folder": '<path d="M3 7a2 2 0 0 1 2-2h4.5l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 10.5v5M9.5 13h5"/>',
+    # Bookmarks in no folder (the Material font here has no folder_off).
+    "folder_off": '<path d="M10.5 6 9.5 5H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h12M11.5 7H19a2 2 0 0 1 2 2v8c0 .5-.2 1-.5 1.3"/><path d="M4 3.5 20.5 20"/>',
     "check_box": '<rect x="4" y="4" width="16" height="16" rx="2"/><path d="m8 12.2 2.8 2.8L16 9.5"/>',
     "check_box_outline_blank": '<rect x="4" y="4" width="16" height="16" rx="2"/>',
     "coffee": '<path d="M4 5h13v7a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5z"/><path d="M17 7h1.5a2.5 2.5 0 0 1 0 5H17M4 20h14"/>',

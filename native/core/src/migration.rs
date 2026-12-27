@@ -84,13 +84,33 @@ pub struct NativeProfile {
     /// their keys. Held while the kept ones are read or changed.
     pub(crate) invites:
         std::sync::Mutex<std::collections::HashMap<String, crate::invite::Refusals>>,
-    mute: std::sync::Mutex<Option<(bool, bool)>>,
+    /// The saved server passwords that were refused while this runs, by
+    /// their keys. Held while the kept ones are read or changed.
+    pub(crate) passwords: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Mute and deafen, and the audio choices, as last set in this run: a
+    /// session takes them up when it goes into voice.
+    voice_now: std::sync::Mutex<VoiceNow>,
+    /// Held while voice settings are read, changed and saved.
+    pub(crate) changing: std::sync::Mutex<()>,
+    /// Held while the saved servers or how they are arranged are changed.
+    /// Taken before the account's lock, never after it.
+    pub(crate) edits: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// The queue every sign-in to a voice server goes through.
+    pub(crate) logins: crate::logins::Logins,
+    /// Saved servers the account no longer has, by address, kept because
+    /// they were connected at the last sync.
+    pub(crate) kept_open: std::sync::Mutex<Vec<String>>,
     pub(crate) settings: std::sync::Mutex<crate::settings::Cached>,
     /// The Server logs kept here. Before the lock, which it needs held to
     /// finish writing.
     pub(crate) server_logs: crate::moderation::HeldLogs,
     _lock: File,
 }
+
+type VoiceNow = (
+    Option<(bool, bool)>,
+    Option<crate::audio_profile::AudioPrefs>,
+);
 
 impl NativeProfile {
     /// Call before creating a window or starting any connection attempt.
@@ -111,7 +131,12 @@ impl NativeProfile {
                 devices: Default::default(),
                 epochs: Default::default(),
                 invites: Default::default(),
-                mute: Default::default(),
+                passwords: Default::default(),
+                voice_now: Default::default(),
+                changing: Default::default(),
+                edits: Default::default(),
+                logins: Default::default(),
+                kept_open: Default::default(),
                 settings: Default::default(),
                 server_logs: Default::default(),
                 _lock: lock,
@@ -129,7 +154,12 @@ impl NativeProfile {
             devices: Default::default(),
             epochs: Default::default(),
             invites: Default::default(),
-            mute: Default::default(),
+            passwords: Default::default(),
+            voice_now: Default::default(),
+            changing: Default::default(),
+            edits: Default::default(),
+            logins: Default::default(),
+            kept_open: Default::default(),
             settings: Default::default(),
             server_logs: Default::default(),
             _lock: lock,
@@ -206,6 +236,7 @@ impl NativeProfile {
             .servers
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = next.into();
+        self.prune_passwords();
         Ok(())
     }
 
@@ -383,7 +414,7 @@ impl NativeProfile {
     /// Whether voice starts muted and deafened. Imported push-to-talk users
     /// start muted until they explicitly unmute in the native app.
     pub(crate) fn starts_muted(&self) -> (bool, bool) {
-        if let Some(saved) = *self.mute.lock().unwrap_or_else(|p| p.into_inner()) {
+        if let Some(saved) = self.voice_now().0 {
             return saved;
         }
         let prefs = (self.imported.as_ref())
@@ -404,12 +435,24 @@ impl NativeProfile {
     /// When the person keeps them (`VoiceSettings::remember_mute`), they
     /// are saved for the next launch too.
     pub(crate) fn remember_mute(&self, muted: bool, deafened: bool) {
-        *self.mute.lock().unwrap_or_else(|p| p.into_inner()) = Some((muted, deafened));
-        let mut saved = self.voice_settings();
+        (self.voice_now.lock().unwrap_or_else(|p| p.into_inner())).0 = Some((muted, deafened));
+        let saved = self.voice_settings();
         if saved.remember_mute && (saved.muted, saved.deafened) != (muted, deafened) {
-            (saved.muted, saved.deafened) = (muted, deafened);
-            let _ = self.save_voice_settings(&saved);
+            let _ = self.change_voice_settings(|saved| {
+                (saved.muted, saved.deafened) = (muted, deafened);
+            });
         }
+    }
+
+    pub(crate) fn voice_now(&self) -> VoiceNow {
+        self.voice_now
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn set_audio_now(&self, audio: crate::audio_profile::AudioPrefs) {
+        (self.voice_now.lock().unwrap_or_else(|p| p.into_inner())).1 = Some(audio);
     }
 
     /// Delete this computer's device and text keys for an account on a
@@ -943,27 +986,48 @@ mod tests {
             .unwrap();
         let discovery = crate::discovery::Discovery::new(profile.clone()).unwrap();
         // A session is open on Work: Home may go, Work itself may not yet.
-        let session = discovery.hold();
+        let session = discovery.hold("Work:9000");
         assert_eq!(
-            discovery.block_on(discovery.remove("work:9000", false)),
+            discovery.block_on(discovery.remove("work:9000")),
             Err(Failure::Busy)
         );
-        assert_eq!(
-            discovery.block_on(discovery.remove("home:9987", true)),
-            Ok(())
-        );
+        assert_eq!(discovery.block_on(discovery.remove("home:9987")), Ok(()));
         // The session still finds its server, now in the first place.
         assert_eq!(profile.server_names(), ["Work"]);
         assert_eq!(profile.servers().at("work:9000"), Some(0));
         drop(session);
+        // Every bookmark stays connected until the person says otherwise, the
+        // choice is kept, and it goes with the bookmark.
+        assert_eq!(discovery.staying(), ["work:9000"]);
+        let set = |address: &str, on| {
+            discovery.block_on(discovery.set_stay_connected(address.into(), on))
+        };
+        assert_eq!(set("home:9987", false), Err(Failure::InvalidBookmark));
+        assert_eq!(set("work:9000", false), Ok(()));
+        assert!(!discovery.stay_connected("work:9000") && discovery.staying().is_empty());
+        discovery
+            .block_on(discovery.edit("work:9000", "Work", "office:9000"))
+            .unwrap();
+        assert!(!discovery.stay_connected("office:9000"));
+        discovery
+            .block_on(discovery.edit("office:9000", "Work", "work:9000"))
+            .unwrap();
+        // The old mark for startup limits nothing, and stays as it was.
+        assert_eq!(set("work:9000", true), Ok(()));
+        discovery
+            .block_on(discovery.add("later:1", "Later"))
+            .unwrap();
+        discovery
+            .block_on(discovery.set_startup(Some("later:1".into())))
+            .unwrap();
+        assert_eq!(discovery.staying(), ["work:9000", "later:1"]);
+        assert_eq!(profile.startup_target().unwrap().index, 1);
+        discovery.block_on(discovery.remove("later:1")).unwrap();
         // The last one can go too, and a second removal finds nothing.
-        assert_eq!(
-            discovery.block_on(discovery.remove("work:9000", false)),
-            Ok(())
-        );
+        assert_eq!(discovery.block_on(discovery.remove("work:9000")), Ok(()));
         assert!(profile.server_names().is_empty());
         assert_eq!(
-            discovery.block_on(discovery.remove("work:9000", false)),
+            discovery.block_on(discovery.remove("work:9000")),
             Err(Failure::InvalidBookmark)
         );
         drop(discovery);

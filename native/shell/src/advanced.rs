@@ -206,10 +206,7 @@ fn debug_diagnostics(
         servers.discovery.names().len()
     );
     let voice = voice.upgrade();
-    let Some(view) = voice
-        .as_ref()
-        .and_then(|voice| voice.read(cx).connected_view())
-    else {
+    let Some(view) = voice.as_ref().and_then(|voice| voice.read(cx).voice_view()) else {
         text.push_str(&servers.diagnostics());
         return text;
     };

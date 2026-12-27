@@ -12,7 +12,10 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use invid_engine::{handoff::Store, identity, transport::Transport};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 use zeroize::Zeroize;
 
 #[derive(Deserialize, Serialize)]
@@ -163,6 +166,42 @@ impl Device {
     }
 }
 
+/// Runs work that may wait for the system's key store, without holding up
+/// the other sessions on this thread: one of them may be in voice.
+fn aside<T>(work: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
+    }
+}
+
+/// What a sign-in shows to be let in, besides who the person is.
+#[derive(Clone, Copy, Default)]
+struct Proof<'a> {
+    /// The password the person typed.
+    password: Option<&'a str>,
+    /// The one saved for the server, sent only where it asks for one.
+    saved: Option<&'a crate::server_password::KeptPassword>,
+    /// An invite's token.
+    invite: Option<&'a str>,
+}
+
+impl Proof<'_> {
+    /// The password to send a server that was just verified.
+    fn password_for(
+        &self,
+        server: &crate::discovery::Verified<'_>,
+    ) -> Option<zeroize::Zeroizing<String>> {
+        let saved = || {
+            (self.saved)
+                .filter(|_| server.status.password_required)
+                .and_then(|kept| kept.sent_to(server.server_id()))
+        };
+        (self.password.or_else(saved)).map(|p| zeroize::Zeroizing::new(p.to_owned()))
+    }
+}
+
 impl NativeProfile {
     #[cfg(test)]
     pub(crate) fn device(&self, index: usize, user: u64) -> Result<Device, Error> {
@@ -229,13 +268,19 @@ impl NativeProfile {
         F: FnOnce(String) -> Fut,
         Fut: Future<Output = Result<zeroize::Zeroizing<String>, Error>>,
     {
-        self.connect_with(&self.servers(), index, user, password, None, issue)
+        let proof = Proof {
+            password,
+            ..Default::default()
+        };
+        self.connect_with(&self.servers(), index, user, proof, issue)
             .await
     }
 
-    /// As `connect_imported`, with the invite kept from joining by a link
-    /// when no password is given. Where the server refuses it, the connection
-    /// is tried once more without it, and it is not sent again for a day.
+    /// As `connect_imported`, with what is kept here for the server when no
+    /// password is given: the invite from joining by a link, and the saved
+    /// password. Where the server refuses the invite, the connection is
+    /// tried once more without it, and it is not sent again for a day; a
+    /// saved password that is refused isn't sent again while the app runs.
     pub async fn connect_saved<F, Fut>(
         &self,
         index: usize,
@@ -285,15 +330,20 @@ impl NativeProfile {
         use crate::invite::Stand;
         let servers = self.servers();
         if password.is_some() {
-            return self
-                .connect_with(&servers, index, user, password, None, issue)
-                .await;
+            let proof = Proof {
+                password,
+                ..Default::default()
+            };
+            return self.connect_with(&servers, index, user, proof, issue).await;
         }
         // Discovery refuses a server that is not this one, before the invite
         // is sent.
         let bookmark = servers.bookmarks().get(index);
         let id = bookmark.and_then(|b| b.server_id.clone());
         let pin = bookmark.and_then(|b| b.pin);
+        let address = bookmark.map(|b| format!("{}:{}", b.host, b.port));
+        let own = (address.as_deref()).and_then(|a| self.server_password(a, user));
+        let refused = AtomicBool::new(false);
         let saved = id.as_deref().and_then(|id| self.invite(id, user));
         // One for another certificate than the bookmark's is not this
         // server's.
@@ -308,15 +358,41 @@ impl NativeProfile {
                 .map_err(Error::Discovery)?
                 .member_invites;
         let (servers, issue, id) = (&servers, &issue, &id);
+        let (address, own, refused) = (address.as_deref(), own.as_ref(), &refused);
         let attempt = |stand| async move {
-            let invite = match stand {
-                Stand::Kept => kept,
-                Stand::Nothing => None,
-                Stand::Opened => opened,
+            let proof = match stand {
+                Stand::Kept => Proof {
+                    invite: kept,
+                    ..Default::default()
+                },
+                // Without an invite, so with the password if one is saved.
+                Stand::Nothing => Proof {
+                    saved: own,
+                    ..Default::default()
+                },
+                Stand::Opened => Proof {
+                    invite: opened,
+                    ..Default::default()
+                },
             };
-            let result = self
-                .connect_with(servers, index, user, None, invite, issue)
-                .await;
+            let result = self.connect_with(servers, index, user, proof, issue).await;
+            if stand == Stand::Nothing
+                && let (Some(address), Some(own)) = (address, own)
+            {
+                match &result {
+                    Err(Error::WrongPassword) => {
+                        self.refuse_password(address, user, own);
+                        refused.store(true, Ordering::Relaxed);
+                        return Err(Error::PasswordRequired);
+                    }
+                    Ok(peer) if own.unbound() => {
+                        if let Some(server) = peer.hello["server"]["id"].as_str() {
+                            let _ = self.bind_password(address, user, own, server);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             if stand == Stand::Kept
                 && matches!(result, Err(Error::InviteInvalid(_)))
                 && let Some(id) = id
@@ -326,7 +402,16 @@ impl NativeProfile {
             result
         };
         let (used, mut peer) =
-            crate::invite::with_invites(kept.is_some(), opened.is_some(), free, attempt).await?;
+            crate::invite::with_invites(kept.is_some(), opened.is_some(), free, attempt)
+                .await
+                .map_err(|error| match error {
+                    Error::PasswordRequired | Error::InviteOver
+                        if refused.load(Ordering::Relaxed) =>
+                    {
+                        Error::SavedPasswordOver
+                    }
+                    error => error,
+                })?;
         if used == Stand::Kept
             && let (Some(id), Some(invite)) = (id, &saved)
             && invite.refused.is_some()
@@ -362,33 +447,73 @@ impl NativeProfile {
     {
         use crate::discovery::Failure;
         let link = &preview.link;
+        let refused = |e| {
+            Error::Discovery(match e {
+                crate::invite::JoinError::Changed | crate::invite::JoinError::Distrusted => {
+                    Failure::Changed(link.fingerprint)
+                }
+                crate::invite::JoinError::Full => Failure::InvalidBookmark,
+                crate::invite::JoinError::Failed(failure) => failure,
+            })
+        };
         let invited = self
             .servers()
             .invited(link, &preview.id, &preview.name, preview.certificate)
-            .map_err(|e| {
-                Error::Discovery(match e {
-                    crate::invite::JoinError::Changed | crate::invite::JoinError::Distrusted => {
-                        Failure::Changed(link.fingerprint)
-                    }
-                    crate::invite::JoinError::Full => Failure::InvalidBookmark,
-                    crate::invite::JoinError::Failed(failure) => failure,
-                })
-            })?;
+            .map_err(refused)?;
+        let proof = Proof {
+            invite: Some(link.token()),
+            ..Default::default()
+        };
         let peer = self
-            .connect_with(
-                &invited.servers,
-                invited.index,
-                user,
-                None,
-                Some(link.token()),
-                issue,
-            )
+            .connect_with(&invited.servers, invited.index, user, proof, issue)
             .await?;
-        self.replace_servers(invited.keep)
-            .map_err(|_| Error::Discovery(Failure::Storage))?;
+        // The list may have changed while the server was asked: what is
+        // saved is worked out again from the one there is now.
+        let saved = async {
+            let _edit = self.edits.lock().await;
+            let invited = self
+                .servers()
+                .invited(link, &preview.id, &preview.name, preview.certificate)
+                .map_err(refused)?;
+            self.replace_servers(invited.keep)
+                .map_err(|_| Error::Discovery(Failure::Storage))
+        }
+        .await;
+        if let Err(error) = saved {
+            peer.transport.shutdown().await;
+            return Err(error);
+        }
         // Without it the server asks for its password another time.
         let _ = self.keep_invite(&preview.id, user, link.token());
         Ok(peer)
+    }
+
+    /// Asks the server whether signing in is worth it, before a place in the
+    /// queue and a voice pass are spent on it: it has to answer, be the one
+    /// saved and not want a password that only the person can give.
+    pub(crate) async fn worth_connecting(
+        &self,
+        index: usize,
+        user: u64,
+        password: bool,
+    ) -> Result<(), Error> {
+        let servers = self.servers();
+        let found = servers.verify(index).await.map_err(Error::Discovery)?;
+        if !found.status.password_required || password {
+            return Ok(());
+        }
+        let bookmark = servers.bookmarks().get(index);
+        let own =
+            bookmark.and_then(|b| self.server_password(&format!("{}:{}", b.host, b.port), user));
+        if own.is_some_and(|own| own.sent_to(found.server_id()).is_some()) {
+            return Ok(());
+        }
+        let id = bookmark.and_then(|b| b.server_id.as_deref());
+        let invite = id.and_then(|id| self.invite(id, user));
+        match crate::invite::sent(invite.as_ref(), None, now_ms()) {
+            (Some(_), _) => Ok(()),
+            (None, _) => Err(Error::PasswordRequired),
+        }
     }
 
     async fn connect_with<F, Fut>(
@@ -396,8 +521,7 @@ impl NativeProfile {
         servers: &crate::Servers,
         index: usize,
         user: u64,
-        password: Option<&str>,
-        invite: Option<&str>,
+        proof: Proof<'_>,
         issue: F,
     ) -> Result<Connected, Error>
     where
@@ -405,7 +529,7 @@ impl NativeProfile {
         Fut: Future<Output = Result<zeroize::Zeroizing<String>, Error>>,
     {
         let bookmark = servers.bookmarks().get(index).ok_or(Error::Invalid)?;
-        let device = self.device_for(bookmark, user)?;
+        let device = aside(|| self.device_for(bookmark, user))?;
         let (device, id) = tokio::task::spawn_blocking(move || {
             let id = device.verify()?;
             Ok::<_, Error>((device, id))
@@ -420,7 +544,11 @@ impl NativeProfile {
         )
         .await
         .map_err(|_| Error::Timeout)??;
-        let grant = destination.login(user, id, &pass, password, invite).await?;
+        // Only now is it known who the server is: one that shows another
+        // certificate or identity got no further than `verify`.
+        let password = proof.password_for(&destination);
+        let password = password.as_ref().map(|p| p.as_str());
+        let grant = (destination.login(user, id, &pass, password, proof.invite)).await?;
         drop(pass);
         let mut peer = grant.open().await?;
         let mut input = b"invid-device-proof-v2\n".to_vec();
@@ -441,11 +569,13 @@ impl NativeProfile {
         .map_err(|_| Error::Credential)??;
         // Pins this computer already holds for the server, read before any
         // roster can arrive. A damaged pin file ends the attempt.
-        peer.pins = Some(
-            crate::pins::Pins::open(self, &address, user, device.bundle.clone())
-                .map_err(|_| Error::Credential)?,
-        );
-        peer.epochs = crate::text::load(self, &address, user).map_err(|_| Error::Credential)?;
+        let (pins, epochs) = aside(|| {
+            let pins = crate::pins::Pins::open(self, &address, user, device.bundle.clone())?;
+            Ok::<_, std::io::Error>((pins, crate::text::load(self, &address, user)?))
+        })
+        .map_err(|_| Error::Credential)?;
+        peer.pins = Some(pins);
+        peer.epochs = epochs;
         peer.device = Some(device);
         tokio::time::timeout(Duration::from_secs(10), async {
             Transport::write(&mut peer.transport.send, &request)

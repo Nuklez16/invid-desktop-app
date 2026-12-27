@@ -34,10 +34,12 @@ impl ServerList {
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |view, cx| {
-                if result == Ok(true)
+                // Known to be in step, or not to be now: the servers that stay
+                // connected are opened either way.
+                if !matches!(result, Err(SyncError::SignedOut))
                     && let Some(voice) = view.voice.as_ref().and_then(|voice| voice.upgrade())
                 {
-                    voice.update(cx, |voice, cx| voice.saved_servers_changed(cx));
+                    voice.update(cx, |voice, cx| voice.synced(cx));
                 }
                 view.sync_error = result.err().filter(|e| *e != SyncError::SignedOut);
                 view.sync_ok = result.is_ok();
@@ -345,7 +347,7 @@ fn wire_messages(
         root.on_voice_shown(
             move |window, cx| {
                 if let Some(voice) = voice.upgrade() {
-                    window.focus(&gpui::Focusable::focus_handle(voice.read(cx), cx), cx);
+                    voice.update(cx, |v, cx| v.take_focus(window, cx));
                 }
             },
             window,

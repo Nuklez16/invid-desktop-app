@@ -195,6 +195,16 @@ impl NativeProfile {
     pub fn save_link_previews(&self, on: bool) -> io::Result<()> {
         self.save_setting("linkPreviews", Value::Bool(on))
     }
+
+    /// Whether channel chat's message box shows formatting as it is typed
+    /// (on unless turned off).
+    pub fn formatting_as_typed(&self) -> bool {
+        self.setting("formattingAsTyped") != Some(Value::Bool(false))
+    }
+
+    pub fn save_formatting_as_typed(&self, on: bool) -> io::Result<()> {
+        self.save_setting("formattingAsTyped", Value::Bool(on))
+    }
 }
 
 #[cfg(test)]
@@ -253,12 +263,15 @@ mod tests {
         };
         profile.save_message_prefs(chosen).unwrap();
         profile.save_details_open(true).unwrap();
+        assert!(profile.formatting_as_typed());
+        profile.save_formatting_as_typed(false).unwrap();
         drop(profile);
         let sealed = std::fs::read(root.join(FILE)).unwrap();
         assert!(!sealed.windows(12).any(|w| w == b"soundFocused"));
         let reopened = NativeProfile::open(root).unwrap();
         assert_eq!(reopened.message_prefs(), chosen);
         assert!(reopened.details_open());
+        assert!(!reopened.formatting_as_typed());
         drop(reopened);
         // A damaged file is never replaced; reads fall back to the import.
         std::fs::write(root.join(FILE), b"damaged").unwrap();

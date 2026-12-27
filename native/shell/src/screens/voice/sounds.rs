@@ -54,7 +54,6 @@ pub struct Sounds {
     pub packs: Vec<(String, String)>,
     pub player: Player,
     pub output: String,
-    seq: Sequence,
 }
 
 /// A connection settling: from its first view until the join that is part of
@@ -92,7 +91,7 @@ impl Sequence {
     }
 
     /// Whether the connection is still settling, when only Connected plays.
-    fn settling(&self, now: Instant) -> bool {
+    pub fn settling(&self, now: Instant) -> bool {
         !self.ready
             || self
                 .settle
@@ -177,7 +176,6 @@ impl Sounds {
             packs: profile.sound_packs(),
             player: Player::start(profile),
             output: profile.audio_prefs().output_id,
-            seq: Sequence::default(),
         };
         // Ready for the first sound, whenever it comes.
         this.warm();
@@ -193,46 +191,37 @@ impl Sounds {
         self.player.play(&self.prefs, id, false, &self.output);
     }
 
-    /// A sound for something outside the view (a file transfer): not
-    /// while a connection settles, when only Connected plays.
-    pub fn cue(&self, id: &str) {
-        if !self.seq.settling(Instant::now()) {
-            self.play(id);
-        }
-    }
-
-    /// This device sent a channel change: the change to its own channel
-    /// that follows is not someone else's.
-    pub fn changing(&self) {
-        self.seq.changing(Instant::now());
-    }
-
-    /// The connection ended or was lost: one sound, then quiet until the
-    /// next connection.
-    pub fn end(&mut self, reason: &str, quiet: bool) {
-        if self.seq.was_ready() && !quiet {
+    /// The connection `seq` follows ended or was lost: one sound, then
+    /// quiet until the next connection.
+    pub fn end(&self, seq: &mut Sequence, reason: &str, quiet: bool) {
+        if seq.was_ready() && !quiet {
             self.play(reason);
         }
-        self.seq.reset();
+        seq.reset();
     }
 
-    /// The automatic join that is part of connecting was sent: it stays
-    /// silent.
-    pub fn expect_join(&mut self) {
-        self.seq.expect_join();
-    }
-
-    /// The sound for what changed between two views, if any.
-    pub fn voice_feedback(&mut self, view: &View, old: Option<&View>, quiet: bool) {
+    /// Plays through the output device `view` says is chosen.
+    pub fn follow_output(&mut self, view: &View) {
         let v = &view.voice;
         self.output = v.audio.resolve_opt(v.devices.as_deref(), false).to_owned();
-        let event = self.seq.step(view, old, Instant::now());
-        if let Some(event) = event
-            && !quiet
-        {
-            self.play(event);
-        }
     }
+}
+
+/// Whether a change on a server that voice isn't on is heard: what someone
+/// asked of this person, and the answers to what they did there. The rest
+/// is about a voice channel, or this device's own microphone and sound,
+/// which every connected server is told of at once.
+pub fn heard_without_voice(event: &str) -> bool {
+    matches!(
+        event,
+        "poke"
+            | "no_permission"
+            | "error"
+            | "message_sent"
+            | "channel_created"
+            | "channel_deleted"
+            | "channel_edited"
+    )
 }
 
 /// The sound for a refusal shown to the person.

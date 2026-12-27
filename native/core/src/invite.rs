@@ -284,7 +284,25 @@ pub(crate) fn invites(value: &Value) -> Vec<Invite> {
         .collect()
 }
 
-/// Where this session reached its server: what a link names besides the token.
+/// The public address a server's owner set (the feature `server.address`),
+/// for people to reach it by from anywhere.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicAddress {
+    pub host: String,
+    pub port: u16,
+}
+
+impl PublicAddress {
+    /// Reads `{ "host", "port" }`; None for one that no link could carry.
+    pub(crate) fn read(v: &Value) -> Option<Self> {
+        let host = v["host"].as_str()?.to_ascii_lowercase();
+        crate::valid_endpoint(&host)?;
+        let port = v["port"].as_u64().and_then(|p| u16::try_from(p).ok())?;
+        (port != 0).then_some(Self { host, port })
+    }
+}
+
+/// How people reach a server: what a link names besides the token.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reached {
     pub host: String,
@@ -293,6 +311,18 @@ pub struct Reached {
 }
 
 impl Reached {
+    /// The same server at the public address it gave, if it gave one.
+    pub(crate) fn at(&self, public: Option<&PublicAddress>) -> Self {
+        match public {
+            Some(PublicAddress { host, port }) => Self {
+                host: host.clone(),
+                port: *port,
+                fingerprint: self.fingerprint,
+            },
+            None => self.clone(),
+        }
+    }
+
     /// The link for one of this server's invites.
     pub fn link(&self, token: &str) -> Option<Link> {
         Link::new(&self.host, self.port, self.fingerprint, token)
@@ -882,7 +912,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn saved(host: &str, pin: Option<[u8; 32]>, id: Option<&str>) -> Bookmark {
+    pub(crate) fn saved(host: &str, pin: Option<[u8; 32]>, id: Option<&str>) -> Bookmark {
         Bookmark {
             host: host.into(),
             port: NonZeroU16::new(9987).unwrap(),
@@ -893,7 +923,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn servers(list: Vec<Bookmark>) -> Servers {
+    pub(crate) fn servers(list: Vec<Bookmark>) -> Servers {
         Servers::checked(list, None).unwrap()
     }
 
@@ -1070,6 +1100,72 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn a_link_uses_the_public_address_the_server_gave() {
+        use crate::community::Community;
+        let mut view = Community::default();
+        assert_eq!(view.invite_address(), None);
+        view.reached = Some(Reached {
+            host: "192.168.1.20".into(),
+            port: 9987,
+            fingerprint: FP,
+        });
+        let link = |view: &Community| {
+            let at = view.invite_address().unwrap();
+            let link = at.link(TOKEN).unwrap();
+            // Never one the app would refuse to open.
+            assert_eq!(Link::parse(&link.url()).as_ref(), Some(&link));
+            assert_eq!((link.fingerprint, link.token()), (FP, TOKEN));
+            assert_eq!(at.is_local(), link.is_local());
+            (link.address(), link.is_local())
+        };
+        // An older server gives none: the address dialled, as before.
+        assert_eq!(link(&view), ("192.168.1.20:9987".into(), true));
+        for (given, address) in [
+            (
+                json!({"host":"Voice.Example.com","port":9987}),
+                "voice.example.com:9987",
+            ),
+            (json!({"host":"203.0.113.10","port":1}), "203.0.113.10:1"),
+            (
+                json!({"host":"2001:db8::1","port":65535}),
+                "2001:db8::1:65535",
+            ),
+        ] {
+            view.server.address = PublicAddress::read(&given);
+            assert_eq!(link(&view), (address.into(), false), "{given}");
+        }
+        // Its owner knows best where a server on a private network is.
+        view.server.address = PublicAddress::read(&json!({"host":"100.64.0.7","port":9987}));
+        assert_eq!(link(&view), ("100.64.0.7:9987".into(), true));
+        view.server.address = None;
+        assert_eq!(link(&view), ("192.168.1.20:9987".into(), true));
+    }
+
+    #[test]
+    fn a_public_address_no_link_could_use_is_ignored() {
+        for bad in [
+            json!(null),
+            json!("voice.example.com:9987"),
+            json!({}),
+            json!({"host":"voice.example.com"}),
+            json!({"host":"voice.example.com","port":0}),
+            json!({"host":"voice.example.com","port":65536}),
+            json!({"host":"voice.example.com","port":-1}),
+            json!({"host":"voice.example.com","port":"9987"}),
+            json!({"host":7,"port":9987}),
+            json!({"host":"","port":9987}),
+            json!({"host":"voice.example.com:9987","port":9987}),
+            json!({"host":"voice.example.com/x","port":9987}),
+            json!({"host":"voice.example.com&t=x","port":9987}),
+            json!({"host":"voice\u{202E}.example.com","port":9987}),
+            json!({"host":"[2001:db8::1]","port":9987}),
+            json!({"host":"a.".repeat(200),"port":9987}),
+        ] {
+            assert_eq!(PublicAddress::read(&bad), None, "{bad}");
+        }
+    }
+
     /// A certificate and its key: one a public authority vouches for as
     /// `localhost` (`voice_tls` trusts invite/testdata/ca.pem in tests), and
     /// one nobody known does.
@@ -1084,7 +1180,17 @@ pub(crate) mod tests {
     );
 
     /// A server's `/api/info` on a local port, and its certificate.
-    pub(crate) async fn server((leaf, key): Pair) -> (u16, [u8; 32]) {
+    pub(crate) async fn server(pair: Pair) -> (u16, [u8; 32]) {
+        // Nobody signs in here.
+        server_with(pair, |body| panic!("a sign-in: {body}")).await
+    }
+
+    /// As `server`, with `login` answering each sign-in's body: the status
+    /// and body to give back.
+    pub(crate) async fn server_with(
+        (leaf, key): Pair,
+        login: impl Fn(Value) -> (u16, Value) + Send + 'static,
+    ) -> (u16, [u8; 32]) {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let leaf = CertificateDer::from_pem_slice(leaf).unwrap();
@@ -1105,17 +1211,37 @@ pub(crate) mod tests {
                 let Ok(mut tls) = acceptor.accept(tcp).await else {
                     continue;
                 };
-                let mut head = [0; 4096];
-                let n = tls.read(&mut head).await.unwrap();
-                let head = String::from_utf8_lossy(&head[..n]).into_owned();
-                // The invite is not shown to a server before the person agrees.
-                assert!(head.starts_with("GET /api/info ") && !head.contains(TOKEN));
-                let body = json!({"protocol":2,"serverId":"srv","passwordRequired":true,
-                    "online":3,"maxUsers":64,"version":"1.7.0","name":"Night\u{202e} Owls",
-                    "features":["invite","invite.member"]})
-                .to_string();
+                let mut asked = Vec::new();
+                let (head, body) = loop {
+                    let mut piece = [0; 4096];
+                    let n = tls.read(&mut piece).await.unwrap();
+                    asked.extend_from_slice(&piece[..n]);
+                    let text = String::from_utf8_lossy(&asked).into_owned();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        assert!(n > 0, "half a request");
+                        continue;
+                    };
+                    let whole = (head.lines())
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .map_or(0, |(_, n)| n.trim().parse().unwrap());
+                    if body.len() >= whole {
+                        break (head.to_owned(), body.to_owned());
+                    }
+                };
+                let (status, body) = if head.starts_with("GET /api/info ") {
+                    // The invite is not shown to a server before the person agrees.
+                    assert!(!head.contains(TOKEN));
+                    let info = json!({"protocol":2,"serverId":"srv","passwordRequired":true,
+                        "online":3,"maxUsers":64,"version":"1.7.0","name":"Night\u{202e} Owls",
+                        "features":["invite","invite.member"]});
+                    (200, info)
+                } else {
+                    login(serde_json::from_str(&body).unwrap())
+                };
+                let body = body.to_string();
                 let reply = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} Answer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = tls.write_all(reply.as_bytes()).await;

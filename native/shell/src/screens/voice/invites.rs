@@ -137,6 +137,15 @@ const MAYBE_CHANNEL: &str =
 /// Said of the one that is open now.
 const HERE: &str = "You're connected to this server now, so this only shows it.";
 
+/// Said of one that is open now and tells where the invite leads.
+const HERE_LEADS: &str =
+    "You're connected to this server now. This opens the invite's channel, if it's for one.";
+
+/// Which channel the invite is for isn't known before it is opened.
+fn leaving((channel, server): &(String, String)) -> String {
+    format!("If the invite is for a voice channel, you'll leave {channel} on {server}.")
+}
+
 /// The dialog for the link that was opened, if one is.
 pub(super) fn join_dialog(
     screen: &VoiceScreen,
@@ -235,12 +244,15 @@ pub(super) fn join_dialog(
         Step::Offered if let Some(saved) = known => {
             let mut rows = vec![server(&saved, format!("Saved here as {saved}."))];
             rows.push(quiet(
-                if lands.is_some() { HERE } else { MAYBE_CHANNEL }.into(),
+                match lands {
+                    Some(true) => HERE_LEADS,
+                    Some(false) => HERE,
+                    None => MAYBE_CHANNEL,
+                }
+                .into(),
             ));
-            if let Some(other) = leaves {
-                rows.push(quiet(format!(
-                    "You can be on one server at a time. Opening this one leaves {other}."
-                )));
+            if let Some(leaves) = &leaves {
+                rows.push(quiet(leaving(leaves)));
             }
             dialog("Open this invite?".into())
                 .child(body(rows))
@@ -265,10 +277,8 @@ pub(super) fn join_dialog(
             .footer(go("Join", cx).disabled(true)),
         Step::Ready(p) => {
             let mut rows = vec![server(&p.name, online(p.online))];
-            if let Some(other) = leaves {
-                rows.push(quiet(format!(
-                    "You can be on one server at a time. Joining this one leaves {other}."
-                )));
+            if let Some(leaves) = &leaves {
+                rows.push(quiet(leaving(leaves)));
             }
             if let Some(saved) = known {
                 let saved = format!("You have this server saved as {saved}.");
@@ -285,7 +295,7 @@ pub(super) fn join_dialog(
                 );
             }
             rows.push(quiet(
-                "You join as your Invid account. The server sees your name and picture, never your password or session.".into(),
+                "You join as your Invid account. The server sees your name and picture, never your Invid password or session.".into(),
             ));
             dialog(ask(&p.name))
                 .child(body(rows))
@@ -426,6 +436,8 @@ pub struct InviteEditor {
     /// Creating: the connection, and the last result before it was asked.
     waiting: Option<(u64, u64)>,
     made: Option<Invite>,
+    /// The direct link `shared` was made from.
+    shared_from: Option<String>,
     shared: Shared,
     /// Asks the website for its short link.
     shorten: Option<Task<()>>,
@@ -467,6 +479,7 @@ impl InviteEditor {
             listed: None,
             waiting: None,
             made: None,
+            shared_from: None,
             shared: Shared::Making,
             shorten: None,
             dropped: HashSet::new(),
@@ -498,6 +511,14 @@ impl InviteEditor {
             session.drop_short_links(over.clone());
             self.dropped.extend(over);
         }
+        // The server's public address was set or changed: its link moves too.
+        let moved = (self.made.clone())
+            .filter(|_| self.waiting.is_none())
+            .filter(|made| direct(view, made).map(|l| l.url()) != self.shared_from);
+        if let Some(invite) = moved {
+            self.show_made(invite, cx);
+            return;
+        }
         let Some((asked_on, before)) = self.waiting else {
             return;
         };
@@ -522,8 +543,9 @@ impl InviteEditor {
     /// Shows a link that was just made, in place of the form.
     pub(super) fn show_made(&mut self, invite: Invite, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
-        let local = (session.connected_view().and_then(|v| direct(v, &invite)))
-            .is_some_and(|link| link.is_local());
+        let link = (session.connected_view()).and_then(|v| direct(v, &invite));
+        let local = link.as_ref().is_some_and(|link| link.is_local());
+        self.shared_from = link.map(|l| l.url());
         self.made = Some(invite);
         if local {
             // The website would be told of a server nobody can reach by it.
@@ -684,7 +706,10 @@ impl InviteEditor {
             Shared::Local => (direct.clone(), COPIED_DIRECT, None),
         };
         let unasked = self.shared == Shared::Local;
-        let local = view.community.reached.as_ref().filter(|r| r.is_local());
+        // Where the server gave its address, it is not the one dialled that
+        // the link has.
+        let local = (view.community.reached.as_ref())
+            .filter(|r| r.is_local() && view.community.server.address.is_none());
         div()
             .flex()
             .flex_col()
@@ -798,7 +823,7 @@ fn channel_name(c: &model::Channel<'_>) -> String {
 
 /// The `invid://` link for one of the connected server's invites.
 fn direct(view: &View, invite: &Invite) -> Option<Link> {
-    view.community.reached.as_ref()?.link(&invite.token)
+    view.community.invite_address()?.link(&invite.token)
 }
 
 impl Render for InviteEditor {
@@ -1134,7 +1159,7 @@ mod tests {
         // What the server answers, as the core shows it.
         let answer = |cx: &mut gpui::VisualTestContext, ok: bool, revoked: bool| {
             session.update(cx, |s, cx| {
-                let view = s.live.as_mut().and_then(|l| l.view.as_mut()).unwrap();
+                let view = s.live_mut().and_then(|l| l.view.as_mut()).unwrap();
                 let c = &mut view.community;
                 let seq = c.result.as_ref().map_or(1, |(seq, _)| seq + 1);
                 let mut made = invite(None, None, 0);
@@ -1187,7 +1212,7 @@ mod tests {
         };
         assert_eq!(asked(cx), ["voice.example.com:9987"]);
         session.update(cx, |s, _| {
-            let view = s.live.as_mut().and_then(|l| l.view.as_mut()).unwrap();
+            let view = s.live_mut().and_then(|l| l.view.as_mut()).unwrap();
             view.community.reached.as_mut().unwrap().host = "192.168.1.20".into();
         });
         let lan = editor.update(cx, |e, cx| {
@@ -1214,6 +1239,36 @@ mod tests {
             assert!(matches!(e.shared, Shared::Short(_)), "{:?}", e.shared);
         });
         assert_eq!(asked(cx)[1..], ["192.168.1.20:9987", "192.168.1.20:9987"]);
+        // The owner sets the server's public address: the link moves to it
+        // at once, and is a short one again.
+        let set = |cx: &mut gpui::VisualTestContext, host: Option<&str>| {
+            session.update(cx, |s, cx| {
+                let view = s.live_mut().and_then(|l| l.view.as_mut()).unwrap();
+                view.community.server.address =
+                    host.map(|host| invid_core::invite::PublicAddress {
+                        host: host.into(),
+                        port: 9988,
+                    });
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        set(cx, Some("voice.example.net"));
+        editor.update(cx, |e, cx| {
+            assert!(matches!(e.shared, Shared::Short(_)), "{:?}", e.shared);
+            e.fixture_direct(cx);
+            let link = Link::parse(e.link.read(cx).value()).unwrap();
+            assert_eq!(link.address(), "voice.example.net:9988");
+            assert_eq!(link.fingerprint, [0x5c; 32]);
+        });
+        assert_eq!(asked(cx)[3..], ["voice.example.net:9988"]);
+        // Taken away again, the link is the address dialled, as before.
+        set(cx, None);
+        editor.read_with(cx, |e, cx| {
+            assert_eq!(e.shared, Shared::Local);
+            assert_eq!(e.link.read(cx).value(), lan.url());
+        });
+        assert_eq!(asked(cx).len(), 4);
         // Revoked in the list below: the form is back.
         answer(cx, true, true);
         editor.read_with(cx, |e, _| {

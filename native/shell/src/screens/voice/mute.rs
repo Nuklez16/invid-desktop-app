@@ -1,7 +1,7 @@
 //! Mute and deafen, as 1.0.0's `setMuted` and `setDeafened` did them: one
 //! rule for the voice bar's buttons and the hotkeys.
 use super::session::VoiceSession;
-use invid_core::{session::View, voice::Command};
+use invid_core::voice::Command;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Toggle {
@@ -42,20 +42,11 @@ pub fn sound(old: (bool, bool), new: (bool, bool)) -> Option<&'static str> {
     }
 }
 
-/// The live connection's view, wherever the person is looking: the voice
-/// bar and the hotkeys act on the server voice is on.
-pub fn live_view(session: &VoiceSession) -> Option<&View> {
-    session
-        .live
-        .as_ref()
-        .filter(|l| l.connected())
-        .and_then(|l| l.view.as_ref())
-}
-
 impl VoiceSession {
-    /// Mute or deafen toggled, from the voice bar or a hotkey.
+    /// Mute or deafen toggled, from the voice bar or a hotkey: as the server
+    /// with voice has them, and then on every connected server alike.
     pub fn toggle(&self, toggle: Toggle) {
-        let Some(v) = live_view(self).map(|v| &v.voice) else {
+        let Some(v) = self.voice_view().map(|v| &v.voice) else {
             return;
         };
         if let Some((muted, deafened)) = toggled(v.muted, v.deafened, v.server_muted, toggle) {

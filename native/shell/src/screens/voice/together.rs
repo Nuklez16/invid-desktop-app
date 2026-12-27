@@ -175,7 +175,7 @@ impl Together {
     }
 
     fn view<'a>(&self, cx: &'a App) -> Option<&'a View> {
-        self.session.read(cx).connected_view()
+        self.session.read(cx).voice_view()
     }
 
     /// Joins the session in this device's voice channel, as its card in
@@ -1052,7 +1052,8 @@ impl Together {
     /// it is live, the
     /// volume, the queue while something waits in it, `buttons` (the
     /// others', the chat's), and full screen on Windows. In a row `width`
-    /// wide without room for them, the time and the volume's slider go.
+    /// wide without room for them, the time, the volume's slider and the
+    /// position go, in that order.
     #[allow(clippy::too_many_arguments)]
     fn controls(
         &mut self,
@@ -1070,6 +1071,7 @@ impl Together {
         let duration = self.heard.map_or(0, |h| h.duration);
         let playing = session.playing;
         let has_item = session.current.is_some();
+        let full = player::full_button("watch-full", self.full(), cx);
         let mut controls = Vec::new();
         if controller {
             let press = cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1107,13 +1109,15 @@ impl Together {
                     .child(button)
                     .into_any_element(),
             );
-            controls.push(
-                IconButton::new("watch-skip", "skip_next", "Skip")
-                    .disabled(!has_item)
-                    .title("Skip to the next in the queue")
-                    .on_click(cx.listener(|this, _, _, cx| this.ask(Op::Skip, cx)))
-                    .into_any_element(),
-            );
+            if width >= model::SEEK_FROM || full.is_none() {
+                controls.push(
+                    IconButton::new("watch-skip", "skip_next", "Skip")
+                        .disabled(!has_item)
+                        .title("Skip to the next in the queue")
+                        .on_click(cx.listener(|this, _, _, cx| this.ask(Op::Skip, cx)))
+                        .into_any_element(),
+                );
+            }
         }
         if (session.current.as_ref()).is_some_and(WatchItem::live) {
             let words = if self.cant_play(view).is_none() {
@@ -1157,12 +1161,14 @@ impl Together {
             controls.push(
                 div()
                     .flex_1()
-                    .min_w(theme::sp(if width < model::SLIDER_FROM {
+                    .min_w(theme::sp(if width < model::SEEK_FROM {
+                        0.
+                    } else if width < model::SLIDER_FROM {
                         20.
                     } else {
                         40.
                     }))
-                    .child(seek)
+                    .when(width >= model::SEEK_FROM, |d| d.child(seek))
                     .into_any_element(),
             );
             let times = format!(
@@ -1215,7 +1221,7 @@ impl Together {
             ));
         }
         controls.extend(buttons.into_iter().flatten());
-        controls.extend(player::full_button("watch-full", self.full(), cx));
+        controls.extend(full);
         controls
     }
 
@@ -1583,7 +1589,7 @@ pub(super) mod tests {
         // Ben is in control and ana may not take it: no menu.
         assert!(cx.debug_bounds("watch-more").is_none());
         session.update(cx, |s, cx| {
-            let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+            let view = s.live_mut().unwrap().view.as_mut().unwrap();
             view.voice.watch.can_take = true;
             cx.notify();
         });
@@ -1615,7 +1621,7 @@ pub(super) mod tests {
     fn stop_for_everyone_without_watch_stop_clears_and_leaves(cx: &mut gpui::TestAppContext) {
         let (together, session, cx) = open("voice-watch-queue", cx);
         let expected = session.read_with(cx, |s, _| {
-            s.connected_view()
+            s.voice_view()
                 .unwrap()
                 .voice
                 .watch
@@ -1689,7 +1695,7 @@ pub(super) mod tests {
         f: impl FnOnce(&mut invid_core::watch::Session),
     ) {
         session.update(cx, |s, cx| {
-            let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+            let view = s.live_mut().unwrap().view.as_mut().unwrap();
             f(view.voice.watch.session.as_mut().unwrap());
             cx.notify();
         });

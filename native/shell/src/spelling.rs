@@ -273,7 +273,7 @@ fn choose(on: bool, cx: &mut App) {
     cx.refresh_windows();
 }
 
-/// The settings group with the switch.
+/// The settings group with the switch, and the one for formatting.
 pub fn group(cx: &App) -> AnyElement {
     settings::group(
         "Typing",
@@ -282,6 +282,7 @@ pub fn group(cx: &App) -> AnyElement {
                 .hint("In direct messages and in voice channel chat.")
                 .on_change(|on, _, cx| choose(on, cx))
                 .into_any_element(),
+            crate::formatting::switch(cx),
         ],
     )
 }

@@ -655,7 +655,7 @@ impl VoiceSettings {
                 .as_str()
                 .map(|t| crate::inbox::display_text(t.trim(), crate::community::AWAY_MAX))
                 .unwrap_or_default(),
-            status: crate::status::CustomStatus::read(&value["status"]),
+            status: crate::status::CustomStatus::read_saved(&value["status"]),
             developer_stats: flag("developerStats", false),
             overlay: Overlay::from_json(&value["overlay"]),
             recordings: value["recordings"]
@@ -693,7 +693,7 @@ impl VoiceSettings {
             "shareHeight": self.share_height, "shareFps": self.share_fps, "shareAudio": self.share_audio,
             "showLog": self.show_log, "showUsers": self.show_users,
             "membersGroup": if self.group_by_role { "role" } else { "status" },
-            "awayMessage": self.away_message, "status": self.status.as_ref().map(|s| s.to_json()),
+            "awayMessage": self.away_message, "status": self.status.as_ref().map(|s| s.to_saved()),
             "developerStats": self.developer_stats,
             "overlay": self.overlay.to_json(),
             "recordings": self.recordings.as_ref().and_then(|p| p.to_str()),
@@ -706,7 +706,7 @@ impl VoiceSettings {
             "shareHeight": clean.share_height, "shareFps": clean.share_fps, "shareAudio": clean.share_audio,
             "showLog": clean.show_log, "showUsers": clean.show_users,
             "membersGroup": if clean.group_by_role { "role" } else { "status" },
-            "awayMessage": clean.away_message, "status": clean.status.as_ref().map(|s| s.to_json()),
+            "awayMessage": clean.away_message, "status": clean.status.as_ref().map(|s| s.to_saved()),
             "developerStats": clean.developer_stats,
             "overlay": clean.overlay.to_json(),
             "recordings": clean.recordings.as_ref().and_then(|p| p.to_str()),
@@ -881,6 +881,15 @@ impl NativeProfile {
     /// Hotkeys, share choices, panels and whether mute carries over.
     pub fn voice_settings(&self) -> VoiceSettings {
         VoiceSettings::from_json(&self.saved_or_imported("voice", "invid.voice.prefs"))
+    }
+
+    /// Changes some of them, keeping what another session or window saves at
+    /// the same moment through this.
+    pub fn change_voice_settings(&self, change: impl FnOnce(&mut VoiceSettings)) -> io::Result<()> {
+        let _changing = self.changing.lock().unwrap_or_else(|p| p.into_inner());
+        let mut settings = self.voice_settings();
+        change(&mut settings);
+        self.save_voice_settings(&settings)
     }
 
     /// Save them (sealed).

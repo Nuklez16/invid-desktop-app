@@ -1,19 +1,20 @@
 //! Voice mode's sidebar (`VoiceSidebar.tsx`, `sidebar.css`): the server on
-//! screen with its switcher, then its channels by category and the people
+//! screen with its menu, then its channels by category and the people
 //! in them, the people elsewhere, channel dragging and Alt+Arrow reordering,
 //! and holding a person to move them to another voice channel.
 use super::{
     menus,
     model::{self, Channel, DropRow, Edge, Mark},
-    screen::{Ask, NewKind, TextAsk, TextRun, VoiceScreen},
+    screen::{Ask, NewKind, VoiceScreen},
     session, style,
 };
 use crate::ui::Keyboard as _;
 use crate::{
     theme,
     ui::{
-        Avatar, Icon, IconButton, MenuRow, Popover, Scrollbar, menu_rule, overline,
-        popover::Placement, popover_surface,
+        Avatar, Icon, IconButton, Scrollbar,
+        context_menu::{self, Side},
+        overline,
     },
 };
 use gpui::{
@@ -28,6 +29,9 @@ use invid_core::{
 };
 use std::collections::HashMap;
 use std::time::Duration;
+
+/// The button at the top, which opens the server's menu.
+pub(super) const HEADER: &str = "vserver-menu";
 
 /// The ring round a 24px picture while its person speaks.
 #[derive(IntoElement)]
@@ -236,9 +240,7 @@ impl VoiceScreen {
         let connected = session.connected_view().is_some();
         let here = session.here();
         let ended = session.ended_here().map(|e| e.why.clone());
-        let name = if here {
-            session.live_name()
-        } else if session.viewed().is_some() {
+        let name = if session.viewed().is_some() {
             session.viewed_name()
         } else {
             "Voice servers".into()
@@ -277,10 +279,12 @@ impl VoiceScreen {
                 })
             })
         };
-        let open = self.switcher;
+        let open = context_menu::opened(HEADER, cx);
         let trigger = div()
-            .id("vserver-switch")
+            .id(HEADER)
+            .debug_selector(|| HEADER.into())
             .keyboard()
+            .relative()
             .flex()
             .flex_1()
             .items_center()
@@ -291,24 +295,30 @@ impl VoiceScreen {
             .rounded(theme::RADIUS_CONTROL)
             .cursor_pointer()
             .role(gpui::Role::Button)
-            .aria_label("Switch server")
+            .aria_label("Server menu")
             .aria_expanded(open)
             .when(open, |d| d.bg(theme::RAISED))
             .hover(|s| s.bg(theme::RAISED))
-            .tooltip(crate::ui::tooltip("Switch server"))
+            .when(!open, |d| d.tooltip(crate::ui::tooltip("Server menu")))
+            .child(context_menu::place(HEADER))
+            .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+                let items = menus::header_items(this, &cx.entity(), cx);
+                context_menu::press(HEADER, Side::Below, event, |_, _| items, window, cx);
+                cx.notify();
+            }))
             .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    // Outside dismissal also runs on mouse down. Use the state
-                    // from this frame so that one press can only toggle once.
-                    this.switcher = !open;
-                    cx.notify();
+                MouseButton::Right,
+                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    let items = menus::header_items(this, &cx.entity(), cx);
+                    context_menu::open_wide(event.position, items, false, window, cx);
                 }),
             )
-            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                if event.mouse_position().is_none() {
-                    this.switcher = !open;
-                    cx.notify();
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if context_menu::asked_by_key(event) {
+                    let items = menus::header_items(this, &cx.entity(), cx);
+                    let side = Side::Below;
+                    context_menu::open_beside_button(HEADER.into(), side, items, true, window, cx);
+                    cx.stop_propagation();
                 }
             }))
             .child(
@@ -350,28 +360,10 @@ impl VoiceScreen {
                     ),
             )
             .child(
-                Icon::new("unfold_more")
+                Icon::new("expand_more")
                     .size(theme::sp(20.))
                     .color(theme::TEXT_3),
             );
-        let menu = open.then(|| self.switcher_menu(cx));
-        let mut popover = Popover::new(
-            "vswitcher",
-            open,
-            trigger,
-            cx.listener(|this, _: &(), _, cx| {
-                this.switcher = false;
-                cx.notify();
-            })
-            .into_dismiss(),
-        )
-        .block()
-        .placement(Placement::BelowStart)
-        .gap(theme::sp(3.5))
-        .shift(theme::sp(2.));
-        if let Some(menu) = menu {
-            popover = popover.content(menu);
-        }
         div()
             .flex()
             .flex_none()
@@ -382,332 +374,7 @@ impl VoiceScreen {
             .pr(theme::sp(12.))
             .border_b_1()
             .border_color(theme::BORDER)
-            .child(div().flex_1().min_w_0().child(popover))
-            .into_any_element()
-    }
-
-    /// The switcher's menu: saved servers, connecting, connect on startup,
-    /// and managing the connected server.
-    fn switcher_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let session = self.session.read(cx);
-        let viewed = session.viewed();
-        let live = session.live.as_ref().map(|l| (l.index, l.phase.clone()));
-        let saved = session.saved.clone();
-        let startup = viewed.and_then(|i| saved.get(i).map(|s| (i, s.clone())));
-        let manage: Vec<(&'static str, &'static str, u8)> = match session.connected_view() {
-            Some(view) => {
-                let s = &view.board.standing;
-                let mut items = Vec::new();
-                if model::has(s, "role.manage") {
-                    items.push(("shield_person", "Roles", 0));
-                }
-                if model::has(s, "member.ban") {
-                    items.push(("gavel", "Bans", 1));
-                }
-                if !s.admin {
-                    items.push(("verified_user", "Use privilege key", 2));
-                }
-                items
-            }
-            None => Vec::new(),
-        };
-        // This server: everyone can mark it read or mute it here.
-        let this_server = session.connected_view().map(|view| {
-            let unread = !view.text.badges.is_empty();
-            let muted = session
-                .profile()
-                .is_some_and(|p| p.server_notify(&view.community.server.id).muted);
-            (unread, muted, super::invites::may_invite(view))
-        });
-        let groups = super::bookmarks::menu_groups(session);
-        let full = saved.len() >= super::bookmarks::MAX;
-        let mut list = div().flex().flex_col().w(theme::sp(283.)).p(theme::sp(4.));
-        if !saved.is_empty() {
-            list = list.child(
-                div()
-                    .px(theme::sp(8.))
-                    .pt(theme::sp(6.))
-                    .pb(theme::sp(4.))
-                    .child(overline("Bookmarks")),
-            );
-        }
-        let folders = groups.iter().any(|(f, _)| f.is_some());
-        let order: Vec<(Option<String>, usize)> = groups
-            .iter()
-            .flat_map(|(folder, items)| {
-                items
-                    .iter()
-                    .enumerate()
-                    .map(move |(n, i)| ((n == 0).then(|| folder.clone()).flatten(), *i))
-            })
-            .collect();
-        for (heading, i) in order {
-            let server = &saved[i];
-            if let Some(heading) = heading {
-                list = list.child(
-                    div()
-                        .px(theme::sp(8.))
-                        .pt(theme::sp(8.))
-                        .pb(theme::sp(2.))
-                        .child(overline(heading).size(theme::sp(10.))),
-                );
-            } else if folders
-                && groups
-                    .last()
-                    .is_some_and(|(f, items)| f.is_none() && items.first() == Some(&i))
-            {
-                list = list.child(
-                    div()
-                        .mx(theme::sp(8.))
-                        .my(theme::sp(4.))
-                        .h(theme::sp(1.))
-                        .bg(theme::BORDER),
-                );
-            }
-            let label = server.label().to_owned();
-            let live_word =
-                live.as_ref()
-                    .filter(|(li, _)| *li == i)
-                    .map(|(_, phase)| match phase {
-                        None => ("Connected", theme::ONLINE),
-                        Some(model::Phase::Reconnecting(_)) => ("Reconnecting", theme::WARN),
-                        Some(model::Phase::Connecting) => ("Connecting", theme::WARN),
-                    });
-            let remove_label = format!("Remove {label} from bookmarks");
-            let row = div()
-                .id(("vswitcher-row", i))
-                .group("vswitcher-row")
-                .flex()
-                .items_center()
-                .gap(theme::sp(2.))
-                .rounded(theme::RADIUS_CONTROL)
-                .hover(|s| s.bg(theme::RAISED))
-                .child(
-                    div()
-                        .id(("vswitcher-server", i))
-                        .keyboard()
-                        .flex()
-                        .flex_1()
-                        .items_center()
-                        .gap(theme::sp(10.))
-                        .min_w_0()
-                        .min_h(theme::sp(44.))
-                        .px(theme::sp(8.))
-                        .cursor_pointer()
-                        .role(gpui::Role::MenuItem)
-                        .aria_label(SharedString::from(label.clone()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.switcher = false;
-                            this.session.update(cx, |s, cx| s.view_server(i, cx));
-                        }))
-                        .child(style::tile(
-                            model::server_initials(&label),
-                            28.,
-                            13.,
-                            theme::RADIUS_CONTROL,
-                        ))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .truncate()
-                                        .child(label.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(theme::TEXT_META)
-                                        .text_color(theme::TEXT_3)
-                                        .truncate()
-                                        .child(server.address.clone()),
-                                ),
-                        )
-                        .when_some(live_word, |d, (word, colour)| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .text_size(theme::sp(11.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(colour)
-                                    .child(word),
-                            )
-                        })
-                        .when(viewed == Some(i), |d| {
-                            d.child(Icon::new("check").size(theme::sp(16.)).color(theme::ACCENT))
-                        }),
-                )
-                .child(
-                    div()
-                        .id(("vswitcher-remove", i))
-                        .keyboard()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .size(theme::sp(28.))
-                        .mr(theme::sp(6.))
-                        .rounded(theme::RADIUS_CONTROL)
-                        .cursor_pointer()
-                        .group("vremove")
-                        .role(gpui::Role::MenuItem)
-                        .aria_label(SharedString::from(remove_label.clone()))
-                        .tooltip(crate::ui::tooltip(remove_label.clone()))
-                        .hover(|s| s.bg(theme::OVERLAY))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.switcher = false;
-                            this.ask_remove(i, cx);
-                        }))
-                        .child(
-                            Icon::new("bookmark_remove")
-                                .size(theme::sp(18.))
-                                .color(theme::TEXT_3)
-                                .hover_color("vremove", theme::DANGER_TEXT),
-                        ),
-                );
-            list = list.child(row);
-        }
-        if !saved.is_empty() {
-            list = list.child(menu_rule());
-        }
-        list = list.child(
-            div()
-                .id("vswitcher-connect-tip")
-                .when(full, |d| {
-                    d.tooltip(crate::ui::tooltip(super::bookmarks::FULL))
-                })
-                .child(
-                    MenuRow::new("vswitcher-connect", "Connect to a server…")
-                        .icon("add")
-                        .disabled(full)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.switcher = false;
-                            this.open_connect(None, window, cx);
-                        })),
-                ),
-        );
-        list = list.child(
-            MenuRow::new("vswitcher-manage", "Manage bookmarks…")
-                .icon("bookmarks")
-                .trailing(
-                    Icon::new("chevron_right")
-                        .size(theme::sp(16.))
-                        .color(theme::TEXT_3),
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.switcher = false;
-                    this.open_bookmarks(window, cx);
-                })),
-        );
-        if let Some((i, server)) = startup {
-            let on = server.startup;
-            list = list.child(
-                div()
-                    .id("vswitcher-startup-tip")
-                    .tooltip(crate::ui::tooltip(
-                        "Connects when Invid Desktop opens, unless you were in another server when it closed: then it goes back there.",
-                    ))
-                    .child(
-                        MenuRow::new(
-                            "vswitcher-startup",
-                            format!("Connect to {} on startup", server.label()),
-                        )
-                        .icon(if on { "check_box" } else { "check_box_outline_blank" })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.switcher = false;
-                            this.session.update(cx, |s, cx| s.set_startup(i, !on, cx));
-                        })),
-                    ),
-            );
-        }
-        if let Some((unread, muted, invite)) = this_server {
-            list = list
-                .child(menu_rule())
-                .when(invite, |d| {
-                    d.child(
-                        MenuRow::new("vserver-invite", "Invite people…")
-                            .icon("person_add")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.switcher = false;
-                                this.open_ask(Ask::Invite(None), window, cx);
-                            })),
-                    )
-                })
-                .child(
-                    MenuRow::new("vserver-read", "Mark server as read")
-                        .icon("mark_chat_read")
-                        .disabled(!unread)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.switcher = false;
-                            menus::mark_server_read(this, cx);
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    MenuRow::new(
-                        "vserver-mute",
-                        if muted {
-                            "Unmute server"
-                        } else {
-                            "Mute server"
-                        },
-                    )
-                    .icon(if muted {
-                        "notifications_active"
-                    } else {
-                        "notifications_off"
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.switcher = false;
-                        menus::change_notify(this, cx, |p| p.muted = !muted);
-                        cx.notify();
-                    })),
-                );
-        }
-        if !manage.is_empty() {
-            list = list.child(menu_rule()).child(
-                div()
-                    .px(theme::sp(8.))
-                    .pt(theme::sp(6.))
-                    .pb(theme::sp(4.))
-                    .child(overline("Manage this server")),
-            );
-            for (icon, label, which) in manage {
-                list = list.child(
-                    MenuRow::new(SharedString::from(format!("vmanage-{which}")), label)
-                        .icon(icon)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.switcher = false;
-                            match which {
-                                0 => this.open_ask(Ask::Roles, window, cx),
-                                1 => this.open_ask(Ask::Bans, window, cx),
-                                _ => this.open_ask(
-                                    Ask::Text(TextAsk {
-                                        title: "Use privilege key".into(),
-                                        label: "Privilege key".into(),
-                                        action: "Redeem".into(),
-                                        optional: false,
-                                        max: 64,
-                                        run: TextRun::PrivilegeKey,
-                                        value: String::new(),
-                                        note: None,
-                                    }),
-                                    window,
-                                    cx,
-                                ),
-                            }
-                        })),
-                );
-            }
-        }
-        popover_surface()
-            .id("vrole-8-441")
-            .role(gpui::Role::Menu)
-            .aria_label("Voice servers")
-            .child(list)
+            .child(div().flex().flex_1().min_w_0().child(trigger))
             .into_any_element()
     }
 
@@ -741,6 +408,11 @@ impl VoiceScreen {
                 Some(model::Tone::Danger) => theme::DANGER_TEXT,
                 _ => theme::TEXT_3,
             };
+            // Not connected, and nothing to say about it: the channels from
+            // the last visit, to pick one to join.
+            if brief.is_none() && !session.last_channels(&address).is_empty() {
+                return self.last_visit(&address, cx);
+            }
             return div()
                 .flex()
                 .flex_col()
@@ -924,6 +596,78 @@ impl VoiceScreen {
                     .w(theme::sp(8.))
                     .child(Scrollbar::new("vchannels-scroll", &self.channels_scroll)),
             )
+            .into_any_element()
+    }
+
+    /// The voice channels a server that isn't connected had at the last
+    /// visit. Clicking one chooses it for the connect card.
+    fn last_visit(&mut self, address: &str, cx: &mut Context<Self>) -> AnyElement {
+        let session = self.session.read(cx);
+        let wanted = session.wanted_here().map(|c| c.id.clone());
+        let rows: Vec<_> = (session.last_channels(address).iter().enumerate())
+            .map(|(i, c)| {
+                let (address, id) = (address.to_owned(), c.id.clone());
+                let selected = wanted.as_ref() == Some(&c.id);
+                div()
+                    .id(("vlast", i))
+                    .debug_selector(move || format!("vlast-{i}"))
+                    .keyboard()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(theme::sp(8.))
+                    .min_h(theme::sp(36.))
+                    .px(theme::sp(10.))
+                    .rounded(theme::RADIUS_CONTROL)
+                    .cursor_pointer()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if selected { theme::TEXT } else { theme::TEXT_2 })
+                    .when(selected, |d| d.bg(theme::RAISED))
+                    .hover(|s| s.bg(theme::RAISED).text_color(theme::TEXT))
+                    .role(gpui::Role::Button)
+                    .aria_label(SharedString::from(c.name.clone()))
+                    .aria_selected(selected)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.session
+                            .update(cx, |s, cx| s.want_channel(&address, id.clone(), cx));
+                    }))
+                    .child(
+                        Icon::new("volume_up")
+                            .size(theme::sp(18.))
+                            .color(theme::TEXT_3),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().child(c.name.clone()))
+            })
+            .collect();
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .id("vchannels-last")
+                    .flex()
+                    .flex_col()
+                    .gap(theme::sp(4.))
+                    .size_full()
+                    .px(theme::sp(8.))
+                    .py(theme::sp(12.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.channels_scroll)
+                    .role(gpui::Role::Navigation)
+                    .aria_label("Voice channels from your last visit")
+                    .child(self.section_head("Voice channels", false, None, cx))
+                    .children(rows)
+                    .child(
+                        div()
+                            .px(theme::sp(10.))
+                            .pt(theme::sp(12.))
+                            .text_size(theme::TEXT_META)
+                            .text_color(theme::TEXT_3)
+                            .child("From your last visit. Text channels and who's here show once you connect."),
+                    ),
+            )
+            .child(Scrollbar::new("vchannels-last-scroll", &self.channels_scroll))
             .into_any_element()
     }
 
@@ -1157,6 +901,10 @@ impl VoiceScreen {
             format!("{}: password required, double-click to join", c.name)
         } else {
             format!("{}: double-click to join", c.name)
+        };
+        let title = match self.session.read(cx).leaves_words() {
+            Some(leaves) if c.voice && !mine && !locked => format!("{title}. {leaves}"),
+            _ => title,
         };
         let dragging = self.drag.channel.as_deref() == Some(c.id);
         let line = self
@@ -1879,7 +1627,7 @@ impl VoiceScreen {
         if id == view.board.standing.me {
             match channel {
                 Some(c) => self.session.update(cx, |s, cx| s.join(c, cx)),
-                None => session.send(Command::Leave),
+                None => session.leave_here(),
             }
         } else if model::has(&view.board.standing, "member.move") {
             session.send(Command::Moderate {
@@ -1935,17 +1683,6 @@ pub(super) struct RowCtx<'a> {
     pub manage: bool,
     pub me: u64,
     pub mine: Option<&'a str>,
-}
-
-/// A dismiss callback from a listener taking `()`.
-pub(super) trait IntoDismiss {
-    fn into_dismiss(self) -> impl Fn(&mut Window, &mut App) + 'static;
-}
-
-impl<F: Fn(&(), &mut Window, &mut App) + 'static> IntoDismiss for F {
-    fn into_dismiss(self) -> impl Fn(&mut Window, &mut App) + 'static {
-        move |w, cx| self(&(), w, cx)
-    }
 }
 
 pub(super) fn member_profile_status(member: &Member) -> String {

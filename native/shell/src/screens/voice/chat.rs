@@ -40,6 +40,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// How far a message's toolbar stands above a row that begins with a code
+/// block: its 34px less the 4px over the block, so it covers neither the
+/// code nor its copy button.
+const CODE_RAISE: f32 = 30.;
+/// How far to the left it goes when there is no room for that: past the
+/// copy button.
+const CODE_ASIDE: f32 = 28.;
+
 /// Where pasted pictures wait to be sent: a folder per run of the app,
 /// in the system's temporary folder.
 fn pasted_folder() -> PathBuf {
@@ -69,6 +77,18 @@ fn can_watch(view: &View) -> bool {
     view.voice.channel.is_some()
         && watch.can_start
         && (watch.session.as_ref()).is_none_or(|s| s.controller_id == me)
+}
+
+/// What the chat keeps of a server while another is on screen.
+#[derive(Default)]
+struct Aside {
+    connection: super::seen::Seen,
+    live: model::LiveMemory,
+    lines_seen: HashMap<model::LineKey, Instant>,
+    log_source: u64,
+    log_seen: usize,
+    log_cleared: u64,
+    log_hidden: bool,
 }
 
 /// Saves a pasted picture as `image.png` (or its own format's extension),
@@ -163,6 +183,7 @@ impl Pick {
     }
 }
 
+mod code;
 pub(super) mod kept_log;
 mod pending;
 mod poll;
@@ -289,6 +310,10 @@ pub struct Chat {
     chat_hidden: bool,
     arrivals: model::Arrivals,
     log_seen: usize,
+    /// The address of the server all this is about, and what is kept of the
+    /// others.
+    on_server: String,
+    asides: HashMap<String, Aside>,
     /// The connection the notices and the log's marks are from: a new one
     /// numbers them from 1 again.
     connection: super::seen::Seen,
@@ -340,6 +365,7 @@ impl Chat {
                     .unwrap_or(false)
             });
         });
+        crate::formatting::attach(&composer, cx);
         crate::spelling::attach(&composer, cx);
         forget_old_pastes();
         let search = cx.new(|cx| {
@@ -456,6 +482,8 @@ impl Chat {
             chat_hidden: false,
             arrivals: Default::default(),
             log_seen: 0,
+            on_server: String::new(),
+            asides: Default::default(),
             connection: Default::default(),
             log_prefs: Default::default(),
             log_menu: false,
@@ -480,12 +508,69 @@ impl Chat {
         this
     }
 
+    /// Another server is on screen: what is about the one left closes, and
+    /// what is kept of each is put away and taken out again. (The channel,
+    /// its draft and its messages follow in `sync`, as for any channel.)
+    fn change_server(&mut self, server: String, cx: &mut Context<Self>) {
+        let left = std::mem::replace(&mut self.on_server, server);
+        let back = self.asides.remove(&self.on_server).unwrap_or_default();
+        let aside = Aside {
+            connection: std::mem::replace(&mut self.connection, back.connection),
+            live: std::mem::replace(&mut self.live, back.live),
+            lines_seen: std::mem::replace(&mut self.lines_seen, back.lines_seen),
+            log_source: std::mem::replace(&mut self.log_source, back.log_source),
+            log_seen: std::mem::replace(&mut self.log_seen, back.log_seen),
+            log_cleared: std::mem::replace(&mut self.log_cleared, back.log_cleared),
+            log_hidden: std::mem::replace(&mut self.kept_log.hidden, back.log_hidden),
+        };
+        if left.is_empty() {
+            return;
+        }
+        let session = self.session.read(cx);
+        if self.panel == Some(Panel::Search) {
+            session.send_to(&left, Command::ClearSearch);
+        }
+        self.asides
+            .retain(|address, _| session.connection(address).is_some());
+        if session.connection(&left).is_some() {
+            self.asides.insert(left, aside);
+        }
+        // Members and the Server log stay open, now the other server's.
+        self.panel = self
+            .panel
+            .filter(|p| matches!(p, Panel::Users | Panel::Log));
+        self.arrivals = Default::default();
+        self.search.update(cx, |f, cx| f.clear(cx));
+        self.members_query.update(cx, |f, cx| f.clear(cx));
+        self.selection.clear();
+        self.hovered = Default::default();
+        self.marked = None;
+        self.menu = false;
+        self.log_menu = false;
+        self.kept_log.asking = false;
+        self.lightbox = None;
+        self.poll_form = None;
+        self.poll_picks.clear();
+        self.picker = None;
+        self.volume_open = None;
+        // A voice message half recorded was for a channel there.
+        self.taking = None;
+    }
+
     /// Keeps the list in step with the core's messages, keeping the place
     /// when older ones arrive above.
     fn sync(&mut self, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
+        let on_screen = session.viewed_address();
+        if on_screen != self.on_server {
+            self.change_server(on_screen, cx);
+        }
+        let session = self.session.read(cx);
         let shown = session.shown();
         let Some(view) = session.connected_view() else {
+            // What is going on the other servers is followed all the same.
+            let session = self.session.clone();
+            self.track_sends(session.read(cx), &[]);
             cx.notify();
             return;
         };
@@ -515,7 +600,7 @@ impl Chat {
         let Some(view) = session.connected_view() else {
             return;
         };
-        let server = session.live_address();
+        let server = Some(session.viewed_address());
         let text = &view.text;
         let open = text.channel.clone();
         // Opening the channel on screen, once.
@@ -1405,12 +1490,18 @@ impl Chat {
             _ => Write::New,
         };
         let recorder = taking.recorder;
+        let server = self.server.clone();
         let encoding = cx
             .background_executor()
             .spawn(async move { recorder.finish() });
         cx.spawn_in(window, async move |this, cx| {
             let recording = encoding.await;
             let _ = this.update_in(cx, |c, _, cx| match recording {
+                // Another server is on screen by now: it isn't for that one.
+                Some(_) if c.server != server => toast::show(
+                    Toast::info("Voice message not sent", "You went to another server."),
+                    cx,
+                ),
                 Some(r) if r.seconds >= MIN_SECONDS => {
                     let voice = invid_core::text::VoiceUpload {
                         info: invid_core::text::VoiceInfo {
@@ -1784,6 +1875,7 @@ impl Chat {
         };
         let source = super::video::BytesSource::Attachment {
             session: self.session.clone(),
+            server: self.on_server.clone(),
             channel,
             message: key.0,
             index: key.1,
@@ -1914,6 +2006,11 @@ impl Chat {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let search_focused = self.search.read(cx).is_focused(window);
+        let narrow = window.viewport_size().width < theme::scaled(1100., window);
+        // What the server rail and the channel list leave of the window.
+        let width = window.viewport_size().width / theme::scaled(1., window)
+            - theme::design(theme::RAIL_WIDTH)
+            - theme::design(theme::SIDEBAR_WIDTH);
         let mine = view.voice.channel.as_deref() == Some(channel.id);
         let offline = view.community.service != invid_core::community::Service::Running;
         let locked = channel.voice && !channel.allowed;
@@ -1921,6 +2018,24 @@ impl Chat {
         let history = view.text.operator_reads;
         let id = channel.id.to_owned();
         let members_list = view.community.server.has("members.list");
+        let voice = channel.voice && (mine || !locked);
+        let status = (mine && (!view.voice.secured || view.voice.joining))
+            .then(|| model::voice_status_label(&view.voice));
+        // What joining leaves, on another server.
+        let leaves = (self.session.read(cx).leaves_words()).filter(|_| voice && !mine && !offline);
+        let letters = |words: &Option<String>| words.as_ref().map_or(0, |w| w.chars().count());
+        let fit = model::HeaderFit::of(
+            width,
+            model::HeaderHas {
+                members: members_list,
+                voice,
+                status: letters(&status),
+                leaves: letters(&leaves),
+            },
+        );
+        // Opened from its button, the search box has the tools' place until
+        // the keyboard goes elsewhere.
+        let searching = search_focused && !fit.search;
         let leave = view.community.server.has("member.leave");
         // A muted feed counts nothing, whenever it was muted, and the log
         // open counts nothing either.
@@ -1960,6 +2075,27 @@ impl Chat {
                 .id("vrole-7-639")
                 .role(gpui::Role::Menu)
                 .aria_label("Channel actions")
+                .when(!fit.panels, |d| {
+                    let row = |id, label, icon, p| {
+                        MenuRow::new(id, label)
+                            .icon(icon)
+                            .icon_size(theme::sp(18.))
+                            .icon_colour(theme::TEXT_3)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.menu = false;
+                                this.open_panel(p, cx);
+                            }))
+                    };
+                    d.when(members_list, |d| {
+                        d.child(row("vch-menu-users", "Members", "group", Panel::Users))
+                    })
+                    .child(row(
+                        "vch-menu-info",
+                        "Channel info",
+                        "info",
+                        Panel::Info,
+                    ))
+                })
                 .child(
                     MenuRow::new("vch-threads", "Threads")
                         .icon("forum")
@@ -2091,17 +2227,19 @@ impl Chat {
                     .flex_col()
                     .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(theme::sp(6.))
+                            .min_w_0()
                             .h(theme::sp(18.2))
                             .text_size(theme::sp(14.))
                             .line_height(theme::sp(18.2))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(Icon::new(if channel.voice { "volume_up" } else { "tag" }).size(theme::sp(18.)).color(theme::TEXT_3))
-                            .child(div().truncate().child(channel.name.to_owned())),
+                            .child(div().debug_selector(|| "vch-name".into()).flex_1().min_w_0().truncate().child(channel.name.to_owned())),
                     )
                     .child(
                         div()
@@ -2152,8 +2290,14 @@ impl Chat {
                                         .child(slow_label.clone()),
                                 )
                             })
-                            .when(!channel.details.topic.is_empty(), |d| {
-                                d.child("·").child(div().truncate().child(channel.details.topic.clone()))
+                            .map(|d| match &leaves {
+                                Some(words) if fit.leaves == model::Leaves::Under => d
+                                    .child("·")
+                                    .child(leaves_line(words.clone()).flex_1().min_w_0()),
+                                _ if fit.topic && !channel.details.topic.is_empty() => d
+                                    .child("·")
+                                    .child(div().truncate().child(channel.details.topic.clone())),
+                                _ => d,
                             }),
                     ),
             )
@@ -2168,14 +2312,32 @@ impl Chat {
                     .items_center()
                     .mt(theme::sp(1.))
                     .gap(theme::sp(2.))
-                    .child(
+                    .when(!fit.search && !searching, |d| {
+                        d.child(
+                            div().debug_selector(|| "vch-search".into()).mr(theme::sp(4.)).child(
+                                IconButton::new("vch-search", "search", "Search messages")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.focus_search(window, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                        )
+                    })
+                    .when(fit.search || searching, |d| d.child(
                         // `.vsearch`: 200px, 280px with the soft ring while
-                        // it has the focus.
+                        // it has the focus. Beside a narrow chat's name,
+                        // 140px.
                         div()
                             .flex()
                             .items_center()
                             .gap(theme::sp(6.))
-                            .w(theme::sp(if search_focused { 280. } else { 200. }))
+                            .debug_selector(|| "vch-search-box".into())
+                            .w(theme::sp(match (search_focused, narrow) {
+                                (true, false) => 280.,
+                                _ if searching => (width - 36. - 12. - 4. - 64.).min(200.),
+                                (true, true) | (false, false) => 200.,
+                                (false, true) => 140.,
+                            }))
                             .flex_shrink(1.)
                             .min_w(theme::sp(120.))
                             .h(theme::sp(32.))
@@ -2192,32 +2354,38 @@ impl Chat {
                             .bg(theme::SUNKEN)
                             .child(Icon::new("search").size(theme::sp(16.)).color(theme::TEXT_3))
                             .child(div().flex_1().min_w_0().child(self.search.clone())),
-                    )
-                    .when(members_list, |d| {
+                    ))
+                    .when(members_list && fit.panels && !searching, |d| {
                         d.child(
                             IconButton::new("vch-users", "group", "Members")
                                 .active(panel == Some(Panel::Users))
                                 .on_click(cx.listener(toggle(Panel::Users))),
                         )
                     })
-                    .child(
+                    .when(fit.panels && !searching, |d| d.child(
                         IconButton::new("vch-info", "info", "Channel info")
                             .active(panel == Some(Panel::Info))
                             .on_click(cx.listener(toggle(Panel::Info))),
-                    )
+                    ))
                     // `.vbadged`: 2px further along.
-                    .child(div().ml(theme::sp(2.)).child(more)),
+                    .when(!searching, |d| {
+                        d.child(
+                            div()
+                                .debug_selector(|| "vch-more".into())
+                                .ml(theme::sp(2.))
+                                .child(more),
+                        )
+                    }),
             )
-            .when(channel.voice && (mine || !locked), |d| {
+            .when(voice && !searching, |d| {
                 // `.voice__channel-voice`: 28px, 10px apart, behind a
                 // divider; 1px down as the tools are.
                 d.child(div().flex().flex_none().items_center().gap(theme::sp(10.)).h(theme::sp(28.)).mt(theme::sp(1.)).pl(theme::sp(12.)).border_l_1().border_color(theme::BORDER).child(if mine {
-                    let securing = !view.voice.secured || view.voice.joining;
                     div()
                         .flex()
                         .items_center()
                         .gap(theme::sp(10.))
-                        .when(securing, |d| {
+                        .when_some(status, |d, status| {
                             // `.voice-status--connecting`: a warning dot
                             // before the label in the muted colour.
                             d.child(
@@ -2232,31 +2400,47 @@ impl Chat {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::TEXT_3)
                                     .child(div().size(theme::sp(8.)).rounded_full().bg(theme::WARN))
-                                    .child(model::voice_status_label(&view.voice)),
+                                    .map(|d| match fit.voice_words {
+                                        true => d.child(status),
+                                        false => d
+                                            .aria_label(SharedString::from(status.clone()))
+                                            .tooltip(crate::ui::tooltip(status)),
+                                    }),
                             )
                         })
-                        .child(
-                            Button::new("vch-leave-voice", "Leave voice")
-                                .small()
+                        .child(div().debug_selector(|| "vch-leave-voice".into()).flex_none().child(
+                            voice_button("vch-leave-voice", "Leave voice", fit.voice_words)
                                 .icon("call_end")
                                 .icon_size(theme::sp(16.))
                                 .icon_colour(theme::DANGER_TEXT)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.session.read(cx).send(Command::Leave)
+                                    this.session.read(cx).leave_here()
                                 })),
-                        )
+                        ))
                         .into_any_element()
                 } else {
-                    Button::new("vch-join", "Join voice")
-                        .small()
+                    let join = voice_button("vch-join", "Join voice", fit.voice_words)
                         .primary()
                         .icon("volume_up")
                         .icon_size(theme::sp(16.))
                         .disabled(offline)
-                        .title(if offline { "Voice is offline on this server" } else { "" })
+                        .map(|b| match &leaves {
+                            _ if offline => b.title("Voice is offline on this server"),
+                            Some(words) => b.title(format!("Join voice. {words}")),
+                            None => b,
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.session.update(cx, |s, cx| s.join(id.clone(), cx))
-                        }))
+                        }));
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(theme::sp(10.))
+                        .when_some(
+                            leaves.filter(|_| fit.leaves == model::Leaves::Beside),
+                            |d, words| d.child(leaves_line(words).max_w(theme::sp(300.))),
+                        )
+                        .child(div().debug_selector(|| "vch-join".into()).flex_none().child(join))
                         .into_any_element()
                 }))
             })
@@ -2313,12 +2497,12 @@ impl Chat {
 
     pub(super) fn save_panels(&self, cx: &App) {
         if let Some(profile) = self.session.read(cx).profile() {
-            let mut s = profile.voice_settings();
-            s.group_by_role = self.members_by_role;
-            s.show_users = self.panel == Some(Panel::Users);
-            s.show_log = self.panel == Some(Panel::Log);
             // Not saving a view preference is not worth interrupting for.
-            let _ = profile.save_voice_settings(&s);
+            let _ = profile.change_voice_settings(|s| {
+                s.group_by_role = self.members_by_role;
+                s.show_users = self.panel == Some(Panel::Users);
+                s.show_log = self.panel == Some(Panel::Log);
+            });
         }
     }
 
@@ -2636,7 +2820,19 @@ impl Chat {
         let poll = m.poll.as_ref().map(|p| self.poll_card(m, p, &view, cx));
         let reactions = self.reactions(m, &view, cx);
         let actionable = !matches!(m.content, Content::Deleted);
-        let tools = (hovered && actionable).then(|| self.tools(m, &view, cx));
+        // The toolbar stays clear of a code block's own button.
+        let coded = parts.iter().any(|p| matches!(p, lines::Part::Code { .. }));
+        let first = matches!(parts.first(), Some(lines::Part::Code { .. }));
+        let raise = if first && grouped && m.poll.is_none() {
+            CODE_RAISE
+        } else {
+            crate::ui::context_menu::TOOLBAR_RAISE
+        };
+        let aside = if coded { CODE_ASIDE } else { 0. };
+        let tools = (hovered && actionable).then(|| {
+            let bar = self.tools(m, &view, cx);
+            crate::ui::context_menu::raised(bar, raise, aside)
+        });
         let message = m.clone();
         let line = div()
             .id(("vline", id))
@@ -2671,6 +2867,7 @@ impl Chat {
                     this,
                     |this| &mut this.hovered,
                     id,
+                    crate::ui::context_menu::Over::Row,
                     *on,
                     cx,
                 );
@@ -2877,11 +3074,10 @@ impl Chat {
                     .iter()
                     .find(|e| &e.name == name)
                     .is_none_or(|e| {
-                        self.session
-                            .read(cx)
-                            .pictures
-                            .read(cx)
-                            .failed(&format!("emoji:{}", e.id))
+                        let session = self.session.read(cx);
+                        let key = super::pictures::emoji_key(&e.id);
+                        let key = super::pictures::on_server(&session.viewed_address(), &key);
+                        session.pictures.read(cx).failed(&key)
                     });
                 if !failed {
                     out.insert(name.clone(), image);
@@ -2936,37 +3132,13 @@ impl Chat {
                             text
                         }
                     }
-                    lines::Part::Code(code) => {
-                        let mono = TextRun {
-                            len: code.len(),
-                            font: style::mono_font(),
-                            color: theme::colour(theme::TEXT_2),
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        };
-                        let styled = StyledText::new(code.clone()).with_runs(vec![mono]);
-                        let layout = styled.layout().clone();
-                        div()
-                            .my(theme::sp(2.))
-                            .px(theme::sp(10.))
-                            .py(theme::sp(6.))
-                            .rounded(theme::RADIUS_CONTROL)
-                            .border_1()
-                            .border_color(theme::BORDER)
-                            .bg(theme::SURFACE)
-                            .text_size(theme::sp(13.))
-                            .line_height(theme::sp(19.))
-                            .child(crate::ui::selectable(
-                                key,
-                                layout,
-                                styled,
-                                code.clone(),
-                                Vec::new(),
-                                &self.selection,
-                            ))
-                            .into_any_element()
+                    lines::Part::Code { lang, text } => code::CodeBlock {
+                        key,
+                        lang: lang.clone(),
+                        text: text.clone(),
+                        selection: self.selection.clone(),
                     }
+                    .into_any_element(),
                 }
             })
             .collect();
@@ -3409,13 +3581,14 @@ impl Chat {
                 MediaKind::Video => {
                     if let Some(channel) = self.shown.clone() {
                         out.push(super::video::inline_video(
-                            format!("vvideo-{channel}-{}-{}", key.0, key.1),
+                            format!("vvideo-{}-{channel}-{}-{}", self.on_server, key.0, key.1),
                             &super::video::FileDetails {
                                 name: a.name.clone(),
                                 size: a.size as u64,
                             },
                             super::video::BytesSource::Attachment {
                                 session: self.session.clone(),
+                                server: self.on_server.clone(),
                                 channel,
                                 message: key.0,
                                 index: key.1,
@@ -3576,8 +3749,11 @@ impl Chat {
                         .on_click(cx.listener(move |this, _, _, cx| this.play(key, cx))),
                     )
                     .child(
+                        // In the narrowest chat the times go before a button.
                         div()
-                            .flex_none()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .text_size(theme::TEXT_CONTROL)
                             .text_color(theme::TEXT)
                             .child(format!("{} / {}", model::clock(at), model::clock(length))),
@@ -3803,6 +3979,17 @@ impl Chat {
     fn tools(&mut self, m: &Message, view: &View, cx: &mut Context<Self>) -> AnyElement {
         let mut bar = crate::ui::context_menu::message_toolbar();
         bar = bar.child(crate::ui::cover::cover(theme::RADIUS_CONTROL));
+        let row = m.id;
+        bar = bar.on_hover(cx.listener(move |this, on: &bool, _, cx| {
+            crate::ui::context_menu::MessageHover::changed(
+                this,
+                |this| &mut this.hovered,
+                row,
+                crate::ui::context_menu::Over::Toolbar,
+                *on,
+                cx,
+            );
+        }));
         let id = m.id as usize;
         if view.text.can_react {
             for (i, emoji) in lines::QUICK_REACTIONS.iter().enumerate() {
@@ -4069,7 +4256,7 @@ impl Chat {
                         super::pictures::server_picture(
                             &session,
                             invid_core::text::ServerPicture::Emoji(id.clone()),
-                            &format!("emoji:{id}"),
+                            &super::pictures::emoji_key(id),
                             cx,
                         )
                         .map_or_else(
@@ -4439,7 +4626,17 @@ impl Render for Chat {
             self.list.splice(1..n + 1, n);
             self.composing = Default::default();
         }
-        let room = self.panes.update(cx, |p, cx| p.arrange(window, cx));
+        // Shares and Watch together are of the server with voice; on
+        // another's page they carry on unseen, as in Messages.
+        let voice_here = self.session.read(cx).voice_here();
+        let room = (self.panes).update(cx, |p, cx| {
+            if voice_here {
+                p.arrange(window, cx)
+            } else {
+                p.set_aside(window, cx);
+                None
+            }
+        });
         let hidden = room.is_some_and(|r| r.chat == model::ChatPart::Hidden);
         self.follow_hidden(hidden, cx);
         let session = self.session.read(cx);
@@ -4482,7 +4679,8 @@ impl Render for Chat {
         let column = self.panes.read(cx).column_measure();
         // A player fills the window, or the pane the column.
         let full_player = (self.personal).update(cx, |p, cx| p.full_view(window, cx));
-        let covered = hidden || full_player.is_some() || self.panes.read(cx).covered(cx);
+        let covered =
+            hidden || full_player.is_some() || (voice_here && self.panes.read(cx).covered(cx));
         let empty = self.messages.is_empty()
             && !view.text.loading
             && view.text.channel.as_deref() == Some(shown.as_str());
@@ -4505,9 +4703,10 @@ impl Render for Chat {
             });
         let player_bar = (!covered).then(|| self.player_bar(cx)).flatten();
         // With the chat hidden, under what is in its place.
-        let bar_alone = (hidden && !self.panes.read(cx).covered(cx) && full_player.is_none())
-            .then(|| self.player_bar(cx))
-            .flatten();
+        let bar_alone =
+            (hidden && !(voice_here && self.panes.read(cx).covered(cx)) && full_player.is_none())
+                .then(|| self.player_bar(cx))
+                .flatten();
         let composer =
             (!covered).then(|| self.composer_box(&view, room.map(|r| r.chat_height), window, cx));
         let panel = self
@@ -4680,7 +4879,7 @@ impl Render for Chat {
                         .absolute()
                         .inset_0(),
                     )
-                    .child(self.panes.clone())
+                    .when(voice_here, |d| d.child(self.panes.clone()))
                     .when(!covered, |d| d.child(
                         div()
                             .relative()
@@ -4751,6 +4950,25 @@ impl Render for Chat {
             .children(self.kept_log_dialog(cx))
             .into_any_element()
     }
+}
+
+/// Leave voice or Join voice in the header: its icon alone, named by its
+/// tooltip, where its words have no room.
+fn voice_button(id: &'static str, label: &'static str, words: bool) -> Button {
+    let button = Button::new(id, if words { label } else { "" }).small();
+    if words { button } else { button.title(label) }
+}
+
+/// "You'll leave Lobby on Friday Night Squad.", in the header.
+fn leaves_line(words: String) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id("vch-leaves")
+        .debug_selector(|| "vch-leaves".into())
+        .truncate()
+        .text_size(theme::TEXT_META)
+        .text_color(theme::TEXT_3)
+        .tooltip(crate::ui::tooltip(words.clone()))
+        .child(words)
 }
 
 /// A run of a chat line's text, and how it is drawn.
@@ -4831,6 +5049,10 @@ impl Chat {
 
     /// Opens what a card or the channel list's button stands for.
     pub fn open_live(&mut self, live: model::Live, cx: &mut Context<Self>) {
+        // Only what is in the voice channel this person is in opens.
+        if !self.session.read(cx).voice_here() {
+            return;
+        }
         self.panes.update(cx, |p, cx| p.open(live, cx));
     }
 
@@ -5334,7 +5556,7 @@ pub(super) fn emoji_items(session: &Entity<VoiceSession>, pick: PickEmoji, cx: &
                     let picture = super::pictures::server_picture(
                         &session,
                         invid_core::text::ServerPicture::Emoji(emoji.id.clone()),
-                        &format!("emoji:{}", emoji.id),
+                        &super::pictures::emoji_key(&emoji.id),
                         cx,
                     );
                     let name = format!(":{}:", emoji.name);
@@ -5478,7 +5700,7 @@ mod tests {
         has_watch(&chat, cx);
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, _| {
-                let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+                let view = s.live_mut().unwrap().view.as_mut().unwrap();
                 view.community.server.features.push("watch.stop".into());
             })
         });
@@ -5504,7 +5726,7 @@ mod tests {
     fn change(chat: &Entity<Chat>, cx: &mut VisualTestContext, f: impl FnOnce(&mut View)) {
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                f(s.live.as_mut().unwrap().view.as_mut().unwrap());
+                f(s.live_mut().unwrap().view.as_mut().unwrap());
                 cx.notify();
             })
         });
@@ -5650,7 +5872,7 @@ mod tests {
     fn has_watch(chat: &Entity<Chat>, cx: &mut VisualTestContext) {
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, _| {
-                let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+                let view = s.live_mut().unwrap().view.as_mut().unwrap();
                 view.community.server.features.push("watch".into());
                 assert!(view.voice.channel.is_some());
             })
@@ -5677,7 +5899,7 @@ mod tests {
             div()
                 .relative()
                 .size_full()
-                .pl(theme::SIDEBAR_WIDTH)
+                .pl(theme::RAIL_WIDTH + theme::SIDEBAR_WIDTH)
                 .pt(theme::NAV_HEIGHT)
                 .child(div().size_full().min_w_0().child(self.0.clone()))
                 .child(toasts)
@@ -5722,6 +5944,63 @@ mod tests {
 
     fn hidden(chat: &Entity<Chat>, cx: &mut VisualTestContext) -> bool {
         chat.read_with(cx, |c, _| c.chat_hidden)
+    }
+
+    #[gpui::test]
+    fn the_header_fits_the_smallest_window_at_every_scale(cx: &mut TestAppContext) {
+        const LEAVE: &str = "vch-leave-voice";
+        const JOIN: &str = "vch-join";
+        for (state, button) in [("voice-server", LEAVE), ("voice-two-servers", JOIN)] {
+            for securing in [false, true] {
+                for percent in (80..=150).step_by(5) {
+                    let scale = percent as f32 / 100.;
+                    let (chat, cx) = open_sized(state, (940., 600.), scale, cx);
+                    chat.update(cx, |c, cx| {
+                        c.session.update(cx, |s, cx| {
+                            let v = s.fixture_view(&s.viewed_address()).unwrap();
+                            v.community.server.features.push("members.list".into());
+                            if button == LEAVE {
+                                v.voice.secured = !securing;
+                            }
+                            cx.notify();
+                        })
+                    });
+                    frame(cx);
+                    let at = format!("{state} at {percent}%, securing {securing}");
+                    let name = cx.debug_bounds("vch-name").unwrap();
+                    let voice = cx.debug_bounds(button).unwrap_or_else(|| panic!("{at}"));
+                    let more = cx.debug_bounds("vch-more").unwrap();
+                    assert!(name.size.width.as_f32() >= 32. * scale, "{at}: {name:?}");
+                    assert!(name.right() <= more.left(), "{at}: {name:?} {more:?}");
+                    assert!(more.right() <= voice.left(), "{at}: {more:?} {voice:?}");
+                    assert!(voice.right().as_f32() <= 940., "{at}: {voice:?}");
+                    if let Some(leaves) = cx.debug_bounds("vch-leaves") {
+                        assert!(leaves.right() <= voice.left(), "{at}: {leaves:?}");
+                        assert!(leaves.size.width.as_f32() >= 60. * scale, "{at}");
+                    }
+                    let boxed = cx.debug_bounds("vch-search-box").is_some();
+                    assert!(percent != 100 || securing || boxed, "{at}");
+                    assert!(percent != 150 || !boxed, "{at}");
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn a_folded_search_box_opens_from_its_button(cx: &mut TestAppContext) {
+        let (chat, cx) = open_sized("voice-server", (940., 600.), 1.5, cx);
+        assert!(cx.debug_bounds("vch-search-box").is_none());
+        press("vch-search", cx);
+        let open = cx.debug_bounds("vch-search-box").unwrap();
+        assert!(open.right().as_f32() <= 940. && open.size.width.as_f32() > 100.);
+        assert!(cx.debug_bounds("vch-name").unwrap().size.width.as_f32() > 30.);
+        cx.simulate_input("raid");
+        chat.read_with(cx, |c, cx| assert_eq!(c.search.read(cx).value(), "raid"));
+        // The keyboard elsewhere, the tools are back.
+        chat.update_in(cx, |c, window, cx| c.focus_composer(window, cx));
+        frame(cx);
+        assert!(cx.debug_bounds("vch-search-box").is_none());
+        assert!(cx.debug_bounds("vch-more").is_some());
     }
 
     #[gpui::test]
@@ -6003,7 +6282,7 @@ mod tests {
     fn finish(chat: &Entity<Chat>, ok: bool, cx: &mut VisualTestContext) {
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                let text = &mut s.live_mut().unwrap().view.as_mut().unwrap().text;
                 text.completed += 1;
                 text.write_ok = ok;
                 cx.notify();
@@ -6039,7 +6318,7 @@ mod tests {
         let show = |ids: std::ops::Range<u64>, chat: &Entity<Chat>, cx: &mut VisualTestContext| {
             chat.update(cx, |c, cx| {
                 c.session.update(cx, |s, cx| {
-                    let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                    let text = &mut s.live_mut().unwrap().view.as_mut().unwrap().text;
                     text.messages = Arc::new(
                         ids.map(|id| message(id, (ANA, "ana"), &format!("line {id}"), 0, false))
                             .collect(),
@@ -6120,7 +6399,7 @@ mod tests {
         // Unmuted, it stays listed and is not counted as new.
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+                let view = s.live_mut().unwrap().view.as_mut().unwrap();
                 std::sync::Arc::make_mut(&mut view.board.log.entries).push_back(left.clone());
                 cx.notify();
             });
@@ -6143,7 +6422,7 @@ mod tests {
         let reconnect = |chat: &Entity<Chat>, cx: &mut VisualTestContext, source: Option<u64>| {
             chat.update(cx, |c, cx| {
                 c.session.update(cx, |s, cx| {
-                    let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+                    let view = s.live_mut().unwrap().view.as_mut().unwrap();
                     view.voice.connection += 1;
                     let log = &mut view.board.log;
                     let entries = std::sync::Arc::make_mut(&mut log.entries);
@@ -6197,7 +6476,7 @@ mod tests {
         chat.update(cx, |c, cx| {
             c.open_panel(Panel::Pins, cx);
             c.session.update(cx, |s, cx| {
-                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                let text = &mut s.live_mut().unwrap().view.as_mut().unwrap().text;
                 text.pins = Some(std::sync::Arc::new(vec![super::super::fixtures::message(
                     42,
                     (1, "ana"),
@@ -6213,14 +6492,7 @@ mod tests {
         assert!(cx.debug_bounds("vpin-unpin-42").is_none());
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                s.live
-                    .as_mut()
-                    .unwrap()
-                    .view
-                    .as_mut()
-                    .unwrap()
-                    .text
-                    .can_manage = true;
+                s.live_mut().unwrap().view.as_mut().unwrap().text.can_manage = true;
                 cx.notify();
             })
         });
@@ -6259,14 +6531,7 @@ mod tests {
         }));
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                s.live
-                    .as_mut()
-                    .unwrap()
-                    .view
-                    .as_mut()
-                    .unwrap()
-                    .text
-                    .archived = true;
+                s.live_mut().unwrap().view.as_mut().unwrap().text.archived = true;
                 cx.notify();
             });
         });
@@ -6370,7 +6635,7 @@ mod tests {
     ) {
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                let text = &mut s.live_mut().unwrap().view.as_mut().unwrap().text;
                 Arc::make_mut(&mut text.sends).insert(nonce, now);
                 cx.notify();
             })
@@ -6383,7 +6648,7 @@ mod tests {
         use super::super::fixtures::{BEN, message};
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                let text = &mut s.live_mut().unwrap().view.as_mut().unwrap().text;
                 Arc::make_mut(&mut text.messages).push(message(id, (BEN, "ben"), body, 0, false));
                 cx.notify();
             })
@@ -6553,8 +6818,7 @@ mod tests {
         // tried again, never sent twice unasked.
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                s.live
-                    .as_mut()
+                s.live_mut()
                     .unwrap()
                     .view
                     .as_mut()
@@ -6613,6 +6877,68 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_box_shows_formatting_in_new_and_edited_messages(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        let styled = |chat: &Entity<Chat>, cx: &mut VisualTestContext| -> Vec<String> {
+            chat.read_with(cx, |c, cx| {
+                let field = c.composer.read(cx);
+                let styles = field.styles().iter();
+                styles
+                    .map(|(r, _)| field.value()[r.clone()].to_owned())
+                    .collect()
+            })
+        };
+        cx.simulate_input("a **b**");
+        assert_eq!(styled(&chat, cx), ["**", "b", "**"]);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(posts(&chat, cx)[0].body, "a **b**");
+        assert!(styled(&chat, cx).is_empty());
+        chat.update(cx, |c, cx| {
+            let messages = Arc::make_mut(&mut c.messages);
+            let mine = messages.iter_mut().rev().find(|m| m.mine).unwrap();
+            mine.content = Content::Text {
+                body: "an `edit`".into(),
+                verified: true,
+                attachments: 0,
+            };
+            cx.notify();
+        });
+        cx.simulate_keystrokes("up");
+        assert_eq!(styled(&chat, cx), ["`", "edit", "`"]);
+    }
+
+    #[gpui::test]
+    fn enter_adds_a_line_only_in_a_code_block_left_open(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        // The rule holds with the formatting not shown too.
+        cx.update(|_, cx| crate::formatting::set(false, cx));
+        cx.simulate_input("```rust");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("let x;");
+        cx.simulate_keystrokes("enter shift-enter");
+        assert_eq!(text(&chat, cx), "```rust\nlet x;\n\n");
+        assert!(sent(&chat, cx).is_empty());
+        // A picker open there still takes Enter.
+        cx.simulate_input(":sm");
+        cx.simulate_keystrokes("enter");
+        let picked = text(&chat, cx);
+        assert!(picked.ends_with(": "), "{picked}");
+        // Closed: Enter sends.
+        cx.simulate_input("```");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(text(&chat, cx), "");
+        assert_eq!(sent(&chat, cx).len(), 1);
+    }
+
+    #[gpui::test]
+    fn the_send_button_sends_from_a_code_block_left_open(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        cx.simulate_input("```x");
+        cx.update(|window, cx| chat.update(cx, |c, cx| c.send(window, cx)));
+        assert_eq!(sent(&chat, cx).len(), 1);
+    }
+
+    #[gpui::test]
     fn escape_stops_a_reply_and_up_edits_the_last_message(cx: &mut TestAppContext) {
         let (chat, cx) = open(cx);
         let mine = chat.read_with(cx, |c, _| {
@@ -6655,7 +6981,7 @@ mod tests {
             // The window holds every message: laid out, the newest shows,
             // so the channel is read, and the line stays.
             assert!(c.list.is_following_tail());
-            assert_eq!(c.marked, Some(("lobby".into(), 66)));
+            assert_eq!(c.marked, Some(("lobby".into(), 67)));
         });
         // In a window too short for them all, the list opens at the line
         // (message 62 is item 3, after the start row), not at the newest.
@@ -6672,8 +6998,8 @@ mod tests {
         // The marker moving on as messages are read doesn't move the line.
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
-                text.last_read = 66;
+                let text = &mut s.live_mut().unwrap().view.as_mut().unwrap().text;
+                text.last_read = 67;
                 cx.notify();
             })
         });
@@ -6705,7 +7031,7 @@ mod tests {
         wheel(&chat, -40., cx);
         chat.read_with(cx, |c, _| {
             assert!(c.list.is_following_tail());
-            assert_eq!(c.marked, Some(("lobby".into(), 66)));
+            assert_eq!(c.marked, Some(("lobby".into(), 67)));
         });
     }
 
@@ -6727,16 +7053,16 @@ mod tests {
             panic!("the wheel never got back to the newest message");
         };
         to_the_end(&chat, cx);
-        chat.read_with(cx, |c, _| assert_eq!(c.marked, Some(("lobby".into(), 66))));
+        chat.read_with(cx, |c, _| assert_eq!(c.marked, Some(("lobby".into(), 67))));
         // Away from the end, new messages are counted, not read.
         wheel(&chat, 200., cx);
         chat.read_with(cx, |c, _| assert!(!c.list.is_following_tail()));
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                let text = &mut s.live_mut().unwrap().view.as_mut().unwrap().text;
                 let mut messages = (*text.messages).clone();
-                messages.push(message(67, (ANA, "ana"), "one", 0, false));
-                messages.push(message(68, (ANA, "ana"), "two", 0, false));
+                messages.push(message(68, (ANA, "ana"), "one", 0, false));
+                messages.push(message(69, (ANA, "ana"), "two", 0, false));
                 text.messages = Arc::new(messages);
                 cx.notify();
             })
@@ -6744,13 +7070,13 @@ mod tests {
         frame(cx);
         chat.read_with(cx, |c, _| {
             assert_eq!(c.unseen, 2);
-            assert_eq!(c.marked, Some(("lobby".into(), 66)));
+            assert_eq!(c.marked, Some(("lobby".into(), 67)));
         });
         // Back at the end, they are read.
         to_the_end(&chat, cx);
         chat.read_with(cx, |c, _| {
             assert_eq!(c.unseen, 0);
-            assert_eq!(c.marked, Some(("lobby".into(), 68)));
+            assert_eq!(c.marked, Some(("lobby".into(), 69)));
         });
     }
 
@@ -6834,7 +7160,7 @@ mod tests {
         // marker it had (the core starts reading again from the server).
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+                let view = s.live_mut().unwrap().view.as_mut().unwrap();
                 view.voice.connection += 1;
                 view.text.channel = None;
                 cx.notify();
@@ -6856,8 +7182,8 @@ mod tests {
         // Gaming, read to its newest message.
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, _| {
-                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
-                text.last_read = 66;
+                let text = &mut s.live_mut().unwrap().view.as_mut().unwrap().text;
+                text.last_read = 67;
             })
         });
         switch_to(&chat, "gaming", cx);
@@ -6881,7 +7207,7 @@ mod tests {
     fn switch_to(chat: &Entity<Chat>, channel: &str, cx: &mut VisualTestContext) {
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                let text = &mut s.live_mut().unwrap().view.as_mut().unwrap().text;
                 text.channel = Some(channel.into());
                 s.select(channel.into(), cx);
             })
@@ -6935,7 +7261,7 @@ mod tests {
         let server = |index: usize, chat: &Entity<Chat>, cx: &mut VisualTestContext| {
             chat.update(cx, |c, cx| {
                 c.session.update(cx, |s, cx| {
-                    s.live.as_mut().unwrap().index = index;
+                    s.move_live_for_test(index);
                     cx.notify();
                 })
             });
@@ -6948,6 +7274,108 @@ mod tests {
         assert_eq!(text(&chat, cx), "for the lobby");
         server(1, &chat, cx);
         assert_eq!(text(&chat, cx), "for the other lobby");
+    }
+
+    /// `voice-two-servers`: Study Hall on screen while in voice on Friday
+    /// Night Squad, whose channels have the same ids.
+    const FNS: &str = "127.0.0.1:44531";
+    const STUDY: &str = "203.0.113.10:4443";
+
+    fn view_server(chat: &Entity<Chat>, address: &str, cx: &mut VisualTestContext) {
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, cx| s.view_server(address, cx));
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn two_connected_servers_keep_their_chats_apart(cx: &mut TestAppContext) {
+        let (chat, cx) = open_in("voice-two-servers", cx);
+        let first = |cx: &mut VisualTestContext| {
+            chat.read_with(cx, |c, _| c.messages.first().map(|m| m.author.clone()))
+        };
+        assert_eq!(first(cx).as_deref(), Some("wren"));
+        cx.simulate_input("half a thought");
+        chat.update(cx, |c, cx| {
+            c.open_panel(Panel::Pins, cx);
+            c.search.update(cx, |f, cx| f.set_value("notes", cx));
+            c.lightbox = Some((vec![(10, 0)], 0));
+            c.marked = Some(("lobby".into(), 11));
+            c.log_cleared = 4;
+        });
+        view_server(&chat, FNS, cx);
+        assert_eq!(first(cx).as_deref(), Some("ana"));
+        assert_eq!(text(&chat, cx), "");
+        chat.read_with(cx, |c, cx| {
+            assert_eq!(c.panel, None);
+            assert_eq!(c.search.read(cx).value(), "");
+            assert!(c.lightbox.is_none() && c.marked.is_none());
+            assert_eq!(c.log_cleared, 0);
+        });
+        // Members and the log stay open, now the other server's.
+        chat.update(cx, |c, cx| c.open_panel(Panel::Log, cx));
+        chat.read_with(cx, |c, _| assert_eq!(c.log_seen, 2));
+        view_server(&chat, STUDY, cx);
+        assert_eq!(text(&chat, cx), "half a thought");
+        chat.read_with(cx, |c, _| {
+            assert_eq!(c.panel, Some(Panel::Log));
+            assert_eq!((c.log_cleared, c.log_seen), (4, 0));
+        });
+        view_server(&chat, FNS, cx);
+        chat.read_with(cx, |c, _| assert_eq!((c.log_cleared, c.log_seen), (0, 2)));
+    }
+
+    #[gpui::test]
+    fn a_message_goes_to_its_server_whichever_is_viewed(cx: &mut TestAppContext) {
+        use invid_core::text::Sending;
+        let (chat, cx) = open_in("voice-two-servers", cx);
+        let sends = |c: &Chat, address: &str, cx: &App| {
+            let live = c.session.read(cx).connection(address).unwrap();
+            let sent = live.sent.borrow();
+            sent.iter().filter(|k| **k == "post").count()
+        };
+        cx.simulate_input("one");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("two");
+        cx.simulate_keystrokes("enter");
+        chat.read_with(cx, |c, cx| {
+            // The second waits for the first.
+            assert_eq!((sends(c, STUDY, cx), sends(c, FNS, cx)), (1, 0));
+        });
+        view_server(&chat, FNS, cx);
+        assert_eq!(chat.read_with(cx, |c, _| c.pending_count()), 0);
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, cx| {
+                let nonce = s.posts.borrow()[0].nonce;
+                let text = &mut s.fixture_view(STUDY).unwrap().text;
+                Arc::make_mut(&mut text.sends).insert(nonce, Sending::Sent(12));
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        chat.read_with(cx, |c, cx| {
+            assert_eq!((sends(c, STUDY, cx), sends(c, FNS, cx)), (2, 0));
+        });
+    }
+
+    #[gpui::test]
+    fn watch_together_is_only_on_the_page_of_the_server_with_voice(cx: &mut TestAppContext) {
+        let (chat, cx) = open_in("voice-two-servers", cx);
+        // Study Hall has it too, but this person is in no channel there.
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, _| {
+                for address in [FNS, STUDY] {
+                    let view = s.fixture_view(address).unwrap();
+                    view.community.server.features.push("watch".into());
+                    view.voice.watch.can_start = true;
+                }
+            });
+            assert!(!c.watch("https://youtu.be/M7lc1UVf-VE", cx));
+        });
+        view_server(&chat, FNS, cx);
+        chat.update(cx, |c, cx| {
+            assert!(c.watch("https://youtu.be/M7lc1UVf-VE", cx))
+        });
     }
 
     /// The Delete message asks made so far.
@@ -7034,7 +7462,7 @@ mod tests {
         };
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                let text = &mut s.live_mut().unwrap().view.as_mut().unwrap().text;
                 let mut messages = (*text.messages).clone();
                 messages.push(picture.clone());
                 text.messages = Arc::new(messages);
@@ -7163,7 +7591,7 @@ mod tests {
         };
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+                let view = s.live_mut().unwrap().view.as_mut().unwrap();
                 std::sync::Arc::make_mut(&mut view.board.log.entries).push_back(entry);
                 cx.notify();
             })
@@ -7212,7 +7640,7 @@ mod tests {
         });
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, _| {
-                let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+                let view = s.live_mut().unwrap().view.as_mut().unwrap();
                 view.community.server.features.push("link.preview".into());
                 view.text.can_attach = true;
             })
@@ -7322,7 +7750,7 @@ mod tests {
         use super::super::fixtures::{ANA, BEN, message};
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                let text = &mut s.live_mut().unwrap().view.as_mut().unwrap().text;
                 let author = if mine { (BEN, "ben") } else { (ANA, "ana") };
                 let mut m = message(id, author, "see https://example.com/a", 0, false);
                 m.preview = Some(invid_core::text::LinkPreview {
@@ -7624,7 +8052,7 @@ mod tests {
 
     #[gpui::test]
     fn a_narrow_chat_scales_a_video_down_and_twitch_waits_for_room(cx: &mut TestAppContext) {
-        let (chat, cx) = open_sized("voice-server", (700., 800.), 1., cx);
+        let (chat, cx) = open_sized("voice-server", (772., 800.), 1., cx);
         says(&chat, 950, VIDEO, None, cx);
         press("vplay", cx);
         let size = inline(&chat, cx).0.size;
@@ -7637,13 +8065,13 @@ mod tests {
         // Why, in its place, and no web view over the words.
         assert!(cx.debug_bounds("pane-notice").is_some());
         assert_eq!(inline(&chat, cx).1, None);
-        cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(800.)));
+        cx.simulate_resize(gpui::size(gpui::px(1072.), gpui::px(800.)));
         frame(cx);
         assert!(cx.debug_bounds("pane-notice").is_none());
         let area = inline(&chat, cx).1.expect("room again");
         assert_eq!(area.size, gpui::size(gpui::px(534.), gpui::px(300.)));
         // Low, but as wide: its own size, partly out of sight.
-        cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(300.)));
+        cx.simulate_resize(gpui::size(gpui::px(1072.), gpui::px(300.)));
         frame(cx);
         assert!(cx.debug_bounds("pane-notice").is_none());
         assert_eq!(inline(&chat, cx).0.size.height, gpui::px(300.));
@@ -7671,6 +8099,125 @@ mod tests {
         assert_eq!(wider, narrower);
         assert!(!wider[0] && wider[13]);
         assert!(wider.is_sorted());
+    }
+
+    /// Messages from ana with these bodies, their ids from 1 up.
+    fn says_all(chat: &Entity<Chat>, bodies: &[&str], cx: &mut VisualTestContext) {
+        use super::super::fixtures::{ANA, message};
+        change(chat, cx, |v| {
+            let all = (1..).zip(bodies);
+            let all = all.map(|(id, body)| message(id, (ANA, "ana"), body, 0, false));
+            v.text.messages = Arc::new(all.collect());
+        });
+        frame(cx);
+    }
+
+    fn point_at(at: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext) {
+        cx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+        frame(cx);
+    }
+
+    #[gpui::test]
+    fn a_code_block_copies_its_code_alone_and_keeps_the_selection(cx: &mut TestAppContext) {
+        let (chat, cx) = open_sized("voice-server", (1000., 700.), 1., cx);
+        let code = "let x = 1; // é";
+        says_all(&chat, &[&format!("```rust\n{code}\n```")], cx);
+        let copied = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()))
+        };
+        chat.update(cx, |c, _| c.selection.select_all_of(text_key(1, 0)));
+        press("vcode-copy", cx);
+        assert_eq!(copied(cx).as_deref(), Some(code));
+        chat.read_with(cx, |c, _| {
+            assert_eq!(c.selection.text().as_deref(), Some(code));
+        });
+        // A check for a moment, then the button as it was.
+        assert!(cx.debug_bounds("copy-done").is_some());
+        cx.executor().advance_clock(Duration::from_millis(1400));
+        frame(cx);
+        assert!(cx.debug_bounds("copy-done").is_some());
+        cx.executor().advance_clock(Duration::from_millis(200));
+        frame(cx);
+        assert!(cx.debug_bounds("copy-done").is_none());
+        // Tab reaches it with nothing pointed at, and Enter copies.
+        cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new())));
+        cx.simulate_keystrokes("shift");
+        let reached = (0..60).any(|_| {
+            cx.update(|window, cx| window.focus_next(cx));
+            frame(cx);
+            cx.debug_bounds("vcode-copy-focused").is_some()
+        });
+        assert!(reached);
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        assert_eq!(copied(cx).as_deref(), Some(code));
+    }
+
+    #[gpui::test]
+    fn the_message_buttons_stand_clear_of_a_code_block(cx: &mut TestAppContext) {
+        for scale in [0.8, 1., 1.5] {
+            let (chat, cx) = open_sized("voice-server", (1300., 900.), scale, cx);
+            let mut bodies = vec!["a line"; 40];
+            bodies[9] = "```\ncode\n```";
+            says_all(&chat, &bodies, cx);
+            let hovered = |id: u64, cx: &mut VisualTestContext| {
+                chat.read_with(cx, |c, _| c.hovered.contains(&id))
+            };
+            let later = |cx: &mut VisualTestContext| {
+                cx.executor().advance_clock(Duration::from_millis(400));
+                frame(cx);
+            };
+            let show = |item: usize, cx: &mut VisualTestContext| {
+                chat.update(cx, |c, cx| c.scroll_to_for_test(item, 0., cx));
+                frame(cx);
+            };
+            // Message 10, item 10, with rows above it.
+            show(5, cx);
+            let copy = cx.debug_bounds("vcode-copy").expect("the block's button");
+            point_at(copy.center(), cx);
+            assert!(hovered(10, cx));
+            let bar = cx.debug_bounds("message-actions").expect("the toolbar");
+            assert!(bar.bottom() <= copy.top(), "{bar:?} {copy:?} at {scale}");
+            // Over the row above, the toolbar keeps the pointer.
+            let on_bar = gpui::point(bar.left() + gpui::px(2.), bar.top() + gpui::px(2.));
+            point_at(on_bar, cx);
+            later(cx);
+            assert!(hovered(10, cx));
+            assert_eq!(cx.debug_bounds("message-actions"), Some(bar));
+            // The wheel still scrolls the messages under it.
+            let before = chat.read_with(cx, |c, _| c.list.logical_scroll_top());
+            cx.simulate_event(gpui::ScrollEvent {
+                position: on_bar,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-5.))),
+                ..Default::default()
+            });
+            let after = chat.read_with(cx, |c, _| c.list.logical_scroll_top());
+            assert_ne!(
+                (before.item_ix, before.offset_in_item),
+                (after.item_ix, after.offset_in_item)
+            );
+            show(5, cx);
+            // Back on the row, then off it beside the toolbar.
+            point_at(copy.center(), cx);
+            later(cx);
+            assert!(hovered(10, cx));
+            point_at(gpui::point(bar.left() - gpui::px(60.), bar.top()), cx);
+            assert!(hovered(9, cx));
+            // An ordinary row's toolbar is half over the row above.
+            let bar = cx.debug_bounds("message-actions").expect("the toolbar");
+            assert!((bar.size.height.as_f32() - 34. * scale).abs() < 2.);
+            // The list's first row: whole, and beside the button.
+            show(10, cx);
+            let copy = cx.debug_bounds("vcode-copy").expect("the block's button");
+            point_at(copy.center(), cx);
+            assert!(hovered(10, cx));
+            let bar = cx.debug_bounds("message-actions").expect("the toolbar");
+            let list = cx.update(|_, cx| chat.read(cx).list.viewport_bounds());
+            assert!(bar.top() >= list.top(), "{bar:?} {list:?} at {scale}");
+            assert!(bar.right() <= copy.left(), "{bar:?} {copy:?} at {scale}");
+        }
     }
 
     #[gpui::test]
@@ -7877,8 +8424,7 @@ mod tests {
         // The server can't be reached: the chat draws nothing.
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                s.live.as_mut().unwrap().phase =
-                    Some(model::Phase::Reconnecting(Default::default()));
+                s.live_mut().unwrap().phase = Some(model::Phase::Reconnecting(Default::default()));
                 cx.notify();
             })
         });

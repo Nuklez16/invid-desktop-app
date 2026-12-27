@@ -140,7 +140,7 @@ pub fn render(
         Ask::Roles => super::roles::render(screen, dismiss, window, cx),
         Ask::Files(channel) => super::files::render(screen, channel, dismiss, cx),
         Ask::Permissions(channel) => permissions(screen, channel, dismiss, cx),
-        Ask::Password { channel, error } => password(screen, &channel, error, dismiss, cx),
+        Ask::Password { channel, error, .. } => password(screen, &channel, error, dismiss, cx),
     }
 }
 
@@ -235,6 +235,7 @@ fn password(
         .connected_view()
         .and_then(|v| model::find_channel(&v.channels, channel).map(|c| c.name.to_owned()))
         .unwrap_or_else(|| "This channel".into());
+    let leaves = screen.session.read(cx).leaves_words();
     let field = screen.fields.channel_password.clone();
     let empty = field.read(cx).value().is_empty();
     Dialog::new("vask-password", format!("Join {name}"), dismiss)
@@ -248,7 +249,8 @@ fn password(
                     div()
                         .pb(theme::sp(6.))
                         .text_color(theme::TEXT_2)
-                        .child(format!("{name} needs a password to join.")),
+                        .child(format!("{name} needs a password to join."))
+                        .children(leaves),
                 )
                 .child(super::screen::field_label("Password"))
                 .child(field)
@@ -750,7 +752,9 @@ fn member_roles(
                 .text_color(theme::TEXT_3)
                 .text_size(theme::TEXT_CONTROL)
                 .pb(theme::sp(8.))
-                .child("There are no roles to give yet. Create them under Roles, in the server switcher."),
+                .child(
+                    "There are no roles to give yet. Create them under Roles, in the server menu.",
+                ),
         );
     }
     let mut list = div()

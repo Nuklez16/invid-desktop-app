@@ -80,7 +80,7 @@ wait_for_name 'Password'
 wait_for_name 'Log in'
 # The voice screen, reached and used by keyboard, names what it shows.
 xdotool windowfocus "$main" key ctrl+2
-wait_for_name 'Switch server'
+wait_for_name 'Server menu'
 wait_for_name 'Connect to a server'
 xdotool key Tab Tab Return
 wait_for_name 'Connect to a voice server'

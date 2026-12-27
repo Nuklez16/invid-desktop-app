@@ -43,7 +43,7 @@ pub struct KeptLog {
     /// Clear the log hid the earlier lines too, until the next connection.
     pub(super) hidden: bool,
     /// Clear saved log asks first.
-    asking: bool,
+    pub(super) asking: bool,
     shape: Option<Shape>,
     rows: Rc<Vec<LogRow>>,
     pub list: ListState,
@@ -339,7 +339,7 @@ mod tests {
                     cx: &mut VisualTestContext| {
             chat.update(cx, |c, cx| {
                 c.session.update(cx, |s, _| {
-                    let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+                    let view = s.live_mut().unwrap().view.as_mut().unwrap();
                     view.board.log.entries = std::sync::Arc::new(
                         seqs.map(|n| line(n, at, &format!("now {n}"))).collect(),
                     );
@@ -374,7 +374,7 @@ mod tests {
         assert!(shown(&chat, cx).is_empty());
         chat.update(cx, |c, cx| {
             c.session.update(cx, |s, cx| {
-                let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+                let view = s.live_mut().unwrap().view.as_mut().unwrap();
                 view.board.log.source += 1;
                 cx.notify();
             })
