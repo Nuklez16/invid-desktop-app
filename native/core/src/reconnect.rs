@@ -11,21 +11,29 @@ enum Phase {
 }
 
 /// How long attempt `number` waits before dialling: 2, 5 and 10 seconds,
-/// then 30 (and always 30 while offline).
+/// then 30 (and always 30 while offline). Past `LAST`, which only an endless
+/// cycle gets to, a minute, and in the end five.
 pub fn wait(number: u8, offline: bool) -> Duration {
     Duration::from_secs(match (offline, number) {
         (false, 1) => 2,
         (false, 2) => 5,
         (false, 3) => 10,
+        (false, LAST_AND_ONE..=25) => 60,
+        (false, 26..) => 300,
         _ => 30,
     })
 }
+
+/// The last attempt of a cycle that gives up.
+pub const LAST: u8 = 15;
+const LAST_AND_ONE: u8 = LAST + 1;
 
 /// A retry cycle after a retryable transport failure. Dropping it cancels the cycle.
 pub struct Retries {
     phase: Phase,
     number: u8,
     offline: bool,
+    endless: bool,
 }
 
 impl Retries {
@@ -34,9 +42,23 @@ impl Retries {
             phase: Phase::Waiting(now),
             number: 1,
             offline,
+            endless: false,
         };
         value.wait(now);
         value
+    }
+    /// One that never gives up: for a Connection that is kept.
+    pub fn endless(self) -> Self {
+        Self {
+            endless: true,
+            ..self
+        }
+    }
+    /// Puts the next attempt off until `at`, if it is due before.
+    pub fn not_before(&mut self, at: Instant) {
+        if let Phase::Waiting(due) = &mut self.phase {
+            *due = (*due).max(at);
+        }
     }
     fn wait(&mut self, now: Instant) {
         self.phase = Phase::Waiting(now + wait(self.number, self.offline));
@@ -89,10 +111,10 @@ impl Retries {
             return false;
         };
         let counted = matches!(cycle.phase, Phase::Running { counted: true, .. }) && !cycle.offline;
-        if outcome != Outcome::Retryable || (counted && cycle.number >= 15) {
+        if outcome != Outcome::Retryable || (counted && cycle.number >= LAST && !cycle.endless) {
             *active = None;
         } else {
-            cycle.number += u8::from(counted);
+            cycle.number = cycle.number.saturating_add(u8::from(counted));
             cycle.wait(now);
         }
         true
@@ -127,6 +149,30 @@ mod tests {
             assert!(Retries::finish(&mut cycle, &token, now, Outcome::Retryable));
         }
         assert!(cycle.is_none());
+    }
+    #[test]
+    fn a_kept_connection_never_gives_up_and_asks_ever_less_often() {
+        let mut now = Instant::now();
+        let mut cycle = Some(Retries::new(now, false).endless());
+        let mut waits = Vec::new();
+        for _ in 0..300 {
+            let c = cycle.as_mut().unwrap();
+            let due = c.deadline().unwrap();
+            waits.push((due - now).as_secs());
+            now = due;
+            let token = c.begin(now, false).unwrap();
+            Retries::finish(&mut cycle, &token, now, Outcome::Retryable);
+        }
+        assert!(waits.is_sorted());
+        assert_eq!(
+            (waits[0], waits[14], waits[15], waits[299]),
+            (2, 30, 60, 300)
+        );
+        // Someone else says when.
+        let c = cycle.as_mut().unwrap();
+        c.not_before(now + Duration::from_secs(3600));
+        c.not_before(now);
+        assert_eq!(c.deadline(), Some(now + Duration::from_secs(3600)));
     }
     #[test]
     fn offline_dials_do_not_spend_budget() {

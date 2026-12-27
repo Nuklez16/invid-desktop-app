@@ -163,6 +163,16 @@ impl Device {
     }
 }
 
+/// Runs work that may wait for the system's key store, without holding up
+/// the other sessions on this thread: one of them may be in voice.
+fn aside<T>(work: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
+    }
+}
+
 impl NativeProfile {
     #[cfg(test)]
     pub(crate) fn device(&self, index: usize, user: u64) -> Result<Device, Error> {
@@ -362,18 +372,19 @@ impl NativeProfile {
     {
         use crate::discovery::Failure;
         let link = &preview.link;
+        let refused = |e| {
+            Error::Discovery(match e {
+                crate::invite::JoinError::Changed | crate::invite::JoinError::Distrusted => {
+                    Failure::Changed(link.fingerprint)
+                }
+                crate::invite::JoinError::Full => Failure::InvalidBookmark,
+                crate::invite::JoinError::Failed(failure) => failure,
+            })
+        };
         let invited = self
             .servers()
             .invited(link, &preview.id, &preview.name, preview.certificate)
-            .map_err(|e| {
-                Error::Discovery(match e {
-                    crate::invite::JoinError::Changed | crate::invite::JoinError::Distrusted => {
-                        Failure::Changed(link.fingerprint)
-                    }
-                    crate::invite::JoinError::Full => Failure::InvalidBookmark,
-                    crate::invite::JoinError::Failed(failure) => failure,
-                })
-            })?;
+            .map_err(refused)?;
         let peer = self
             .connect_with(
                 &invited.servers,
@@ -384,11 +395,47 @@ impl NativeProfile {
                 issue,
             )
             .await?;
-        self.replace_servers(invited.keep)
-            .map_err(|_| Error::Discovery(Failure::Storage))?;
+        // The list may have changed while the server was asked: what is
+        // saved is worked out again from the one there is now.
+        let saved = async {
+            let _edit = self.edits.lock().await;
+            let invited = self
+                .servers()
+                .invited(link, &preview.id, &preview.name, preview.certificate)
+                .map_err(refused)?;
+            self.replace_servers(invited.keep)
+                .map_err(|_| Error::Discovery(Failure::Storage))
+        }
+        .await;
+        if let Err(error) = saved {
+            peer.transport.shutdown().await;
+            return Err(error);
+        }
         // Without it the server asks for its password another time.
         let _ = self.keep_invite(&preview.id, user, link.token());
         Ok(peer)
+    }
+
+    /// Asks the server whether signing in is worth it, before a place in the
+    /// queue and a voice pass are spent on it: it has to answer, be the one
+    /// saved and not want a password that only the person can give.
+    pub(crate) async fn worth_connecting(
+        &self,
+        index: usize,
+        user: u64,
+        password: bool,
+    ) -> Result<(), Error> {
+        let servers = self.servers();
+        let status = servers.discover(index).await.map_err(Error::Discovery)?;
+        if !status.password_required || password {
+            return Ok(());
+        }
+        let id = (servers.bookmarks().get(index)).and_then(|b| b.server_id.as_deref());
+        let invite = id.and_then(|id| self.invite(id, user));
+        match crate::invite::sent(invite.as_ref(), None, now_ms()) {
+            (Some(_), _) => Ok(()),
+            (None, _) => Err(Error::PasswordRequired),
+        }
     }
 
     async fn connect_with<F, Fut>(
@@ -405,7 +452,7 @@ impl NativeProfile {
         Fut: Future<Output = Result<zeroize::Zeroizing<String>, Error>>,
     {
         let bookmark = servers.bookmarks().get(index).ok_or(Error::Invalid)?;
-        let device = self.device_for(bookmark, user)?;
+        let device = aside(|| self.device_for(bookmark, user))?;
         let (device, id) = tokio::task::spawn_blocking(move || {
             let id = device.verify()?;
             Ok::<_, Error>((device, id))
@@ -441,11 +488,13 @@ impl NativeProfile {
         .map_err(|_| Error::Credential)??;
         // Pins this computer already holds for the server, read before any
         // roster can arrive. A damaged pin file ends the attempt.
-        peer.pins = Some(
-            crate::pins::Pins::open(self, &address, user, device.bundle.clone())
-                .map_err(|_| Error::Credential)?,
-        );
-        peer.epochs = crate::text::load(self, &address, user).map_err(|_| Error::Credential)?;
+        let (pins, epochs) = aside(|| {
+            let pins = crate::pins::Pins::open(self, &address, user, device.bundle.clone())?;
+            Ok::<_, std::io::Error>((pins, crate::text::load(self, &address, user)?))
+        })
+        .map_err(|_| Error::Credential)?;
+        peer.pins = Some(pins);
+        peer.epochs = epochs;
         peer.device = Some(device);
         tokio::time::timeout(Duration::from_secs(10), async {
             Transport::write(&mut peer.transport.send, &request)

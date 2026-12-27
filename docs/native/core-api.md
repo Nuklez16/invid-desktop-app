@@ -44,6 +44,23 @@ each answer.
 
 ## Connection
 
+Several Connections are open at once, one feed each, with voice on one of
+them ([ADR 0011](../adr/0011-several-connections-voice-on-one.md)).
+
+| What | Core |
+| --- | --- |
+| Open one | `Discovery::open(address, Open)` → `Feed`: `Open::Person { password, channel }` (someone waits for it), `Open::Launch { channel }` (back where voice was), `Open::Background` (keeps a bookmark connected). Dropping the feed disconnects. A second feed to one server waits until the first has closed; feeds to different servers don't wait for each other |
+| Which to keep open | `Discovery::staying()` (addresses, in the order shown); "Stay connected" is `Discovery::stay_connected` / `set_stay_connected(address, on)`, or `Layout::stays` / `set_stays` in a layout that is then saved. On unless switched off, and kept on this computer only |
+| Which have a feed | `Discovery::connected()`: connected, connecting, reconnecting or closing |
+| What a quiet one needs | `Update::Ended(error)` with `error.needs()`: `Needs::Password` ("Needs password"), `Trust(fingerprint)` ("Not trusted yet"), `Changed(fingerprint)` ("Certificate changed"), `Identity`, `SignIn`. None: it ended for good, as when banned. It isn't tried again until opened anew |
+| Someone opens one that is still trying | `Remote::retry_now()`: at once, ahead of the background |
+| Voice on one | the core's doing: when `Command::Join` succeeds on one server, the channel on any other is left. A Connection that comes back doesn't take voice from a later choice |
+| Trying again | while "Stay connected" is on, for ever: after 2, 5 and 10 s, then every 30 s, after 15 attempts every minute and after 25 every five (`Update::Reconnecting(n)`, where `n` passes 15). Off, or opened with the older `connect` functions: 15 attempts |
+| Sign-in queue | `logins.rs`: two at once, 12 voice passes a minute in the background and 16 in all (the website allows 20), those a person waits for first |
+| Removed on another device | kept while it has a feed; `Discovery::removed_elsewhere()` lists them after `sync()`. Drop the feed and sync again to let it go |
+| Signing in or out, quitting | `Discovery::account` and `shutdown` end every feed, which then gives no last update (`next()` is None) |
+| Set on all, or on one | Mute, deafen and `Command::Audio` are taken up from the last one set anywhere when a Connection goes into voice. `Command::{Devices, Away, Whispers}`, `Request::{Status, AwayMessage}` and `client.activity` reach only the Connection they are sent on: send them to each |
+
 | 1.0.0 feature | Core |
 | --- | --- |
 | Server name, colour, features | `Community::server` (`ServerInfo::has`) |

@@ -883,6 +883,15 @@ impl NativeProfile {
         VoiceSettings::from_json(&self.saved_or_imported("voice", "invid.voice.prefs"))
     }
 
+    /// Changes some of them, keeping what another session or window saves at
+    /// the same moment through this.
+    pub fn change_voice_settings(&self, change: impl FnOnce(&mut VoiceSettings)) -> io::Result<()> {
+        let _changing = self.changing.lock().unwrap_or_else(|p| p.into_inner());
+        let mut settings = self.voice_settings();
+        change(&mut settings);
+        self.save_voice_settings(&settings)
+    }
+
     /// Save them (sealed).
     pub fn save_voice_settings(&self, settings: &VoiceSettings) -> io::Result<()> {
         self.save_setting("voice", settings.to_json())

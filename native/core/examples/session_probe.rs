@@ -139,7 +139,7 @@ async fn run(mut fixture: Fixture) -> Result<(), Error> {
             let Some(Update::Ready(mut state)) = feed.next().await else {
                 return Err(Error::Invalid);
             };
-            if state.members.is_empty() {
+            while state.members.is_empty() {
                 let Some(Update::Ready(next)) =
                     tokio::time::timeout(Duration::from_secs(4), feed.next())
                         .await

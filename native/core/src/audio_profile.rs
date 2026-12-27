@@ -313,6 +313,7 @@ impl NativeProfile {
     }
 
     pub fn save_audio_prefs(&self, audio: &AudioPrefs) -> io::Result<()> {
+        self.set_audio_now(audio.clone().sanitised());
         let saved = load(&self.root);
         store(
             &self.root,
