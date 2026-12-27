@@ -44,6 +44,10 @@ pub const SCENES: &[&str] = &[
     // Desktop 1.10: spelling in the message box, and its right-click menu.
     "voice-spelling",
     "voice-spelling-menu",
+    // After desktop 1.11: formatting shown in the message box as it is
+    // typed, and with the setting off.
+    "voice-composer-formatting",
+    "voice-composer-formatting-off",
     "voice-files-uploading",
     "voice-files-finishing",
     "voice-files-queued",
@@ -1719,6 +1723,8 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         | "voice-log-kept-clear"
         | "voice-spelling"
         | "voice-spelling-menu"
+        | "voice-composer-formatting"
+        | "voice-composer-formatting-off"
         | "voice-files-uploading"
         | "voice-files-finishing"
         | "voice-files-queued"
@@ -1744,7 +1750,9 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                 | "voice-log-kept-menu"
                 | "voice-log-kept-clear"
                 | "voice-spelling"
-                | "voice-spelling-menu" => (ANA, 96),
+                | "voice-spelling-menu"
+                | "voice-composer-formatting"
+                | "voice-composer-formatting-off" => (ANA, 96),
                 "voice-files-uploading"
                 | "voice-files-finishing"
                 | "voice-files-queued"
@@ -1800,7 +1808,9 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                 | "voice-log-kept-menu"
                 | "voice-log-kept-clear"
                 | "voice-spelling"
-                | "voice-spelling-menu" => {
+                | "voice-spelling-menu"
+                | "voice-composer-formatting"
+                | "voice-composer-formatting-off" => {
                     people(
                         &mut view,
                         &[(ANA, "ana", lobby), (BEN, "ben", None)],
@@ -1962,6 +1972,8 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                     | "voice-log-kept-clear"
                     | "voice-spelling"
                     | "voice-spelling-menu"
+                    | "voice-composer-formatting"
+                    | "voice-composer-formatting-off"
                     | "voice-share-ended"
                     | "voice-old-server"
                     | "voice-channel-drag"
@@ -2787,6 +2799,22 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             if state == "voice-spelling-menu" {
                 press_soon(point(px(518.), px(862.)), gpui::MouseButton::Right, window);
             }
+        }
+        #[cfg(feature = "preview")]
+        "voice-composer-formatting" | "voice-composer-formatting-off" => {
+            crate::formatting::set(state == "voice-composer-formatting", cx);
+            let text = "**bold** *italic* __underline__ ~~struck~~ ***both*** ||spoiler|| \
+                        `inline code` \\*as typed\\*\n\
+                        > a quote with **bold** in it\n\
+                        ```rust\n\
+                        // Hit points left.\n\
+                        let hp: u32 = 42;\n\
+                        ```\n\
+                        and **not closed";
+            s.chat().update(cx, |c, cx| {
+                c.fixture_draft(text, cx);
+                c.focus_composer(window, cx);
+            });
         }
         "voice-log" => s.chat().update(cx, |c, cx| {
             use invid_core::moderation::LogKind;

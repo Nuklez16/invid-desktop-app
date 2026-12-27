@@ -365,6 +365,7 @@ impl Chat {
                     .unwrap_or(false)
             });
         });
+        crate::formatting::attach(&composer, cx);
         crate::spelling::attach(&composer, cx);
         forget_old_pastes();
         let search = cx.new(|cx| {
@@ -6873,6 +6874,68 @@ mod tests {
         cx.simulate_keystrokes("up");
         assert_eq!(text(&chat, cx), "in fiev");
         assert_eq!(marked(&chat, cx), ["fiev"]);
+    }
+
+    #[gpui::test]
+    fn the_box_shows_formatting_in_new_and_edited_messages(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        let styled = |chat: &Entity<Chat>, cx: &mut VisualTestContext| -> Vec<String> {
+            chat.read_with(cx, |c, cx| {
+                let field = c.composer.read(cx);
+                let styles = field.styles().iter();
+                styles
+                    .map(|(r, _)| field.value()[r.clone()].to_owned())
+                    .collect()
+            })
+        };
+        cx.simulate_input("a **b**");
+        assert_eq!(styled(&chat, cx), ["**", "b", "**"]);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(posts(&chat, cx)[0].body, "a **b**");
+        assert!(styled(&chat, cx).is_empty());
+        chat.update(cx, |c, cx| {
+            let messages = Arc::make_mut(&mut c.messages);
+            let mine = messages.iter_mut().rev().find(|m| m.mine).unwrap();
+            mine.content = Content::Text {
+                body: "an `edit`".into(),
+                verified: true,
+                attachments: 0,
+            };
+            cx.notify();
+        });
+        cx.simulate_keystrokes("up");
+        assert_eq!(styled(&chat, cx), ["`", "edit", "`"]);
+    }
+
+    #[gpui::test]
+    fn enter_adds_a_line_only_in_a_code_block_left_open(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        // The rule holds with the formatting not shown too.
+        cx.update(|_, cx| crate::formatting::set(false, cx));
+        cx.simulate_input("```rust");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("let x;");
+        cx.simulate_keystrokes("enter shift-enter");
+        assert_eq!(text(&chat, cx), "```rust\nlet x;\n\n");
+        assert!(sent(&chat, cx).is_empty());
+        // A picker open there still takes Enter.
+        cx.simulate_input(":sm");
+        cx.simulate_keystrokes("enter");
+        let picked = text(&chat, cx);
+        assert!(picked.ends_with(": "), "{picked}");
+        // Closed: Enter sends.
+        cx.simulate_input("```");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(text(&chat, cx), "");
+        assert_eq!(sent(&chat, cx).len(), 1);
+    }
+
+    #[gpui::test]
+    fn the_send_button_sends_from_a_code_block_left_open(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        cx.simulate_input("```x");
+        cx.update(|window, cx| chat.update(cx, |c, cx| c.send(window, cx)));
+        assert_eq!(sent(&chat, cx).len(), 1);
     }
 
     #[gpui::test]

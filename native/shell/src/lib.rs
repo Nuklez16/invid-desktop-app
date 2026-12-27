@@ -4,6 +4,7 @@
 pub mod assets;
 pub mod debug;
 pub mod diagnostics;
+pub mod formatting;
 pub mod idle;
 pub mod link_previews;
 pub mod lock_keys;
