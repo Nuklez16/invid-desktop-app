@@ -385,3 +385,42 @@ fn one_given_up_on_but_listed_by_the_website_is_dropped(cx: &mut TestAppContext)
     assert!(stages(&messenger, cx).is_empty());
     assert_eq!(jobs.borrow().len(), 1);
 }
+
+#[gpui::test]
+fn the_toolbar_over_the_row_above_keeps_the_pointer(cx: &mut TestAppContext) {
+    let (view, _, _, cx) = open(cx);
+    let ana = person(1, "ana");
+    view.update(cx, |t, cx| {
+        let all = (1..=3).map(|id| message(id, &ana, &format!("line {id}")));
+        t.loaded(thread(all.collect()), cx)
+    });
+    frame(cx);
+    let hovered = |i: usize, cx: &mut VisualTestContext| {
+        view.read_with(cx, |t, _| t.hovered.contains(&key_of(&t.entries[i])))
+    };
+    let row = |i: usize, cx: &mut VisualTestContext| {
+        view.read_with(cx, |t, _| {
+            let ix = ix_of(&t.keys, &key_of(&t.entries[i]));
+            t.list.bounds_for_item(ix).expect("the row is drawn")
+        })
+    };
+    let point_at = |at: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext| {
+        cx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+        frame(cx);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(400));
+        frame(cx);
+    };
+    let last = row(2, cx);
+    point_at(last.center(), cx);
+    assert!(hovered(2, cx));
+    let bar = cx.debug_bounds("message-actions").expect("the toolbar");
+    assert!(bar.top() < last.top() && bar.bottom() > last.top());
+    let above = gpui::point(bar.left() + gpui::px(2.), bar.top() + gpui::px(2.));
+    assert!(row(1, cx).contains(&above));
+    point_at(above, cx);
+    assert!(hovered(2, cx));
+    // Beside it the row above is the one pointed at.
+    point_at(gpui::point(bar.left() - gpui::px(20.), above.y), cx);
+    assert!(hovered(1, cx));
+}

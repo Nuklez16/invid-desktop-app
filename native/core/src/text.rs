@@ -6,6 +6,7 @@
 mod activity;
 mod channel_files;
 pub(crate) mod files;
+pub mod highlight;
 pub mod markup;
 pub mod search;
 use crate::{
