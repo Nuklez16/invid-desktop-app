@@ -1,9 +1,9 @@
 # Invid Desktop
 
-Invid Desktop is the desktop client for Invid.au, for Windows and Linux. It is a native Rust app (the GPUI interface toolkit), and has two modes, switched in the title bar (Ctrl+1 and Ctrl+2):
+Invid Desktop is the desktop client for Invid.au, for Windows and Linux. It is a native Rust app (the GPUI interface toolkit), and has two modes, switched in the server rail down the left of the window or with Ctrl+1 and Ctrl+2:
 
 - **Messages** covers Invid.au itself: sign-in with two-factor authentication, the direct-message inbox (conversations, replies, reactions, photos, groups), friends and notifications. The app keeps running in the system tray.
-- **Voice** covers self-hosted voice servers (the separate `invid-voice-server` package): voice channels and text channels, chat with attachments, channel files and screen sharing. Voice, text, attachments and files are end-to-end encrypted, and the connection to the server is TLS 1.3 with post-quantum key exchange.
+- **Voice** covers self-hosted voice servers (the separate `invid-voice-server` package): staying connected to several servers at once with voice on one of them, voice channels and text channels, chat with attachments, channel files and screen sharing. Voice, text, attachments and files are end-to-end encrypted, and the connection to the server is TLS 1.3 with post-quantum key exchange.
 
 Releases target Windows x64 and Linux x64, with voice and screen sharing on both. On Linux, voice needs PulseAudio or PipeWire and a keyring (GNOME Keyring or KWallet) for the voice key; without a keyring voice is refused, never stored unprotected. Screen sharing goes through the desktop's ScreenCast portal and PipeWire, and its sound comes from one app picked in the share menu. H.264 is Cisco's OpenH264, downloaded and checked on first use. Voice requires a matching protocol 2 server. The hybrid MLS suite comes from pinned release candidates of a draft specification. It ships without an independent cryptographic audit; that audit is still pending. See [ADR 0008](docs/adr/0008-native-communications.md).
 
@@ -14,6 +14,7 @@ Further reading:
 - [Architecture guide](docs/architecture.md): how the app maps to Invid.au and the voice server, the native boundary, encryption and the repository layout.
 - [Native app](docs/native/README.md): the native workspace, its screens and test evidence, and [the interface guide](docs/native/ui.md).
 - [Windows updates and installers](docs/deployment/windows-updates.md): release flow, the update feed and Invid.au Setup.
+- [Your voice servers](docs/user/servers.md): staying connected to several, and what the rail's marks mean. The other user guides are beside it.
 - [Decision records](docs/adr/) and the [glossary](GLOSSARY.md).
 
 ## Security

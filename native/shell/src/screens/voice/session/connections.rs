@@ -24,6 +24,8 @@ pub struct Live {
     pub opened: bool,
     /// Join the default channel once connected (a person's fresh connect).
     pub land: bool,
+    /// The voice channel to join once connected, in place of that one.
+    pub go_to: Option<String>,
     /// Going back where the app closed, on launch: a failure is told as a
     /// toast, since the person may be anywhere in the app.
     pub launch: bool,

@@ -3626,6 +3626,11 @@ pub const TIME_FROM: f32 = 500.;
 /// for 8px between the controls.
 pub const SLIDER_FROM: f32 = 418.;
 
+/// The content width from which it has room to seek. With less, as in the
+/// smallest window at the largest interface size, the skip button goes too
+/// where full screen has it.
+pub const SEEK_FROM: f32 = 270.;
+
 /// Something the hidden chat has to show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum News {

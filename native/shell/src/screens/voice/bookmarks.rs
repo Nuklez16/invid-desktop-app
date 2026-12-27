@@ -19,7 +19,7 @@ use gpui::{
     InteractiveElement, IntoElement, MouseButton, ParentElement, Render, ScrollHandle,
     SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::*,
 };
-use invid_core::bookmark_layout::{Channel, Layout, NameError, Spot};
+use invid_core::bookmark_layout::{Channel, Folder, Layout, NameError, Spot};
 use std::{cell::Cell, rc::Rc};
 
 /// The most bookmarks kept, as the account keeps.
@@ -282,14 +282,23 @@ impl VoiceScreen {
         m.draft = false;
         m.loaded = None;
         m.target = None;
-        self.switcher = false;
+        self.browse.open = false;
+        self.settle_page(cx);
         window.focus(&self.manager.tree_focus, cx);
         cx.notify();
     }
 
     pub fn close_bookmarks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.leave_bookmarks(cx) {
+            window.focus(&self.focus_handle(cx), cx);
+        }
+    }
+
+    /// Closes the manager, leaving the keyboard where it is. Whether it was
+    /// open.
+    pub(super) fn leave_bookmarks(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.manager.open {
-            return;
+            return false;
         }
         self.manager.open = false;
         self.manager.draft = false;
@@ -302,8 +311,21 @@ impl VoiceScreen {
                 s.save_layout(layout, cx);
             }
         });
-        window.focus(&self.focus_handle(cx), cx);
+        self.settle_page(cx);
         cx.notify();
+        true
+    }
+
+    /// Opens the manager with a bookmark selected.
+    pub(super) fn edit_bookmark(
+        &mut self,
+        address: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.come_forward(cx);
+        self.open_bookmarks(window, cx);
+        self.select(address.to_owned(), window, cx);
     }
 
     /// The selected bookmark's place in the list, if it is still saved.
@@ -470,7 +492,7 @@ impl VoiceScreen {
         cx.notify();
     }
 
-    fn add_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn add_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut id = None;
         self.change_layout(cx, |layout, _| {
             let name = layout.new_folder_name();
@@ -573,7 +595,7 @@ impl VoiceScreen {
         );
     }
 
-    fn move_to(&mut self, address: String, spot: Spot, cx: &mut Context<Self>) {
+    pub(super) fn move_to(&mut self, address: String, spot: Spot, cx: &mut Context<Self>) {
         self.change_layout(cx, |layout, addresses| {
             layout.move_bookmark(&address, spot, addresses)
         });
@@ -624,130 +646,6 @@ impl VoiceScreen {
         self.change_layout(cx, |layout, addresses| {
             layout.nudge(&address, up, addresses);
         });
-    }
-
-    fn bookmark_menu(
-        &mut self,
-        index: usize,
-        at: gpui::Point<gpui::Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        use context_menu::Item;
-        let session = self.session.read(cx);
-        let Some(saved) = session.saved.get(index).cloned() else {
-            return;
-        };
-        // By its address from here on: the list may change while the menu is
-        // open.
-        let address = saved.address.clone();
-        let live = session.connection(&address).is_some();
-        let invite = (session.connection(&address))
-            .and_then(super::session::Live::now)
-            .is_some_and(super::invites::may_invite);
-        let stays = session.stays(&address);
-        let folders = session.bookmarks.layout.folders.clone();
-        let current = session
-            .tree()
-            .folders
-            .iter()
-            .find(|(_, items)| items.contains(&index))
-            .map(|(f, _)| f.id.clone());
-        let (open, invited) = (address.clone(), address.clone());
-        let mut items = vec![if live {
-            Item::action(
-                "Disconnect",
-                act(cx, move |this, _, cx| this.disconnect_bookmark(&open, cx)),
-            )
-            .icon("call_end")
-        } else {
-            Item::action(
-                "Connect",
-                act(cx, move |this, window, cx| {
-                    this.connect_bookmark(&open, window, cx)
-                }),
-            )
-            .icon("link")
-        }];
-        if live && invite {
-            items.push(
-                Item::action(
-                    "Invite people…",
-                    act(cx, move |this, window, cx| {
-                        this.show_server(&invited, cx);
-                        this.open_ask(super::screen::Ask::Invite(None), window, cx)
-                    }),
-                )
-                .icon("person_add"),
-            );
-        }
-        items.push(Item::Separator);
-        for folder in folders {
-            let (address, id) = (saved.address.clone(), folder.id.clone());
-            items.push(
-                Item::action(
-                    format!("Move to {}", folder.name),
-                    act(cx, move |this, _, cx| {
-                        this.move_to(address.clone(), Spot::End(Some(id.clone())), cx)
-                    }),
-                )
-                .icon("folder")
-                .disabled(current.as_deref() == Some(folder.id.as_str())),
-            );
-        }
-        if current.is_some() {
-            let address = saved.address.clone();
-            items.push(
-                Item::action(
-                    "Move out of the folder",
-                    act(cx, move |this, _, cx| {
-                        this.move_to(address.clone(), Spot::End(None), cx)
-                    }),
-                )
-                .icon("folder_open"),
-            );
-        }
-        items.push(Item::Separator);
-        let on_startup = saved.startup;
-        let (staying, starting, removed) = (address.clone(), address.clone(), address);
-        items.push(
-            Item::action(
-                "Stay connected",
-                act(cx, move |this, _, cx| {
-                    this.session
-                        .update(cx, |s, cx| s.set_stays(&staying, !stays, cx))
-                }),
-            )
-            .icon(if stays {
-                "check_box"
-            } else {
-                "check_box_outline_blank"
-            }),
-        );
-        items.push(
-            Item::action(
-                "Connect on startup",
-                act(cx, move |this, _, cx| {
-                    this.session
-                        .update(cx, |s, cx| s.set_startup(&starting, !on_startup, cx))
-                }),
-            )
-            .icon(if on_startup {
-                "check_box"
-            } else {
-                "check_box_outline_blank"
-            }),
-        );
-        items.push(Item::Separator);
-        items.push(
-            Item::action(
-                "Remove bookmark",
-                act(cx, move |this, _, cx| this.ask_remove(&removed, cx)),
-            )
-            .icon("bookmark_remove")
-            .danger(true),
-        );
-        context_menu::open(at, items, window, cx);
     }
 
     fn folder_menu(
@@ -1269,10 +1167,8 @@ impl VoiceScreen {
                 MouseButton::Right,
                 cx.listener(move |this, e: &gpui::MouseDownEvent, window, cx| {
                     this.select(menu.clone(), window, cx);
-                    // Its place now, not when the row was drawn.
-                    if let Some(i) = this.selected_index(cx) {
-                        this.bookmark_menu(i, e.position, window, cx);
-                    }
+                    let items = super::menus::server_items(this, &cx.entity(), &menu, cx);
+                    context_menu::open_wide(e.position, items, false, window, cx);
                     cx.stop_propagation();
                 }),
             )
@@ -1346,9 +1242,6 @@ impl VoiceScreen {
                             .child(saved.address.clone()),
                     ),
             )
-            .when(saved.startup, |d| {
-                d.child(mark("bolt", theme::WARN, "Connects on startup", "startup"))
-            })
             .when(conflict, |d| {
                 d.child(mark(
                     "warning",
@@ -1477,7 +1370,6 @@ impl VoiceScreen {
         } else {
             None
         };
-        let startup = saved.as_ref().is_some_and(|s| s.startup);
         let layout = &session.bookmarks.layout;
         let tree = session.tree();
         let folder_at = index.and_then(|i| {
@@ -1553,14 +1445,6 @@ impl VoiceScreen {
                 theme::TEXT_2,
                 theme::OVERLAY,
                 theme::CONTROL_BORDER,
-            ));
-        }
-        if startup {
-            badges = badges.child(badge(
-                "On startup",
-                theme::WARN,
-                theme::WARN_TINT,
-                gpui::rgba(0xfbbf2473),
             ));
         }
         let cta = index.map(|_| {
@@ -1830,22 +1714,6 @@ impl VoiceScreen {
                     }
                 });
             }));
-        let startup_switch = {
-            let this = cx.entity().downgrade();
-            Switch::new("bm-startup", startup, "Connect on startup")
-                .hint(
-                    "One bookmark can open with the app. Turning this on moves it from any other.",
-                )
-                .disabled(saved.is_none())
-                .on_change(move |on, _, cx| {
-                    let _ = this.update(cx, |this, cx| {
-                        if let Some(address) = this.manager.selected.clone() {
-                            this.session
-                                .update(cx, |s, cx| s.set_startup(&address, on, cx));
-                        }
-                    });
-                })
-        };
         let stays_switch = {
             let this = cx.entity().downgrade();
             Switch::new("bm-stays", stays, "Stay connected")
@@ -1885,11 +1753,7 @@ impl VoiceScreen {
                             .pt(sp(16.))
                             .border_t_1()
                             .border_color(theme::BORDER)
-                            .flex()
-                            .flex_col()
-                            .gap(sp(16.))
-                            .child(stays_switch)
-                            .child(startup_switch),
+                            .child(stays_switch),
                     ),
             )
             .into_any_element(),
@@ -2011,15 +1875,16 @@ fn on_index(
     }
 }
 
-/// The bookmarks in the server menu, in the manager's order: each folder's
-/// under its name, then the loose ones.
-pub fn menu_groups(session: &VoiceSession) -> Vec<(Option<String>, Vec<usize>)> {
+/// The bookmarks as the server rail and All servers show them, in the
+/// manager's order: each folder's under it, then the loose ones. Empty
+/// folders are left out.
+pub fn groups(session: &VoiceSession) -> Vec<(Option<Folder>, Vec<usize>)> {
     let tree = session.tree();
-    let mut out: Vec<(Option<String>, Vec<usize>)> = tree
+    let mut out: Vec<(Option<Folder>, Vec<usize>)> = tree
         .folders
         .into_iter()
         .filter(|(_, items)| !items.is_empty())
-        .map(|(f, items)| (Some(f.name), items))
+        .map(|(f, items)| (Some(f), items))
         .collect();
     if !tree.loose.is_empty() {
         out.push((None, tree.loose));
@@ -2257,7 +2122,8 @@ mod tests {
         });
         let screen = host.read_with(cx, |h, _| h.0.clone());
         screen.update_in(cx, |s, window, cx| {
-            s.bookmark_menu(1, gpui::Point::default(), window, cx)
+            let items = super::super::menus::server_items(s, &cx.entity(), STUDY, cx);
+            context_menu::open_wide(gpui::Point::default(), items, false, window, cx)
         });
         // A sync puts another in front while the menu is open.
         screen.update(cx, |s, cx| {
@@ -2268,8 +2134,8 @@ mod tests {
             })
         });
         frame(cx);
-        // The first item: Disconnect.
-        cx.simulate_keystrokes("down enter");
+        // The last but one: Disconnect from this server.
+        cx.simulate_keystrokes("up up enter");
         frame(cx);
         screen.read_with(cx, |s, cx| {
             let session = s.session.read(cx);
@@ -2280,18 +2146,40 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_server_menu_follows_the_folders(cx: &mut TestAppContext) {
+    fn the_rail_follows_the_folders_with_loose_ones_last(cx: &mut TestAppContext) {
         cx.update(crate::ui::init);
-        let session =
-            cx.update(|cx| super::super::fixtures::session("voice-switcher-bookmarks", cx));
-        let groups = session.read_with(cx, |s, _| menu_groups(s));
-        let names: Vec<Option<String>> = groups.iter().map(|(f, _)| f.clone()).collect();
+        let session = cx.update(|cx| super::super::fixtures::session("voice-bookmarks", cx));
+        let shown = |cx: &mut TestAppContext| {
+            session.read_with(cx, |s, _| {
+                (groups(s).into_iter())
+                    .map(|(f, items)| (f.map(|f| f.name), items))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let folder = |name: &str| Some(name.to_owned());
         assert_eq!(
-            names,
+            shown(cx),
             [
-                Some("Invid events".to_owned()),
-                Some("Teams & scrims".to_owned()),
-                Some("Friends".to_owned())
+                (folder("Invid events"), vec![0, 1]),
+                (folder("Teams & scrims"), vec![2, 3]),
+                (folder("Friends"), vec![4, 5]),
+            ]
+        );
+        // One moved out of its folder comes last, and the emptied one goes.
+        session.update(cx, |s, cx| {
+            let all = s.addresses();
+            let mut layout = s.bookmarks.layout.clone();
+            for i in [0, 1] {
+                layout.move_bookmark(&all[i], Spot::End(None), &all);
+            }
+            s.save_layout(layout, cx);
+        });
+        assert_eq!(
+            shown(cx),
+            [
+                (folder("Teams & scrims"), vec![2, 3]),
+                (folder("Friends"), vec![4, 5]),
+                (None, vec![0, 1]),
             ]
         );
     }

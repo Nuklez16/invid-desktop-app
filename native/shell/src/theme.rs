@@ -118,6 +118,8 @@ pub const PANE_HEAD: Rems = sp(72.);
 pub const CONTROL_SM: Rems = sp(28.);
 pub const CONTROL: Rems = sp(36.);
 pub const CONTROL_LG: Rems = sp(44.);
+/// The server rail, left of every screen.
+pub const RAIL_WIDTH: Rems = sp(72.);
 pub const SIDEBAR_WIDTH: Rems = sp(300.);
 pub const DETAILS_WIDTH: Rems = sp(300.);
 pub const DIALOG_WIDTH: Rems = sp(520.);

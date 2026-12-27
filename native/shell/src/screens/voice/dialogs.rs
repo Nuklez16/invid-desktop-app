@@ -752,7 +752,9 @@ fn member_roles(
                 .text_color(theme::TEXT_3)
                 .text_size(theme::TEXT_CONTROL)
                 .pb(theme::sp(8.))
-                .child("There are no roles to give yet. Create them under Roles, in the server switcher."),
+                .child(
+                    "There are no roles to give yet. Create them under Roles, in the server menu.",
+                ),
         );
     }
     let mut list = div()

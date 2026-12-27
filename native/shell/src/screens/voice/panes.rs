@@ -292,11 +292,12 @@ impl Panes {
     }
 
     /// The width inside the pane, in 100% pixels: as last measured, or
-    /// before the pane was ever drawn, what the channel list and the
-    /// pane's padding leave of the window.
+    /// before the pane was ever drawn, what the server rail, the channel
+    /// list and the pane's padding leave of the window.
     fn content_width(&self, window: &Window) -> f32 {
         self.content.get().unwrap_or_else(|| {
             window.viewport_size().width / theme::scaled(1., window)
+                - theme::design(theme::RAIL_WIDTH)
                 - theme::design(theme::SIDEBAR_WIDTH)
                 - 2. * pane::PADDING
         })

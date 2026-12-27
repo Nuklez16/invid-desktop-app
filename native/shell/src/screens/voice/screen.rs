@@ -10,6 +10,7 @@ use super::{
     voice_bar::VoiceBar,
 };
 use crate::{
+    state::{AppState, Mode},
     theme,
     ui::{
         Button, Confirm, ConfirmDialog, Dialog, EmptyState, FieldChrome, FieldEvent, Icon,
@@ -140,7 +141,10 @@ pub struct VoiceScreen {
     pub(super) bar: Entity<VoiceBar>,
     pub(super) chat: Entity<Chat>,
     pub(super) account: Option<AnyView>,
-    pub switcher: bool,
+    /// The app's frame, where there is one: the mode, and signing in.
+    app: Option<Entity<AppState>>,
+    /// All servers, in place of the sidebar and main pane while open.
+    pub browse: super::browse::Browse,
     /// The bookmark manager, in place of the sidebar and main pane while open.
     pub manager: super::bookmarks::Manager,
     pub(super) collapsed: Vec<String>,
@@ -277,8 +281,10 @@ impl VoiceScreen {
             &bar,
             window,
             |this: &mut Self, _, event: &super::voice_bar::BarEvent, window, cx| {
-                if matches!(event, super::voice_bar::BarEvent::Status) {
-                    this.open_ask(Ask::Status, window, cx);
+                match event {
+                    super::voice_bar::BarEvent::Status => this.open_ask(Ask::Status, window, cx),
+                    // It put the server voice is on on screen.
+                    super::voice_bar::BarEvent::Open => this.clear_pages(cx),
                 }
             },
         ));
@@ -340,6 +346,7 @@ impl VoiceScreen {
                     s.window_blurred(cx);
                 }
             });
+            this.settle_page(cx);
             // Back in front: what the open channel shows is read now.
             if active {
                 this.chat.update(cx, |c, cx| {
@@ -350,6 +357,8 @@ impl VoiceScreen {
         }));
         let (manager, manager_subscriptions) = super::bookmarks::Manager::new(window, cx);
         subscriptions.extend(manager_subscriptions);
+        let (browse, browse_subscription) = super::browse::Browse::new(cx);
+        subscriptions.push(browse_subscription);
         let session_address = session.read(cx).viewed_address();
         let mut this = Self {
             session,
@@ -357,7 +366,8 @@ impl VoiceScreen {
             chat,
             account: None,
             manager,
-            switcher: false,
+            app: None,
+            browse,
             collapsed: Vec::new(),
             collapsed_for: String::new(),
             on_screen: session_address,
@@ -394,6 +404,71 @@ impl VoiceScreen {
     pub fn set_account(&mut self, view: AnyView, cx: &mut Context<Self>) {
         self.account = Some(view);
         cx.notify();
+    }
+
+    /// Follows the app's mode, for what is only done while this is on
+    /// screen, and whether the server rail shows.
+    pub fn follow_app(&mut self, app: Entity<AppState>, cx: &mut Context<Self>) {
+        cx.observe(&app, |this, _, cx| this.settle_page(cx))
+            .detach();
+        self.app = Some(app);
+        self.settle_page(cx);
+    }
+
+    /// Whether this is the screen showing.
+    fn on_top(&self, cx: &App) -> bool {
+        (self.app.as_ref()).is_none_or(|app| app.read(cx).mode == Mode::Voice)
+    }
+
+    /// Signed out there is no server rail.
+    pub(super) fn has_rail(&self, cx: &App) -> bool {
+        (self.app.as_ref()).is_none_or(|app| app.read(cx).signed_in)
+    }
+
+    /// Whether this server is what the person looks at.
+    pub fn shows(&self, address: &str, cx: &App) -> bool {
+        self.on_top(cx)
+            && !self.browse.open
+            && !self.manager.open
+            && self.session.read(cx).viewed_address() == address
+    }
+
+    /// Opens Voice mode, for something that shows there.
+    pub(super) fn come_forward(&mut self, cx: &mut Context<Self>) {
+        if let Some(app) = &self.app {
+            app.update(cx, |a, cx| a.set_mode(Mode::Voice, cx));
+        }
+    }
+
+    /// Closes All servers and the bookmark manager, which stand over the
+    /// server on screen.
+    fn clear_pages(&mut self, cx: &mut Context<Self>) {
+        self.close_browse(cx);
+        self.leave_bookmarks(cx);
+    }
+
+    /// What follows from the page on screen: servers are asked who is on
+    /// them only for All servers, and the voice bar names its server where
+    /// no other one says it.
+    pub(super) fn settle_page(&mut self, cx: &mut Context<Self>) {
+        let on_top = self.on_top(cx);
+        let covered = !on_top || self.browse.open || self.manager.open;
+        self.bar.update(cx, |b, cx| b.set_covered(covered, cx));
+        let browsing = on_top && self.browse.open;
+        self.session
+            .update(cx, |s, cx| s.check_all(browsing && s.focused, cx));
+    }
+
+    /// Where the keyboard goes when Voice mode opens.
+    pub fn take_focus(&self, window: &mut Window, cx: &mut App) {
+        let handle = if self.manager.open && self.manager.renaming.is_some() {
+            self.manager.folder_name.read(cx).focus_handle(cx)
+        } else if self.manager.open {
+            self.manager.tree_focus.clone()
+        } else {
+            self.focus.clone()
+        };
+        window.focus(&handle, cx);
     }
 
     pub fn session(&self) -> &Entity<VoiceSession> {
@@ -522,7 +597,7 @@ impl VoiceScreen {
                 error,
             } => {
                 // Where the person asked to join: that server comes with it.
-                if self.session.read(cx).viewed_address() != *server {
+                if !self.shows(server, cx) {
                     self.show_server(server, cx);
                 }
                 let ask = Ask::Password {
@@ -533,7 +608,8 @@ impl VoiceScreen {
                 self.open_ask(ask, window, cx);
             }
             // The dialog shows what the session holds.
-            SessionEvent::LinkOpened => {}
+            SessionEvent::LinkOpened => self.close_browse(cx),
+            SessionEvent::Opening => self.clear_pages(cx),
         }
     }
 
@@ -564,6 +640,7 @@ impl VoiceScreen {
 
     /// Puts a server on screen, before something about it is opened.
     pub(super) fn show_server(&mut self, address: &str, cx: &mut Context<Self>) {
+        self.clear_pages(cx);
         self.session.update(cx, |s, cx| s.view_server(address, cx));
         self.sync(cx);
     }
@@ -920,6 +997,18 @@ impl VoiceScreen {
         self.session.update(cx, |s, cx| s.open_connect(server, cx));
     }
 
+    /// The connect card's button: to the channel chosen in the sidebar.
+    fn connect_here(&mut self, address: &str, cx: &mut Context<Self>) {
+        self.fields
+            .address
+            .update(cx, |f, cx| f.set_value(address, cx));
+        self.fields.password.update(cx, |f, cx| f.clear(cx));
+        self.session.update(cx, |s, cx| {
+            let channel = s.wanted_here().map(|c| c.id.clone());
+            s.open_connect_to(Some(address), channel, cx)
+        });
+    }
+
     fn submit_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(flow) = self.session.read(cx).flow.clone() else {
             return;
@@ -975,9 +1064,12 @@ impl VoiceScreen {
             }
             PaneAction::TryNow | PaneAction::RetryNow => session.retry_now(),
             PaneAction::ResetKeys => self.ask_reset(&address, cx),
-            PaneAction::TryAgain | PaneAction::ConnectAgain | PaneAction::ConnectHere => self
-                .session
-                .update(cx, |s, cx| s.connect(&address, None, None, cx)),
+            PaneAction::TryAgain | PaneAction::ConnectAgain | PaneAction::ConnectHere => {
+                self.session.update(cx, |s, cx| {
+                    let channel = s.wanted_at(&address);
+                    s.connect(&address, None, channel, cx)
+                })
+            }
             PaneAction::RemoveSaved => self.ask_remove(&address, cx),
             PaneAction::Trust => {
                 if let Some(Ended::Certificate(f) | Ended::Untrusted(f)) = ended {
@@ -989,8 +1081,10 @@ impl VoiceScreen {
                 let password = self.password_value(&self.fields.pane_password, cx);
                 if password.is_some() {
                     self.fields.pane_password.update(cx, |f, cx| f.clear(cx));
-                    self.session
-                        .update(cx, |s, cx| s.connect(&address, password, None, cx));
+                    self.session.update(cx, |s, cx| {
+                        let channel = s.wanted_at(&address);
+                        s.connect(&address, password, channel, cx)
+                    });
                 }
             }
         }
@@ -1003,19 +1097,7 @@ impl VoiceScreen {
     fn main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let session = self.session.read(cx);
         if session.viewed().is_none() {
-            return empty_pane(
-                EmptyState::new(
-                    "lan",
-                    "No voice server yet",
-                    "Connect to a self-hosted voice server by its address to talk, chat and share your screen.",
-                ),
-                Button::new("vconnect-first", "Connect to a server")
-                    .primary()
-                    .icon("add")
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.open_connect(None, window, cx)),
-                    ),
-            );
+            return self.no_server_pane(cx);
         }
         if session.ended_here().is_some() || (session.here() && session.connected_view().is_none())
         {
@@ -1041,11 +1123,41 @@ impl VoiceScreen {
         self.chat.clone().into_any_element()
     }
 
-    /// A saved server not connected to: its tile and Connect (`.vconnect`).
+    /// No bookmark yet: what a voice server is, and connecting to one.
+    pub(super) fn no_server_pane(&self, cx: &mut Context<Self>) -> AnyElement {
+        empty_pane(
+            EmptyState::new(
+                "lan",
+                "No voice server yet",
+                "Connect to a self-hosted voice server by its address to talk, chat and share your screen.",
+            ),
+            Button::new("vconnect-first", "Connect to a server")
+                .primary()
+                .icon("add")
+                .on_click(cx.listener(|this, _, window, cx| this.open_connect(None, window, cx))),
+        )
+    }
+
+    /// A saved server not connected to: its tile, how many are online, and
+    /// Connect or joining the channel chosen in the sidebar (`.vconnect`).
     fn connect_card(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let session = self.session.read(cx);
         let name = session.viewed_name();
         let address = session.viewed_address();
+        let wanted = session.wanted_here().map(|c| c.name.clone());
+        let checked = session.checked(&address);
+        // Nothing while the first answer is awaited, unless it is asked for.
+        let online = (checked.is_some() || session.being_checked(&address))
+            .then(|| super::browse::check_words(checked))
+            .flatten();
+        // Only joining a channel takes voice from another server.
+        let leaves = wanted.as_ref().and_then(|_| session.leaves_words());
+        let (label, icon) = match (&wanted, super::menus::remedy(session, &address)) {
+            (Some(channel), _) => (format!("Join {channel}"), "volume_up"),
+            (None, Some(super::menus::Remedy::TryAgain)) => ("Try again".to_owned(), "refresh"),
+            _ => ("Connect".to_owned(), "link"),
+        };
+        let again = icon == "refresh";
         let card = div()
             .id("vconnect")
             .flex()
@@ -1069,15 +1181,36 @@ impl VoiceScreen {
                 theme::RADIUS_PANEL,
             ))
             .child(server_title(&name, &address))
+            .when_some(online, |d, (words, colour)| {
+                d.child(
+                    div()
+                        .text_size(theme::TEXT_CONTROL)
+                        .text_color(colour)
+                        .child(words),
+                )
+            })
             .child(
-                Button::new("vconnect-go", "Connect")
+                Button::new("vconnect-go", label)
                     .primary()
+                    .large()
                     .block()
-                    .icon("link")
+                    .icon(icon)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_connect(Some(&address), window, cx);
+                        if again {
+                            this.remedy(&address, window, cx);
+                        } else {
+                            this.connect_here(&address, cx);
+                        }
                     })),
-            );
+            )
+            .when_some(leaves, |d, words| {
+                d.child(
+                    div()
+                        .text_size(theme::TEXT_META)
+                        .text_color(theme::TEXT_3)
+                        .child(words),
+                )
+            });
         // The accent top border: GPUI gives one border colour, so the top is
         // drawn over it.
         let card = div().relative().child(card).child(top_edge(theme::ACCENT));
@@ -1676,9 +1809,11 @@ fn empty_pane_card(card: AnyElement, label: impl Into<SharedString>) -> AnyEleme
 
 impl Render for VoiceScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // The bookmark manager takes the sidebar's and main pane's place.
+        // The bookmark manager and All servers take the sidebar's and main pane's place.
         let content: Vec<AnyElement> = if self.manager.open {
             vec![self.bookmarks_view(window, cx)]
+        } else if self.browse.open {
+            vec![self.browse_view(window, cx)]
         } else {
             let sidebar = self.sidebar(window, cx);
             self.keep_info_live(cx);
@@ -1727,19 +1862,24 @@ impl Render for VoiceScreen {
                     return;
                 }
                 let actions = this.session.read(cx).hotkeys.key(&e.keystroke);
-                // Ctrl+F searches, while a channel is on screen.
+                // Ctrl+F searches the channel on screen, or All servers.
                 if actions.is_empty()
                     && !this.manager.open
                     && e.keystroke.key == "f"
                     && (m.control || m.platform)
                     && !m.alt
                     && !m.shift
-                    && this
-                        .chat
-                        .update(cx, |chat, cx| chat.focus_search(window, cx))
                 {
-                    cx.stop_propagation();
-                    return;
+                    let took = if this.browse.open {
+                        this.focus_browse_search(window, cx);
+                        true
+                    } else {
+                        (this.chat).update(cx, |chat, cx| chat.focus_search(window, cx))
+                    };
+                    if took {
+                        cx.stop_propagation();
+                        return;
+                    }
                 }
                 for action in actions {
                     this.session.update(cx, |s, cx| s.hotkey(action, true, cx));

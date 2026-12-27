@@ -40,6 +40,9 @@ pub struct VoiceBar {
     unstable: model::Unstable,
     /// Moves the time on while this device records.
     clock: Option<Task<()>>,
+    /// No server is on screen: All servers, the bookmark manager or Messages
+    /// is.
+    covered: bool,
     _observe: Subscription,
 }
 
@@ -89,7 +92,22 @@ impl VoiceBar {
             share: None,
             unstable: Default::default(),
             clock: None,
+            covered: false,
             _observe: observe,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn covered(&self) -> bool {
+        self.covered
+    }
+
+    /// Whether something other than a server is on screen, for the line that
+    /// says which server voice is on.
+    pub fn set_covered(&mut self, covered: bool, cx: &mut Context<Self>) {
+        if self.covered != covered {
+            self.covered = covered;
+            cx.notify();
         }
     }
 
@@ -165,8 +183,10 @@ impl VoiceBar {
         let in_call = !lost
             && (session.in_voice().is_some()
                 || view.is_some_and(|v| v.voice.joining || v.voice.back.pending));
-        // Looking at another server: which one voice is on is worth a line.
-        let away_from = (in_call && !session.voice_here()).then(|| server.clone());
+        // Looking at another server, or none: which one voice is on is worth
+        // a line.
+        let away_from =
+            (in_call && (self.covered || !session.voice_here())).then(|| server.clone());
         let voice = view.map(|v| &v.voice);
         // Whom this person whispers to, and who whispers to them.
         let whispering = view.and_then(|v| whisper::own(session, v));

@@ -171,6 +171,48 @@ pub fn dot(size: f32, colour: Rgba) -> gpui::Div {
         .bg(colour)
 }
 
+/// How a server's Connection is, at the bottom right corner of its button
+/// or tile, ringed in `surface`: a dot in the state's colour, or the voice
+/// sign on the server voice is on. Nothing for one that isn't connected and
+/// needs nothing. Place inside a relative box. It reaches 3px below, and
+/// `RailBadge` 5px above: the rail's gap, so neither covers the other.
+pub fn server_mark(
+    signal: &super::session::ServerSignal,
+    surface: Rgba,
+) -> Option<gpui::Stateful<gpui::Div>> {
+    use super::session::ServerState;
+    let (name, colour) = match signal.state {
+        ServerState::Off => return None,
+        ServerState::Connected if signal.voice => ("voice", theme::ONLINE),
+        ServerState::Connected => ("connected", theme::ONLINE),
+        ServerState::Waiting => ("waiting", theme::WARN),
+        ServerState::Offline => ("offline", theme::TEXT_3),
+        ServerState::Needs => ("needs", theme::WARN),
+        ServerState::Lost => ("lost", theme::DANGER_TEXT),
+    };
+    let mark = div()
+        .id(name)
+        .absolute()
+        .rounded(theme::RADIUS_PILL)
+        .bg(surface);
+    Some(if name == "voice" {
+        mark.right(theme::sp(-8.))
+            .bottom(theme::sp(-3.))
+            .p(theme::sp(2.))
+            .child(
+                Icon::new("graphic_eq")
+                    .size(theme::sp(16.))
+                    .color(theme::ONLINE),
+            )
+    } else {
+        // The ring is padding, so the colour can't show at its edge.
+        mark.right(theme::sp(-5.))
+            .bottom(theme::sp(-3.))
+            .p(theme::sp(3.))
+            .child(dot(10., colour))
+    })
+}
+
 /// The circle round a server's initials (`.vstate__ring`): its track, and
 /// an arc from the top for `fraction` of the way round (1 is full).
 pub fn ring(side: f32, stroke: f32, fraction: f32, start: f32, tone: Rgba) -> AnyElement {

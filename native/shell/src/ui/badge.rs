@@ -58,6 +58,26 @@ impl RenderOnce for Count {
     }
 }
 
+/// The corner badge on a button of the server rail, ringed in the rail's
+/// colour. Place inside a relative button.
+#[derive(IntoElement)]
+pub struct RailBadge(pub usize);
+
+impl RenderOnce for RailBadge {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        // The ring is padding, as in `ToolBadge`.
+        div()
+            .absolute()
+            .top(sp(-5.))
+            .right(sp(-8.))
+            .p(sp(2.))
+            .rounded(theme::RADIUS_PILL)
+            .bg(theme::CANVAS)
+            .text_color(theme::TEXT)
+            .child(Count::new(self.0))
+    }
+}
+
 /// The corner badge on a title bar tool. Place inside a relative 36px button.
 #[derive(IntoElement)]
 pub struct ToolBadge {

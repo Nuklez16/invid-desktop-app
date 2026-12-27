@@ -711,6 +711,7 @@ pub fn voice_bar_in_messages(state: &Entity<AppState>, window: &mut Window, cx: 
     let s = state.clone();
     let screen = cx.new(|cx| MessagesScreen::fixture(messenger, s, window, cx));
     let voice = cx.new(|cx| VoiceScreen::new(voice_session, window, cx));
+    voice.update(cx, |v, cx| v.follow_app(state.clone(), cx));
     let bar = voice.read(cx).bar().clone();
     if let Some(sidebar) = screen.read(cx).sidebar().cloned() {
         sidebar.update(cx, |s, cx| {

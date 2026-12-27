@@ -42,7 +42,7 @@ pub mod voice_note;
 
 pub use alert::Alert;
 pub use avatar::{Avatar, Presence};
-pub use badge::{Count, ToolBadge};
+pub use badge::{Count, RailBadge, ToolBadge};
 pub use button::{Button, ButtonSize, ButtonVariant};
 pub use checkbox::Checkbox;
 pub use chips::{Chip, chips_box};

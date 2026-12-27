@@ -9,6 +9,7 @@ pub mod link_previews;
 pub mod lock_keys;
 pub mod outbox;
 pub mod prompt;
+pub mod rail;
 pub mod root;
 pub mod screens;
 pub mod spelling;
