@@ -118,6 +118,7 @@ pub fn server_view() -> View {
                 "member.leave".into(),
                 "categories".into(),
             ],
+            address: None,
         },
         service: Service::Running,
         roles: vec![Role {

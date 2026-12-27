@@ -426,6 +426,8 @@ pub struct InviteEditor {
     /// Creating: the connection, and the last result before it was asked.
     waiting: Option<(u64, u64)>,
     made: Option<Invite>,
+    /// The direct link `shared` was made from.
+    shared_from: Option<String>,
     shared: Shared,
     /// Asks the website for its short link.
     shorten: Option<Task<()>>,
@@ -467,6 +469,7 @@ impl InviteEditor {
             listed: None,
             waiting: None,
             made: None,
+            shared_from: None,
             shared: Shared::Making,
             shorten: None,
             dropped: HashSet::new(),
@@ -498,6 +501,14 @@ impl InviteEditor {
             session.drop_short_links(over.clone());
             self.dropped.extend(over);
         }
+        // The server's public address was set or changed: its link moves too.
+        let moved = (self.made.clone())
+            .filter(|_| self.waiting.is_none())
+            .filter(|made| direct(view, made).map(|l| l.url()) != self.shared_from);
+        if let Some(invite) = moved {
+            self.show_made(invite, cx);
+            return;
+        }
         let Some((asked_on, before)) = self.waiting else {
             return;
         };
@@ -522,8 +533,9 @@ impl InviteEditor {
     /// Shows a link that was just made, in place of the form.
     pub(super) fn show_made(&mut self, invite: Invite, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
-        let local = (session.connected_view().and_then(|v| direct(v, &invite)))
-            .is_some_and(|link| link.is_local());
+        let link = (session.connected_view()).and_then(|v| direct(v, &invite));
+        let local = link.as_ref().is_some_and(|link| link.is_local());
+        self.shared_from = link.map(|l| l.url());
         self.made = Some(invite);
         if local {
             // The website would be told of a server nobody can reach by it.
@@ -684,7 +696,10 @@ impl InviteEditor {
             Shared::Local => (direct.clone(), COPIED_DIRECT, None),
         };
         let unasked = self.shared == Shared::Local;
-        let local = view.community.reached.as_ref().filter(|r| r.is_local());
+        // Where the server gave its address, it is not the one dialled that
+        // the link has.
+        let local = (view.community.reached.as_ref())
+            .filter(|r| r.is_local() && view.community.server.address.is_none());
         div()
             .flex()
             .flex_col()
@@ -798,7 +813,7 @@ fn channel_name(c: &model::Channel<'_>) -> String {
 
 /// The `invid://` link for one of the connected server's invites.
 fn direct(view: &View, invite: &Invite) -> Option<Link> {
-    view.community.reached.as_ref()?.link(&invite.token)
+    view.community.invite_address()?.link(&invite.token)
 }
 
 impl Render for InviteEditor {
@@ -1214,6 +1229,36 @@ mod tests {
             assert!(matches!(e.shared, Shared::Short(_)), "{:?}", e.shared);
         });
         assert_eq!(asked(cx)[1..], ["192.168.1.20:9987", "192.168.1.20:9987"]);
+        // The owner sets the server's public address: the link moves to it
+        // at once, and is a short one again.
+        let set = |cx: &mut gpui::VisualTestContext, host: Option<&str>| {
+            session.update(cx, |s, cx| {
+                let view = s.live.as_mut().and_then(|l| l.view.as_mut()).unwrap();
+                view.community.server.address =
+                    host.map(|host| invid_core::invite::PublicAddress {
+                        host: host.into(),
+                        port: 9988,
+                    });
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        set(cx, Some("voice.example.net"));
+        editor.update(cx, |e, cx| {
+            assert!(matches!(e.shared, Shared::Short(_)), "{:?}", e.shared);
+            e.fixture_direct(cx);
+            let link = Link::parse(e.link.read(cx).value()).unwrap();
+            assert_eq!(link.address(), "voice.example.net:9988");
+            assert_eq!(link.fingerprint, [0x5c; 32]);
+        });
+        assert_eq!(asked(cx)[3..], ["voice.example.net:9988"]);
+        // Taken away again, the link is the address dialled, as before.
+        set(cx, None);
+        editor.read_with(cx, |e, cx| {
+            assert_eq!(e.shared, Shared::Local);
+            assert_eq!(e.link.read(cx).value(), lan.url());
+        });
+        assert_eq!(asked(cx).len(), 4);
         // Revoked in the list below: the form is back.
         answer(cx, true, true);
         editor.read_with(cx, |e, _| {

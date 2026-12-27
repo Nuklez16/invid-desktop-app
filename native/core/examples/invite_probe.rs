@@ -273,7 +273,7 @@ async fn invite(
     })
     .await?;
     let token = made(&peer.view).unwrap();
-    let reached = peer.view.community.reached.as_ref();
+    let reached = peer.view.community.invite_address();
     let link = reached.and_then(|reached| reached.link(&token));
     Ok((link.expect("a link"), token))
 }
@@ -310,7 +310,7 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     let community = &admin.view.community;
     let made_invite = community.made_invite.clone().unwrap();
     let token = made_invite.token.clone();
-    let link = (community.reached.as_ref())
+    let link = (community.invite_address())
         .and_then(|reached| reached.link(&token))
         .expect("a link");
     // What is sent to someone, read again as the application does.

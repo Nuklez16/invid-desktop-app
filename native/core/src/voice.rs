@@ -3128,6 +3128,10 @@ impl Connected {
         // Back where this device was before the first view is shown, so
         // the shell never sees it out of voice on the way.
         session.rejoin(false)?;
+        if let Some((record, pending)) = session.community.opening(&mut session.view.community) {
+            let id = session.request(record)?;
+            session.community.sent(id, pending);
+        }
         session.publish()?;
         let queues = Queues {
             local,
