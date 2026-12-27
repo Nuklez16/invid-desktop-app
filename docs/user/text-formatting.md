@@ -24,7 +24,43 @@ fn main() {
 ```
 ````
 
-A word straight after the opening backticks, such as `rust`, is taken as the code's language and isn't shown. You can also write ```` ```code``` ```` on one line.
+You can also write ```` ```code``` ```` on one line.
+
+Point at a block of code to see its copy button in the top right corner. It copies all of the code, without the backticks and the language.
+
+### Colours for a language
+
+Write a language straight after the opening backticks, such as ```` ```rust ````, and the code is shown in colour. The word itself isn't shown. Without one, or with one that isn't listed here, the code stays in one colour.
+
+| Language | Type |
+|---|---|
+| AsciiDoc | `asciidoc`, `adoc` |
+| AutoHotkey | `autohotkey`, `ahk` |
+| Bash and other shells | `bash`, `sh`, `shell`, `zsh` |
+| C and C++ | `c`, `cpp`, `c++`, `cc`, `cxx`, `h`, `h++`, `hpp`, `hxx` |
+| C# | `cs`, `csharp`, `c#` |
+| CoffeeScript | `coffeescript`, `coffee` |
+| CSS | `css` |
+| Diff | `diff`, `patch` |
+| FIX | `fix` |
+| GLSL | `glsl` |
+| Go | `go`, `golang` |
+| INI and TOML | `ini`, `toml` |
+| Java | `java` |
+| JavaScript and TypeScript | `js`, `javascript`, `jsx`, `mjs`, `cjs`, `ts`, `typescript`, `tsx` |
+| JSON | `json`, `jsonc`, `json5` |
+| Markdown | `md`, `markdown`, `mkd` |
+| OCaml | `ml`, `ocaml` |
+| PostScript | `ps`, `postscript` |
+| PowerShell | `powershell`, `pwsh`, `ps1` |
+| Prolog | `prolog` |
+| Python | `py`, `python` |
+| Rust | `rust`, `rs` |
+| SQL | `sql` |
+| TeX and LaTeX | `tex`, `latex` |
+| XL | `xl` |
+| XML and HTML | `xml`, `html`, `xhtml`, `svg`, `rss`, `plist` |
+| YAML | `yaml`, `yml` |
 
 You can combine them: `**bold *and italic***`, or `||**a bold spoiler**||`. Mentions, emoji and links still work inside bold, italic, underline, strikethrough, spoilers and quotes. Nothing inside code is changed: a mention or an emoji shortcut there stays as typed.
 

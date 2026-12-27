@@ -41,8 +41,12 @@ pub enum Block {
     Text(Vec<Span>),
     /// Lines that began with `> `, without it.
     Quote(Vec<Span>),
-    /// A fenced block's text, as typed, without its language word.
-    Code(String),
+    /// A fenced block's text, as typed, without its language word, which is
+    /// `lang` in lower case.
+    Code {
+        lang: Option<String>,
+        text: String,
+    },
 }
 
 /// The most blocks [`parse`] gives one message. Past them, the rest of the
@@ -59,7 +63,14 @@ pub fn parse(body: &str) -> Vec<Block> {
     let mut spoilers = 0;
     for (kind, text, from) in sections(body) {
         match kind {
-            Section::Code => out.push((Block::Code(text.to_owned()), from)),
+            Section::Code => {
+                let (lang, text) = fenced(text);
+                let block = Block::Code {
+                    lang: lang.map(str::to_ascii_lowercase),
+                    text: text.to_owned(),
+                };
+                out.push((block, from));
+            }
             Section::Prose => {
                 for (quote, lines, at) in quoted(text) {
                     let spans = inline(&lines, &mut spoilers);
@@ -113,7 +124,7 @@ pub fn plain(body: &str) -> String {
                     last = span.style.spoiler;
                 }
             }
-            Block::Code(text) => out.push_str(text),
+            Block::Code { text, .. } => out.push_str(text),
         }
     }
     out
@@ -129,7 +140,8 @@ enum Section {
 
 /// The body cut at fenced code blocks (```` ``` ````…```` ``` ````, on lines
 /// of their own or within one). A fence with nothing inside is text. Each
-/// with where it starts in the body: a code block at its opening fence.
+/// with where it starts in the body: a code block at its opening fence. A
+/// code block's text is all there is between its fences, for [`fenced`].
 fn sections(body: &str) -> Vec<(Section, &str, usize)> {
     let mut out = Vec::new();
     let mut from = 0;
@@ -144,7 +156,7 @@ fn sections(body: &str) -> Vec<(Section, &str, usize)> {
         let Some(close) = body[inside..].find("```").map(|i| inside + i) else {
             break;
         };
-        let code = fenced(&body[inside..close]);
+        let code = &body[inside..close];
         if code.trim().is_empty() {
             // Not a block: the closing fence may open the next one.
             at = close;
@@ -173,10 +185,11 @@ fn sections(body: &str) -> Vec<(Section, &str, usize)> {
     out
 }
 
-/// A fenced block's text: without a language word on the opening line, and
-/// without the line breaks just inside the fences.
-fn fenced(inside: &str) -> &str {
+/// A fenced block's language word, if there is one on the opening line, and
+/// its text without it and without the line breaks just inside the fences.
+fn fenced(inside: &str) -> (Option<&str>, &str) {
     let mut text = inside;
+    let mut lang = None;
     if let Some((first, rest)) = text.split_once('\n') {
         let word = !first.is_empty()
             && first.len() <= 32
@@ -184,11 +197,12 @@ fn fenced(inside: &str) -> &str {
                 b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-' | b'#' | b'.')
             });
         if word && !rest.trim().is_empty() {
+            lang = Some(first);
             text = rest;
         }
     }
     let text = text.strip_prefix('\n').unwrap_or(text);
-    text.strip_suffix('\n').unwrap_or(text)
+    (lang, text.strip_suffix('\n').unwrap_or(text))
 }
 
 /// Prose split into runs of quoted (`> `) and other lines, the quotes
@@ -721,6 +735,13 @@ mod tests {
         s(text, Style::default())
     }
 
+    fn code(lang: Option<&str>, text: &str) -> Block {
+        Block::Code {
+            lang: lang.map(Into::into),
+            text: text.into(),
+        }
+    }
+
     const B: Style = Style {
         bold: true,
         italic: false,
@@ -904,7 +925,7 @@ mod tests {
         );
         assert_eq!(
             parse("```\n**x** \\* ||y||\n```"),
-            vec![Block::Code("**x** \\* ||y||".into())]
+            vec![code(None, "**x** \\* ||y||")]
         );
     }
 
@@ -927,7 +948,7 @@ mod tests {
             parse("before\n```rust\nfn main() {}\n```\nafter"),
             vec![
                 Block::Text(vec![plain_span("before")]),
-                Block::Code("fn main() {}".into()),
+                code(Some("rust"), "fn main() {}"),
                 Block::Text(vec![plain_span("after")]),
             ]
         );
@@ -936,11 +957,19 @@ mod tests {
             parse("run ```make all``` now"),
             vec![
                 Block::Text(vec![plain_span("run ")]),
-                Block::Code("make all".into()),
+                code(None, "make all"),
                 Block::Text(vec![plain_span(" now")]),
             ]
         );
-        assert_eq!(parse("```rust```"), vec![Block::Code("rust".into())]);
+        assert_eq!(parse("```rust```"), vec![code(None, "rust")]);
+        assert_eq!(parse("```rust\n```"), vec![code(None, "rust")]);
+        // The language in lower case, with the signs some have.
+        assert_eq!(parse("```C++\nx\n```"), vec![code(Some("c++"), "x")]);
+        assert_eq!(parse("```c#\nx```"), vec![code(Some("c#"), "x")]);
+        assert_eq!(
+            parse("```two words\nx```"),
+            vec![code(None, "two words\nx")]
+        );
         // Unclosed or empty fences are text.
         assert_eq!(plain("```open"), "```open");
         assert_eq!(plain("``````"), "``````");
@@ -1026,7 +1055,7 @@ mod tests {
                 .iter()
                 .map(|b| match b {
                     Block::Text(s) | Block::Quote(s) => s.iter().map(|s| s.text.len()).sum(),
-                    Block::Code(t) => t.len(),
+                    Block::Code { text, .. } => text.len(),
                 })
                 .sum();
             assert!(kept <= body.len());
@@ -1103,7 +1132,7 @@ mod tests {
         let fences: Vec<String> = (0..70).map(|i| format!("```\nc{i}\n```")).collect();
         let blocks = parse(&fences.join("\n"));
         assert_eq!(blocks.len(), MAX_BLOCKS);
-        assert_eq!(blocks[MAX_BLOCKS - 2], Block::Code("c62".into()));
+        assert_eq!(blocks[MAX_BLOCKS - 2], code(None, "c62"));
         let rest = fences[MAX_BLOCKS - 1..].join("\n");
         assert_eq!(blocks[MAX_BLOCKS - 1], Block::Text(vec![plain_span(&rest)]));
         // Exactly as many as fit: all read.

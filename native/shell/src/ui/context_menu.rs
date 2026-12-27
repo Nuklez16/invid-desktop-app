@@ -215,12 +215,22 @@ pub fn opened(opener: &str, cx: &App) -> bool {
         .is_some_and(|o| o.opener.as_deref() == Some(opener))
 }
 
-/// A message's hover actions stay inside its row so the pointer can reach them.
+/// How far a message's toolbar stands above the message's row, as in
+/// Discord: about half of its 34px.
+pub const TOOLBAR_RAISE: f32 = 16.;
+
+/// A message's hover actions, over the top edge of its row. Draw it with
+/// [`raised`], and give it an `on_hover` that tells
+/// [`MessageHover::changed`] about [`Over::Toolbar`]: it covers the row
+/// above, which must not take the pointer meanwhile. The wheel still
+/// scrolls the messages under it.
 pub fn message_toolbar() -> gpui::Stateful<gpui::Div> {
     div()
+        .block_mouse_except_scroll()
         .id("message-actions")
         .role(gpui::Role::Toolbar)
         .aria_label("Message actions")
+        .debug_selector(|| "message-actions".into())
         .absolute()
         .top_0()
         .right(sp(16.))
@@ -233,6 +243,84 @@ pub fn message_toolbar() -> gpui::Stateful<gpui::Div> {
         .rounded(theme::RADIUS_CONTROL)
         .bg(theme::RAISED)
         .shadow(theme::shadow_pop())
+}
+
+/// `toolbar`, `raise` above the top of its row ([`TOOLBAR_RAISE`]), or as far
+/// as the list it is in has room for: the top row's stays whole, inside the
+/// row. When it can't stand as high as it wants it moves `aside` to the left
+/// instead, out of the way of what it would cover. Both at 100% scale.
+pub fn raised(toolbar: impl IntoElement, raise: f32, aside: f32) -> Raised {
+    Raised {
+        toolbar: toolbar.into_any_element(),
+        raise: sp(raise),
+        aside: sp(aside),
+    }
+}
+
+/// See [`raised`].
+pub struct Raised {
+    toolbar: AnyElement,
+    raise: gpui::Rems,
+    aside: gpui::Rems,
+}
+
+impl gpui::Element for Raised {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, ()) {
+        (self.toolbar.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let raise = self.raise.to_pixels(window.rem_size());
+        // Never below the row's top: scrolled out, it goes with its row.
+        let room = bounds.top() - window.content_mask().bounds.top();
+        let up = raise.min(room).max(Pixels::ZERO);
+        let left = if up < raise {
+            self.aside.to_pixels(window.rem_size())
+        } else {
+            Pixels::ZERO
+        };
+        window.with_element_offset(gpui::point(-left, -up), |window| {
+            self.toolbar.prepaint(window, cx);
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: gpui::Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.toolbar.paint(window, cx);
+    }
 }
 
 pub fn open(position: Point<Pixels>, items: Vec<Item>, window: &mut Window, cx: &mut App) {
@@ -283,8 +371,19 @@ pub fn message_selected(owner: gpui::EntityId, message: u64, cx: &App) -> bool {
         .is_some_and(|open| open.message == Some((owner, message)))
 }
 
+/// What of a message the pointer is over. Its toolbar takes the pointer from
+/// the row, so it is one or the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Over {
+    Row,
+    Toolbar,
+}
+
+/// The message whose toolbar shows: the one the pointer is over, or was a
+/// moment ago.
 pub struct MessageHover<K> {
     row: Option<K>,
+    over: Option<Over>,
     release: Option<gpui::Task<()>>,
 }
 
@@ -292,6 +391,7 @@ impl<K> Default for MessageHover<K> {
     fn default() -> Self {
         Self {
             row: None,
+            over: None,
             release: None,
         }
     }
@@ -306,17 +406,22 @@ impl<K: PartialEq + 'static> MessageHover<K> {
         view: &mut T,
         access: fn(&mut T) -> &mut Self,
         row: K,
+        part: Over,
         entered: bool,
         cx: &mut Context<T>,
     ) {
         let hover = access(view);
         if entered {
             hover.release = None;
+            hover.over = Some(part);
             if !hover.contains(&row) {
                 hover.row = Some(row);
                 cx.notify();
             }
-        } else if hover.contains(&row) {
+        } else if hover.contains(&row) && hover.over == Some(part) {
+            // From the row to its toolbar, or back, the one entered may be
+            // told before the one left, which then changes nothing.
+            hover.over = None;
             hover.release = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(180))

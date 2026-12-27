@@ -63,6 +63,7 @@ Call `ui::init(cx)` once, after `Application::with_assets(Assets)`.
 | --- | --- |
 | `Button::new(id, label)` | `.primary()`, `.ghost()`, `.danger(true)`, `.small()`, `.large()`, `.icon(name)`, `.square()`, `.block()`, `.disabled(b)`, `.title(tooltip)`, `.on_click` |
 | `IconButton::new(id, icon, label)` | 28px; `.medium()` for 36px, `.active(b)`, `.outlined()`, `.fill(b)`, `.expanded(b)`, `.child(badge)` |
+| `CopyButton::new(id, label, text)` | copies `text` and shows a check for 1.5s; `.track_focus`. A press on it leaves the selection around it alone |
 | `Icon::new(name)` | `.size`, `.fill(true)`, `.color`, `.hover_color(group, c)`. Names are Material Symbols; `assets::has_icon` checks one |
 | `TextField` (entity) | `cx.new(\|cx\| TextField::new(cx).placeholder(..))`; `.secret()`, `.multiline(max_h)`, `.chrome(FieldChrome::Large/Bare)`, `.leading_icon`, `.on_key(\|FieldKey, w, cx\| handled)` for Enter, Up, Escape; `.on_context_menu` for extra right-click items; `set_underlines(ranges)`; subscribe to `FieldEvent` (`Moved` when only the caret did) |
 | `spelling::attach(&field, cx)` | checks the spelling in a `TextField` of prose: underlines, suggestions, Add to dictionary and Ignore, following the one Check spelling switch. Every box shares one speller, loaded once off the UI thread. Never attach it to names, passwords, searches or addresses |
@@ -77,6 +78,7 @@ Call `ui::init(cx)` once, after `Application::with_assets(Assets)`.
 | `Popover::new(id, open, trigger, on_dismiss)` | `.content(popover_surface().child(menu_list()..))`, `.placement`, `.gap`; outside clicks and Escape dismiss |
 | `MenuRow::new(id, label)` | rows for popover menus: `.icon`, `.checked`, `.danger`, `.small()` |
 | `context_menu::open(pos, items, w, cx)` | right-click menu: `Item::action(label, run)` with `.icon .hint .danger .disabled`, `Item::Separator`, `Item::reactions(..)`, `Item::custom(..)`; `open_from_keyboard` for Shift+F10 |
+| `context_menu::message_toolbar()` | a hovered message's buttons. Draw it with `raised(bar, TOOLBAR_RAISE, 0.)`, which stands it over the row's top edge (inside the row for the first one in sight), and tell `MessageHover::changed` about `Over::Row` from the row and `Over::Toolbar` from the bar |
 | `Dialog::new(id, title, on_close)` | `.child`, `.footer`, `.autofocus(&handle)`, `.width`; scrim below the title bar, focus trap, focus return |
 | `ConfirmDialog::new(id, Confirm, on_close, on_confirm)` | delete confirmations; `.busy(b)` |
 | `toast::show(Toast::info/danger/done(..).action(..), cx)` | one at a time, 5s (8s with a button) |
@@ -200,6 +202,10 @@ Whispers: `whisper-lists`, `whisper-lists-end`, `whisper-editor` and
 `whisper-editor-role` are the lists in Settings; `whisper-own`,
 `whisper-other`, `whisper-both` and `whisper-refused` the voice screen; and
 `whisper-overlay` the overlay with someone who whispers from another channel.
+
+Formatting in the chat: `voice-chat-formatting`, and `voice-code-copy` for
+code in more languages, one block pointed at so that its copy button and the
+raised toolbar show.
 
 Spelling: `voice-spelling` and `voice-spelling-menu`. The saved Server log:
 `voice-log-kept`, `voice-log-kept-menu` and `voice-log-kept-clear` are the

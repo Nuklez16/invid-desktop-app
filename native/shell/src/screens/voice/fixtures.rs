@@ -681,6 +681,8 @@ pub fn pointer(state: &str) -> Option<(u32, u32)> {
         "voice-log" => Some((1128, 281)),
         // Over the muted microphone.
         "voice-bar-muted-hover" => Some(MIC_POINTER),
+        // Over the code of the second message.
+        "voice-code-copy" => Some((700, 360)),
         _ => None,
     }
 }
