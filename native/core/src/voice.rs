@@ -93,6 +93,11 @@ pub enum Command {
         crate::text::ServerPicture,
         tokio::sync::oneshot::Sender<Result<std::sync::Arc<crate::avatars::Avatar>, String>>,
     ),
+    /// See `Command::server_icon`.
+    ServerIcon(
+        Option<crate::server_icon::Picked>,
+        tokio::sync::oneshot::Sender<Result<(), String>>,
+    ),
     /// See `Command::media`.
     Media(
         String,
@@ -201,6 +206,16 @@ impl Command {
     ) {
         let (reply, result) = tokio::sync::oneshot::channel();
         (Self::Picture(picture, reply), result)
+    }
+
+    /// Set the server's icon, or remove it with None (`server_icon::FEATURE`,
+    /// for those with `server_icon::MANAGE`). The error is for the person.
+    /// The new icon arrives in `ServerInfo::icon`, as for everyone.
+    pub fn server_icon(
+        picked: Option<crate::server_icon::Picked>,
+    ) -> (Self, tokio::sync::oneshot::Receiver<Result<(), String>>) {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        (Self::ServerIcon(picked, reply), result)
     }
 
     pub fn transfer_file(
@@ -1592,6 +1607,12 @@ impl Session<'_> {
             }
             Command::Picture(picture, answer) => match self.text.as_mut() {
                 Some(text) => text.request(crate::text::Request::Picture(picture, answer)),
+                None => {
+                    let _ = answer.send(Err("The connection was lost.".into()));
+                }
+            },
+            Command::ServerIcon(picked, answer) => match self.text.as_mut() {
+                Some(text) => text.request(crate::text::Request::ServerIcon(picked, answer)),
                 None => {
                     let _ = answer.send(Err("The connection was lost.".into()));
                 }

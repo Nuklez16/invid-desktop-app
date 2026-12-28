@@ -301,6 +301,9 @@ pub struct ServerInfo {
     pub features: Vec<String>,
     /// The public address its owner set (`server.address`), or None.
     pub address: Option<crate::invite::PublicAddress>,
+    /// The server's own icon: its `/api/server-icon?v=<n>` path (fetch with
+    /// `voice::Command::picture`), or None.
+    pub icon: Option<String>,
 }
 
 impl ServerInfo {
@@ -317,6 +320,7 @@ impl ServerInfo {
         self.version = display(&v["version"], 64);
         self.name_colour = colour(&v["nameColour"]);
         self.address = crate::invite::PublicAddress::read(&v["address"]);
+        self.icon = crate::server_icon::path(&v["icon"]);
     }
 }
 
@@ -1980,6 +1984,41 @@ mod tests {
             json!({"ok":true,"more":false,"members":[]}),
         );
         assert_eq!(view.known.unwrap()[0].name, "Ana");
+    }
+
+    #[test]
+    fn the_icon_follows_the_server() {
+        let mut t = Tracker::default();
+        let mut view = Community::default();
+        let mut relist = false;
+        let server = |icon: Value| json!({"id":"s","name":"Home","version":"1.10.0","icon":icon});
+        let first = json!("/api/server-icon?v=1");
+        t.hello(
+            &mut view,
+            &json!({"server":server(first),"features":["server.icon"]}),
+        );
+        assert_eq!(view.server.icon.as_deref(), Some("/api/server-icon?v=1"));
+        let mut told = |server: Value| {
+            assert!(t.event(
+                &mut view,
+                &json!({"event":"server","server":server}),
+                &mut relist
+            ));
+            assert!(view.server.has("server.icon") && view.server.name == "Home");
+            view.server.icon.clone()
+        };
+        let second = "/api/server-icon?v=2";
+        assert_eq!(told(server(json!(second))).as_deref(), Some(second));
+        // One that leads elsewhere is as good as none.
+        assert_eq!(told(server(json!("https://evil.example/a.png"))), None);
+        assert_eq!(told(server(json!(second))).as_deref(), Some(second));
+        assert_eq!(told(server(Value::Null)), None);
+        // A server from before says nothing of it.
+        told(server(json!(second)));
+        assert_eq!(
+            told(json!({"id":"s","name":"Home","version":"1.9.0"})),
+            None
+        );
     }
 
     #[test]

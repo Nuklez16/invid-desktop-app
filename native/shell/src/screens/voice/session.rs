@@ -6,6 +6,7 @@
 //! observe it; nothing here blocks the UI thread.
 pub mod checks;
 pub mod connections;
+mod icons;
 pub mod links;
 
 pub use connections::{EndedAt, Live, ServerSignal, ServerState};
@@ -200,6 +201,8 @@ pub struct VoiceSession {
     /// two servers may use the same channel ids.
     pub drafts: HashMap<(String, String), String>,
     pub pictures: gpui::Entity<Pictures>,
+    /// The servers' own icons.
+    icons: icons::Icons,
     pub(super) sounds: Option<Sounds>,
     pub hotkeys: super::hotkeys::Hotkeys,
     generation: u64,
@@ -333,6 +336,7 @@ impl VoiceSession {
         this.focused = false;
         this.backend = Some(Backend { profile, discovery });
         this.refresh_saved();
+        this.load_icons(cx);
         this
     }
 
@@ -359,6 +363,7 @@ impl VoiceSession {
             links: Default::default(),
             drafts: HashMap::new(),
             pictures,
+            icons: Default::default(),
             sounds: None,
             generation: 0,
             activity: None,
@@ -459,6 +464,12 @@ impl VoiceSession {
         self.connections.insert(live.address.clone(), live);
     }
 
+    /// Takes a Connection out of a fixture session.
+    #[cfg(any(test, feature = "preview"))]
+    pub fn fixture_live_gone(&mut self, address: &str) {
+        self.connections.remove(address);
+    }
+
     /// The view of a fixture's Connection to `address`, to change.
     #[cfg(any(test, feature = "preview"))]
     pub fn fixture_view(&mut self, address: &str) -> Option<&mut View> {
@@ -534,6 +545,7 @@ impl VoiceSession {
         self.ended.retain(|address, _| known(address));
         self.closed.retain(known);
         self.checks.retain(known);
+        self.icons.retain(known);
         self.bookmarks.passwords.retain(|p| known(&p.address));
         self.remembered = self.remembered.take().filter(|(a, _)| known(a));
         self.saved = saved;
@@ -1192,6 +1204,7 @@ impl VoiceSession {
             return;
         };
         self.record_channels(address, &view);
+        self.follow_icon(address, cx);
         let connection = view.voice.connection;
         self.sound_for(address, &view, old, had_voice);
         // The channel followed: into the one joined.
@@ -1872,6 +1885,7 @@ impl VoiceSession {
         let Some(b) = &self.backend else {
             self.bookmarks.info.retain(|i| i.address != address);
             self.bookmarks.passwords.retain(|p| p.address != address);
+            self.icons.forget(&address);
             self.identity_forgotten(&address, cx);
             cx.notify();
             return;
@@ -1894,6 +1908,7 @@ impl VoiceSession {
                         cx,
                     );
                 } else {
+                    session.icons.forget(&address);
                     session.identity_forgotten(&address, cx);
                 }
                 session.saved_servers_changed(cx);

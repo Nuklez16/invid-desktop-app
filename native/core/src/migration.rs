@@ -87,6 +87,8 @@ pub struct NativeProfile {
     /// The saved server passwords that were refused while this runs, by
     /// their keys. Held while the kept ones are read or changed.
     pub(crate) passwords: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Held while the server icons kept here are changed.
+    pub(crate) icons: std::sync::Mutex<()>,
     /// Mute and deafen, and the audio choices, as last set in this run: a
     /// session takes them up when it goes into voice.
     voice_now: std::sync::Mutex<VoiceNow>,
@@ -132,6 +134,7 @@ impl NativeProfile {
                 epochs: Default::default(),
                 invites: Default::default(),
                 passwords: Default::default(),
+                icons: Default::default(),
                 voice_now: Default::default(),
                 changing: Default::default(),
                 edits: Default::default(),
@@ -155,6 +158,7 @@ impl NativeProfile {
             epochs: Default::default(),
             invites: Default::default(),
             passwords: Default::default(),
+            icons: Default::default(),
             voice_now: Default::default(),
             changing: Default::default(),
             edits: Default::default(),
@@ -237,6 +241,7 @@ impl NativeProfile {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = next.into();
         self.prune_passwords();
+        self.prune_server_icons();
         Ok(())
     }
 

@@ -11,6 +11,8 @@ While you're signed in, a column down the left of the window has, from the top:
 - a button for each server, in the order of your bookmarks, with a line between folders
 - **+**, to connect to a server, make a folder or manage your bookmarks
 
+A server's button shows the server's own [icon](server-icon.md), or its initials if it has none.
+
 Click a server to look at it. That never connects, disconnects or moves you in voice.
 
 The marks on a server's button:

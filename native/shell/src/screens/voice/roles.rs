@@ -64,7 +64,7 @@ pub const GROUPS: [(&str, &[Permission]); 5] = [
             (
                 "server.manage",
                 "Manage the server",
-                "Change the server's anti-spam settings.",
+                "Change the server's icon and anti-spam settings.",
             ),
             (
                 "invite.create",

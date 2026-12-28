@@ -172,6 +172,10 @@ _Avoid_: Saved server, favourite
 A named group of **Bookmarks**, one level deep, kept on this computer only along with their order and each bookmark's default channel.
 _Avoid_: Group, category (a category groups **Channels**)
 
+**Server icon**:
+The picture a **Voice server** has for itself, shown in place of its initials on the **Server rail** and wherever else the app draws the server. Set by people who may manage the server, in the app or the server's panel, and the same for everyone. The app keeps each **Bookmark**'s last one on this computer, so it shows without a **Connection**. Needs the `server.icon` **Feature**.
+_Avoid_: Logo, avatar (that is a person's picture), server picture
+
 **Server rail**:
 The column down the left of the window, in both modes, with Messages, **All servers**, a button for each **Bookmark** in its folders' order, and one to add a server or folder. Each server's button has marks for its unread mentions, its other unread messages and its **Connection**, and a sign on the one voice is on. Clicking a server shows it and changes no **Connection**. Only shown while signed in.
 _Avoid_: Server list, dock, sidebar (that is the column with a server's **Channels**)

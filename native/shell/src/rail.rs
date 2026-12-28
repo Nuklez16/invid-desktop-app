@@ -4,12 +4,13 @@
 //! joins anything. It belongs to the frame, like the title bar, so that the
 //! messages and voice sides stay out of each other's files.
 use crate::screens::voice::{
-    VoiceScreen, bookmarks, menus, model, session::ServerSignal, style::server_mark,
+    VoiceScreen, bookmarks, menus, server_icon::ServerFace, session::ServerSignal,
+    style::server_mark,
 };
 use crate::state::{AppState, Mode, StateEvent};
 use crate::theme::{self, sp};
 use crate::ui::{
-    Icon, Keyboard as _, RailBadge, Spaced,
+    Icon, Keyboard as _, RailBadge,
     context_menu::{self, Side},
 };
 use gpui::{
@@ -169,6 +170,12 @@ impl Rail {
         let key: SharedString = format!("rail-server-{address}").into();
         let open = context_menu::opened(&key, cx);
         let dot = (signal.unread && !lit).then(|| Self::unread_dot(&address));
+        // An icon fills the button, under its border: the border still says
+        // when it is pointed at or on screen, and the marks go over both.
+        let shown_as = ServerFace::new(name.clone(), 44., 18.)
+            .icon(session.icon_of(&address))
+            .surface(gpui::transparent_black().into())
+            .selector(format!("rail-face-{address}"));
         let (shown, asked, keyed) = (screen.clone(), screen.clone(), screen.clone());
         let (to_show, to_ask, to_key) = (address.clone(), address.clone(), address);
         let opener = key.clone();
@@ -182,18 +189,13 @@ impl Rail {
                     s.bg(theme::RAISED).border_color(theme::CONTROL_HOVER)
                 })
         };
+        let face = face.child(div().absolute().inset(gpui::px(-1.)).child(shown_as));
         self.button(key.clone(), label.clone(), lit, face, window, cx)
+            // The initials'.
             .text_color(if lit { theme::TEXT } else { theme::TEXT_2 })
             .hover(|s| s.text_color(theme::TEXT))
             .when(!open, |d| d.tooltip(crate::ui::tooltip(label)))
             .child(context_menu::place(key))
-            .child(
-                Spaced::new(model::server_initials(&name))
-                    .font(theme::display_font())
-                    .size(sp(18.))
-                    .line_height(sp(18.))
-                    .tracking(0.04),
-            )
             .children(server_mark(&signal, theme::CANVAS))
             .children(dot)
             .when(signal.mentions > 0, |d| d.child(RailBadge(signal.mentions)))
@@ -636,6 +638,49 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(dots("rail-unread-", cx), [CUP]);
         assert_eq!(dots("browse-unread-", cx), [""; 0]);
+    }
+
+    #[gpui::test]
+    fn a_server_with_an_icon_shows_it_in_place_of_its_initials(cx: &mut TestAppContext) {
+        let (frame, cx) = open("rail-icons", cx);
+        let at = |key: String, cx: &mut VisualTestContext| {
+            cx.debug_bounds(Box::leak(key.into_boxed_str()))
+        };
+        let faces = |place: &str, cx: &mut VisualTestContext| {
+            [COMMS, CUP, SCRIMS, PRACTICE, HOME, WORK].map(|a| {
+                let icon = at(format!("{place}{a}-icon"), cx).is_some();
+                let initials = at(format!("{place}{a}-initials"), cx).is_some();
+                assert_ne!(icon, initials, "{a}");
+                icon
+            })
+        };
+        // Lost ones keep theirs; the ones without have their initials.
+        let with = [true, true, true, false, false, true];
+        assert_eq!(faces("rail-face-", cx), with);
+        // It fills the button.
+        let button = at(format!("rail-server-{CUP}"), cx).unwrap();
+        assert_eq!(at(format!("rail-face-{CUP}-icon"), cx).unwrap(), button);
+        // The marks are the same, and so are the words.
+        assert!(at(format!("rail-unread-{WORK}"), cx).is_some());
+        frame.session.read_with(cx, |s, _| {
+            let words = |a| menus::state_words(s, a);
+            assert_eq!(words(COMMS), "connected, in voice");
+            assert_eq!(words(CUP), "connected, 3 unread mentions");
+            assert_eq!(words(SCRIMS), "connection lost");
+        });
+        click("rail-browse", cx);
+        assert_eq!(faces("browse-face-", cx), with);
+        // Its icon was removed.
+        frame.session.update(cx, |s, cx| {
+            let mut view = s.fixture_view(CUP).unwrap().clone();
+            view.community.server.icon = None;
+            s.apply(CUP, Some(Update::Ready(view)), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            faces("rail-face-", cx),
+            [true, false, true, false, false, true]
+        );
     }
 
     #[gpui::test]
