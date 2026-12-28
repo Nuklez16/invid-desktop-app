@@ -166,7 +166,8 @@ impl Rail {
         let name = session.name_of_server(&address);
         let signal: ServerSignal = session.server_signal(&address);
         let label = format!("{name}, {}", menus::state_words(session, &address));
-        let lit = screen.read(cx).shows(&address, cx);
+        // Server settings are still that server's.
+        let lit = (screen.read(cx)).shows(&address, cx) || screen.read(cx).manages(&address, cx);
         let key: SharedString = format!("rail-server-{address}").into();
         let open = context_menu::opened(&key, cx);
         let dot = (signal.unread && !lit).then(|| Self::unread_dot(&address));

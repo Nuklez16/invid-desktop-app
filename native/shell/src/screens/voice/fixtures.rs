@@ -578,7 +578,7 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
 }
 
 /// The states of the server rail and All servers.
-const RAIL_STATES: [&str; 18] = [
+const RAIL_STATES: [&str; 26] = [
     "voice-look",
     "voice-look-channel",
     "rail",
@@ -597,6 +597,14 @@ const RAIL_STATES: [&str; 18] = [
     "server-icon-empty",
     "server-icon-chosen",
     "server-icon-error",
+    "server-settings",
+    "server-settings-changed",
+    "server-settings-old",
+    "server-settings-roles",
+    "server-settings-invites",
+    "server-settings-bans",
+    "server-settings-key",
+    "server-settings-moderator",
 ];
 
 /// A made-up server icon in RGBA: 0 is a ring, 1 a diamond, 2 has clear
@@ -840,7 +848,13 @@ fn rail_session(state: &str, cx: &mut gpui::Context<VoiceSession>) -> VoiceSessi
         for (kind, address) in [COMMS, CUP, SCRIMS, WORK].into_iter().enumerate() {
             s.fixture_icon(address, server_icon(kind));
         }
-    } else if state.starts_with("server-icon")
+    }
+    if state.starts_with("server-settings")
+        && let Some(view) = s.fixture_view(COMMS)
+    {
+        super::scenes::settings_view(state, view);
+        s.fixture_icon(COMMS, server_icon(0));
+    } else if state.starts_with("server-icon-")
         && let Some(view) = s.fixture_view(COMMS)
     {
         let features = &mut view.community.server.features;
@@ -1096,7 +1110,7 @@ pub(super) fn watch_view(state: &str) -> invid_core::watch::View {
 }
 
 /// The voice states the preview can show.
-pub const STATES: [&str; 50] = [
+pub const STATES: [&str; 58] = [
     "voice-watch",
     "voice-watch-queue",
     "voice-watch-viewer",
@@ -1128,6 +1142,14 @@ pub const STATES: [&str; 50] = [
     "server-icon-empty",
     "server-icon-chosen",
     "server-icon-error",
+    "server-settings",
+    "server-settings-changed",
+    "server-settings-old",
+    "server-settings-roles",
+    "server-settings-invites",
+    "server-settings-bans",
+    "server-settings-key",
+    "server-settings-moderator",
     "voice-bookmarks-icons",
     "voice-saved",
     "voice-server",

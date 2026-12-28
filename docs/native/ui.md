@@ -217,10 +217,20 @@ draft that has every kind, and `voice-composer-formatting-off` the same draft
 with the setting off.
 
 Server icons: `rail-icons` (icons and initials with every mark over them),
-`browse-icons`, `voice-bookmarks-icons`, and the dialog in `server-icon`,
+`browse-icons`, `voice-bookmarks-icons`, and changing one in `server-icon`,
 `server-icon-empty`, `server-icon-chosen` and `server-icon-error`. A server's
 face is always `voice::server_icon::ServerFace`, given
 `VoiceSession::icon_of(address)`; never draw initials for one by hand.
+
+Server settings (`voice::server_settings`): `server-settings` (Overview),
+`server-settings-changed` (a name too long and a colour not saved yet),
+`server-settings-old` (a server that can't be renamed from the app),
+`server-settings-roles`, `server-settings-invites`, `server-settings-bans`,
+`server-settings-key`, and `server-settings-moderator` for someone who may only
+manage roles and ban; `voice-roles` is Roles on another server. Open the page
+with `VoiceScreen::open_server_settings(address, section, …)`. Who gets which
+section is `server_settings::sections(view)`. A name colour is chosen with
+`voice::colour::ColourField`, for roles too.
 
 Server passwords: `voice-connect-password` (the connect dialog asked for one,
 with saving it ticked), `voice-bookmarks-password` (one saved) and
