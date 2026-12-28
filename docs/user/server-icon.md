@@ -4,11 +4,11 @@ A voice server can have its own icon. It takes the place of the server's initial
 
 ## Changing it
 
-You need the **Manage the server** permission (`server.manage`), which admins have, and the server needs Voice Server 1.10.0 or later. Without either, the menu doesn't have the item.
+You need the **Manage the server** permission (`server.manage`), which admins have, and the server needs Voice Server 1.10.0 or later. Without either, there is no **Server icon** to change.
 
 In the app:
 
-1. Right-click the server in the rail, or open the menu at the top of its channel list, and choose **Change server icon…**. The server has to be connected.
+1. Right-click the server in the rail, or open the menu at the top of its channel list, and choose **Server settings**. The server has to be connected. The icon is under **Overview**, in [Server settings](server-settings.md).
 2. Press **Choose picture…**. You see the picture as the rail will show it.
 3. Press **Save**.
 

@@ -221,8 +221,8 @@ fn folder_words(error: NameError) -> &'static str {
     }
 }
 
-/// A section card: a red bar and a display heading, then its body.
-fn card(title: &'static str, body: impl IntoElement) -> gpui::Div {
+/// A section card without its heading.
+pub(super) fn panel(body: impl IntoElement) -> gpui::Div {
     div()
         .flex()
         .flex_col()
@@ -231,16 +231,21 @@ fn card(title: &'static str, body: impl IntoElement) -> gpui::Div {
         .border_1()
         .border_color(theme::BORDER)
         .rounded(theme::RADIUS_PANEL)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(sp(8.))
-                .mb(sp(16.))
-                .child(div().w(sp(4.)).h(sp(16.)).rounded(sp(1.)).bg(theme::ACCENT))
-                .child(crate::ui::display_title(title)),
-        )
         .child(body)
+}
+
+/// A section card: a red bar and a display heading, then its body.
+pub(super) fn card(title: &'static str, body: impl IntoElement) -> gpui::Div {
+    panel(
+        div()
+            .flex()
+            .items_center()
+            .gap(sp(8.))
+            .mb(sp(16.))
+            .child(div().w(sp(4.)).h(sp(16.)).rounded(sp(1.)).bg(theme::ACCENT))
+            .child(crate::ui::display_title(title)),
+    )
+    .child(body)
 }
 
 /// A labelled column in a card's two-column grid.
@@ -306,6 +311,7 @@ impl VoiceScreen {
         m.target = None;
         self.drop_typed_password(cx);
         self.browse.open = false;
+        self.leave_server_settings(cx);
         self.settle_page(cx);
         window.focus(&self.manager.tree_focus, cx);
         cx.notify();

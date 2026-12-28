@@ -219,6 +219,7 @@ impl VoiceScreen {
     pub fn open_browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.come_forward(cx);
         self.leave_bookmarks(cx);
+        self.leave_server_settings(cx);
         if !self.browse.open {
             self.browse.open = true;
             self.browse.filter = Filter::All;

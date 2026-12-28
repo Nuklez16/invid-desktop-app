@@ -1,7 +1,7 @@
-//! Voice mode's dialogs (`dialogs.tsx`, `ClientInfo.tsx`, `BansDialog.tsx`,
-//! `RolesDialog.tsx`, `FilesDialog.tsx`, `ChannelPermissions.tsx`): asking
-//! for a line of text, a new channel or category, a person's details,
-//! volume, bans, roles and a channel's permissions.
+//! Voice mode's dialogs (`dialogs.tsx`, `ClientInfo.tsx`, `FilesDialog.tsx`,
+//! `ChannelPermissions.tsx`): asking for a line of text, a new channel or
+//! category, a person's details, volume and roles, and a channel's
+//! permissions.
 use super::{
     model,
     screen::{Ask, ConfirmRun, VoiceScreen},
@@ -134,11 +134,8 @@ pub fn render(
             None => div().into_any_element(),
         },
         Ask::Info(user) => client_info(screen, user, dismiss, cx),
-        Ask::Bans => bans(screen, dismiss, cx),
         Ask::Invite(_) => super::invites::render(screen, dismiss, cx),
-        Ask::ServerIcon => super::server_icon::render(screen, dismiss, cx),
         Ask::MemberRoles(user) => member_roles(screen, user, dismiss, cx),
-        Ask::Roles => super::roles::render(screen, dismiss, window, cx),
         Ask::Files(channel) => super::files::render(screen, channel, dismiss, cx),
         Ask::Permissions(channel) => permissions(screen, channel, dismiss, cx),
         Ask::Password { channel, error, .. } => password(screen, &channel, error, dismiss, cx),
@@ -637,87 +634,6 @@ fn client_info(
         .into_any_element()
 }
 
-fn bans(
-    screen: &mut VoiceScreen,
-    dismiss: impl Fn(&mut Window, &mut gpui::App) + 'static,
-    cx: &mut Context<VoiceScreen>,
-) -> AnyElement {
-    let session = screen.session.read(cx);
-    let list = session
-        .connected_view()
-        .and_then(|v| v.community.bans.clone());
-    if list.is_none() {
-        session.request(Request::ListBans);
-    }
-    let mut body = div().flex().flex_col().gap(theme::sp(4.));
-    match list {
-        None => body = body.child(div().text_color(theme::TEXT_3).child("Loading…")),
-        Some(b) if b.is_empty() => {
-            body = body.child(div().text_color(theme::TEXT_3).child("Nobody is banned."))
-        }
-        Some(b) => {
-            for (i, ban) in b.iter().enumerate() {
-                let id = ban.member_id;
-                let name = ban.username.clone();
-                body =
-                    body.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(theme::sp(8.))
-                            .py(theme::sp(6.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(ban.username.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(theme::TEXT_META)
-                                            .text_color(theme::TEXT_3)
-                                            .truncate()
-                                            .child(if ban.reason.is_empty() {
-                                                format!("Banned by {}", ban.banned_by)
-                                            } else {
-                                                format!("{} · by {}", ban.reason, ban.banned_by)
-                                            }),
-                                    ),
-                            )
-                            .child(Button::new(("vunban", i), "Unban").small().on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.open_confirm(
-                                        Confirm {
-                                            title: "Unban".into(),
-                                            body: format!(
-                                                "Let {name} connect to this server again?"
-                                            )
-                                            .into(),
-                                            label: "Unban".into(),
-                                        },
-                                        ConfirmRun::Unban(id),
-                                        cx,
-                                    )
-                                }),
-                            )),
-                    );
-            }
-        }
-    }
-    Dialog::new("vbans", "Bans", dismiss)
-        .child(body)
-        .footer(
-            Button::new("vbans-close", "Close")
-                .on_click(cx.listener(|this, _, _, cx| close(this, cx))),
-        )
-        .into_any_element()
-}
-
 fn member_roles(
     screen: &mut VoiceScreen,
     user: u64,
@@ -758,7 +674,7 @@ fn member_roles(
                 .text_size(theme::TEXT_CONTROL)
                 .pb(theme::sp(8.))
                 .child(
-                    "There are no roles to give yet. Create them under Roles, in the server menu.",
+                    "There are no roles to give yet. Create them in Server settings, under Roles.",
                 ),
         );
     }

@@ -91,6 +91,57 @@ pub fn group(legend: &'static str, rows: impl IntoIterator<Item = AnyElement>) -
         .into_any_element()
 }
 
+/// A row of a column of tabs: this dialog's, and the server settings page's.
+pub fn tab_row(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    icon: &'static str,
+    active: bool,
+    handle: &FocusHandle,
+    window: &Window,
+) -> gpui::Stateful<gpui::Div> {
+    let colour = if active { theme::TEXT } else { theme::TEXT_2 };
+    div()
+        .id(id)
+        .track_focus(handle)
+        .role(gpui::Role::Tab)
+        .aria_label(label)
+        .aria_selected(active)
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(sp(10.))
+        .min_w_0()
+        .min_h(theme::CONTROL)
+        .px(sp(10.))
+        .rounded(theme::RADIUS_CONTROL)
+        .text_color(colour)
+        .font_weight(FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .when(active, |d| d.bg(theme::RAISED))
+        .hover(|s| s.bg(theme::RAISED).text_color(theme::TEXT))
+        .child(Icon::new(icon).size(sp(18.)).color(colour))
+        .child(div().min_w_0().truncate().child(label))
+        .when(focus::visible(handle, window), |d| {
+            d.child(focus::ring(theme::RADIUS_CONTROL))
+        })
+}
+
+/// Where a key pressed on tab `at` of `n` leads, if it moves among them.
+pub fn tab_step(key: &str, at: usize, n: usize) -> Option<usize> {
+    if n == 0 {
+        return None;
+    }
+    Some(match key {
+        "down" | "right" => (at + 1) % n,
+        "up" | "left" => (at + n - 1) % n,
+        "home" => 0,
+        "end" => n - 1,
+        _ => return None,
+    })
+}
+
 pub struct Settings {
     tab: &'static str,
     /// The open tab's scrolling, with the gutter 1.0.0 kept for its bar.
@@ -171,15 +222,8 @@ impl Render for Settings {
             .border_color(theme::BORDER)
             .on_key_down(cx.listener(move |s, e: &KeyDownEvent, window, cx| {
                 let n = s.tabs.len().min(shown_len(cx));
-                if n == 0 {
+                let Some(next) = tab_step(&e.keystroke.key, at, n) else {
                     return;
-                }
-                let next = match e.keystroke.key.as_str() {
-                    "down" | "right" => (at + 1) % n,
-                    "up" | "left" => (at + n - 1) % n,
-                    "home" => 0,
-                    "end" => n - 1,
-                    _ => return,
                 };
                 cx.stop_propagation();
                 s.tab = shown_ids(cx)[next];
@@ -187,40 +231,14 @@ impl Render for Settings {
                 cx.notify();
             }))
             .children(shown.iter().enumerate().map(|(n, (id, label, icon))| {
-                let active = n == at;
-                let handle = self.tabs[n].clone();
-                let ring = focus::visible(&handle, window);
                 let id = *id;
-                div()
-                    .id(SharedString::from(format!("settings-tab-{id}")))
-                    .track_focus(&handle)
-                    .role(gpui::Role::Tab)
-                    .aria_label(*label)
-                    .aria_selected(active)
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .gap(sp(10.))
-                    .min_w_0()
-                    .min_h(theme::CONTROL)
-                    .px(sp(10.))
-                    .rounded(theme::RADIUS_CONTROL)
-                    .text_color(if active { theme::TEXT } else { theme::TEXT_2 })
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .cursor_pointer()
-                    .when(active, |d| d.bg(theme::RAISED))
-                    .hover(|s| s.bg(theme::RAISED).text_color(theme::TEXT))
-                    .child(Icon::new(*icon).size(sp(18.)).color(if active {
-                        theme::TEXT
-                    } else {
-                        theme::TEXT_2
-                    }))
-                    .child(div().min_w_0().truncate().child(*label))
-                    .when(ring, |d| d.child(focus::ring(theme::RADIUS_CONTROL)))
-                    .on_click(cx.listener(move |s, _, _, cx| {
+                let row = SharedString::from(format!("settings-tab-{id}"));
+                tab_row(row, label, icon, n == at, &self.tabs[n], window).on_click(cx.listener(
+                    move |s, _, _, cx| {
                         s.tab = id;
                         cx.notify();
-                    }))
+                    },
+                ))
             }));
         // `.vsettings__panel`: 20px 14px 24px 24px inside a stable
         // scrollbar gutter (15px as Chromium kept it, the bar 10px of it);

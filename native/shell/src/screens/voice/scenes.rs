@@ -262,6 +262,68 @@ fn invites_view(list: Vec<invid_core::invite::Invite>) -> View {
     view
 }
 
+/// The server of a `server-settings` state: what it can do, and what this
+/// person may.
+pub(super) fn settings_view(state: &str, view: &mut View) {
+    use invid_core::community::{Ban, RENAMES};
+    let link = invite_link("voice.example.com");
+    view.community.reached = Some(invid_core::invite::Reached {
+        host: link.host.clone(),
+        port: link.port,
+        fingerprint: link.fingerprint,
+    });
+    let mut invites = invites_made();
+    invites[0].channel = Some("Lobby".into());
+    view.community.invites = Some(invites);
+    let role = |id: &str, name: &str, colour: Option<&str>, position| Role {
+        id: id.into(),
+        name: name.into(),
+        colour: colour.map(Into::into),
+        position,
+        permissions: Vec::new(),
+        mentionable: false,
+        hoist: position > 1,
+    };
+    view.community.roles = vec![
+        role("everyone", "everyone", None, 0),
+        role("regular", "Regular", None, 1),
+        role("caster", "Caster", Some("#3e63dd"), 2),
+        role("moderator", "Moderator", Some("#46a758"), 3),
+        admin_role(),
+    ];
+    let ban = |member_id, name: &str, reason: &str| Ban {
+        member_id,
+        username: name.into(),
+        reason: reason.into(),
+        banned_by: "ana".into(),
+        created_at: 0,
+    };
+    view.community.bans = Some(vec![
+        ban(
+            71,
+            "quietly-advertising-things",
+            "Posted the same link in every channel, then again from two other accounts the same evening",
+        ),
+        ban(72, "gus", ""),
+    ]);
+    if state != "server-settings-old" {
+        view.community.server.features.push(RENAMES.into());
+        view.community.server.name_colour = Some("#46a758".into());
+    }
+    make_admin(view, BEN);
+    let standing = &mut view.board.standing;
+    match state {
+        "server-settings-moderator" => {
+            standing.admin = false;
+            standing.roles = vec!["moderator".into()];
+            standing.permissions = vec!["role.manage".into(), "member.ban".into()];
+        }
+        // An Admin has no use for a key.
+        "server-settings-key" => standing.admin = false,
+        _ => {}
+    }
+}
+
 /// Live, used-up, paused, expired and revoked invites, as the server orders them.
 fn invites_made() -> Vec<invid_core::invite::Invite> {
     use invid_core::invite::Invite;
@@ -1569,6 +1631,13 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                     Vec::new()
                 },
             );
+            if state == "invite-list" {
+                // Someone who only makes invites has no Server settings to
+                // list them in.
+                let standing = &mut view.board.standing;
+                standing.admin = false;
+                standing.permissions = vec!["invite.create".into()];
+            }
             if state == "invite-made-local"
                 && let Some(reached) = &mut view.community.reached
             {
@@ -2922,8 +2991,11 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             crate::ui::context_menu::open_beside_button(key, side, items, false, window, cx);
         }
         "server-icon" | "server-icon-empty" | "server-icon-chosen" | "server-icon-error" => {
-            s.open_ask(Ask::ServerIcon, window, cx);
-            let Some(editor) = s.server_icon.clone() else {
+            s.open_server_settings(super::fixtures::COMMS, None, window, cx);
+            let Some(editor) = (s.server_settings.as_ref())
+                .and_then(|page| page.overview.as_ref())
+                .map(|overview| overview.read(cx).icon.clone())
+            else {
                 return;
             };
             use invid_core::server_icon::{MAX_BYTES, Picked};
@@ -2940,6 +3012,34 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             editor.update(cx, |e, cx| {
                 e.chosen("team-badge.png".into(), Picked::new(file), cx)
             });
+        }
+        "server-settings-changed" => {
+            s.open_server_settings(super::fixtures::COMMS, None, window, cx);
+            let page = s.server_settings.as_ref();
+            if let Some(overview) = page.and_then(|page| page.overview.clone()) {
+                overview.update(cx, |o, cx| {
+                    let long = "A name much longer than the sixty characters a server's can have";
+                    o.name.update(cx, |f, cx| f.set_value(long, cx));
+                    o.colour.update(cx, |f, cx| f.set(None, cx));
+                });
+            }
+        }
+        "server-settings"
+        | "server-settings-old"
+        | "server-settings-roles"
+        | "server-settings-invites"
+        | "server-settings-bans"
+        | "server-settings-key"
+        | "server-settings-moderator" => {
+            use super::server_settings::Section;
+            let section = match state {
+                "server-settings-roles" => Some(Section::Roles),
+                "server-settings-invites" => Some(Section::Invites),
+                "server-settings-bans" => Some(Section::Bans),
+                "server-settings-key" => Some(Section::Key),
+                _ => None,
+            };
+            s.open_server_settings(super::fixtures::COMMS, section, window, cx);
         }
         "invite-new" | "invite-list" => s.open_ask(Ask::Invite(None), window, cx),
         "invite-made" | "invite-made-local" | "invite-made-direct" => {
@@ -3107,7 +3207,9 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         ),
         "voice-old-server" => s.open_ask(Ask::Channel("lobby".into()), window, cx),
         "voice-roles" => {
-            s.open_ask(Ask::Roles, window, cx);
+            let address = s.session.read(cx).viewed_address();
+            let section = Some(super::server_settings::Section::Roles);
+            s.open_server_settings(&address, section, window, cx);
             // 70-voice-roles was taken with the fields scrolled 35px.
             if let Some(r) = s.roles.as_ref() {
                 r.scroll

@@ -52,7 +52,7 @@ With any other certificate the app refuses to join and doesn't offer to trust it
 
 ## Managing invites
 
-The same dialog lists the invites with who made them, how often they were used and when they expire. You see your own; people with the **Manage the server** permission see everyone's, and those made in the server's web panel. The web panel can also change when an invite expires and how often it can be used.
+The invites are listed under **Invites** in [Server settings](server-settings.md), with who made them, how often they were used and when they expire. **Manage invites** in the **Invite people…** dialog takes you there. If you can create invites but don't have Server settings, the dialog lists them itself. You see your own; people with the **Manage the server** permission see everyone's, and those made in the server's web panel. The web panel can also change when an invite expires and how often it can be used.
 
 A link keeps working after the person who made it leaves the server, until it expires or is revoked. It stops working while they are banned or may no longer create invites. Then the list says **Not working** with the reason, and there is no link to copy. It works again once that changes, so revoke it if it shouldn't.
 
