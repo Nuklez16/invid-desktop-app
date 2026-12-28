@@ -8,6 +8,7 @@ pub mod formatting;
 pub mod idle;
 pub mod link_previews;
 pub mod lock_keys;
+pub mod os;
 pub mod outbox;
 pub mod prompt;
 pub mod rail;

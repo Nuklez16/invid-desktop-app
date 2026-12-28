@@ -416,6 +416,16 @@ fn caps_record(server: &crate::community::ServerInfo, whispers: bool) -> Option<
     (!caps.is_empty()).then(|| json!({"op":"client.caps","caps":caps}))
 }
 
+/// What a server is told about this app, once on each connection.
+fn opening(
+    server: &crate::community::ServerInfo,
+    whispers: bool,
+    client: Option<&crate::client_info::Client>,
+) -> impl Iterator<Item = Value> + use<> {
+    let info = client.and_then(|c| c.record(server));
+    caps_record(server, whispers).into_iter().chain(info)
+}
+
 /// The server feature for share keyframe requests and reports.
 const FEEDBACK: &str = "share.feedback";
 /// The capability this app declares on such a server: as a viewer it asks
@@ -568,8 +578,8 @@ struct Session<'a> {
     password: Option<(String, zeroize::Zeroizing<String>)>,
     /// Who the server was told this device watches (`share.watch`).
     told: crate::share::Told,
-    /// `share.watch` and `client.caps` requests not yet answered: their
-    /// answers are ignored.
+    /// `share.watch`, `client.caps` and `client.info` requests not yet
+    /// answered: their answers are ignored.
     watch_requests: std::collections::HashSet<u64>,
     /// `client.caps` was sent on this connection.
     declared: bool,
@@ -607,6 +617,8 @@ struct Session<'a> {
     community: crate::community::Tracker,
     /// The last media counters from the engine, for `stats.report`.
     counters: Option<(std::time::Instant, Value)>,
+    /// What passed over the last ten seconds, by those counters.
+    losses: crate::loss::Window,
 }
 
 impl Session<'_> {
@@ -1091,6 +1103,9 @@ impl Session<'_> {
         self.password = None;
         self.rejoining = None;
         self.let_go();
+        self.counters = None;
+        self.losses.clear();
+        self.view.community.loss_now = None;
         let voice = &mut self.view.voice;
         voice.channel = None;
         voice.watch.left();
@@ -2014,31 +2029,30 @@ impl Session<'_> {
         let l = |key: &str| last[key].as_u64().unwrap_or(0);
         // Totals that went down mean a new media connection: start again.
         if n("bytesSent") < l("bytesSent") || n("bytesReceived") < l("bytesReceived") {
+            self.losses.clear();
             return Ok(());
         }
         let seconds = now.duration_since(at).as_secs_f64();
         if seconds <= 0. {
             return Ok(());
         }
-        let sent = n("packetsSent").saturating_sub(l("packetsSent")) as f64;
-        let lost_sent = n("lostSent").saturating_sub(l("lostSent")) as f64;
-        let received = n("packetsReceived").saturating_sub(l("packetsReceived")) as f64;
-        let lost_received = n("lostReceived").saturating_sub(l("lostReceived")) as f64;
+        let passed = |key: &str| n(key).saturating_sub(l(key));
+        let second = crate::loss::Traffic {
+            sent: passed("packetsSent"),
+            lost_sent: passed("lostSent"),
+            received: passed("packetsReceived"),
+            lost_received: passed("lostReceived"),
+        };
+        let (out, into) = second.loss();
+        self.view.community.loss_now = Some(out.max(into));
+        let (loss_sent, loss_received) = self.losses.add(now, second).loss();
         let stats = crate::community::MediaStats {
             bytes_sent: n("bytesSent"),
             bytes_received: n("bytesReceived"),
             rate_sent: n("bytesSent").saturating_sub(l("bytesSent")) as f64 / seconds,
             rate_received: n("bytesReceived").saturating_sub(l("bytesReceived")) as f64 / seconds,
-            loss_sent: if sent > 0. {
-                (lost_sent / sent * 100.).clamp(0., 100.)
-            } else {
-                0.
-            },
-            loss_received: if lost_received + received > 0. {
-                lost_received / (lost_received + received) * 100.
-            } else {
-                0.
-            },
+            loss_sent,
+            loss_received,
             voice_bitrate: n("voiceBitrate"),
         };
         self.view.community.stats = Some(stats);
@@ -3111,6 +3125,7 @@ impl Connected {
             tiles: Default::default(),
             community: Default::default(),
             counters: None,
+            losses: Default::default(),
         };
         if let Some(text) = session.text.as_mut() {
             text.hello(session.hello);
@@ -3143,9 +3158,12 @@ impl Connected {
             .hello(&mut session.view.community, session.hello);
         session.view.community.reached = Some(self.media.reached());
         session.view.community.invite_channel = self.invite_channel.take();
-        if let Some(record) = caps_record(&session.view.community.server, session.whispers.allow())
-        {
-            // The answer says nothing worth showing.
+        for record in opening(
+            &session.view.community.server,
+            session.whispers.allow(),
+            crate::client_info::client(),
+        ) {
+            // The answers say nothing worth showing.
             let id = session.request(record)?;
             session.watch_requests.insert(id);
         }
@@ -3423,6 +3441,29 @@ mod tests {
             caps: caps.iter().map(|c| c.to_string()).collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_connection_opens_with_one_client_info_where_the_server_has_it() {
+        let client = crate::client_info::Client::new("1.12.0", "Debian GNU/Linux 13");
+        let ops = |features: &[&str], client| {
+            let server = crate::community::ServerInfo {
+                features: features.iter().map(|f| f.to_string()).collect(),
+                ..Default::default()
+            };
+            opening(&server, true, client)
+                .map(|r| r["op"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(ops(&["members.list"], client.as_ref()).is_empty());
+        assert_eq!(ops(&["voice.red"], client.as_ref()), ["client.caps"]);
+        assert_eq!(ops(&["client.info"], client.as_ref()), ["client.info"]);
+        assert_eq!(
+            ops(&["client.info", "voice.red"], client.as_ref()),
+            ["client.caps", "client.info"]
+        );
+        // A probe that never said what it is.
+        assert_eq!(ops(&["client.info", "voice.red"], None), ["client.caps"]);
     }
 
     #[test]

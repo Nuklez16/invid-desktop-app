@@ -2,7 +2,7 @@
 //! `VoiceSidebar.tsx`, `menus.ts`, `channelList.ts`, `permissions.ts` and
 //! `util.ts`, so they can be tested without a window.
 use invid_core::{
-    community::{Community, Quality, Role},
+    community::{Community, MediaStats, MemberInfo, Quality, Role},
     moderation::Standing,
     session::{Member, View},
     sidebar::{Details, Row},
@@ -66,13 +66,37 @@ pub fn duration(ms: u64) -> String {
     }
 }
 
-/// "4.2%" under ten, "12%" from there (`percent`).
+/// A packet loss, always to one decimal: "0.0%", "4.2%", "12.5%".
 pub fn percent(value: f64) -> String {
-    if value < 10. {
-        format!("{value:.1}%")
-    } else {
-        format!("{}%", value.round())
+    format!("{value:.1}%")
+}
+
+/// Client info's "Packet loss": "0.4% in · 0.0% out" from the person's own
+/// figures. Without them, the one figure the server has for someone else,
+/// the worse of the two. None outside a channel.
+pub fn packet_loss(stats: Option<&MediaStats>, server: Option<f32>) -> Option<String> {
+    match stats {
+        Some(s) => Some(format!(
+            "{} in · {} out",
+            percent(s.loss_received),
+            percent(s.loss_sent)
+        )),
+        None => server.map(|loss| percent(f64::from(loss))),
     }
+}
+
+/// Client info's rows about the person's app. `own` is this app's version
+/// and operating system when it is about oneself, whatever the server
+/// says; someone else's show only where the server gave them.
+pub fn app_rows(info: &MemberInfo, own: Option<(&str, &str)>) -> Vec<(&'static str, String)> {
+    let (version, os) = match own {
+        Some((version, os)) => (Some(version), Some(os)),
+        None => (info.version.as_deref(), info.os.as_deref()),
+    };
+    [("Version", version), ("Operating system", os)]
+        .into_iter()
+        .filter_map(|(label, value)| Some((label, value?.to_owned())))
+        .collect()
 }
 
 /// A media clock: "0:07", "3:25", "1:02:03".
@@ -909,7 +933,7 @@ pub fn quality_text(q: &Quality) -> String {
         parts.push(format!("Ping {p} ms"));
     }
     if let Some(l) = q.loss {
-        parts.push(format!("{}% packet loss", trim_float(l)));
+        parts.push(format!("{} packet loss", percent(f64::from(l))));
     }
     parts.join(" · ")
 }
@@ -917,13 +941,15 @@ pub fn quality_text(q: &Quality) -> String {
 /// This device's own connection while in voice: the engine's round trip
 /// and packet loss, refreshed every second, else the server's `quality`
 /// figures for this person (every 5 seconds). Loss is the worse of sending
-/// and receiving, as the server counts it, to one decimal.
+/// and receiving over the last second, to one decimal: [`Unstable`] waits by
+/// itself, and over ten seconds one short burst would pass for a poor
+/// connection.
 pub fn own_quality(view: &View) -> Option<Quality> {
     view.voice.channel.as_ref()?;
     let server = view.community.quality.get(&view.board.standing.me);
     let ping = view.voice.rtt_ms.or(server.and_then(|q| q.ping));
-    let loss = (view.community.stats.as_ref())
-        .map(|s| s.loss_sent.max(s.loss_received) as f32)
+    let loss = (view.community.loss_now)
+        .map(|l| l as f32)
         .or(server.and_then(|q| q.loss))
         .map(|l| (l * 10.).round() / 10.);
     (ping.is_some() || loss.is_some()).then_some(Quality { ping, loss })
@@ -972,7 +998,7 @@ impl Unstable {
     }
 }
 
-/// The voice bar's notice tooltip: "Ping 310 ms · 7% packet loss. Voice
+/// The voice bar's notice tooltip: "Ping 310 ms · 7.0% packet loss. Voice
 /// and screen shares may break up."
 pub fn unstable_text(q: &Quality) -> String {
     let figures = quality_text(q);
@@ -981,11 +1007,6 @@ pub fn unstable_text(q: &Quality) -> String {
     } else {
         format!("{figures}. Voice and screen shares may break up.")
     }
-}
-
-fn trim_float(v: f32) -> String {
-    let s = format!("{v}");
-    s.strip_suffix(".0").map(str::to_owned).unwrap_or(s)
 }
 
 pub fn signal_label(q: &Quality) -> Option<String> {
@@ -2254,7 +2275,9 @@ mod tests {
         assert_eq!(duration(185_000), "3m 05s");
         assert_eq!(duration(7_385_000), "2h 03m 05s");
         assert_eq!(percent(4.25), "4.2%");
-        assert_eq!(percent(12.4), "12%");
+        assert_eq!(percent(0.), "0.0%");
+        assert_eq!(percent(12.5), "12.5%");
+        assert_eq!(percent(100.), "100.0%");
         assert_eq!(clock(7.9), "0:07");
         assert_eq!(clock(3725.), "1:02:05");
     }
@@ -2553,6 +2576,65 @@ mod tests {
     }
 
     #[test]
+    fn client_info_gives_loss_both_ways_and_falls_back_to_one_figure() {
+        let stats = MediaStats {
+            loss_sent: 12.5,
+            loss_received: 0.,
+            ..Default::default()
+        };
+        assert_eq!(
+            packet_loss(Some(&stats), Some(12.5)).as_deref(),
+            Some("0.0% in · 12.5% out")
+        );
+        assert_eq!(packet_loss(None, Some(0.)).as_deref(), Some("0.0%"));
+        assert_eq!(packet_loss(None, None), None);
+    }
+
+    #[test]
+    fn client_info_shows_the_app_where_it_is_known() {
+        let row = |label, value: &str| (label, value.to_owned());
+        let mut info = MemberInfo::default();
+        // An older app or server: no rows for someone else, both for oneself.
+        assert!(app_rows(&info, None).is_empty());
+        assert_eq!(
+            app_rows(&info, Some(("1.12.0", "Ubuntu 24.04"))),
+            [
+                row("Version", "1.12.0"),
+                row("Operating system", "Ubuntu 24.04")
+            ]
+        );
+        info.version = Some("1.13.0".into());
+        assert_eq!(app_rows(&info, None), [row("Version", "1.13.0")]);
+        info.os = Some("Windows 11 24H2".into());
+        assert_eq!(
+            app_rows(&info, None),
+            [
+                row("Version", "1.13.0"),
+                row("Operating system", "Windows 11 24H2")
+            ]
+        );
+    }
+
+    #[test]
+    fn the_connection_notice_reads_the_last_second() {
+        let mut view = View {
+            channels: Default::default(),
+            members: Default::default(),
+            voice: Default::default(),
+            text: Default::default(),
+            board: Default::default(),
+            community: Default::default(),
+        };
+        view.voice.channel = Some("lobby".into());
+        view.community.stats = Some(MediaStats {
+            loss_sent: 6.,
+            ..Default::default()
+        });
+        view.community.loss_now = Some(0.);
+        assert_eq!(own_quality(&view).unwrap().loss, Some(0.));
+    }
+
+    #[test]
     fn signal_bars() {
         let q = |ping, loss| Quality { ping, loss };
         assert_eq!(signal_level(None), None);
@@ -2563,6 +2645,10 @@ mod tests {
         assert_eq!(
             signal_label(&q(Some(42), Some(0.5))).unwrap(),
             "Connection good: Ping 42 ms · 0.5% packet loss"
+        );
+        assert_eq!(
+            quality_text(&q(Some(42), Some(0.))),
+            "Ping 42 ms · 0.0% packet loss"
         );
     }
 
@@ -2607,7 +2693,7 @@ mod tests {
                 ping: Some(310),
                 loss: Some(7.)
             }),
-            "Ping 310 ms · 7% packet loss. Voice and screen shares may break up."
+            "Ping 310 ms · 7.0% packet loss. Voice and screen shares may break up."
         );
     }
 

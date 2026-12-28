@@ -118,14 +118,9 @@ pub fn trouble_text(sending: &Sending) -> Option<&'static str> {
     })
 }
 
-/// How a watched share arrives: "30 fps · 2% loss · 80 ms delay".
+/// How a watched share arrives: "30 fps · 2.0% loss · 80 ms delay".
 pub fn arriving_text(arriving: &Arriving) -> String {
-    let tenths = arriving.loss_tenths;
-    let loss = if tenths >= 100 || tenths.is_multiple_of(10) {
-        format!("{}%", (tenths + 5) / 10)
-    } else {
-        format!("{}.{}%", tenths / 10, tenths % 10)
-    };
+    let loss = super::model::percent(f64::from(arriving.loss_tenths) / 10.);
     format!(
         "{} fps · {loss} loss · {} ms delay",
         arriving.fps, arriving.delay_ms
@@ -1069,7 +1064,11 @@ mod tests {
         };
         assert_eq!(
             arriving_text(&a(30, 20, 80)),
-            "30 fps · 2% loss · 80 ms delay"
+            "30 fps · 2.0% loss · 80 ms delay"
+        );
+        assert_eq!(
+            arriving_text(&a(30, 0, 80)),
+            "30 fps · 0.0% loss · 80 ms delay"
         );
         assert_eq!(
             arriving_text(&a(24, 7, 40)),
@@ -1077,7 +1076,7 @@ mod tests {
         );
         assert_eq!(
             arriving_text(&a(12, 126, 300)),
-            "12 fps · 13% loss · 300 ms delay"
+            "12 fps · 12.6% loss · 300 ms delay"
         );
         assert!(!arriving_poor(&a(30, 49, 249)));
         assert!(arriving_poor(&a(30, 50, 0)));

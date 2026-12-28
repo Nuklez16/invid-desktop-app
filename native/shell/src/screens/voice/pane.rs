@@ -432,7 +432,7 @@ pub fn remedy_button(
         .into_any_element()
 }
 
-/// How a share arrives, at the controls row's left: "30 fps · 0% loss ·
+/// How a share arrives, at the controls row's left: "30 fps · 0.0% loss ·
 /// 80 ms delay", or in amber with a warning before "Poor connection · ".
 pub fn figures(id: impl Into<ElementId>, figures: &str, poor: bool) -> AnyElement {
     let colour = if poor { theme::WARN } else { theme::TEXT_3 };

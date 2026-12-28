@@ -40,7 +40,7 @@ each answer.
 | Voice on another device, take it back | `Community::elsewhere`; `Command::Join(channel)` |
 | Typing | `Request::Typing(channel)`; `Community::typing_in(channel)` |
 | Custom emoji, category pictures | `Community::emojis`, `category_images`; `Command::picture(ServerPicture)` |
-| Client info | `Request::Info(user)` → `Community::info` (`MemberInfo::stats`) |
+| Client info | `Request::Info(user)` → `Community::info` (`MemberInfo::stats`: network loss over the last 10 s, rates over the last second). `version` and `os` are what their app told a server that lists `client.info`; the shell says what this app is with `client_info::introduce(version, os)` at startup, and each Connection tells such a server once |
 
 ## Connection
 
