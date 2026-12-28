@@ -48,9 +48,21 @@ type Whose = (Arc<str>, u64);
 
 /// The newest picture of each share shown, by whose share it is. Writers
 /// replace; readers clone the `Arc`, so nobody takes a picture from another.
+#[cfg(not(test))]
 fn store() -> &'static Mutex<HashMap<Whose, Arc<RenderImage>>> {
     static ONE: OnceLock<Mutex<HashMap<Whose, Arc<RenderImage>>>> = OnceLock::new();
     ONE.get_or_init(Default::default)
+}
+
+/// Each test has its own, as `failures`: another's stage forgets the pictures
+/// it doesn't show.
+#[cfg(test)]
+fn store() -> &'static Mutex<HashMap<Whose, Arc<RenderImage>>> {
+    thread_local! {
+        static ONE: &'static Mutex<HashMap<Whose, Arc<RenderImage>>> =
+            Box::leak(Default::default());
+    }
+    ONE.with(|one| *one)
 }
 
 /// The address of the server the shares shown are on: the one with voice.
