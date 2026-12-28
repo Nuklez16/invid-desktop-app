@@ -14,7 +14,7 @@ For people with **Manage the server**.
 - **Server icon**: see [Server icons](server-icon.md).
 - **Default name colour**: the colour of names of people whose roles have no colour. Choose the first circle to go back to the app's own text colour.
 
-Changing the name and the name colour needs a voice server later than 1.10.0. On an older one the page shows the name and says the server needs updating. The owner can still change both in the server's web panel.
+Changing the name and the name colour needs Voice Server 1.11.0 or later. On an older one the page shows the name and says the server needs updating. The owner can still change both in the server's web panel.
 
 You can change the name and name colour up to 10 times a minute.
 
