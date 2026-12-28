@@ -1,16 +1,14 @@
 //! A server's face: its own icon, or its initials where it has none; and
-//! the dialog that changes the icon.
+//! the editor that changes the icon, in the server settings.
 use super::{
     model,
-    screen::VoiceScreen,
     session::{Live, VoiceSession},
 };
 use crate::theme::{self, sp};
-use crate::ui::{Busy, Button, Dialog, Icon, Spaced, Toast, images, toast};
+use crate::ui::{Busy, Button, Icon, Spaced, Toast, images, toast};
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, FontWeight, ImageSource,
-    IntoElement, ObjectFit, Rems, RenderImage, RenderOnce, Rgba, SharedString, Window, div, img,
-    prelude::*,
+    App, Context, Entity, FontWeight, ImageSource, IntoElement, ObjectFit, Rems, Render,
+    RenderImage, RenderOnce, Rgba, SharedString, Window, div, img, prelude::*,
 };
 use invid_core::{
     server_icon::{FEATURE, MANAGE, MAX_BYTES, Picked},
@@ -141,7 +139,7 @@ enum Change {
     Picture(String, Picked, Option<Arc<RenderImage>>),
 }
 
-/// The dialog's state while it is open.
+/// The icon as it is, or as Save will make it.
 pub struct IconEditor {
     session: Entity<VoiceSession>,
     address: String,
@@ -150,12 +148,7 @@ pub struct IconEditor {
     reading: bool,
     saving: bool,
     error: Option<String>,
-    choose: FocusHandle,
 }
-
-/// The change was made: the dialog closes.
-pub struct Done;
-impl EventEmitter<Done> for IconEditor {}
 
 impl IconEditor {
     pub fn new(session: Entity<VoiceSession>, address: String, cx: &mut Context<Self>) -> Self {
@@ -168,7 +161,6 @@ impl IconEditor {
             reading: false,
             saving: false,
             error: None,
-            choose: cx.focus_handle(),
         }
     }
 
@@ -250,6 +242,13 @@ impl IconEditor {
         cx.notify();
     }
 
+    /// Leaves the icon as it is.
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        self.error = None;
+        self.change = Change::None;
+        cx.notify();
+    }
+
     fn save(&mut self, cx: &mut Context<Self>) {
         let picked = match &self.change {
             Change::None => return,
@@ -267,7 +266,7 @@ impl IconEditor {
         let session = self.session.read(cx);
         session.send_to(&self.address, command);
         let name = session.name_of_server(&self.address);
-        // It goes on, and says how it went, when the dialog is closed.
+        // It goes on, and says how it went, when the page is closed.
         cx.spawn(async move |this, cx| {
             let result = (reply.await).unwrap_or_else(|_| Err("The connection was lost.".into()));
             cx.update(|cx| {
@@ -290,7 +289,7 @@ impl IconEditor {
     fn saved(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
         self.saving = false;
         match result {
-            Ok(()) => cx.emit(Done),
+            Ok(()) => self.change = Change::None,
             Err(why) => self.error = Some(why),
         }
         cx.notify();
@@ -316,151 +315,145 @@ fn hint() -> String {
     )
 }
 
-pub(super) fn render(
-    screen: &VoiceScreen,
-    dismiss: impl Fn(&mut Window, &mut App) + 'static,
-    cx: &mut Context<VoiceScreen>,
-) -> AnyElement {
-    let Some(editor) = screen.server_icon.clone() else {
-        return div().into_any_element();
-    };
-    let e = editor.read(cx);
-    let session = e.session.read(cx);
-    let name = session.name_of_server(&e.address);
-    let has = e.has_icon(cx);
-    let (icon, line): (_, SharedString) = match &e.change {
-        Change::Picture(file, _, shown) => (shown.clone(), file.clone().into()),
-        Change::Remove => (None, "The icon is removed when you save.".into()),
-        Change::None if has => (session.icon_of(&e.address), "The icon now".into()),
-        Change::None => (None, "No icon: the server's initials are shown.".into()),
-    };
-    let removable = match e.change {
-        Change::None => has,
-        Change::Remove => false,
-        Change::Picture(..) => true,
-    };
-    let (busy, saving) = (e.saving || e.reading, e.saving);
-    let ready = e.change != Change::None && !busy;
-    let (choose, error) = (e.choose.clone(), e.error.clone());
-    let act = |run: fn(&mut IconEditor, &mut Context<IconEditor>)| {
-        let editor = editor.clone();
-        move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| editor.update(cx, run)
-    };
-    let preview = div()
-        .flex()
-        .items_center()
-        .gap(sp(12.))
-        // As on the server rail.
-        .child(
-            div()
-                .relative()
-                .flex_none()
-                .size(theme::CONTROL_LG)
-                .child(
-                    ServerFace::new(name.clone(), 44., 18.)
-                        .icon(icon)
-                        .surface(theme::CANVAS)
-                        .selector("vicon-preview"),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .rounded(theme::RADIUS_PANEL)
-                        .border_1()
-                        .border_color(theme::CONTROL_BORDER),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .child(
-                    div()
-                        .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(name),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(theme::TEXT_META)
-                        .text_color(theme::TEXT_3)
-                        .child(line),
-                ),
-        );
-    let buttons = div()
-        .flex()
-        .flex_wrap()
-        .gap(sp(8.))
-        .child(
-            Button::new("vicon-choose", "Choose picture…")
-                .icon("image")
-                .track_focus(&choose)
-                .disabled(busy)
-                .on_click(act(IconEditor::pick)),
-        )
-        .when(removable, |d| {
-            d.child(
-                Button::new("vicon-remove", "Remove")
-                    .ghost()
-                    .disabled(busy)
-                    .on_click(act(IconEditor::remove)),
-            )
-        });
-    Dialog::new("vicon", "Change server icon", dismiss)
-        .autofocus(&choose)
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(sp(16.))
-                .child(preview)
-                .child(buttons)
-                .child(
-                    div()
-                        .text_size(theme::TEXT_META)
-                        .text_color(theme::TEXT_3)
-                        .child(hint()),
-                )
-                .when(saving, |d| d.child(Busy::new("Saving the icon…")))
-                .when_some(error, |d, error| {
-                    d.child(
-                        div()
-                            .id("vicon-error")
-                            .role(gpui::Role::Alert)
-                            .flex()
-                            .items_center()
-                            .gap(sp(6.))
-                            .text_size(theme::TEXT_META)
-                            .text_color(theme::DANGER_TEXT)
-                            .child(Icon::new("error").size(sp(16.)).color(theme::DANGER_TEXT))
-                            .child(div().flex_1().min_w_0().child(error)),
+impl Render for IconEditor {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let session = self.session.read(cx);
+        let name = session.name_of_server(&self.address);
+        let has = self.has_icon(cx);
+        let (icon, line): (_, SharedString) = match &self.change {
+            Change::Picture(file, _, shown) => (shown.clone(), file.clone().into()),
+            Change::Remove => (None, "The icon is removed when you save.".into()),
+            Change::None if has => (session.icon_of(&self.address), "The icon now".into()),
+            Change::None => (None, "No icon: the server's initials are shown.".into()),
+        };
+        let removable = match self.change {
+            Change::None => has,
+            Change::Remove => false,
+            Change::Picture(..) => true,
+        };
+        let (busy, saving) = (self.saving || self.reading, self.saving);
+        let changed = self.change != Change::None;
+        let error = self.error.clone();
+        let preview = div()
+            .flex()
+            .items_center()
+            .gap(sp(12.))
+            // As on the server rail.
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .size(theme::CONTROL_LG)
+                    .child(
+                        ServerFace::new(name.clone(), 44., 18.)
+                            .icon(icon)
+                            .surface(theme::CANVAS)
+                            .selector("vicon-preview"),
                     )
-                }),
-        )
-        .footer(
-            Button::new("vicon-cancel", "Cancel")
-                .ghost()
-                .on_click(cx.listener(|this, _, _, cx| this.close_ask(cx))),
-        )
-        .footer(
-            Button::new("vicon-save", "Save")
-                .primary()
-                .disabled(!ready)
-                .on_click(act(IconEditor::save)),
-        )
-        .into_any_element()
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(theme::RADIUS_PANEL)
+                            .border_1()
+                            .border_color(theme::CONTROL_BORDER),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(theme::TEXT_META)
+                            .text_color(theme::TEXT_3)
+                            .child(line),
+                    ),
+            );
+        let buttons = div()
+            .flex()
+            .flex_wrap()
+            .gap(sp(8.))
+            .child(
+                Button::new("vicon-choose", "Choose picture…")
+                    .icon("image")
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.pick(cx))),
+            )
+            .when(removable, |d| {
+                d.child(
+                    Button::new("vicon-remove", "Remove")
+                        .ghost()
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.remove(cx))),
+                )
+            });
+        div()
+            .flex()
+            .flex_col()
+            .gap(sp(16.))
+            .child(preview)
+            .child(buttons)
+            .child(
+                div()
+                    .text_size(theme::TEXT_META)
+                    .text_color(theme::TEXT_3)
+                    .child(hint()),
+            )
+            .when(saving, |d| d.child(Busy::new("Saving the icon…")))
+            .when_some(error, |d, error| {
+                d.child(
+                    div()
+                        .id("vicon-error")
+                        .role(gpui::Role::Alert)
+                        .flex()
+                        .items_center()
+                        .gap(sp(6.))
+                        .text_size(theme::TEXT_META)
+                        .text_color(theme::DANGER_TEXT)
+                        .child(Icon::new("error").size(sp(16.)).color(theme::DANGER_TEXT))
+                        .child(div().flex_1().min_w_0().child(error)),
+                )
+            })
+            .when(changed, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(sp(8.))
+                        .child(
+                            Button::new("vicon-cancel", "Cancel")
+                                .ghost()
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                        )
+                        .child(
+                            Button::new("vicon-save", "Save")
+                                .primary()
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+                        ),
+                )
+            })
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::fixtures::{self, COMMS, HOME};
-    use super::super::screen::Ask;
+    use super::super::fixtures::{self, COMMS};
+    use super::super::screen::VoiceScreen;
+    use super::super::server_settings::Section;
     use super::*;
-    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use gpui::{TestAppContext, VisualTestContext};
 
     fn open<'a>(
         state: &str,
@@ -471,13 +464,18 @@ mod tests {
         let (screen, cx) =
             cx.add_window_view(|window, cx| VoiceScreen::new(session.clone(), window, cx));
         cx.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(900.)));
-        screen.update_in(cx, |s, window, cx| s.open_ask(Ask::ServerIcon, window, cx));
+        screen.update_in(cx, |s, window, cx| {
+            s.open_server_settings(COMMS, Some(Section::Overview), window, cx)
+        });
         cx.run_until_parked();
         (screen, cx)
     }
 
     fn editor(screen: &Entity<VoiceScreen>, cx: &mut VisualTestContext) -> Entity<IconEditor> {
-        screen.read_with(cx, |s, _| s.server_icon.clone().expect("the dialog"))
+        screen.read_with(cx, |s, cx| {
+            let page = s.server_settings.as_ref().expect("the page");
+            page.overview.as_ref().unwrap().read(cx).icon.clone()
+        })
     }
 
     fn sent(screen: &Entity<VoiceScreen>, cx: &mut VisualTestContext) -> usize {
@@ -529,17 +527,16 @@ mod tests {
             e.save(cx);
         });
         assert_eq!(sent(&screen, cx), 1);
-        // There is no core here: the dialog stays, with the reason.
+        // There is no core here: the choice stays, with the reason.
         cx.run_until_parked();
         e.read_with(cx, |e, _| {
             assert!(!e.saving);
             assert_eq!(e.error.as_deref(), Some("The connection was lost."));
         });
-        // The server took it: the dialog closes.
-        e.update(cx, |e, cx| e.saved(Ok(()), cx));
-        cx.run_until_parked();
-        screen.read_with(cx, |s, _| {
-            assert!(s.ask.is_none() && s.server_icon.is_none())
+        // The server took it: nothing is left to save.
+        e.update(cx, |e, cx| {
+            e.saved(Ok(()), cx);
+            assert_eq!(e.change, Change::None);
         });
     }
 
@@ -566,16 +563,5 @@ mod tests {
         assert_eq!(sent(&screen, cx), 0);
         e.update(cx, |e, cx| e.save(cx));
         assert_eq!(sent(&screen, cx), 1);
-    }
-
-    #[gpui::test]
-    fn the_dialog_goes_with_its_server(cx: &mut TestAppContext) {
-        let (screen, cx) = open("server-icon", cx);
-        cx.simulate_click(gpui::Point::default(), Modifiers::none());
-        screen.update(cx, |s, cx| {
-            s.session.update(cx, |s, cx| s.view_server(HOME, cx))
-        });
-        cx.run_until_parked();
-        screen.read_with(cx, |s, _| assert!(s.server_icon.is_none()));
     }
 }

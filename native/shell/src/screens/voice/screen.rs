@@ -91,12 +91,8 @@ pub enum Ask {
     Status,
     Volume(u64),
     Files(String),
-    Roles,
     MemberRoles(u64),
     Permissions(String),
-    Bans,
-    /// The server's own icon.
-    ServerIcon,
     /// Making invite links, to a channel or none, and the ones made.
     Invite(Option<String>),
     /// A voice channel's password, before joining it; `error` after the
@@ -150,21 +146,23 @@ pub struct VoiceScreen {
     pub browse: super::browse::Browse,
     /// The bookmark manager, in place of the sidebar and main pane while open.
     pub manager: super::bookmarks::Manager,
+    /// Server settings, in place of the sidebar and main pane while open.
+    pub(super) server_settings: Option<super::server_settings::ServerSettings>,
+    /// A privilege key on its way: to which server, and when.
+    pub(super) redeeming: Option<(String, super::server_settings::Asked)>,
     pub(super) collapsed: Vec<String>,
     collapsed_for: String,
     /// The address of the server on screen: what the dialogs are about.
     on_screen: String,
     pub(super) channels_scroll: ScrollHandle,
     pub(super) ask: Option<Ask>,
-    /// The Roles dialog's state while it is open.
+    /// Server settings' Roles, once shown there.
     pub(super) roles: Option<super::roles::RolesEditor>,
     pub(super) channel_form: Option<super::channel_form::ChannelForm>,
     /// The custom status dialog's editor while it is open.
     pub(super) status: Option<Entity<super::status::StatusEditor>>,
     /// The invite dialog's form while it is open.
     pub(super) invite: Option<Entity<super::invites::InviteEditor>>,
-    /// The server icon dialog's state while it is open.
-    pub(super) server_icon: Option<Entity<super::server_icon::IconEditor>>,
     /// The Files dialog's uploads, going or failed.
     pub(super) uploads: Vec<super::files::Upload>,
     /// The uploads going: dropping one's task cancels it in the core.
@@ -373,6 +371,8 @@ impl VoiceScreen {
             manager,
             app: None,
             browse,
+            server_settings: None,
+            redeeming: None,
             collapsed: Vec::new(),
             collapsed_for: String::new(),
             on_screen: session_address,
@@ -382,7 +382,6 @@ impl VoiceScreen {
             channel_form: None,
             status: None,
             invite: None,
-            server_icon: None,
             uploads: Vec::new(),
             upload_tasks: Default::default(),
             next_upload: 0,
@@ -422,7 +421,7 @@ impl VoiceScreen {
     }
 
     /// Whether this is the screen showing.
-    fn on_top(&self, cx: &App) -> bool {
+    pub(super) fn on_top(&self, cx: &App) -> bool {
         (self.app.as_ref()).is_none_or(|app| app.read(cx).mode == Mode::Voice)
     }
 
@@ -436,6 +435,7 @@ impl VoiceScreen {
         self.on_top(cx)
             && !self.browse.open
             && !self.manager.open
+            && self.server_settings.is_none()
             && self.session.read(cx).viewed_address() == address
     }
 
@@ -446,10 +446,11 @@ impl VoiceScreen {
         }
     }
 
-    /// Closes All servers and the bookmark manager, which stand over the
-    /// server on screen.
+    /// Closes All servers, the bookmark manager and Server settings, which
+    /// stand over the server on screen.
     fn clear_pages(&mut self, cx: &mut Context<Self>) {
         self.close_browse(cx);
+        self.leave_server_settings(cx);
         self.leave_bookmarks(cx);
     }
 
@@ -471,6 +472,8 @@ impl VoiceScreen {
             self.manager.folder_name.read(cx).focus_handle(cx)
         } else if self.manager.open {
             self.manager.tree_focus.clone()
+        } else if let Some(page) = &self.server_settings {
+            page.focus()
         } else {
             self.focus.clone()
         };
@@ -510,6 +513,8 @@ impl VoiceScreen {
             self.fields.pane_password.update(cx, |f, cx| f.clear(cx));
             self.on_screen = on_screen;
         }
+        self.sync_key(cx);
+        self.sync_server_settings(cx);
         if self.roles.is_some() {
             let community = self
                 .session
@@ -614,7 +619,10 @@ impl VoiceScreen {
                 self.open_ask(ask, window, cx);
             }
             // The dialog shows what the session holds.
-            SessionEvent::LinkOpened => self.close_browse(cx),
+            SessionEvent::LinkOpened => {
+                self.close_browse(cx);
+                self.leave_server_settings(cx);
+            }
             SessionEvent::Opening => self.clear_pages(cx),
         }
     }
@@ -699,19 +707,6 @@ impl VoiceScreen {
             self.invite =
                 Some(cx.new(|cx| super::invites::InviteEditor::new(session, channel, cx)));
         }
-        if ask == Ask::ServerIcon {
-            let session = self.session.clone();
-            let address = session.read(cx).viewed_address();
-            let editor = cx.new(|cx| super::server_icon::IconEditor::new(session, address, cx));
-            cx.observe(&editor, |_, _, cx| cx.notify()).detach();
-            cx.subscribe(&editor, |this, _, _: &super::server_icon::Done, cx| {
-                if this.ask == Some(Ask::ServerIcon) {
-                    this.close_ask(cx);
-                }
-            })
-            .detach();
-            self.server_icon = Some(editor);
-        }
         let form = match &ask {
             Ask::NewChannel(kind, category) => {
                 Some((super::channel_form::Target::New, *kind, category.clone()))
@@ -739,12 +734,6 @@ impl VoiceScreen {
                 target, kind, category, &rows, window, cx,
             ));
         }
-        if ask == Ask::Roles {
-            let view = self.session.read(cx).connected_view().cloned();
-            self.roles = view.map(|v| {
-                super::roles::RolesEditor::new(&v.community, &v.board.standing, window, cx)
-            });
-        }
         self.ask = Some(ask);
         cx.notify();
     }
@@ -766,11 +755,9 @@ impl VoiceScreen {
     pub(super) fn close_ask(&mut self, cx: &mut Context<Self>) {
         self.end_uploads(cx);
         self.ask = None;
-        self.roles = None;
         self.channel_form = None;
         self.status = None;
         self.invite = None;
-        self.server_icon = None;
         cx.notify();
     }
 
@@ -966,14 +953,7 @@ impl VoiceScreen {
                 });
             }
             TextRun::PrivilegeKey => {
-                let name = self.session.read(cx).viewed_name();
-                self.session.update(cx, |s, _| {
-                    s.request(Request::RedeemKey(Zeroizing::new(value)))
-                });
-                toast::show(
-                    Toast::info("You're an admin", format!("You can now manage {name}.")),
-                    cx,
-                );
+                self.redeem_key(value, cx);
             }
         }
         let _ = window;
@@ -1838,11 +1818,14 @@ fn empty_pane_card(card: AnyElement, label: impl Into<SharedString>) -> AnyEleme
 
 impl Render for VoiceScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // The bookmark manager and All servers take the sidebar's and main pane's place.
+        // The bookmark manager, All servers and Server settings take the
+        // sidebar's and main pane's place.
         let content: Vec<AnyElement> = if self.manager.open {
             vec![self.bookmarks_view(window, cx)]
         } else if self.browse.open {
             vec![self.browse_view(window, cx)]
+        } else if self.server_settings.is_some() {
+            vec![self.server_settings_view(window, cx)]
         } else {
             let sidebar = self.sidebar(window, cx);
             self.keep_info_live(cx);
@@ -1894,6 +1877,7 @@ impl Render for VoiceScreen {
                 // Ctrl+F searches the channel on screen, or All servers.
                 if actions.is_empty()
                     && !this.manager.open
+                    && this.server_settings.is_none()
                     && e.keystroke.key == "f"
                     && (m.control || m.platform)
                     && !m.alt

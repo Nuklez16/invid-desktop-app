@@ -38,6 +38,7 @@ pub mod scenes;
 pub mod screen;
 pub mod seen;
 pub mod server_icon;
+pub mod server_settings;
 pub mod session;
 pub mod settings;
 pub mod share;

@@ -98,21 +98,33 @@ xdotool key ctrl+1
 wait_for_name 'Username or email'
 # XKB Compose writes the accented letter, and BackSpace removes a composed
 # letter whole: the field then looks as if the word had been typed directly.
-# Leaving the field each time keeps its blinking caret out of the pictures.
+# Leaving the field each time keeps its blinking caret out of the pictures;
+# two Tabs, as the password field after it has a caret of its own.
+# On a busy machine the last key can still be on its way: the picture kept is
+# one the window held for half a second.
 field() {
-  xdotool key Tab
+  xdotool key Tab Tab
   sleep 0.4
   import -window "$main" "$HOME/field-$1.png"
-  xdotool key shift+Tab
+  for _ in {1..20}; do
+    sleep 0.5
+    import -window "$main" "$HOME/field-next.png"
+    if compare -metric AE "$HOME/field-$1.png" "$HOME/field-next.png" null: 2>/dev/null; then break; fi
+    mv "$HOME/field-next.png" "$HOME/field-$1.png"
+  done
+  xdotool key shift+Tab shift+Tab
 }
 field empty
 xdotool type --delay 25 'Caf'
-xdotool key --delay 70 Multi_key apostrophe e
-xdotool key --delay 70 Multi_key asciitilde n BackSpace
+xdotool key --delay 200 Multi_key apostrophe e
+xdotool key --delay 200 Multi_key asciitilde n BackSpace
 field composed
 xdotool key ctrl+a BackSpace
 field cleared
-xdotool type --delay 50 'Café'
+# xdotool borrows a key for the accented letter and gives it back after the
+# delay: a busy app that reads it later than that would miss the letter.
+xdotool type --delay 50 'Caf'
+xdotool type --delay 400 'é'
 field typed
 compare -metric AE "$HOME/field-empty.png" "$HOME/field-cleared.png" null:
 compare -metric AE "$HOME/field-composed.png" "$HOME/field-typed.png" null:

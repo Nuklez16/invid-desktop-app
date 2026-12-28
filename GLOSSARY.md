@@ -184,6 +184,10 @@ _Avoid_: Server list, dock, sidebar (that is the column with a server's **Channe
 The page with every **Bookmark** in its folder: how many people are online and which voice **Channels** there are. A connected server's row is live. While the page is on screen the app asks the others for their count, and shows their channels as they were at the last visit.
 _Avoid_: Server browser, directory (it lists only the person's own bookmarks)
 
+**Server settings**:
+The page where the people who run a **Voice server** manage it from the app: its name, icon and default name colour, roles, invites, bans, and redeeming a **Privilege key**. It is about the server whose menu opened it, whichever one voice is on, and each section shows only to people who can use it. What only the server's owner sets is in the server's web panel.
+_Avoid_: Server admin, admin panel (the web panel is the server's own), Settings (those are the app's)
+
 **Watch together**:
 A YouTube, SoundCloud or Twitch link played in step for the people in a voice **Channel** who join it, each in the provider's own player. Twitch needs a **Voice server** with that **Feature**, and an app that plays it for everyone watching; a live channel is only played and paused together, as it has no position. One person at a time is in control of play, pause, seeking and the queue; they can hand control to another viewer, and it passes to the earliest viewer when they leave. Only the queue and where playback is are shared, through the **Voice server**, and nothing of it is stored.
 _Avoid_: Watch party, stream (a stream is a screen share), listen along

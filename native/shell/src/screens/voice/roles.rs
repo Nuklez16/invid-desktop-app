@@ -1,9 +1,8 @@
-//! Server settings → Roles (`RolesDialog.tsx`): create, edit, reorder and
-//! delete roles. The server enforces rank; this only disables what it would
+//! Server settings, Roles (1.0.0's `RolesDialog.tsx`): create, edit, reorder
+//! and delete roles. The server enforces rank; this only disables what it would
 //! refuse: roles at or above your highest, and permissions you do not hold.
 use super::{
-    chat::IntoDismiss,
-    colour::{self, Hsv},
+    colour::{ColourField, Picked},
     model,
     screen::VoiceScreen,
     style,
@@ -11,15 +10,12 @@ use super::{
 use crate::ui::Keyboard as _;
 use crate::{
     theme,
-    ui::{
-        Button, Checkbox, Dialog, Icon, IconButton, Popover, Scrollbar, Switch, TextField,
-        popover::Placement, popover_surface,
-    },
+    ui::{Button, Checkbox, Icon, IconButton, Scrollbar, Switch, TextField},
 };
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window, canvas,
-    div, prelude::FluentBuilder,
+    ParentElement, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, div,
+    prelude::FluentBuilder,
 };
 use invid_core::{
     community::{Community, Kind, Request, Role, RoleChange, RoleDraft},
@@ -29,20 +25,7 @@ use invid_core::{
 pub const EVERYONE: &str = "everyone";
 pub const ADMIN: &str = "admin";
 
-/// Colours offered as swatches (`ROLE_SWATCHES`); any other can be picked
-/// from the last swatch.
-pub const SWATCHES: [(&str, &str); 8] = [
-    ("Red", "#e5484d"),
-    ("Orange", "#f76b15"),
-    ("Yellow", "#ffc53d"),
-    ("Green", "#46a758"),
-    ("Teal", "#12a594"),
-    ("Blue", "#3e63dd"),
-    ("Purple", "#8e4ec6"),
-    ("Pink", "#d6409f"),
-];
-
-/// Server keys then channel keys, grouped as the Roles dialog shows them
+/// Server keys then channel keys, grouped as they are shown
 /// (`SERVER_GROUPS`, `CHANNEL_GROUPS`): group, key, label, hint.
 /// A permission: key, label, hint.
 pub type Permission = (&'static str, &'static str, &'static str);
@@ -64,7 +47,7 @@ pub const GROUPS: [(&str, &[Permission]); 5] = [
             (
                 "server.manage",
                 "Manage the server",
-                "Change the server's icon and anti-spam settings.",
+                "Change the server's name, icon and anti-spam settings.",
             ),
             (
                 "invite.create",
@@ -317,30 +300,14 @@ pub fn change(role: &Role, draft: &Draft) -> RoleChange {
     c
 }
 
-/// `#RRGGBB` typed in as the server keeps it, or None.
-/// What the colour field shows for a role without a colour (1.0.0's
-/// `draft.colour ?? "#99aab5"`).
-const CUSTOM_DEFAULT: &str = "#99aab5";
-
-pub fn typed_colour(value: &str) -> Option<String> {
-    let v = value.trim();
-    let v = v.strip_prefix('#').unwrap_or(v);
-    (v.len() == 6 && v.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then(|| format!("#{}", v.to_ascii_lowercase()))
-}
-
-/// The dialog's state while it is open.
+/// The section's state while the server settings are open.
 pub struct RolesEditor {
     pub selected: String,
     draft: Option<(String, Draft)>,
     name: Entity<TextField>,
-    custom: Entity<TextField>,
+    colour: Entity<ColourField>,
     /// The fields' scroller (`.vroles__edit`).
     pub scroll: ScrollHandle,
-    /// The custom colour's picker is open, at this colour.
-    picker: bool,
-    hsv: Hsv,
-    areas: colour::Areas,
     /// The last community outcome seen, so a new one is answered once.
     seen: u64,
     busy: bool,
@@ -348,23 +315,13 @@ pub struct RolesEditor {
 }
 
 impl RolesEditor {
-    pub fn new(
-        community: &Community,
-        standing: &Standing,
-        window: &mut Window,
-        cx: &mut Context<VoiceScreen>,
-    ) -> Self {
+    pub fn new(community: &Community, standing: &Standing, cx: &mut Context<VoiceScreen>) -> Self {
         let name = cx.new(|cx| TextField::new(cx).label("Role name"));
-        let custom = cx.new(|cx| {
-            TextField::new(cx)
-                .placeholder("#99aab5")
-                .label("Custom colour")
-        });
+        let colour = cx.new(|cx| ColourField::new(theme::CANVAS, cx));
         let subscriptions = vec![
-            cx.subscribe_in(
+            cx.subscribe(
                 &name,
-                window,
-                |this: &mut VoiceScreen, f, _: &crate::ui::FieldEvent, _, cx| {
+                |this: &mut VoiceScreen, f, _: &crate::ui::FieldEvent, cx| {
                     let value: String = f.read(cx).value().chars().take(32).collect();
                     if let Some((_, d)) = this.roles.as_mut().and_then(|r| r.draft.as_mut()) {
                         d.name = value;
@@ -372,41 +329,19 @@ impl RolesEditor {
                     cx.notify();
                 },
             ),
-            cx.subscribe_in(
-                &custom,
-                window,
-                |this: &mut VoiceScreen, f, _: &crate::ui::FieldEvent, _, cx| {
-                    if let Some(colour) = typed_colour(f.read(cx).value())
-                        && let Some(r) = this.roles.as_mut()
-                    {
-                        // Typing moves the picker unless the text is the
-                        // colour it already shows (as after a drag).
-                        if r.hsv.hex() != colour
-                            && let Some(hsv) = Hsv::from_hex(&colour)
-                        {
-                            r.hsv = hsv;
-                        }
-                        if let Some((_, d)) = r.draft.as_mut() {
-                            d.colour = Some(colour);
-                        }
-                    }
-                    cx.notify();
-                },
-            ),
+            cx.subscribe(&colour, |this: &mut VoiceScreen, f, _: &Picked, cx| {
+                if let Some((_, d)) = this.roles.as_mut().and_then(|r| r.draft.as_mut()) {
+                    d.colour = f.read(cx).colour().map(str::to_owned);
+                }
+                cx.notify();
+            }),
         ];
         let mut editor = Self {
             selected: first_selection(standing, &community.roles),
             draft: None,
             name,
-            custom,
+            colour,
             scroll: ScrollHandle::new(),
-            picker: false,
-            hsv: Hsv::from_hex(CUSTOM_DEFAULT).unwrap_or(Hsv {
-                h: 0.,
-                s: 0.,
-                v: 0.6,
-            }),
-            areas: colour::Areas::default(),
             seen: community.result.as_ref().map_or(0, |(seq, _)| *seq),
             busy: false,
             _subscriptions: subscriptions,
@@ -446,19 +381,10 @@ impl RolesEditor {
         if self.draft.as_ref().is_none_or(|(id, _)| *id != role.id) {
             let draft = Draft::of(role);
             let name = draft.name.clone();
-            // Left empty without a colour: filling it in would pick one.
-            let colour = draft.colour.clone().unwrap_or_default();
+            let colour = draft.colour.clone();
             self.draft = Some((role.id.clone(), draft));
-            self.picker = false;
-            if let Some(hsv) = Hsv::from_hex(if colour.is_empty() {
-                CUSTOM_DEFAULT
-            } else {
-                &colour
-            }) {
-                self.hsv = hsv;
-            }
             self.name.update(cx, |f, cx| f.set_value(&name, cx));
-            self.custom.update(cx, |f, cx| f.set_value(&colour, cx));
+            self.colour.update(cx, |f, cx| f.set(colour, cx));
         }
     }
 
@@ -497,11 +423,12 @@ fn heading(text: &'static str) -> impl IntoElement {
     )
 }
 
-/// The Roles dialog.
-pub fn render(
+/// The section: the list beside the chosen role, each scrolling on its own;
+/// or `stacked`, one above the other as tall as they are, where there is no
+/// room for both.
+pub(super) fn section(
     screen: &mut VoiceScreen,
-    dismiss: impl Fn(&mut Window, &mut App) + 'static,
-    window: &Window,
+    stacked: bool,
     cx: &mut Context<VoiceScreen>,
 ) -> AnyElement {
     let Some(view) = screen.session.read(cx).connected_view().cloned() else {
@@ -527,7 +454,7 @@ pub fn render(
         .flex_col()
         .gap(theme::sp(2.))
         .min_h_0()
-        .overflow_y_scroll()
+        .when(!stacked, |d| d.overflow_y_scroll())
         .role(gpui::Role::List)
         .aria_label("Roles, highest first");
     for (i, role) in roles.iter().enumerate() {
@@ -546,7 +473,7 @@ pub fn render(
             moves = moves.visible();
         }
         moves = moves.group_hover(format!("vrole-{i}"), |s| s.visible());
-        let row_moves = (!fixed).then(|| {
+        let row_moves = (!fixed && can_touch(standing, role)).then(|| {
             let up_name = named.clone();
             let down_name = named.clone();
             moves
@@ -634,11 +561,15 @@ pub fn render(
         .flex_col()
         .flex_none()
         .gap(theme::sp(8.))
-        .w(theme::sp(220.))
-        .min_h_0()
-        .pr(theme::sp(12.))
-        .border_r_1()
         .border_color(theme::BORDER)
+        .map(|d| match stacked {
+            true => d.w_full().pb(theme::sp(16.)).border_b_1(),
+            false => d
+                .w(theme::sp(200.))
+                .min_h_0()
+                .pr(theme::sp(12.))
+                .border_r_1(),
+        })
         .child(
             Button::new("vroles-create", "Create role")
                 .small()
@@ -660,28 +591,16 @@ pub fn render(
         )
         .child(list);
 
-    let edit = edit_pane(screen, community, standing, busy, window, cx);
-    let body = div()
+    let edit = edit_pane(screen, community, standing, busy, stacked, cx);
+    div()
         .flex()
-        .gap(theme::sp(24.))
-        // `min(62vh, 560px)`.
-        .h(gpui::px(
-            (f32::from(window.viewport_size().height) * 0.62)
-                .min(f32::from(theme::scaled(560., window))),
-        ))
+        .w_full()
+        .map(|d| match stacked {
+            true => d.flex_col().gap(theme::sp(16.)),
+            false => d.h_full().gap(theme::sp(20.)),
+        })
         .child(side)
-        .child(edit);
-    Dialog::new("vroles", "Roles", dismiss)
-        .width(theme::sp(820.))
-        .child(body)
-        .footer(
-            Button::new("vroles-close", "Close")
-                .ghost()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.roles = None;
-                    this.close_ask(cx)
-                })),
-        )
+        .child(edit)
         .into_any_element()
 }
 
@@ -698,49 +617,12 @@ pub fn role_dot(colour: Option<&str>) -> gpui::Div {
     }
 }
 
-/// `.vroles__swatch.is-active`: a 2px ring in the text colour, 2px out
-/// (`outline-offset`), the dialog's surface showing between.
-fn active_ring(window: &Window) -> Vec<gpui::BoxShadow> {
-    let ring = |colour: gpui::Rgba, spread: f32| gpui::BoxShadow {
-        color: theme::colour(colour),
-        offset: gpui::point(gpui::px(0.), gpui::px(0.)),
-        blur_radius: gpui::px(0.),
-        spread_radius: theme::scaled(spread, window),
-        inset: false,
-    };
-    vec![ring(theme::TEXT, 4.), ring(theme::SURFACE, 2.)]
-}
-
-/// `.vroles__swatch.is-none`: a ring with a slash, in the control hover grey.
-fn no_colour_mark() -> impl IntoElement {
-    canvas(
-        |_, _, _| {},
-        |bounds: gpui::Bounds<gpui::Pixels>, _, window, _| {
-            use gpui::{PathBuilder, point, px};
-            // 1.0.0's 135° gradient band from 45% to 55%: a stripe a tenth
-            // of the diagonal wide, from corner to corner, inside the ring.
-            let side = bounds.size.width.as_f32();
-            let c = bounds.center();
-            let width = side * std::f32::consts::SQRT_2 * 0.1;
-            let reach = px(side / 2. / std::f32::consts::SQRT_2);
-            let mut path = PathBuilder::stroke(px(width));
-            path.move_to(point(c.x - reach, c.y + reach));
-            path.line_to(point(c.x + reach, c.y - reach));
-            if let Ok(path) = path.build() {
-                window.paint_path(path, theme::colour(theme::CONTROL_HOVER));
-            }
-        },
-    )
-    .absolute()
-    .size_full()
-}
-
 fn edit_pane(
     screen: &mut VoiceScreen,
     community: &Community,
     standing: &Standing,
     busy: bool,
-    window: &Window,
+    stacked: bool,
     cx: &mut Context<VoiceScreen>,
 ) -> AnyElement {
     let Some(r) = screen.roles.as_ref() else {
@@ -780,159 +662,7 @@ fn edit_pane(
                 .child(super::screen::field_label("Role name"))
                 .child(r.name.clone()),
         );
-        // `.vroles__swatches`: 28px circles 8px apart, then the custom
-        // colour (`.vroles__custom`, 36x30), which opens the picker.
-        let mut swatches = div()
-            .id("vrole-colours")
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(theme::sp(8.))
-            .role(gpui::Role::Group)
-            .aria_label("Colour");
-        let ring = active_ring(window);
-        let swatch = |id: gpui::ElementId, label: &'static str, on: bool| {
-            div()
-                .id(id)
-                .relative()
-                .flex_none()
-                .size(theme::sp(28.))
-                .rounded_full()
-                .when(on, |d| d.shadow(ring.clone()))
-                .role(gpui::Role::Button)
-                .aria_label(label)
-                .aria_toggled(if on {
-                    gpui::Toggled::True
-                } else {
-                    gpui::Toggled::False
-                })
-                .when(enabled, |d| d.cursor_pointer().keyboard())
-        };
-        swatches = swatches.child(
-            swatch(
-                "vrole-colour-none".into(),
-                "No colour",
-                draft.colour.is_none(),
-            )
-            .border_2()
-            .border_color(theme::CONTROL_HOVER)
-            .child(no_colour_mark())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if enabled && let Some((_, d)) = this.roles.as_mut().and_then(|r| r.draft.as_mut())
-                {
-                    d.colour = None;
-                }
-                cx.notify();
-            })),
-        );
-        for (i, (label, hex)) in SWATCHES.iter().enumerate() {
-            let on = draft.colour.as_deref() == Some(*hex);
-            let colour = style::hex_colour(hex).unwrap_or(theme::TEXT_3);
-            swatches = swatches.child(
-                swatch(("vrole-swatch", i).into(), label, on)
-                    .bg(colour)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if enabled && let Some(r) = this.roles.as_mut() {
-                            if let Some(hsv) = Hsv::from_hex(hex) {
-                                r.hsv = hsv;
-                            }
-                            if let Some((_, d)) = r.draft.as_mut() {
-                                d.colour = Some((*hex).to_owned());
-                            }
-                        }
-                        cx.notify();
-                    })),
-            );
-        }
-        let custom_colour = draft
-            .colour
-            .as_deref()
-            .and_then(style::hex_colour)
-            .or_else(|| style::hex_colour(CUSTOM_DEFAULT))
-            .unwrap_or(theme::TEXT_3);
-        let open = r.picker && enabled;
-        let trigger = div()
-            .id("vrole-colour-custom")
-            .keyboard()
-            .flex_none()
-            .w(theme::sp(36.))
-            .h(theme::sp(30.))
-            .rounded(theme::RADIUS_CONTROL)
-            .border_1()
-            .border_color(theme::CONTROL_BORDER)
-            .bg(custom_colour)
-            .role(gpui::Role::Button)
-            .aria_label("Custom colour")
-            .aria_expanded(open)
-            .tooltip(crate::ui::tooltip("Custom colour"))
-            .when(enabled, |d| d.cursor_pointer())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if enabled && let Some(r) = this.roles.as_mut() {
-                    r.picker = !r.picker;
-                }
-                cx.notify();
-            }));
-        let hsv = r.hsv;
-        let picker = open.then(|| {
-            popover_surface()
-                .id("vrole-picker")
-                .w(theme::sp(232.))
-                .p(theme::sp(12.))
-                .flex()
-                .flex_col()
-                .gap(theme::sp(12.))
-                .role(gpui::Role::Dialog)
-                .aria_label("Custom colour")
-                .child(colour::picker(
-                    hsv,
-                    &r.areas,
-                    cx.listener(|this, hsv: &Hsv, _, cx| {
-                        let hex = hsv.hex();
-                        if let Some(r) = this.roles.as_mut() {
-                            r.hsv = *hsv;
-                            if let Some((_, d)) = r.draft.as_mut() {
-                                d.colour = Some(hex.clone());
-                            }
-                            r.custom.update(cx, |f, cx| f.set_value(&hex, cx));
-                        }
-                        cx.notify();
-                    }),
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(theme::sp(8.))
-                        .child(
-                            div()
-                                .flex_none()
-                                .size(theme::sp(30.))
-                                .rounded(theme::RADIUS_CONTROL)
-                                .border_1()
-                                .border_color(theme::CONTROL_BORDER)
-                                .bg(custom_colour),
-                        )
-                        .child(div().flex_1().min_w_0().child(r.custom.clone())),
-                )
-        });
-        let mut custom = Popover::new(
-            "vrole-colour-picker",
-            open,
-            trigger,
-            cx.listener(|this, _: &(), _, cx| {
-                if let Some(r) = this.roles.as_mut() {
-                    r.picker = false;
-                }
-                cx.notify();
-            })
-            .into_dismiss(),
-        )
-        .placement(Placement::BelowStart)
-        .gap(theme::sp(6.));
-        if let Some(picker) = picker {
-            custom = custom.content(picker);
-        }
-        swatches = swatches.child(custom);
+        r.colour.update(cx, |f, _| f.set_enabled(enabled));
         fields = fields
             .child(
                 div()
@@ -940,7 +670,7 @@ fn edit_pane(
                     .flex_col()
                     .gap(theme::sp(6.))
                     .child(super::screen::field_label("Colour"))
-                    .child(swatches),
+                    .child(r.colour.clone()),
             )
             .child({
                 let on = set(|d, v| d.hoist = v);
@@ -1061,6 +791,8 @@ fn edit_pane(
     let actions = touchable.then(|| {
         div()
             .flex()
+            .flex_none()
+            .flex_wrap()
             .items_center()
             .gap(theme::sp(8.))
             .pt(theme::sp(12.))
@@ -1090,7 +822,12 @@ fn edit_pane(
                         })),
                 )
             })
-            .child(div().flex_1())
+            // Together, on a row of their own where there is no room beside.
+            .child(
+                div()
+                    .flex()
+                    .ml_auto()
+                    .gap(theme::sp(8.))
             .child(
                 Button::new("vrole-reset", "Reset")
                     .ghost()
@@ -1107,7 +844,7 @@ fn edit_pane(
                     })),
             )
             .child(
-                Button::new("vrole-save", "Save changes")
+                Button::new("vrole-save", "Save")
                     .primary()
                     .disabled(!is_dirty || busy || !name_ok)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1119,8 +856,24 @@ fn edit_pane(
                         this.session.update(cx, |s, _| s.request(Request::UpdateRole(id, c)));
                         cx.notify();
                     })),
-            )
+            ),
+)
     });
+    let form = div()
+        .id("vroles-edit")
+        .role(gpui::Role::Form)
+        .aria_label(form_label)
+        .child(fields_column);
+    if stacked {
+        return div()
+            .flex()
+            .flex_col()
+            .gap(theme::sp(16.))
+            .w_full()
+            .child(form)
+            .children(actions)
+            .into_any_element();
+    }
     // `.vroles__edit`: scrolls, 8px of padding then the thin scrollbar's
     // gutter (10px) on the right, the actions stuck under the fields.
     let scroll = r.scroll.clone();
@@ -1133,15 +886,10 @@ fn edit_pane(
         .min_h_0()
         .pr(theme::sp(18.))
         .child(
-            div()
-                .id("vroles-edit")
-                .flex_1()
+            form.flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .track_scroll(&scroll)
-                .role(gpui::Role::Form)
-                .aria_label(form_label)
-                .child(fields_column),
+                .track_scroll(&scroll),
         )
         .children(actions)
         .child(
@@ -1257,9 +1005,5 @@ mod tests {
         let c = change(&admin, &d);
         assert_eq!(c.permissions, None);
         assert!(c.colour.is_some());
-        assert_eq!(typed_colour(" #A1B2C3 "), Some("#a1b2c3".into()));
-        assert_eq!(typed_colour("a1b2c3"), Some("#a1b2c3".into()));
-        assert_eq!(typed_colour("#a1b2c"), None);
-        assert_eq!(typed_colour("url(x)"), None);
     }
 }

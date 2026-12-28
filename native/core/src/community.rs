@@ -27,6 +27,11 @@ pub const TYPING_FOR: Duration = Duration::from_secs(6);
 const TYPING_EVERY: Duration = Duration::from_secs(2);
 /// The longest away message the server takes, in characters.
 pub const AWAY_MAX: usize = 80;
+/// The server feature for `Request::UpdateServer`, which needs
+/// `server_icon::MANAGE` too.
+pub const RENAMES: &str = "server.update";
+/// The longest server name, in UTF-16 units, as the server counts.
+pub const SERVER_NAME_MAX: usize = 60;
 /// The longest role name the server takes, in characters.
 pub const ROLE_NAME_MAX: usize = 32;
 /// The longest nickname the server takes, in UTF-16 units.
@@ -166,7 +171,16 @@ pub fn nickname(text: &str) -> Result<Option<String>, &'static str> {
     Ok((!name.is_empty()).then_some(name))
 }
 
-/// A banned person, for the bans dialog.
+/// A server's name as typed, cleaned as the server cleans names.
+pub fn server_name(text: &str) -> Result<String, &'static str> {
+    let name = clean_name(text);
+    if name.is_empty() || name.encode_utf16().count() > SERVER_NAME_MAX {
+        return Err("A server's name is 1 to 60 characters.");
+    }
+    Ok(name)
+}
+
+/// A banned person, for the list of bans.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ban {
     pub member_id: u64,
@@ -448,6 +462,9 @@ pub enum Request {
     /// Name someone on this server, or None to remove their nickname.
     /// Oneself with one's own id; others need `nickname.manage` and rank.
     Nickname(u64, Option<String>),
+    /// Change the server's name, the default name colour, or both
+    /// ([`RENAMES`]); only the fields set are sent.
+    UpdateServer(ServerChange),
     /// Show the engine's developer figures in `developer`.
     DeveloperStats(bool),
     /// Someone's security code and trust, into `security.code`; also
@@ -495,6 +512,14 @@ pub struct RoleChange {
     pub hoist: Option<bool>,
 }
 
+/// What to change about the server; None leaves a field as it is.
+/// `name_colour: Some(None)` goes back to the app's own text colour.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServerChange {
+    pub name: Option<String>,
+    pub name_colour: Option<Option<String>>,
+}
+
 /// Which request an outcome answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -513,6 +538,7 @@ pub enum Kind {
     Info,
     ConfirmCode,
     Nickname,
+    UpdateServer,
     Status,
     CreateInvite,
     ListInvites,
@@ -811,6 +837,7 @@ fn done(kind: Kind) -> &'static str {
         Kind::RemoveDevice => "Device removed.",
         Kind::ConfirmCode => "Security code confirmed.",
         Kind::Nickname => "Nickname saved.",
+        Kind::UpdateServer => "Server saved.",
         Kind::Status => "",
     }
 }
@@ -1003,6 +1030,17 @@ impl Tracker {
             Request::Nickname(user, name) => nickname(name.as_deref().unwrap_or_default())
                 .map(|name| (json!({"op":"nickname.set","userId":user,"name":name}), plain(Kind::Nickname)))
                 .map_err(|e| (Kind::Nickname, e)),
+            Request::UpdateServer(c) => (|| {
+                let mut record = json!({"op":"server.update"});
+                if let Some(name) = &c.name {
+                    record["name"] = server_name(name)?.into();
+                }
+                if let Some(colour) = &c.name_colour {
+                    record["nameColour"] = checked_colour(colour)?;
+                }
+                Ok((record, plain(Kind::UpdateServer)))
+            })()
+            .map_err(|e| (Kind::UpdateServer, e)),
             Request::DeveloperStats(on) => {
                 view.developer_on = on;
                 return None;
@@ -1192,6 +1230,10 @@ impl Tracker {
                     }
                     Kind::CreateInvite => {
                         view.made_invite = crate::invite::Invite::read(&reply["invite"]);
+                    }
+                    // The `server` event says the same to everyone.
+                    Kind::UpdateServer if reply["server"].is_object() => {
+                        view.server.read(&reply["server"]);
                     }
                     Kind::Info => {
                         view.info = member_info(&reply["info"]);
@@ -1663,6 +1705,69 @@ mod picture_tests {
             said(refused("forbidden", "")),
             "You don't have permission to do that."
         );
+    }
+
+    #[test]
+    fn server_names_are_cleaned_and_counted_as_the_server_does() {
+        assert_eq!(server_name(" The\u{202e} Den\n"), Ok("The Den".into()));
+        assert!(server_name(&"é".repeat(60)).is_ok());
+        assert!(server_name(&"é".repeat(61)).is_err());
+        // Two units each.
+        assert!(server_name(&"🦀".repeat(30)).is_ok());
+        assert!(server_name(&"🦀".repeat(31)).is_err());
+        assert!(server_name(" \u{200b} ").is_err());
+    }
+
+    #[test]
+    fn changing_the_server_sends_only_what_changed() {
+        let (mut tracker, mut view) = (Tracker::default(), Community::default());
+        let ask = |t: &mut Tracker, v: &mut Community, name: Option<&str>, colour| {
+            let change = ServerChange {
+                name: name.map(str::to_owned),
+                name_colour: colour,
+            };
+            t.prepare(v, Request::UpdateServer(change))
+        };
+        let (record, pending) = ask(&mut tracker, &mut view, Some(" Den "), None).unwrap();
+        assert_eq!(record, json!({"op":"server.update","name":"Den"}));
+        let colour = Some(Some("#46a758".to_owned()));
+        assert_eq!(
+            ask(&mut tracker, &mut view, None, colour).unwrap().0,
+            json!({"op":"server.update","nameColour":"#46a758"})
+        );
+        assert_eq!(
+            ask(&mut tracker, &mut view, None, Some(None)).unwrap().0,
+            json!({"op":"server.update","nameColour":null})
+        );
+        // Refused here, in words, and never sent.
+        assert!(ask(&mut tracker, &mut view, Some(" "), None).is_none());
+        assert!(ask(&mut tracker, &mut view, None, Some(Some("red".into()))).is_none());
+        let outcome = view.result.clone().unwrap().1;
+        assert_eq!((outcome.kind, outcome.ok), (Kind::UpdateServer, false));
+
+        view.server.id = "s".into();
+        view.server.features = vec![RENAMES.into()];
+        let mut said = |reply: Value| {
+            tracker.sent(1, pending.clone());
+            tracker.reply(&mut view, &reply).unwrap();
+            let outcome = view.result.clone().unwrap().1;
+            (outcome.ok, outcome.message, view.server.clone())
+        };
+        let (ok, _, server) = said(json!({"re":1,"ok":true,
+            "server":{"id":"s","name":"Den","version":"1.11.0","nameColour":"#46a758","icon":"/api/server-icon?v=3"}}));
+        assert!(ok && server.has(RENAMES));
+        assert_eq!((server.id.as_str(), server.name.as_str()), ("s", "Den"));
+        assert_eq!(server.name_colour.as_deref(), Some("#46a758"));
+        assert_eq!(server.icon.as_deref(), Some("/api/server-icon?v=3"));
+        let (ok, words, server) = said(json!({"re":1,"ok":false,"error":"slow_down",
+            "message":"You're changing the server's settings too quickly.","retryAfter":41_200}));
+        assert!(!ok && server.name == "Den");
+        assert_eq!(
+            words,
+            "You're changing the server's settings too quickly. Try again in 42 s."
+        );
+        let (_, words, _) = said(json!({"re":1,"ok":false,"error":"forbidden"}));
+        assert_eq!(words, "You don't have permission to do that.");
     }
 
     #[test]

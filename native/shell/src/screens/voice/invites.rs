@@ -3,6 +3,7 @@
 use super::{
     model,
     screen::{ConfirmRun, VoiceScreen, field_label},
+    server_settings::{self, Section},
     session::{
         VoiceSession,
         links::{Refused, Step},
@@ -537,6 +538,11 @@ impl InviteEditor {
         }
     }
 
+    /// Asks for the list again: nobody is told of other people's invites.
+    pub(super) fn refresh(&self, cx: &App) {
+        self.session.read(cx).request(Request::ListInvites);
+    }
+
     /// Shows a link that was just made, in place of the form.
     pub(super) fn show_made(&mut self, invite: Invite, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
@@ -635,6 +641,8 @@ impl InviteEditor {
                 .child(field_label(label))
                 .child(select.large().label(label))
         };
+        // Side by side, unless a large interface size leaves too little room.
+        let half = |label, select| field(label, select).min_w(theme::sp(140.));
         let this = cx.entity();
         let set = move |change: fn(&mut Self, usize)| {
             let this = this.clone();
@@ -667,13 +675,14 @@ impl InviteEditor {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap(theme::sp(12.))
-                    .child(field(
+                    .child(half(
                         "Expires after",
                         Select::new("vinvite-after", AFTER.map(|(_, l)| l), self.after)
                             .on_change(set(|e, i| e.after = i.min(AFTER.len() - 1))),
                     ))
-                    .child(field(
+                    .child(half(
                         "Maximum uses",
                         Select::new("vinvite-uses", uses, self.uses)
                             .on_change(set(|e, i| e.uses = i.min(USES.len() - 1))),
@@ -847,8 +856,8 @@ impl Render for InviteEditor {
     }
 }
 
-/// The invites made, under the form: whose, where to, and until when.
-fn list(view: &View, cx: &mut Context<VoiceScreen>) -> AnyElement {
+/// The invites made: whose, where to, and until when.
+pub(super) fn rows(view: &View, cx: &mut Context<VoiceScreen>) -> AnyElement {
     let words = |text: &'static str| {
         div()
             .py(theme::sp(6.))
@@ -865,12 +874,7 @@ fn list(view: &View, cx: &mut Context<VoiceScreen>) -> AnyElement {
             .map(|(i, invite)| row(view, i, invite, now, cx))
             .collect(),
     };
-    div()
-        .flex()
-        .flex_col()
-        .child(div().pb(theme::sp(4.)).child(overline("Invites")))
-        .children(rows)
-        .into_any_element()
+    div().flex().flex_col().children(rows).into_any_element()
 }
 
 fn row(
@@ -1026,7 +1030,8 @@ impl VoiceScreen {
     }
 }
 
-/// The dialog that makes links and lists them.
+/// The dialog that makes links. It lists them too, for whoever has no
+/// Server settings to do that in.
 pub(super) fn render(
     screen: &VoiceScreen,
     dismiss: impl Fn(&mut Window, &mut App) + 'static,
@@ -1040,6 +1045,7 @@ pub(super) fn render(
         Some(v) => format!("Invite people to {}", v.community.server.name),
         None => "Invite people".into(),
     };
+    let page = view.as_ref().is_some_and(server_settings::may_open);
     Dialog::new("vinvite", title, dismiss)
         .autofocus(&editor.focus_handle(cx))
         .child(
@@ -1048,11 +1054,28 @@ pub(super) fn render(
                 .flex_col()
                 .gap(theme::sp(18.))
                 .child(editor)
-                .when_some(view, |d, view| {
-                    d.child(div().h(theme::sp(1.)).bg(theme::BORDER))
-                        .child(list(&view, cx))
+                .when_some(view.filter(|_| !page), |d, view| {
+                    d.child(div().h(theme::sp(1.)).bg(theme::BORDER)).child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(theme::sp(4.))
+                            .child(overline("Invites"))
+                            .child(rows(&view, cx)),
+                    )
                 }),
         )
+        .when(page, |d| {
+            d.footer(
+                Button::new("vinvite-manage", "Manage invites")
+                    .ghost()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let address = this.session.read(cx).viewed_address();
+                        let section = Some(Section::Invites);
+                        this.open_server_settings(&address, section, window, cx);
+                    })),
+            )
+        })
         .footer(
             Button::new("vinvite-close", "Close")
                 .on_click(cx.listener(|this, _, _, cx| this.close_ask(cx))),

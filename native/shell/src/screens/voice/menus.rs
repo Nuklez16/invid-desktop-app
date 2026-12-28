@@ -332,32 +332,15 @@ pub fn server_items(
     }));
 
     if let Some(view) = session.connection(address).and_then(Live::now) {
-        let standing = &view.board.standing;
-        let mut manage = Vec::new();
-        if super::server_icon::may_change(view) {
-            manage.push(act(
-                "Change server icon…",
-                "image",
-                |s, address, w, cx| {
-                    s.go_to_server(address, cx);
-                    s.open_ask(Ask::ServerIcon, w, cx);
-                },
-            ));
-        }
-        if model::has(standing, "role.manage") {
-            manage.push(act("Roles", "shield_person", |s, address, w, cx| {
-                s.go_to_server(address, cx);
-                s.open_ask(Ask::Roles, w, cx);
+        if super::server_settings::may_open(view) {
+            out.push(Item::Separator);
+            out.push(act("Server settings", "settings", |s, address, w, cx| {
+                s.open_server_settings(address, None, w, cx)
             }));
-        }
-        if model::has(standing, "member.ban") {
-            manage.push(act("Bans", "gavel", |s, address, w, cx| {
-                s.go_to_server(address, cx);
-                s.open_ask(Ask::Bans, w, cx);
-            }));
-        }
-        if !standing.admin {
-            manage.push(act(
+        } else if !view.board.standing.admin {
+            out.push(Item::Separator);
+            out.push(Item::heading("Manage this server"));
+            out.push(act(
                 "Use privilege key",
                 "verified_user",
                 |s, address, w, cx| {
@@ -375,11 +358,6 @@ pub fn server_items(
                     s.open_ask(Ask::Text(ask), w, cx);
                 },
             ));
-        }
-        if !manage.is_empty() {
-            out.push(Item::Separator);
-            out.push(Item::heading("Manage this server"));
-            out.append(&mut manage);
         }
     }
     out.push(Item::Separator);
@@ -952,7 +930,7 @@ mod tests {
                 &["Invid Comms", "Invite people…"],
                 &LIVE,
                 &BOOKMARK,
-                &["Manage this server", "Roles", "Bans"],
+                &["Server settings"],
                 &["Remove bookmark"],
             ])
         );
@@ -981,7 +959,7 @@ mod tests {
                 &["Dota 2 Launch Cup", "Open server"],
                 &LIVE,
                 &BOOKMARK,
-                &["Manage this server", "Roles", "Bans"],
+                &["Server settings"],
                 &["Disconnect from this server", "Remove bookmark"],
             ])
         );
@@ -1011,39 +989,32 @@ mod tests {
     }
 
     #[gpui::test]
-    fn changing_the_icon_needs_the_feature_the_permission_and_a_connection(
-        cx: &mut TestAppContext,
-    ) {
+    fn server_settings_need_a_permission_and_a_connection(cx: &mut TestAppContext) {
         use super::super::fixtures::{CUP, HOME};
-        use invid_core::server_icon::{FEATURE, MANAGE};
         let (screen, cx) = screen("rail", cx);
         let offered = |address: &str, cx: &mut gpui::VisualTestContext| {
-            labels(&screen, address, cx).contains(&"Change server icon…".to_owned())
+            let labels = labels(&screen, address, cx);
+            let has = |label: &str| labels.iter().any(|l| l == label);
+            (has("Server settings"), has("Use privilege key"))
         };
-        for (feature, permission, admin, shown) in [
-            (false, None, false, false),
-            (false, Some(MANAGE), true, false),
-            (true, None, false, false),
-            (true, Some("role.manage"), false, false),
-            (true, Some(MANAGE), false, true),
-            (true, Some("*"), false, true),
-            (true, None, true, true),
+        for (permission, admin, shown) in [
+            (None, false, (false, true)),
+            (Some("invite.create"), false, (false, true)),
+            (Some("channel.manage"), false, (false, true)),
+            (Some("server.manage"), false, (true, false)),
+            (Some("role.manage"), false, (true, false)),
+            (Some("member.ban"), false, (true, false)),
+            (Some("*"), false, (true, false)),
+            (None, true, (true, false)),
         ] {
             screen.update(cx, |s, cx| {
                 s.session.update(cx, |s, _| {
-                    let view = s.fixture_view(CUP).unwrap();
-                    let features = &mut view.community.server.features;
-                    features.retain(|f| f != FEATURE);
-                    if feature {
-                        features.push(FEATURE.into());
-                    }
-                    view.board.standing.admin = admin;
-                    view.board.standing.permissions =
-                        permission.map(String::from).into_iter().collect();
+                    let standing = &mut s.fixture_view(CUP).unwrap().board.standing;
+                    standing.admin = admin;
+                    standing.permissions = permission.map(String::from).into_iter().collect();
                 })
             });
-            let case = (feature, permission, admin);
-            assert_eq!(offered(CUP, cx), shown, "{case:?}");
+            assert_eq!(offered(CUP, cx), shown, "{permission:?} {admin}");
         }
         // Not while it is being won back, nor of one that isn't connected.
         screen.update(cx, |s, cx| {
@@ -1051,7 +1022,8 @@ mod tests {
                 s.apply(CUP, Some(invid_core::session::Update::Reconnecting(1)), cx);
             })
         });
-        assert!(!offered(CUP, cx) && !offered(HOME, cx));
+        assert_eq!(offered(CUP, cx), (false, false));
+        assert_eq!(offered(HOME, cx), (false, false));
     }
 
     #[gpui::test]

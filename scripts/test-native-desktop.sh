@@ -124,6 +124,13 @@ if grep -q '"server.icon"' "$server/native/control/src/discovery.rs"; then
 else
   echo 'Skipping the server icon: the server checkout predates it.'
 fi
+# Its name and default name colour need a later one.
+if grep -q '"server.update"' "$server/native/control/src/discovery.rs"; then
+  node native/core/tests/server_update.mjs "$control" "$probes/server_update_probe"
+  check_keyring
+else
+  echo 'Skipping the server name: the server checkout predates changing it.'
+fi
 # And whispers, judged by the sound each engine plays.
 if grep -q '"voice.whisper"' "$server/native/control/src/permissions.rs"; then
   node native/core/tests/whisper.mjs "$control" "$probes/whisper_probe"
