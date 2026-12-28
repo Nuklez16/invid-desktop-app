@@ -207,12 +207,9 @@ pub(super) fn join_dialog(
             .flex()
             .items_center()
             .gap(theme::sp(12.))
-            .child(super::style::tile(
-                model::server_initials(name),
-                44.,
-                18.,
-                theme::RADIUS_CONTROL,
-            ))
+            .child(
+                super::server_icon::ServerFace::new(name, 44., 18.).radius(theme::RADIUS_CONTROL),
+            )
             .child(
                 div()
                     .flex()

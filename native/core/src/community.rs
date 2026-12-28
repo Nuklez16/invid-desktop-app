@@ -7,6 +7,7 @@
 //! A malformed entry is left out or shown plainly; it never ends the
 //! session. Permissions are still decided by the server and by
 //! `moderation::Standing`, which reads the raw state as before.
+use crate::client_info;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -300,6 +301,9 @@ pub struct ServerInfo {
     pub features: Vec<String>,
     /// The public address its owner set (`server.address`), or None.
     pub address: Option<crate::invite::PublicAddress>,
+    /// The server's own icon: its `/api/server-icon?v=<n>` path (fetch with
+    /// `voice::Command::picture`), or None.
+    pub icon: Option<String>,
 }
 
 impl ServerInfo {
@@ -316,6 +320,7 @@ impl ServerInfo {
         self.version = display(&v["version"], 64);
         self.name_colour = colour(&v["nameColour"]);
         self.address = crate::invite::PublicAddress::read(&v["address"]);
+        self.icon = crate::server_icon::path(&v["icon"]);
     }
 }
 
@@ -330,7 +335,8 @@ pub enum Service {
 }
 
 /// This app's own media figures, as reported to the server each second and
-/// shown in client info. Rates in bytes a second, losses in percent.
+/// shown in client info. Rates in bytes a second over the last second,
+/// network losses in percent over the last ten.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MediaStats {
     pub bytes_sent: u64,
@@ -355,6 +361,10 @@ pub struct MemberInfo {
     pub ping: Option<u64>,
     pub devices: Option<u64>,
     pub stats: Option<MediaStats>,
+    /// Their app's version and operating system, where both the app and the
+    /// server have `client.info`.
+    pub version: Option<String>,
+    pub os: Option<String>,
 }
 
 fn finite(v: &Value, max: f64) -> f64 {
@@ -387,6 +397,8 @@ pub(crate) fn member_info(v: &Value) -> Option<MemberInfo> {
         ping: v["ping"].as_u64(),
         devices: v["devices"].as_u64(),
         stats: media_stats(&v["stats"]),
+        version: client_info::field(&v["version"], client_info::VERSION_MAX),
+        os: client_info::field(&v["os"], client_info::OS_MAX),
     })
 }
 
@@ -549,6 +561,9 @@ pub struct Community {
     pub status: Option<crate::status::CustomStatus>,
     /// This app's own media figures, while in a channel.
     pub stats: Option<MediaStats>,
+    /// The worse of its losses over the last second alone, in percent, for
+    /// the voice bar's connection notice, which does its own waiting.
+    pub loss_now: Option<f64>,
     /// The engine's latest figures while in voice: name and value. Copy
     /// diagnostics has them; Settings shows them when `developer_on`.
     pub developer: Vec<(String, f64)>,
@@ -1972,6 +1987,41 @@ mod tests {
     }
 
     #[test]
+    fn the_icon_follows_the_server() {
+        let mut t = Tracker::default();
+        let mut view = Community::default();
+        let mut relist = false;
+        let server = |icon: Value| json!({"id":"s","name":"Home","version":"1.10.0","icon":icon});
+        let first = json!("/api/server-icon?v=1");
+        t.hello(
+            &mut view,
+            &json!({"server":server(first),"features":["server.icon"]}),
+        );
+        assert_eq!(view.server.icon.as_deref(), Some("/api/server-icon?v=1"));
+        let mut told = |server: Value| {
+            assert!(t.event(
+                &mut view,
+                &json!({"event":"server","server":server}),
+                &mut relist
+            ));
+            assert!(view.server.has("server.icon") && view.server.name == "Home");
+            view.server.icon.clone()
+        };
+        let second = "/api/server-icon?v=2";
+        assert_eq!(told(server(json!(second))).as_deref(), Some(second));
+        // One that leads elsewhere is as good as none.
+        assert_eq!(told(server(json!("https://evil.example/a.png"))), None);
+        assert_eq!(told(server(json!(second))).as_deref(), Some(second));
+        assert_eq!(told(server(Value::Null)), None);
+        // A server from before says nothing of it.
+        told(server(json!(second)));
+        assert_eq!(
+            told(json!({"id":"s","name":"Home","version":"1.9.0"})),
+            None
+        );
+    }
+
+    #[test]
     fn the_public_address_follows_the_server() {
         let mut t = Tracker::default();
         let mut view = Community::default();
@@ -2316,5 +2366,29 @@ mod tests {
             None
         );
         assert_eq!(member_info(&json!({"id":0})), None);
+    }
+
+    #[test]
+    fn member_info_carries_their_version_and_system() {
+        let read = |version: Value, os: Value| {
+            let info = member_info(&json!({"id":5,"version":version,"os":os})).unwrap();
+            (info.version, info.os)
+        };
+        assert_eq!(
+            read(json!("1.13.0"), json!("Windows 11 24H2")),
+            (Some("1.13.0".into()), Some("Windows 11 24H2".into()))
+        );
+        // An older app or server says nothing.
+        let old = member_info(&json!({"id":5})).unwrap();
+        assert_eq!((old.version, old.os), (None, None));
+        assert_eq!(read(json!(7), json!(" \n ")), (None, None));
+        assert_eq!(
+            read(json!("9".repeat(500)), json!("é".repeat(500))),
+            (Some("9".repeat(32)), Some("é".repeat(64)))
+        );
+        assert_eq!(
+            read(json!("1.\u{0}2\u{202e}"), json!("Ubuntu\n24.04\u{7}")),
+            (Some("1.2".into()), Some("Ubuntu 24.04".into()))
+        );
     }
 }

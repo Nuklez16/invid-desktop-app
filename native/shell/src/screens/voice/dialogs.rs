@@ -136,6 +136,7 @@ pub fn render(
         Ask::Info(user) => client_info(screen, user, dismiss, cx),
         Ask::Bans => bans(screen, dismiss, cx),
         Ask::Invite(_) => super::invites::render(screen, dismiss, cx),
+        Ask::ServerIcon => super::server_icon::render(screen, dismiss, cx),
         Ask::MemberRoles(user) => member_roles(screen, user, dismiss, cx),
         Ask::Roles => super::roles::render(screen, dismiss, window, cx),
         Ask::Files(channel) => super::files::render(screen, channel, dismiss, cx),
@@ -493,6 +494,15 @@ fn client_info(
                     "Idle for",
                     model::duration(i.idle_ms + since).into_any_element(),
                 ),
+            ]);
+            // Your own app is known here, even on a server that isn't told.
+            let own = me.then(|| (env!("CARGO_PKG_VERSION"), crate::os::name()));
+            rows.extend(
+                model::app_rows(i, own)
+                    .into_iter()
+                    .map(|(label, value)| (label, value.into_any_element())),
+            );
+            rows.extend([
                 (
                     "Ping",
                     ping.map_or_else(|| "Measuring…".into(), |p| format!("{p} ms"))
@@ -500,16 +510,11 @@ fn client_info(
                 ),
                 (
                     "Packet loss",
-                    match quality.and_then(|q| q.loss).filter(|_| !me) {
-                        Some(loss) => model::percent(f64::from(loss)),
-                        None => or_none(&|s| {
-                            format!(
-                                "{} sent · {} received",
-                                model::percent(s.loss_sent),
-                                model::percent(s.loss_received)
-                            )
-                        }),
-                    }
+                    model::packet_loss(
+                        stats.as_ref(),
+                        quality.and_then(|q| q.loss).filter(|_| !me),
+                    )
+                    .unwrap_or_else(|| none.to_owned())
                     .into_any_element(),
                 ),
                 (

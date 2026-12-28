@@ -6,12 +6,13 @@
 use super::{
     bookmarks, menus, model,
     screen::VoiceScreen,
+    server_icon::ServerFace,
     session::{Live, ServerState, VoiceSession, checks::Answer},
     style,
 };
 use crate::theme::{self, sp};
 use crate::ui::{
-    Avatar, Button, Count, Icon, IconButton, Keyboard as _, Scrollbar, Spaced,
+    Avatar, Button, Count, Icon, IconButton, Keyboard as _, Scrollbar,
     context_menu::{self, Side},
     overline,
     text_field::TextField,
@@ -676,6 +677,7 @@ impl VoiceScreen {
         let tight = tight(window);
         let session = self.session.read(cx);
         let signal = session.server_signal(&s.address);
+        let icon = session.icon_of(&s.address);
         let label = format!("{}, {}", s.name, menus::state_words(session, &s.address));
         let opened = inside || self.browse.opened.contains(&s.address);
         let known = !s.channels.is_empty();
@@ -728,20 +730,10 @@ impl VoiceScreen {
             .relative()
             .flex_none()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(sp(40.))
-                    .rounded(theme::RADIUS_PANEL)
-                    .bg(theme::OVERLAY)
-                    .child(
-                        Spaced::new(model::server_initials(&s.name))
-                            .font(theme::display_font())
-                            .size(sp(16.))
-                            .line_height(sp(16.))
-                            .tracking(0.04),
-                    ),
+                ServerFace::new(s.name.clone(), 40., 16.)
+                    .icon(icon)
+                    .surface(theme::OVERLAY)
+                    .selector(format!("browse-face-{}", s.address)),
             )
             .children(style::server_mark(&signal, theme::SURFACE));
         let name = div()

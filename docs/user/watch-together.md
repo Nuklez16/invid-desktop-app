@@ -49,7 +49,7 @@ Watch together's controls are:
 - the queue, while something is waiting
 - full screen (Windows)
 
-A screen share's controls show how it is arriving, such as "30 fps · 0% loss · 80 ms delay", with "Poor connection" in amber when it is poor. Then come volume, its own small window, and full screen. In full screen, the title and controls hide after a moment if the pointer doesn't move. F, Escape or a double-click leaves it.
+A screen share's controls show how it is arriving, such as "30 fps · 0.0% loss · 80 ms delay", with "Poor connection" in amber when it is poor. Then come volume, its own small window, and full screen. In full screen, the title and controls hide after a moment if the pointer doesn't move. F, Escape or a double-click leaves it.
 
 In a narrow window, the volume slider goes, and Watch together drops the time too.
 

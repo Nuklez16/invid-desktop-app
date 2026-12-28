@@ -794,6 +794,21 @@ impl Discovery {
         async move { job.await.map_err(|_| Failure::Transport)? }
     }
 
+    /// The icon each bookmark's server had last, from this computer: no
+    /// server is asked.
+    pub fn server_icons(&self) -> impl Future<Output = Vec<crate::server_icon::Kept>> + use<> {
+        let profile = self.profile.clone();
+        let job = (self.runtime).spawn_blocking(move || profile.kept_server_icons());
+        async move { job.await.unwrap_or_default() }
+    }
+
+    /// Deletes the icon kept for the bookmark at `address`: its server has
+    /// none any more.
+    pub fn forget_server_icon(&self, address: &str) {
+        let (profile, address) = (self.profile.clone(), address.to_owned());
+        (self.runtime).spawn_blocking(move || profile.forget_server_icon(&address));
+    }
+
     /// The channel to join on connecting to the bookmark at `address`.
     pub fn default_channel(&self, address: &str) -> Option<String> {
         self.profile
@@ -884,6 +899,7 @@ impl Discovery {
             // Its password was for the server that was there. The next one to
             // answer may be another.
             (profile.forget_password(&address, None)).map_err(|_| Failure::Storage)?;
+            profile.forget_server_icon(&address);
             profile.replace_servers(next).map_err(|_| Failure::Storage)
         });
         async move { job.await.map_err(|_| Failure::Transport)? }

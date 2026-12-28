@@ -5,6 +5,7 @@
 use super::{
     chat::Chat,
     model::{self, Ended, PaneAction, Phase, Ring, Tone},
+    server_icon::ServerFace,
     session::{SessionEvent, Step, VoiceSession},
     style,
     voice_bar::VoiceBar,
@@ -94,6 +95,8 @@ pub enum Ask {
     MemberRoles(u64),
     Permissions(String),
     Bans,
+    /// The server's own icon.
+    ServerIcon,
     /// Making invite links, to a channel or none, and the ones made.
     Invite(Option<String>),
     /// A voice channel's password, before joining it; `error` after the
@@ -160,6 +163,8 @@ pub struct VoiceScreen {
     pub(super) status: Option<Entity<super::status::StatusEditor>>,
     /// The invite dialog's form while it is open.
     pub(super) invite: Option<Entity<super::invites::InviteEditor>>,
+    /// The server icon dialog's state while it is open.
+    pub(super) server_icon: Option<Entity<super::server_icon::IconEditor>>,
     /// The Files dialog's uploads, going or failed.
     pub(super) uploads: Vec<super::files::Upload>,
     /// The uploads going: dropping one's task cancels it in the core.
@@ -377,6 +382,7 @@ impl VoiceScreen {
             channel_form: None,
             status: None,
             invite: None,
+            server_icon: None,
             uploads: Vec::new(),
             upload_tasks: Default::default(),
             next_upload: 0,
@@ -693,6 +699,19 @@ impl VoiceScreen {
             self.invite =
                 Some(cx.new(|cx| super::invites::InviteEditor::new(session, channel, cx)));
         }
+        if ask == Ask::ServerIcon {
+            let session = self.session.clone();
+            let address = session.read(cx).viewed_address();
+            let editor = cx.new(|cx| super::server_icon::IconEditor::new(session, address, cx));
+            cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+            cx.subscribe(&editor, |this, _, _: &super::server_icon::Done, cx| {
+                if this.ask == Some(Ask::ServerIcon) {
+                    this.close_ask(cx);
+                }
+            })
+            .detach();
+            self.server_icon = Some(editor);
+        }
         let form = match &ask {
             Ask::NewChannel(kind, category) => {
                 Some((super::channel_form::Target::New, *kind, category.clone()))
@@ -751,6 +770,7 @@ impl VoiceScreen {
         self.channel_form = None;
         self.status = None;
         self.invite = None;
+        self.server_icon = None;
         cx.notify();
     }
 
@@ -1144,6 +1164,7 @@ impl VoiceScreen {
         let session = self.session.read(cx);
         let name = session.viewed_name();
         let address = session.viewed_address();
+        let picture = session.icon_of(&address);
         let wanted = session.wanted_here().map(|c| c.name.clone());
         let checked = session.checked(&address);
         // Nothing while the first answer is awaited, unless it is asked for.
@@ -1174,12 +1195,7 @@ impl VoiceScreen {
             .rounded(theme::RADIUS_PANEL)
             .bg(theme::SURFACE)
             .text_center()
-            .child(style::tile(
-                model::server_initials(&name),
-                56.,
-                24.,
-                theme::RADIUS_PANEL,
-            ))
+            .child(ServerFace::new(name.clone(), 56., 24.).icon(picture))
             .child(server_title(&name, &address))
             .when_some(online, |d, (words, colour)| {
                 d.child(
@@ -1231,6 +1247,7 @@ impl VoiceScreen {
         let session = self.session.read(cx);
         let name = session.viewed_name();
         let address = session.viewed_address();
+        let icon = session.icon_of(&address);
         let phase = session.phase();
         let Some(view) = model::connection_view(phase.as_ref(), ended.as_ref(), &name, &address)
         else {
@@ -1330,7 +1347,6 @@ impl VoiceScreen {
         };
         let trying = reconnect.as_ref().is_some_and(|r| r.trying);
         let empty_password = self.fields.pane_password.read(cx).value().is_empty();
-        let initials = model::server_initials(&name);
         let card = div()
             .id("vstate")
             .flex()
@@ -1358,20 +1374,9 @@ impl VoiceScreen {
                     .size(theme::sp(72.))
                     .child(style::ring(72., 3., fraction, start, tone))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(theme::sp(52.))
-                            .rounded_full()
-                            .bg(theme::MUTED_FILL)
-                            .child(
-                                crate::ui::Spaced::new(initials)
-                                    .font(theme::display_font())
-                                    .size(theme::sp(20.))
-                                    .line_height(theme::sp(20.))
-                                    .tracking(0.04),
-                            ),
+                        ServerFace::new(name.clone(), 52., 20.)
+                            .icon(icon)
+                            .radius(theme::RADIUS_PILL),
                     )
                     .child(
                         div()

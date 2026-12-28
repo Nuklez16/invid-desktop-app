@@ -244,7 +244,7 @@ fn debug_diagnostics(
         ));
     }
     if let Some(stats) = view.community.stats {
-        text.push_str(&format!("\nTransport\nBytes sent: {}\nBytes received: {}\nSend rate: {:.0} B/s\nReceive rate: {:.0} B/s\nSend loss: {:.2}%\nReceive loss: {:.2}%\nVoice bitrate: {} bps\n", stats.bytes_sent, stats.bytes_received, stats.rate_sent, stats.rate_received, stats.loss_sent, stats.loss_received, stats.voice_bitrate));
+        text.push_str(&format!("\nTransport\nBytes sent: {}\nBytes received: {}\nSend rate: {:.0} B/s\nReceive rate: {:.0} B/s\nSend loss: {:.1}%\nReceive loss: {:.1}%\nVoice bitrate: {} bps\n", stats.bytes_sent, stats.bytes_received, stats.rate_sent, stats.rate_received, stats.loss_sent, stats.loss_received, stats.voice_bitrate));
     }
     text.push_str(&protection_lines(&view.community.developer));
     text

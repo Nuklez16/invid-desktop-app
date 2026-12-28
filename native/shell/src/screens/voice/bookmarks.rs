@@ -4,10 +4,9 @@
 //! tree. Folders, order and default channels stay on this computer; the
 //! name and address sync with the account.
 use super::{
-    model,
     screen::{ConfirmRun, VoiceScreen},
+    server_icon::ServerFace,
     session::VoiceSession,
-    style,
 };
 use crate::theme::{self, sp};
 use crate::ui::{
@@ -1254,7 +1253,7 @@ impl VoiceScreen {
             .py(sp(6.))
             .rounded(theme::RADIUS_CONTROL)
             .bg(theme::OVERLAY)
-            .child(style::tile("?", 28., 12., theme::RADIUS_CONTROL))
+            .child(ServerFace::new("?", 28., 12.).radius(theme::RADIUS_CONTROL))
             .child(
                 div()
                     .flex()
@@ -1280,6 +1279,7 @@ impl VoiceScreen {
         let session = self.session.read(cx);
         let saved = session.saved[i].clone();
         let label = saved.label().to_owned();
+        let icon = session.icon_of(&saved.address);
         let live = (session.connection(&saved.address)).is_some_and(|l| l.phase.is_none());
         let selected =
             !self.manager.draft && self.manager.selected.as_ref() == Some(&saved.address);
@@ -1366,12 +1366,11 @@ impl VoiceScreen {
                 div()
                     .relative()
                     .flex_none()
-                    .child(style::tile(
-                        model::server_initials(&label),
-                        28.,
-                        12.,
-                        theme::RADIUS_CONTROL,
-                    ))
+                    .child(
+                        ServerFace::new(label.to_string(), 28., 12.)
+                            .icon(icon)
+                            .radius(theme::RADIUS_CONTROL),
+                    )
                     .when(live, |d| {
                         d.child(
                             div()
@@ -1564,21 +1563,10 @@ impl VoiceScreen {
         let mut out = Vec::new();
 
         // The header: tile, name, address, badges, Connect.
-        let tile = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .size(sp(56.))
-            .rounded(theme::RADIUS_PANEL)
-            .bg(theme::OVERLAY)
-            .child(
-                Spaced::new(model::server_initials(&label))
-                    .font(theme::display_font())
-                    .weight(FontWeight::EXTRA_BOLD)
-                    .size(sp(22.))
-                    .tracking(0.04),
-            );
+        let tile = ServerFace::new(label.to_string(), 56., 22.)
+            .icon(session.icon_of(&address))
+            .weight(FontWeight::EXTRA_BOLD)
+            .surface(theme::OVERLAY);
         let mut badges = div()
             .flex()
             .flex_wrap()

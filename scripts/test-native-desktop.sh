@@ -117,6 +117,13 @@ if grep -q '"voice.record"' "$server/native/control/src/permissions.rs"; then
 else
   echo 'Skipping recording and priority speakers: the server checkout predates them.'
 fi
+# The server's own icon needs Voice Server 1.10.0 or later.
+if grep -q '"server.icon"' "$server/native/control/src/discovery.rs"; then
+  node native/core/tests/icon.mjs "$control" "$probes/icon_probe"
+  check_keyring
+else
+  echo 'Skipping the server icon: the server checkout predates it.'
+fi
 # And whispers, judged by the sound each engine plays.
 if grep -q '"voice.whisper"' "$server/native/control/src/permissions.rs"; then
   node native/core/tests/whisper.mjs "$control" "$probes/whisper_probe"

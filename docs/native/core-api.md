@@ -39,8 +39,9 @@ each answer.
 | Away message | `Request::AwayMessage` (saved) + `Command::Away` |
 | Voice on another device, take it back | `Community::elsewhere`; `Command::Join(channel)` |
 | Typing | `Request::Typing(channel)`; `Community::typing_in(channel)` |
+| A server's own icon | `ServerInfo::icon` (`/api/server-icon?v=n`, on servers with `server.icon`); `Command::picture(ServerPicture::Icon(path))`, always square. Fetching it keeps it for the bookmark in `native-server-icons-v1/`: `Discovery::server_icons()` reads those, asking no server, and `forget_server_icon(address)` deletes one. Set or remove: `server_icon::Picked::open(path)`, then `Command::server_icon(Some(picked) or None)`, whose error is for the person. Needs `server.manage` |
 | Custom emoji, category pictures | `Community::emojis`, `category_images`; `Command::picture(ServerPicture)` |
-| Client info | `Request::Info(user)` → `Community::info` (`MemberInfo::stats`) |
+| Client info | `Request::Info(user)` → `Community::info` (`MemberInfo::stats`: network loss over the last 10 s, rates over the last second). `version` and `os` are what their app told a server that lists `client.info`; the shell says what this app is with `client_info::introduce(version, os)` at startup, and each Connection tells such a server once |
 
 ## Connection
 

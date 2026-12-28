@@ -126,6 +126,7 @@ fn main() -> ExitCode {
             None
         }
     };
+    invid_core::client_info::introduce(env!("CARGO_PKG_VERSION"), invid_shell::os::name());
     let installed = custom_root.is_none();
     let updates = update::Gate::new(installed, recovering, link);
     // Only the registered install, never a copy run from elsewhere.

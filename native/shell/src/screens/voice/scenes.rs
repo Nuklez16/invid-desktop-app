@@ -27,6 +27,9 @@ pub const SCENES: &[&str] = &[
     "voice-kicked",
     "voice-files",
     "voice-client-info",
+    // One's own, and someone's with the longest version and system.
+    "voice-client-info-self",
+    "voice-client-info-long",
     "voice-create-category",
     "voice-audio-mode",
     "voice-category-member",
@@ -1173,6 +1176,8 @@ fn nicknamed_view() -> View {
         ping: Some(24),
         devices: Some(1),
         stats: None,
+        version: None,
+        os: None,
     });
     view
 }
@@ -1573,6 +1578,8 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         }
         "voice-member-menu"
         | "voice-client-info"
+        | "voice-client-info-self"
+        | "voice-client-info-long"
         | "voice-files"
         | "voice-holding-member"
         | "voice-settings-capture"
@@ -1638,9 +1645,11 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                 }
                 _ => {
                     log_badge(&mut view, 6);
+                    let own = state == "voice-client-info-self";
+                    let long = state == "voice-client-info-long";
                     view.community.info = Some(MemberInfo {
-                        id: BEN,
-                        username: "ben".into(),
+                        id: if own { ANA } else { BEN },
+                        username: if own { "ana" } else { "ben" }.into(),
                         admin: false,
                         channel_id: Some("lobby".into()),
                         connected_ms: 8_000,
@@ -1654,8 +1663,19 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                             rate_sent: 18_125.,
                             rate_received: 18_125.,
                             loss_sent: 0.,
-                            loss_received: 0.,
+                            loss_received: if long { 12.5 } else { 0.4 },
                             voice_bitrate: 64_000,
+                        }),
+                        version: Some(if long {
+                            "1.13.0-preview.20261228.1234567".into()
+                        } else {
+                            "1.13.0".into()
+                        }),
+                        os: Some(if long {
+                            "Red Hat Enterprise Linux for Scientific Computing Workstation 9."
+                                .into()
+                        } else {
+                            "Windows 11 24H2".into()
                         }),
                     });
                 }
@@ -2280,6 +2300,8 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
             "voice-member-menu"
             | "voice-files"
             | "voice-client-info"
+            | "voice-client-info-self"
+            | "voice-client-info-long"
             | "voice-holding-member"
             | "voice-category-folded"
             | "voice-channel-drag"
@@ -2735,6 +2757,8 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             s.open_ask(Ask::Files("lobby".into()), window, cx);
             toast::show(Toast::done("Downloaded tuesday demo.txt", ""), cx);
         }
+        "voice-client-info-self" => s.open_ask(Ask::Info(ANA), window, cx),
+        "voice-client-info-long" => s.open_ask(Ask::Info(BEN), window, cx),
         "voice-client-info" => {
             s.open_ask(Ask::Info(BEN), window, cx);
             toast::show(Toast::done("Downloaded tuesday demo.txt", ""), cx);
@@ -2896,6 +2920,26 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             let key = format!("rail-server-{address}").into();
             let side = crate::ui::context_menu::Side::Beside;
             crate::ui::context_menu::open_beside_button(key, side, items, false, window, cx);
+        }
+        "server-icon" | "server-icon-empty" | "server-icon-chosen" | "server-icon-error" => {
+            s.open_ask(Ask::ServerIcon, window, cx);
+            let Some(editor) = s.server_icon.clone() else {
+                return;
+            };
+            use invid_core::server_icon::{MAX_BYTES, Picked};
+            let file = match state {
+                // Wide, so its middle shows.
+                "server-icon-chosen" => super::fixtures::server_icon_file(1, 400, 240),
+                "server-icon-error" => {
+                    let mut large = super::fixtures::server_icon_file(1, 64, 64);
+                    large.resize(MAX_BYTES + 1, 0);
+                    large
+                }
+                _ => return,
+            };
+            editor.update(cx, |e, cx| {
+                e.chosen("team-badge.png".into(), Picked::new(file), cx)
+            });
         }
         "invite-new" | "invite-list" => s.open_ask(Ask::Invite(None), window, cx),
         "invite-made" | "invite-made-local" | "invite-made-direct" => {

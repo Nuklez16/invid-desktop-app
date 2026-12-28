@@ -216,6 +216,12 @@ raised toolbar show. `voice-composer-formatting` is the message box with a
 draft that has every kind, and `voice-composer-formatting-off` the same draft
 with the setting off.
 
+Server icons: `rail-icons` (icons and initials with every mark over them),
+`browse-icons`, `voice-bookmarks-icons`, and the dialog in `server-icon`,
+`server-icon-empty`, `server-icon-chosen` and `server-icon-error`. A server's
+face is always `voice::server_icon::ServerFace`, given
+`VoiceSession::icon_of(address)`; never draw initials for one by hand.
+
 Server passwords: `voice-connect-password` (the connect dialog asked for one,
 with saving it ticked), `voice-bookmarks-password` (one saved) and
 `voice-bookmarks-password-refused`. In `rail`, Work has unread messages and

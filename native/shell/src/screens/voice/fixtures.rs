@@ -119,6 +119,7 @@ pub fn server_view() -> View {
                 "categories".into(),
             ],
             address: None,
+            icon: None,
         },
         service: Service::Running,
         roles: vec![Role {
@@ -405,6 +406,7 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
         "voice-connect-password" => (servers(), None, None),
         "voice-saved" => (servers(), None, None),
         "voice-bookmarks"
+        | "voice-bookmarks-icons"
         | "voice-bookmarks-conflict"
         | "voice-bookmarks-password"
         | "voice-bookmarks-password-refused" => {
@@ -562,13 +564,21 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
         });
     }
     if state.starts_with("voice-bookmarks") {
-        entity.update(cx, |s, _| s.bookmarks = bookmarks(state));
+        entity.update(cx, |s, _| {
+            s.bookmarks = bookmarks(state);
+            if state == "voice-bookmarks-icons" {
+                for (kind, i) in [0, 2].into_iter().enumerate() {
+                    let address = s.saved[i].address.clone();
+                    s.fixture_icon(&address, server_icon(kind));
+                }
+            }
+        });
     }
     entity
 }
 
 /// The states of the server rail and All servers.
-const RAIL_STATES: [&str; 12] = [
+const RAIL_STATES: [&str; 18] = [
     "voice-look",
     "voice-look-channel",
     "rail",
@@ -581,7 +591,61 @@ const RAIL_STATES: [&str; 12] = [
     "browse-no-match",
     "server-menu",
     "server-menu-connected",
+    "rail-icons",
+    "browse-icons",
+    "server-icon",
+    "server-icon-empty",
+    "server-icon-chosen",
+    "server-icon-error",
 ];
+
+/// A made-up server icon in RGBA: 0 is a ring, 1 a diamond, 2 has clear
+/// corners, and any other is a cross.
+fn icon_pixels(kind: usize, width: u32, height: u32) -> image::RgbaImage {
+    let side = width.min(height) as f32;
+    image::RgbaImage::from_fn(width, height, |x, y| {
+        let (dx, dy) = (
+            (x as f32 + 0.5 - width as f32 / 2.) / side,
+            (y as f32 + 0.5 - height as f32 / 2.) / side,
+        );
+        let far = (dx * dx + dy * dy).sqrt();
+        let (mark, back) = match kind {
+            0 => ((0.2..0.31).contains(&far), [0xd9, 0x5b, 0x1e]),
+            1 => (dx.abs() + dy.abs() < 0.28, [0x0f, 0x76, 0x7e]),
+            2 => (far < 0.16, [0x7c, 0x4d, 0xd8]),
+            _ => (
+                dx.abs().min(dy.abs()) < 0.07 && far < 0.3,
+                [0x2c, 0x8f, 0x4e],
+            ),
+        };
+        let shade = 1.1 - 0.35 * (y as f32 / height as f32);
+        let [r, g, b] = back.map(|c: u8| (f32::from(c) * shade).min(255.) as u8);
+        let alpha = if kind == 2 && far > 0.46 { 0 } else { 255 };
+        image::Rgba(if mark {
+            [250, 250, 250, 255]
+        } else {
+            [r, g, b, alpha]
+        })
+    })
+}
+
+/// A made-up server icon, as the window draws it.
+pub fn server_icon(kind: usize) -> Arc<gpui::RenderImage> {
+    let mut pixels = icon_pixels(kind, 256, 256);
+    for pixel in pixels.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Arc::new(gpui::RenderImage::new([image::Frame::new(pixels)]))
+}
+
+/// One as a PNG file, to choose.
+pub fn server_icon_file(kind: usize, width: u32, height: u32) -> Vec<u8> {
+    let mut file = std::io::Cursor::new(Vec::new());
+    icon_pixels(kind, width, height)
+        .write_to(&mut file, image::ImageFormat::Png)
+        .expect("a PNG");
+    file.into_inner()
+}
 
 /// The servers of the design, by address.
 pub const COMMS: &str = "voice.invid.au";
@@ -764,6 +828,23 @@ fn rail_session(state: &str, cx: &mut gpui::Context<VoiceSession>) -> VoiceSessi
             s.fixture_check(HOME, Answer::Online { online: 4, of: 10 });
             s.fixture_check(WORK, Answer::Online { online: 0, of: 50 });
         }
+    }
+    if state == "rail-icons" {
+        // In voice, with mentions, lost for good and with unread messages;
+        // the two others have none.
+        let why = Ended::GaveUp("The connection timed out.".into());
+        s.fixture_live_gone(SCRIMS);
+        s.fixture_ended(end(SCRIMS, "Scrim server", why, false));
+    }
+    if matches!(state, "rail-icons" | "browse-icons" | "server-icon") {
+        for (kind, address) in [COMMS, CUP, SCRIMS, WORK].into_iter().enumerate() {
+            s.fixture_icon(address, server_icon(kind));
+        }
+    } else if state.starts_with("server-icon")
+        && let Some(view) = s.fixture_view(COMMS)
+    {
+        let features = &mut view.community.server.features;
+        features.push(invid_core::server_icon::FEATURE.into());
     }
     let on_screen = if state.starts_with("voice-look") {
         HOME
@@ -1015,7 +1096,7 @@ pub(super) fn watch_view(state: &str) -> invid_core::watch::View {
 }
 
 /// The voice states the preview can show.
-pub const STATES: [&str; 43] = [
+pub const STATES: [&str; 50] = [
     "voice-watch",
     "voice-watch-queue",
     "voice-watch-viewer",
@@ -1039,8 +1120,15 @@ pub const STATES: [&str; 43] = [
     "browse-problems",
     "browse-empty",
     "browse-no-match",
+    "browse-icons",
+    "rail-icons",
     "server-menu",
     "server-menu-connected",
+    "server-icon",
+    "server-icon-empty",
+    "server-icon-chosen",
+    "server-icon-error",
+    "voice-bookmarks-icons",
     "voice-saved",
     "voice-server",
     "voice-share",

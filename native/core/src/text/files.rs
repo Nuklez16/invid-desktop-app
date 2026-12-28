@@ -277,6 +277,30 @@ impl Endpoint {
         B: hyper::body::Body<Data = Bytes> + Send + 'static,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
+        match self.answer(builder, body, limit).await {
+            Some((status, bytes)) if status.is_success() => Ok(bytes),
+            Some((status, _)) if status.as_u16() == 413 => {
+                fail("The file is too large for this server.")
+            }
+            Some((status, _)) if status.as_u16() == 429 => {
+                fail("Too many uploads. Try again in a minute.")
+            }
+            _ => fail("The file transfer failed."),
+        }
+    }
+
+    /// Sends a request with the session's token and gives the server's
+    /// answer, whatever its status; None when there was none.
+    async fn answer<B>(
+        &self,
+        builder: hyper::http::request::Builder,
+        body: B,
+        limit: usize,
+    ) -> Option<(hyper::StatusCode, Bytes)>
+    where
+        B: hyper::body::Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         let builder = builder.header("Authorization", format!("Bearer {}", self.token.as_str()));
         let job = crate::discovery::http_body(
             &self.host,
@@ -286,17 +310,34 @@ impl Endpoint {
             body,
             limit,
         );
-        match tokio::time::timeout(Duration::from_secs(120), job).await {
-            Ok(Ok((status, bytes, ..))) if status.is_success() => Ok(bytes),
-            Ok(Ok((status, ..))) if status.as_u16() == 413 => {
-                fail("The file is too large for this server.")
-            }
-            Ok(Ok((status, ..))) if status.as_u16() == 429 => {
-                fail("Too many uploads. Try again in a minute.")
-            }
-            _ => fail("The file transfer failed."),
+        let (status, bytes, ..) = tokio::time::timeout(Duration::from_secs(120), job)
+            .await
+            .ok()?
+            .ok()?;
+        Some((status, bytes))
+    }
+    /// Sets the server's icon, or removes it with None. The error is in
+    /// words for the person.
+    pub(super) async fn server_icon(
+        &self,
+        picked: Option<crate::server_icon::Picked>,
+    ) -> Result<()> {
+        use crate::server_icon::{ROUTE, UNREACHED, refusal};
+        let (builder, body) = match &picked {
+            Some(picked) => (
+                Request::put(ROUTE).header("Content-Type", picked.mime()),
+                Bytes::copy_from_slice(picked.bytes()),
+            ),
+            None => (Request::delete(ROUTE), Bytes::new()),
+        };
+        let body = http_body_util::Full::new(body);
+        match self.answer(builder, body, 65536).await {
+            Some((status, _)) if status.is_success() => Ok(()),
+            Some((status, reply)) => fail(&refusal(status.as_u16(), &reply)),
+            None => fail(UNREACHED),
         }
     }
+
     /// Uploads the files in turn; `progress` hears of each as
     /// `(index, bytes sent, bytes in all)`.
     pub(super) async fn upload(

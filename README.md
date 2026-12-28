@@ -15,6 +15,7 @@ Further reading:
 - [Native app](docs/native/README.md): the native workspace, its screens and test evidence, and [the interface guide](docs/native/ui.md).
 - [Windows updates and installers](docs/deployment/windows-updates.md): release flow, the update feed and Invid.au Setup.
 - [Your voice servers](docs/user/servers.md): staying connected to several, and what the rail's marks mean. The other user guides are beside it.
+- [Server icons](docs/user/server-icon.md): changing a server's icon, and which pictures work best.
 - [Decision records](docs/adr/) and the [glossary](GLOSSARY.md).
 
 ## Security
