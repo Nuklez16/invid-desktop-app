@@ -126,7 +126,7 @@ pub struct SavedLine {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Slot(String);
 
-fn hashed(text: &str) -> String {
+pub(crate) fn hashed(text: &str) -> String {
     let digest = digest::digest(&digest::SHA256, text.as_bytes());
     (digest.as_ref()[..16].iter())
         .map(|b| format!("{b:02x}"))

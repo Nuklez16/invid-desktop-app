@@ -4,7 +4,7 @@
 //! The server decides; this only hides what it would refuse.
 mod kept;
 mod log;
-pub(crate) use kept::{Held as HeldLogs, Saver};
+pub(crate) use kept::{Held as HeldLogs, Saver, hashed};
 pub use kept::{Keep, MAX_LINES, SavedLine};
 pub(crate) use log::Carried;
 pub use log::{Happened, LogEntry, LogKind, LogPreferences, LogWho, ServerLog};

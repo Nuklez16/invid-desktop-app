@@ -28,6 +28,7 @@ mod pins;
 pub mod profile_preview;
 pub mod reconnect;
 pub mod recording;
+pub mod server_icon;
 pub mod server_password;
 pub mod session;
 pub mod settings;

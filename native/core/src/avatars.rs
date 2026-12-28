@@ -105,7 +105,44 @@ pub(crate) fn preview_source(data: &[u8]) -> Result<Avatar, Error> {
     bounded(data, 5 * 1024 * 1024, 4096, 960)
 }
 
+/// Decode a server's icon: the square in the middle of the picture, at most
+/// `SIZE` a side.
+pub fn icon(data: &[u8]) -> Result<Avatar, Error> {
+    let image = open(data, MAX_BYTES, MAX_SIDE)?;
+    let side = image.width().min(image.height());
+    let image = if image.width() != image.height() || side > SIZE {
+        let side = side.min(SIZE);
+        image.resize_to_fill(side, side, image::imageops::FilterType::Triangle)
+    } else {
+        image
+    };
+    Ok(pixels(image))
+}
+
+/// The square in the middle of a picture, at most `side` a side; None when
+/// it is that already.
+pub(crate) fn squared(data: &[u8], side: u32) -> Result<Option<image::RgbaImage>, Error> {
+    let image = open(data, MAX_BYTES, MAX_SIDE)?;
+    let (width, height) = (image.width(), image.height());
+    if width == height && width <= side {
+        return Ok(None);
+    }
+    let side = side.min(width).min(height);
+    let filter = image::imageops::FilterType::Lanczos3;
+    Ok(Some(image.resize_to_fill(side, side, filter).into_rgba8()))
+}
+
 fn bounded(data: &[u8], max_bytes: usize, max_side: u32, out: u32) -> Result<Avatar, Error> {
+    let image = open(data, max_bytes, max_side)?;
+    Ok(pixels(if image.width() > out || image.height() > out {
+        image.thumbnail(out, out)
+    } else {
+        image
+    }))
+}
+
+/// A picture of a type read here, decoded within bounds.
+fn open(data: &[u8], max_bytes: usize, max_side: u32) -> Result<image::DynamicImage, Error> {
     use image::{ImageFormat, ImageReader, Limits};
     if data.len() > max_bytes {
         return Err(Error::Invalid);
@@ -131,18 +168,17 @@ fn bounded(data: &[u8], max_bytes: usize, max_side: u32, out: u32) -> Result<Ava
     if image.width() == 0 || image.height() == 0 {
         return Err(Error::Invalid);
     }
-    let image = if image.width() > out || image.height() > out {
-        image.thumbnail(out, out)
-    } else {
-        image
-    };
+    Ok(image)
+}
+
+fn pixels(image: image::DynamicImage) -> Avatar {
     let rgba = image.into_rgba8();
     let (width, height) = rgba.dimensions();
-    Ok(Avatar {
+    Avatar {
         width,
         height,
         rgba: rgba.into_raw().into(),
-    })
+    }
 }
 
 enum Entry {

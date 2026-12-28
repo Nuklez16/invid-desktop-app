@@ -215,6 +215,7 @@ fn scope(command: &Command) -> Scope {
         | Command::ClearSearch
         | Command::Notify(_)
         | Command::Picture(..)
+        | Command::ServerIcon(..)
         | Command::Media(..)
         | Command::ActText(..)
         | Command::Poll(..)
@@ -268,6 +269,7 @@ fn kind(command: &Command) -> &'static str {
         Command::MarkChannelRead(_) => "mark read",
         Command::Notify(_) => "notify",
         Command::Picture(..) => "picture",
+        Command::ServerIcon(..) => "server icon",
         Command::ClearSearch => "clear search",
         Command::WatchFiles(_) => "files",
         _ => "other",

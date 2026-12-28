@@ -355,13 +355,17 @@ fn kind_of(kind: &str) -> Option<MediaKind> {
     }
 }
 
-/// A picture the server holds for everyone: a custom emoji or a category's.
+/// A picture the server holds for everyone: a custom emoji, a category's or
+/// its own icon.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ServerPicture {
     /// `community::Emoji::id`.
     Emoji(String),
     /// A path from `Community::category_images`.
     Category(String),
+    /// `community::ServerInfo::icon`. Always square, and kept for the
+    /// bookmark on this computer once fetched (`Discovery::server_icons`).
+    Icon(String),
 }
 
 impl ServerPicture {
@@ -369,6 +373,7 @@ impl ServerPicture {
         match self {
             Self::Emoji(id) => files::valid_id(id).then(|| format!("/api/emojis/{id}")),
             Self::Category(path) => crate::community::category_image(&json!(path)),
+            Self::Icon(path) => crate::server_icon::path(&json!(path)),
         }
     }
 }
@@ -529,6 +534,11 @@ pub enum Request {
     Picture(
         ServerPicture,
         oneshot::Sender<std::result::Result<Arc<crate::avatars::Avatar>, String>>,
+    ),
+    /// Set the server's icon, or remove it.
+    ServerIcon(
+        Option<crate::server_icon::Picked>,
+        oneshot::Sender<std::result::Result<(), String>>,
     ),
     /// An attachment of a message in the open channel, decrypted in memory.
     Media(
@@ -1492,6 +1502,7 @@ impl Text {
                     let _ = answer.send(Err("This picture is unavailable.".into()));
                     return;
                 };
+                let (wanted, kept_as) = (picture.clone(), path.clone());
                 self.spawn(async move {
                     let result = async {
                         let request = hyper::Request::get(path);
@@ -1499,7 +1510,18 @@ impl Text {
                             .media
                             .request(request, Default::default(), crate::avatars::MAX_BYTES)
                             .await?;
-                        let decoded = blocking(move || crate::avatars::decode(&bytes)).await?;
+                        let icon = matches!(wanted, ServerPicture::Icon(_));
+                        let decoded = if icon {
+                            let shared = shared.clone();
+                            blocking(move || {
+                                let picture = crate::avatars::icon(&bytes)?;
+                                shared.keep_icon(&kept_as, &bytes);
+                                Ok(picture)
+                            })
+                            .await?
+                        } else {
+                            blocking(move || crate::avatars::decode(&bytes)).await?
+                        };
                         decoded
                             .map(Arc::new)
                             .map_err(|_| Fail("This picture cannot be shown.".into()))
@@ -1516,6 +1538,10 @@ impl Text {
                     let _ = answer.send(result.map_err(|Fail(e)| e));
                 });
             }
+            Request::ServerIcon(picked, answer) => self.spawn(async move {
+                let result = shared.media.server_icon(picked).await;
+                let _ = answer.send(result.map_err(|Fail(e)| e));
+            }),
             Request::Media(channel, id, index, answer) => {
                 let key = (channel.clone(), id, index);
                 let cached = (shared.cache.lock().unwrap_or_else(|p| p.into_inner())).get(&key);
@@ -1748,6 +1774,17 @@ impl Negotiation {
 }
 
 impl Shared {
+    /// Keeps the server's icon for its bookmark, to show while it isn't
+    /// connected.
+    fn keep_icon(&self, path: &str, bytes: &[u8]) {
+        let address = self.slot.split('\0').next().unwrap_or_default();
+        if let Some(profile) = &self.profile
+            && let Err(error) = profile.keep_server_icon(address, &self.server, path, bytes)
+        {
+            eprintln!("Invid Desktop couldn't keep a server's icon: {error}");
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }

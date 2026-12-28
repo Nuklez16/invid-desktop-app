@@ -53,30 +53,6 @@ pub fn with_alpha(mut colour: Rgba, a: f32) -> Rgba {
     colour
 }
 
-/// `.vtile`: a square standing for a server, with its initials.
-pub fn tile(
-    initials: impl Into<SharedString>,
-    side: f32,
-    font: f32,
-    radius: gpui::Rems,
-) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(theme::sp(side))
-        .rounded(radius)
-        .bg(theme::MUTED_FILL)
-        .child(
-            crate::ui::Spaced::new(initials)
-                .font(theme::display_font())
-                .size(theme::sp(font))
-                .line_height(theme::sp(font))
-                .tracking(0.04),
-        )
-}
-
 /// An icon with 1.0.0's slash across it (`OffIcon`), the slash ringed in
 /// the surface it sits on.
 pub fn off_icon(

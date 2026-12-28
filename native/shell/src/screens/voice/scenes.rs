@@ -2921,6 +2921,26 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             let side = crate::ui::context_menu::Side::Beside;
             crate::ui::context_menu::open_beside_button(key, side, items, false, window, cx);
         }
+        "server-icon" | "server-icon-empty" | "server-icon-chosen" | "server-icon-error" => {
+            s.open_ask(Ask::ServerIcon, window, cx);
+            let Some(editor) = s.server_icon.clone() else {
+                return;
+            };
+            use invid_core::server_icon::{MAX_BYTES, Picked};
+            let file = match state {
+                // Wide, so its middle shows.
+                "server-icon-chosen" => super::fixtures::server_icon_file(1, 400, 240),
+                "server-icon-error" => {
+                    let mut large = super::fixtures::server_icon_file(1, 64, 64);
+                    large.resize(MAX_BYTES + 1, 0);
+                    large
+                }
+                _ => return,
+            };
+            editor.update(cx, |e, cx| {
+                e.chosen("team-badge.png".into(), Picked::new(file), cx)
+            });
+        }
         "invite-new" | "invite-list" => s.open_ask(Ask::Invite(None), window, cx),
         "invite-made" | "invite-made-local" | "invite-made-direct" => {
             s.open_ask(Ask::Invite(Some("lobby".into())), window, cx);

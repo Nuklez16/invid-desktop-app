@@ -334,6 +334,16 @@ pub fn server_items(
     if let Some(view) = session.connection(address).and_then(Live::now) {
         let standing = &view.board.standing;
         let mut manage = Vec::new();
+        if super::server_icon::may_change(view) {
+            manage.push(act(
+                "Change server icon…",
+                "image",
+                |s, address, w, cx| {
+                    s.go_to_server(address, cx);
+                    s.open_ask(Ask::ServerIcon, w, cx);
+                },
+            ));
+        }
         if model::has(standing, "role.manage") {
             manage.push(act("Roles", "shield_person", |s, address, w, cx| {
                 s.go_to_server(address, cx);
@@ -998,6 +1008,50 @@ mod tests {
         );
         // Its bookmark went while the menu was about to open.
         assert!(labels(&screen, "gone.example", cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn changing_the_icon_needs_the_feature_the_permission_and_a_connection(
+        cx: &mut TestAppContext,
+    ) {
+        use super::super::fixtures::{CUP, HOME};
+        use invid_core::server_icon::{FEATURE, MANAGE};
+        let (screen, cx) = screen("rail", cx);
+        let offered = |address: &str, cx: &mut gpui::VisualTestContext| {
+            labels(&screen, address, cx).contains(&"Change server icon…".to_owned())
+        };
+        for (feature, permission, admin, shown) in [
+            (false, None, false, false),
+            (false, Some(MANAGE), true, false),
+            (true, None, false, false),
+            (true, Some("role.manage"), false, false),
+            (true, Some(MANAGE), false, true),
+            (true, Some("*"), false, true),
+            (true, None, true, true),
+        ] {
+            screen.update(cx, |s, cx| {
+                s.session.update(cx, |s, _| {
+                    let view = s.fixture_view(CUP).unwrap();
+                    let features = &mut view.community.server.features;
+                    features.retain(|f| f != FEATURE);
+                    if feature {
+                        features.push(FEATURE.into());
+                    }
+                    view.board.standing.admin = admin;
+                    view.board.standing.permissions =
+                        permission.map(String::from).into_iter().collect();
+                })
+            });
+            let case = (feature, permission, admin);
+            assert_eq!(offered(CUP, cx), shown, "{case:?}");
+        }
+        // Not while it is being won back, nor of one that isn't connected.
+        screen.update(cx, |s, cx| {
+            s.session.update(cx, |s, cx| {
+                s.apply(CUP, Some(invid_core::session::Update::Reconnecting(1)), cx);
+            })
+        });
+        assert!(!offered(CUP, cx) && !offered(HOME, cx));
     }
 
     #[gpui::test]
