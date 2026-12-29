@@ -4,11 +4,19 @@
 //! never the text. What is formatted comes from [`markup::marks`], the pass
 //! the sent message is read with.
 //!
-//! [`attach`] gives a field all of it, following the one switch, Show
-//! formatting as you type. Direct messages have no formatting: never attach
-//! their fields.
+//! A mention shows as it will in the message: `<@12>` as the person's name
+//! in the mention's look, one unit to the caret (`prompt::Token`). It does
+//! with formatting turned off too, as an id says nothing to anyone.
+//!
+//! [`attach`] gives a field all of it, formatting following the one switch,
+//! Show formatting as you type. Direct messages have no formatting: never
+//! attach their fields.
 use crate::{
-    screens::voice::style,
+    prompt::Token,
+    screens::voice::{
+        lines::{self, Piece},
+        style,
+    },
     theme,
     ui::{FieldEvent, FieldStyle, Switch, TextField, Toast, toast},
 };
@@ -17,11 +25,14 @@ use invid_core::{
     migration::NativeProfile,
     text::{
         MAX_BODY,
-        highlight::{Token, highlight},
+        highlight::{Token as Code, highlight},
         markup::{self, Mark},
     },
 };
-use std::{ops::Range, sync::Arc};
+use std::{ops::Range, rc::Rc, sync::Arc};
+
+/// How a mention reads, `@` and all; None while that can't be told.
+pub type Names = Rc<dyn Fn(&Piece, &App) -> Option<String>>;
 
 /// The choice, and where it is saved.
 struct Formatting {
@@ -87,30 +98,121 @@ pub fn switch(cx: &App) -> AnyElement {
 
 /// Draws `field`'s text with its formatting from now on, and makes Enter add
 /// a line inside a code block whose closing fence isn't typed yet (whether or
-/// not formatting is shown).
-pub fn attach(field: &Entity<TextField>, cx: &mut App) {
+/// not formatting is shown). Mentions show as `names` has them; call
+/// [`rename`] when names may have changed.
+pub fn attach(field: &Entity<TextField>, names: Names, cx: &mut App) {
     cx.default_global::<Formatting>();
+    let now = names.clone();
     field.update(cx, |field, cx| {
         field.set_newline_rule(markup::in_open_fence);
-        cx.observe_global::<Formatting>(draw).detach();
+        let names = names.clone();
+        cx.observe_global::<Formatting>(move |field, cx| draw(field, &names, cx))
+            .detach();
         // It may hold text already, such as a draft.
-        draw(field, cx);
+        draw(field, &now, cx);
     });
-    cx.subscribe(field, |field, event, cx| {
+    cx.subscribe(field, move |field, event, cx| {
         if matches!(event, FieldEvent::Changed) {
-            field.update(cx, draw);
+            field.update(cx, |field, cx| draw(field, &names, cx));
         }
     })
     .detach();
 }
 
-fn draw(field: &mut TextField, cx: &mut Context<TextField>) {
-    let styles = if enabled(cx) {
-        styles(field.value())
+/// Shows the mentions in an attached field by the names they have now.
+pub fn rename(field: &Entity<TextField>, names: &Names, cx: &mut App) {
+    if field.read(cx).value().contains("<@") {
+        field.update(cx, |field, cx| draw(field, names, cx));
+    }
+}
+
+fn draw(field: &mut TextField, names: &Names, cx: &mut Context<TextField>) {
+    let body = field.value();
+    let mentions = mentions(body);
+    let formatted = if enabled(cx) {
+        styles(body)
     } else {
         Vec::new()
     };
+    // Everyone and here read as they are typed.
+    let tokens = (mentions.iter())
+        .filter(|(_, piece)| matches!(piece, Piece::User(_) | Piece::Role(_)))
+        .filter_map(|(range, piece)| {
+            Some(Token {
+                range: range.clone(),
+                shown: names(piece, cx)?,
+            })
+        })
+        .collect();
+    let mentions = mentions.into_iter().map(|(range, _)| range);
+    let styles = with_mentions(formatted, mentions);
+    field.set_tokens(tokens, cx);
     field.set_styles(styles, cx);
+}
+
+/// The mentions in `body` as typed, and where: those the sent message
+/// shows, so none in code.
+fn mentions(body: &str) -> Vec<(Range<usize>, Piece)> {
+    if !body.contains('@') {
+        return Vec::new();
+    }
+    let from = body.len() - body.trim_start().len();
+    let mut out = Vec::new();
+    for (range, mark) in markup::marks(&body[from..]) {
+        let (Mark::Text(style) | Mark::Quote(style)) = mark else {
+            continue;
+        };
+        if style.code {
+            continue;
+        }
+        let start = from + range.start;
+        let found = lines::pieces_at(&body[start..from + range.end], &|_| false);
+        out.extend(
+            (found.into_iter())
+                .filter(|(_, piece)| piece.mentions())
+                .map(|(r, piece)| (start + r.start..start + r.end, piece)),
+        );
+    }
+    out
+}
+
+/// `styles` with the mentions at `mentions` in their own look over them.
+/// Both are in order.
+fn with_mentions(
+    styles: Vec<(Range<usize>, FieldStyle)>,
+    mentions: impl Iterator<Item = Range<usize>>,
+) -> Vec<(Range<usize>, FieldStyle)> {
+    let mut mentions = mentions.peekable();
+    let mut out = Vec::with_capacity(styles.len());
+    for (mut range, style) in styles {
+        while let Some(m) = mentions.next_if(|m| m.start < range.end) {
+            if m.start >= range.start {
+                if range.start < m.start {
+                    out.push((range.start..m.start, style.clone()));
+                }
+                range.start = m.end;
+                out.push((m, mention_look(style.clone())));
+            } else {
+                // Before this stretch: in plain text.
+                out.push((m, mention_look(FieldStyle::default())));
+            }
+        }
+        if !range.is_empty() {
+            out.push((range, style));
+        }
+    }
+    out.extend(mentions.map(|m| (m, mention_look(FieldStyle::default()))));
+    out
+}
+
+/// As a mention in a message, in text of this look.
+fn mention_look(over: FieldStyle) -> FieldStyle {
+    FieldStyle {
+        weight: over.weight.or(Some(FontWeight::SEMIBOLD)),
+        colour: Some(theme::ACCENT_TEXT),
+        background: Some(style::mention_tint()),
+        ..over
+    }
 }
 
 /// How each stretch of `body` that isn't plain text is drawn. Text too long
@@ -201,17 +303,17 @@ pub fn code_colours(lang: Option<&str>, code: &str) -> Vec<(Range<usize>, Rgba)>
     out
 }
 
-fn colour(token: Token) -> gpui::Rgba {
+fn colour(token: Code) -> gpui::Rgba {
     match token {
-        Token::Keyword => theme::SYNTAX_KEYWORD,
-        Token::String => theme::SYNTAX_STRING,
-        Token::Number => theme::SYNTAX_NUMBER,
-        Token::Comment => theme::SYNTAX_COMMENT,
-        Token::Name => theme::SYNTAX_NAME,
-        Token::Type => theme::SYNTAX_TYPE,
-        Token::Added => theme::SYNTAX_ADDED,
-        Token::Removed => theme::SYNTAX_REMOVED,
-        Token::Heading => theme::SYNTAX_HEADING,
+        Code::Keyword => theme::SYNTAX_KEYWORD,
+        Code::String => theme::SYNTAX_STRING,
+        Code::Number => theme::SYNTAX_NUMBER,
+        Code::Comment => theme::SYNTAX_COMMENT,
+        Code::Name => theme::SYNTAX_NAME,
+        Code::Type => theme::SYNTAX_TYPE,
+        Code::Added => theme::SYNTAX_ADDED,
+        Code::Removed => theme::SYNTAX_REMOVED,
+        Code::Heading => theme::SYNTAX_HEADING,
     }
 }
 
@@ -343,13 +445,99 @@ mod tests {
         assert!(styles(&"*é* ".repeat(MAX_BODY / 4 + 1)).is_empty());
     }
 
+    /// Ana is 1; nobody else is known.
+    fn names() -> Names {
+        Rc::new(|piece, _| {
+            Some(match piece {
+                Piece::User(1) => "@Ana Banana".into(),
+                Piece::Role(id) => format!("@role {id}"),
+                _ => "@unknown".into(),
+            })
+        })
+    }
+
+    fn shown(field: &Entity<TextField>, cx: &VisualTestContext) -> String {
+        field.read_with(cx, |f, _| f.buffer().display())
+    }
+
+    /// What is drawn as a mention, as it is in the value.
+    fn tinted(field: &Entity<TextField>, cx: &VisualTestContext) -> Vec<String> {
+        field.read_with(cx, |f, _| {
+            (f.styles().iter())
+                .filter(|(_, s)| s.background == Some(style::mention_tint()))
+                .map(|(r, _)| f.value()[r.clone()].to_owned())
+                .collect()
+        })
+    }
+
+    #[test]
+    fn a_mention_keeps_the_formatting_around_it() {
+        let drawn = |body: &str| -> Vec<(String, FieldStyle)> {
+            let mentions = mentions(body).into_iter().map(|(r, _)| r);
+            (with_mentions(styles(body), mentions).into_iter())
+                .map(|(r, s)| (body[r].to_owned(), s))
+                .collect()
+        };
+        let plain = mention_look(FieldStyle::default());
+        let bold = FieldStyle {
+            weight: Some(FontWeight::BOLD),
+            ..FieldStyle::default()
+        };
+        assert_eq!(
+            drawn(" <@1> **a <@2>b** @here"),
+            vec![
+                ("<@1>".to_owned(), plain.clone()),
+                ("**".to_owned(), dim()),
+                ("a ".to_owned(), bold.clone()),
+                ("<@2>".to_owned(), mention_look(bold.clone())),
+                ("b".to_owned(), bold),
+                ("**".to_owned(), dim()),
+                ("@here".to_owned(), plain),
+            ]
+        );
+        assert!(mentions("`<@1>` @ana name@here.com\n```\n@everyone\n```").is_empty());
+    }
+
+    #[gpui::test]
+    fn mentions_show_as_names_and_are_one_unit(cx: &mut TestAppContext) {
+        let (field, cx) = open(cx);
+        cx.simulate_input("hi <@1>, <@&mods> `<@1>` @ana");
+        assert_eq!(shown(&field, cx), "hi @Ana Banana, @role mods `<@1>` @ana");
+        assert_eq!(tinted(&field, cx), ["<@1>", "<@&mods>"]);
+        // The value, which is sent, is as it was typed.
+        field.read_with(cx, |f, _| {
+            assert_eq!(f.value(), "hi <@1>, <@&mods> `<@1>` @ana");
+        });
+        cx.simulate_keystrokes("ctrl-home right right right right");
+        field.read_with(cx, |f, _| assert_eq!(f.buffer().selected, 7..7));
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(shown(&field, cx), "hi , @role mods `<@1>` @ana");
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(tinted(&field, cx), ["<@1>", "<@&mods>"]);
+        cx.simulate_keystrokes("ctrl-home right right right delete");
+        assert_eq!(shown(&field, cx), "hi , @role mods `<@1>` @ana");
+        // A typed name deletes a letter at a time.
+        cx.simulate_keystrokes("ctrl-end backspace");
+        assert_eq!(shown(&field, cx), "hi , @role mods `<@1>` @an");
+    }
+
+    #[gpui::test]
+    fn mentions_show_as_names_with_formatting_off(cx: &mut TestAppContext) {
+        let (field, cx) = open(cx);
+        cx.update(|_, cx| set(false, cx));
+        cx.simulate_input("**<@1>**");
+        assert_eq!(shown(&field, cx), "**@Ana Banana**");
+        assert_eq!(tinted(&field, cx), ["<@1>"]);
+        assert!(bold_in(&field, cx).iter().all(|b| b == "<@1>"));
+    }
+
     /// A formatted field with the keyboard.
     fn open(cx: &mut TestAppContext) -> (Entity<TextField>, &mut VisualTestContext) {
         cx.update(crate::ui::init);
         let (field, cx) = cx.add_window_view(|_, cx| {
             let field = TextField::new(cx).multiline(theme::sp(200.));
             let this = cx.entity();
-            cx.defer(move |cx| attach(&this, cx));
+            cx.defer(move |cx| attach(&this, names(), cx));
             field
         });
         cx.update(|window, cx| window.focus(&field.focus_handle(cx), cx));

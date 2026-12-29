@@ -7,6 +7,8 @@ use invid_core::text::{
     markup::{self, Style},
 };
 
+use std::ops::Range;
+
 /// Standard emoji with the shortcuts people type for them.
 pub const STANDARD_EMOJI: [(&str, &str); 72] = [
     ("smile", "😄"),
@@ -127,14 +129,32 @@ fn word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+impl Piece {
+    /// Whether it is a mention: of a person, a role, everyone or here.
+    pub fn mentions(&self) -> bool {
+        matches!(
+            self,
+            Piece::User(_) | Piece::Role(_) | Piece::Everyone | Piece::Here
+        )
+    }
+}
+
 /// Splits a body into text, mentions and known emoji shortcuts.
 /// `custom(name)` says whether the server has a custom emoji by that name.
 pub fn pieces(body: &str, custom: &dyn Fn(&str) -> bool) -> Vec<Piece> {
-    let mut out: Vec<Piece> = Vec::new();
+    (pieces_at(body, custom).into_iter())
+        .map(|(_, piece)| piece)
+        .collect()
+}
+
+/// The same, each with where it is in the body.
+pub fn pieces_at(body: &str, custom: &dyn Fn(&str) -> bool) -> Vec<(Range<usize>, Piece)> {
+    let mut out: Vec<(Range<usize>, Piece)> = Vec::new();
     let mut text = String::new();
-    let flush = |text: &mut String, out: &mut Vec<Piece>| {
+    // Text runs up to the piece starting at `to`.
+    let flush = |text: &mut String, to: usize, out: &mut Vec<(Range<usize>, Piece)>| {
         if !text.is_empty() {
-            out.push(Piece::Text(std::mem::take(text)));
+            out.push((to - text.len()..to, Piece::Text(std::mem::take(text))));
         }
     };
     let mut i = 0;
@@ -152,18 +172,20 @@ pub fn pieces(body: &str, custom: &dyn Fn(&str) -> bool) -> Vec<Piece> {
                         .bytes()
                         .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
                 {
-                    flush(&mut text, &mut out);
-                    out.push(Piece::Role(role.to_owned()));
-                    i += 2 + end + 1;
+                    flush(&mut text, i, &mut out);
+                    let len = 2 + end + 1;
+                    out.push((i..i + len, Piece::Role(role.to_owned())));
+                    i += len;
                     continue;
                 }
             } else if (1..=15).contains(&token.len())
                 && token.bytes().all(|c| c.is_ascii_digit())
                 && let Ok(id) = token.parse::<u64>()
             {
-                flush(&mut text, &mut out);
-                out.push(Piece::User(id));
-                i += 2 + end + 1;
+                flush(&mut text, i, &mut out);
+                let len = 2 + end + 1;
+                out.push((i..i + len, Piece::User(id)));
+                i += len;
                 continue;
             }
         }
@@ -178,9 +200,10 @@ pub fn pieces(body: &str, custom: &dyn Fn(&str) -> bool) -> Vec<Piece> {
                         && !rest[1 + name.len()..].chars().next().is_some_and(word)
                 });
             if let Some((name, piece)) = found {
-                flush(&mut text, &mut out);
-                out.push(piece);
-                i += 1 + name.len();
+                flush(&mut text, i, &mut out);
+                let len = 1 + name.len();
+                out.push((i..i + len, piece));
+                i += len;
                 continue;
             }
         }
@@ -196,11 +219,12 @@ pub fn pieces(body: &str, custom: &dyn Fn(&str) -> bool) -> Vec<Piece> {
             {
                 let glyph = standard(name);
                 if custom(name) || glyph.is_some() {
-                    flush(&mut text, &mut out);
-                    out.push(Piece::Emoji {
+                    flush(&mut text, i, &mut out);
+                    let emoji = Piece::Emoji {
                         name: name.to_owned(),
                         glyph: if custom(name) { None } else { glyph },
-                    });
+                    };
+                    out.push((i..i + len + 2, emoji));
                     i += len + 2;
                     continue;
                 }
@@ -210,7 +234,7 @@ pub fn pieces(body: &str, custom: &dyn Fn(&str) -> bool) -> Vec<Piece> {
         text.push(c);
         i += c.len_utf8();
     }
-    flush(&mut text, &mut out);
+    flush(&mut text, body.len(), &mut out);
     out
 }
 
@@ -480,6 +504,15 @@ mod tests {
                     glyph: Some("🔥")
                 },
                 Piece::Text(" :nope: a@here.com".into()),
+            ]
+        );
+        // Each knows where it is.
+        let body = "é <@12>, <@&mods>:fire: @here é";
+        let at = pieces_at(body, &none).into_iter().map(|(r, _)| &body[r]);
+        assert_eq!(
+            at.collect::<Vec<_>>(),
+            [
+                "é ", "<@12>", ", ", "<@&mods>", ":fire:", " ", "@here", " é"
             ]
         );
         let custom = |n: &str| n == "party";

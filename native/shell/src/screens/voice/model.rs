@@ -1,6 +1,7 @@
 //! Voice mode's rules as plain functions, from 1.0.0's `ConnectionPane.tsx`,
 //! `VoiceSidebar.tsx`, `menus.ts`, `channelList.ts`, `permissions.ts` and
 //! `util.ts`, so they can be tested without a window.
+use super::lines;
 use invid_core::{
     community::{Community, MediaStats, MemberInfo, Quality, Role},
     moderation::Standing,
@@ -897,6 +898,34 @@ pub fn mention_matches(m: &Member, word: &str) -> bool {
         name.starts_with(word) || name.split_whitespace().any(|w| w.starts_with(word))
     };
     starts(m.shown()) || starts(&m.username)
+}
+
+/// How a mention reads, in messages and in the message box: `@` and the
+/// name shown for the person here, or the role's.
+pub fn mention_text(view: &View, mention: &lines::Piece) -> Option<String> {
+    use lines::Piece;
+    let name = match mention {
+        Piece::User(id) => view.name_of(*id).unwrap_or("unknown"),
+        Piece::Role(id) => (view.community.roles.iter())
+            .find(|r| &r.id == id)
+            .map_or("unknown", |r| r.name.as_str()),
+        Piece::Everyone => "everyone",
+        Piece::Here => "here",
+        _ => return None,
+    };
+    Some(format!("@{name}"))
+}
+
+/// The account name of someone the server knows, on it now or not.
+pub fn account_name(view: &View, user: u64) -> Option<&str> {
+    (view.members.iter())
+        .find(|m| m.id == user)
+        .map(|m| m.username.as_str())
+        .or_else(|| {
+            (view.community.known.iter().flatten())
+                .find(|k| k.user_id == user)
+                .map(|k| k.name.as_str())
+        })
 }
 
 /// Someone in the `@` picker: "Captain (sam)" for a nickname, so people
