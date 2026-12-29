@@ -70,6 +70,8 @@ pub const SCENES: &[&str] = &[
     "voice-share-ended",
     "voice-old-server",
     "voice-roles",
+    // A role without a colour: the first swatch's ring is whole.
+    "voice-roles-no-colour",
     "voice-member-roles",
     "polish-badge-1",
     "polish-badge-2-digits",
@@ -93,6 +95,12 @@ pub const SCENES: &[&str] = &[
     "voice-settings-hotkeys",
     // No 1.0.0 pictures yet: the Search and Threads panels.
     "voice-search",
+    // The search box's menu: filters, a filter's values, a name typed.
+    "voice-search-menu",
+    "voice-search-from",
+    "voice-search-name",
+    // Voice is on this person's other device, muted there.
+    "voice-elsewhere",
     "voice-search-results",
     "voice-search-matches",
     "voice-pins-captions",
@@ -1475,6 +1483,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         | "voice-threads-open"
         | "voice-threads-archived"
         | "voice-threads-archived-empty" => "voice-log",
+        "voice-search-menu" | "voice-search-from" | "voice-search-name" => "polish-channel-info",
         other => other,
     };
     let fns = || {
@@ -1790,7 +1799,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                 voice: true,
             }),
         ),
-        "voice-roles" | "voice-member-roles" => {
+        "voice-roles" | "voice-roles-no-colour" | "voice-member-roles" => {
             // Friday Night Squad, with cara in Lobby too.
             let mut view = server_view();
             let mut members = (*view.members).clone();
@@ -1810,7 +1819,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                 role("moderator", "Moderator", Some("#46a758"), 2, true),
                 admin_role(),
             ];
-            if state == "voice-roles" {
+            if state != "voice-member-roles" {
                 view.community
                     .roles
                     .push(role("regular", "Regular", None, 1, false));
@@ -2129,6 +2138,20 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                 super::model::Asked::InviteOver,
             ))),
         ),
+        "voice-elsewhere" => {
+            let mut view = outage_view();
+            let mut ana = member(ANA, "ana", Some("lobby"));
+            ana.muted = true;
+            ana.devices = 2;
+            view.members = Arc::new(vec![ana]);
+            view.voice.channel = None;
+            view.voice.speaking = Vec::new();
+            view.voice.muted = true;
+            view.community.elsewhere = Some("lobby".into());
+            let device = invid_core::voice::VOICE_DEVICE.to_owned();
+            view.community.server.features.push(device);
+            (outage(), Some(live(view, None)), None)
+        }
         "vstate-voice-offline" => {
             let mut view = outage_view();
             view.community.service = Service::Stopped;
@@ -3119,6 +3142,17 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             });
             cx.notify();
         }),
+        "voice-search-menu" | "voice-search-from" | "voice-search-name" => {
+            let typed = match state {
+                "voice-search-from" => "loot from:",
+                "voice-search-name" => "be",
+                _ => "",
+            };
+            s.chat().update(cx, |c, cx| {
+                c.open_panel(Panel::Users, cx);
+                c.search_for_test(typed, window, cx);
+            });
+        }
         "nickname-dialog" => s.open_ask(Ask::Nickname(EVE), window, cx),
         "nickname-dialog-long" => {
             s.open_ask(Ask::Nickname(ANA), window, cx);
@@ -3245,6 +3279,15 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             cx,
         ),
         "voice-old-server" => s.open_ask(Ask::Channel("lobby".into()), window, cx),
+        "voice-roles-no-colour" => {
+            let address = s.session.read(cx).viewed_address();
+            let section = Some(super::server_settings::Section::Roles);
+            s.open_server_settings(&address, section, window, cx);
+            let community = s.session.read(cx).connected_view().map(|v| v.community.clone());
+            if let (Some(r), Some(c)) = (s.roles.as_mut(), community) {
+                r.show_for_test("regular", &c, cx);
+            }
+        }
         "voice-roles" => {
             let address = s.session.read(cx).viewed_address();
             let section = Some(super::server_settings::Section::Roles);

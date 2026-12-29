@@ -85,6 +85,79 @@ pub fn click_through(window: WindowHandle<'_>) -> bool {
     passes
 }
 
+/// Take the system's frame off a pop-up that draws its own border.
+///
+/// GPUI makes a pop-up with no style bits, and Windows gives such a window a
+/// caption and frame. GPUI's hidden title bar then takes the top of that
+/// frame for the client area, so Windows 10 paints its 1px line, in the
+/// accent colour when that is on, down the left, right and bottom edges only.
+/// Without the frame the client area is the whole window. It stays where it
+/// was on the screen, at the size it was laid out for.
+#[cfg(windows)]
+pub fn frameless(window: WindowHandle<'_>) {
+    if let RawWindowHandle::Win32(raw) = window.as_raw() {
+        strip_frame(HWND(raw.hwnd.get() as *mut _), true);
+    }
+}
+
+/// [`frameless`]'s work; `later` asks from another thread, as `to_front`.
+#[cfg(windows)]
+fn strip_frame(hwnd: HWND, later: bool) {
+    use windows::Win32::{
+        Foundation::{POINT, RECT},
+        Graphics::Gdi::ClientToScreen,
+        UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetWindowLongPtrW, SWP_ASYNCWINDOWPOS,
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
+            WS_BORDER, WS_DLGFRAME, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE,
+            WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        },
+    };
+    let mut client = RECT::default();
+    let mut origin = POINT::default();
+    let frame = (WS_BORDER | WS_DLGFRAME | WS_SYSMENU | WS_THICKFRAME).0 as isize;
+    let edges = (WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME).0 as isize;
+    // SAFETY: the handle is live, on its own thread; only its client area
+    // and styles are read, and its styles written.
+    let measured = unsafe {
+        let measured =
+            GetClientRect(hwnd, &mut client).is_ok() && ClientToScreen(hwnd, &mut origin).as_bool();
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !frame) | WS_POPUP.0 as isize);
+        let extended = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, extended & !edges);
+        measured
+    };
+    let mut flags = SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER;
+    if !measured {
+        use windows::Win32::UI::WindowsAndMessaging::{SWP_NOMOVE, SWP_NOSIZE};
+        flags |= SWP_NOMOVE | SWP_NOSIZE;
+    }
+    if later {
+        flags |= SWP_ASYNCWINDOWPOS;
+    }
+    let address = hwnd.0 as isize;
+    let place = move || {
+        // SAFETY: a handle no longer live makes the call fail, nothing more.
+        let _ = unsafe {
+            SetWindowPos(
+                HWND(address as *mut _),
+                None,
+                origin.x,
+                origin.y,
+                client.right - client.left,
+                client.bottom - client.top,
+                flags,
+            )
+        };
+    };
+    if later {
+        std::thread::spawn(place);
+    } else {
+        place();
+    }
+}
+
 /// Put a window above every other again, without giving it the focus. One
 /// that always stays on top is still covered by another such window, as
 /// some full-screen games are, once that one is opened or used after it.
@@ -553,6 +626,56 @@ pub fn input_age(now: u32, last: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window made as GPUI makes a pop-up: with no style bits.
+    #[cfg(windows)]
+    #[test]
+    fn a_frameless_popup_is_all_client_area_where_it_was() {
+        use windows::Win32::{
+            Foundation::{POINT, RECT},
+            Graphics::Gdi::ClientToScreen,
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, GetClientRect, GetWindowRect, WINDOW_STYLE,
+                WS_EX_TOOLWINDOW,
+            },
+        };
+        use windows::core::w;
+        // SAFETY: a window of a system class, used and destroyed here.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!(""),
+                WINDOW_STYLE(0),
+                100,
+                120,
+                260,
+                280,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let client = || {
+                let (mut size, mut at) = (RECT::default(), POINT::default());
+                GetClientRect(hwnd, &mut size).unwrap();
+                assert!(ClientToScreen(hwnd, &mut at).as_bool());
+                (at.x, at.y, size.right, size.bottom)
+            };
+            let outer = || {
+                let mut r = RECT::default();
+                GetWindowRect(hwnd, &mut r).unwrap();
+                (r.left, r.top, r.right - r.left, r.bottom - r.top)
+            };
+            let before = client();
+            assert_ne!(before, outer(), "Windows gave it a frame");
+            strip_frame(hwnd, false);
+            assert_eq!(client(), before);
+            assert_eq!(outer(), before);
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
 
     #[test]
     fn input_age_survives_the_tick_count_wrapping() {

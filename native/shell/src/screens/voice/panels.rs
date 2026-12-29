@@ -928,21 +928,18 @@ fn log_line(ix: usize, e: &LogEntry, me: u64) -> AnyElement {
         .into_any_element()
 }
 
-/// `MembersPanel`: everyone the server has seen, searchable, grouped by
-/// presence or by highest role; a row opens the person's menu.
+/// `MembersPanel`: everyone the server has seen, those connected by highest
+/// role and the rest under Offline; a row opens the person's menu. The search
+/// box over the chat finds someone by name.
 fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
     let known = view.community.known.as_deref();
     let groups = model::group_users(known, &view.members, &view.community.roles);
-    let query = chat.members_query.read(cx).value().to_string();
-    let by_role = chat.members_by_role;
-    let sections = model::member_sections(&groups, &view.community.roles, by_role, &query);
+    let sections = model::member_sections(&groups, &view.community.roles);
     let me = view.board.standing.me;
     let now = super::session::now_ms();
     let mut items: Vec<MemberItem> = Vec::new();
     if sections.is_empty() {
-        let words = if !query.trim().is_empty() {
-            "No members match."
-        } else if known.is_none() {
+        let words = if known.is_none() {
             "Loading members…"
         } else {
             "Nobody here yet."
@@ -950,11 +947,9 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
         items.push(MemberItem::Empty(words));
     }
     for section in sections {
-        let dot = match (section.presence, &section.colour) {
-            (Some(model::Presence::Online), _) => theme::ONLINE,
-            (Some(model::Presence::Away), _) => theme::WARN,
-            (_, Some(c)) => style::hex_colour(c).unwrap_or(theme::TEXT_3),
-            _ => theme::TEXT_3,
+        let dot = match &section.colour {
+            Some(c) => style::hex_colour(c).unwrap_or(theme::TEXT_3),
+            None => theme::TEXT_3,
         };
         if let Some(MemberItem::Row(r)) = items.last_mut() {
             r.last = true;
@@ -1043,9 +1038,6 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
             .flatten()
             .collect::<Vec<_>>()
             .join(", ");
-            let top = (!by_role)
-                .then(|| held.first().map(|r| ((*r).clone(), held.len() - 1)))
-                .flatten();
             items.push(MemberItem::Row(Box::new(MemberRow {
                 id,
                 last: false,
@@ -1064,14 +1056,6 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
                 tone,
                 detail: detail.into(),
                 status,
-                top: top.map(|(role, more)| {
-                    let dot = role
-                        .colour
-                        .as_deref()
-                        .and_then(style::hex_colour)
-                        .unwrap_or(theme::TEXT_3);
-                    (dot, SharedString::from(role.name.clone()), more)
-                }),
             })));
         }
     }
@@ -1101,34 +1085,11 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
     .flex_1()
     .min_h_0()
     .px(theme::sp(6.));
-    let grouping = crate::ui::Segmented::new(
-        "vmembers-grouping",
-        ["Status", "Role"],
-        usize::from(by_role),
-    )
-    .on_change(style::owned(cx.listener(
-        |this: &mut Chat, at: &usize, _: &mut Window, cx: &mut Context<Chat>| {
-            this.members_by_role = *at == 1;
-            cx.notify();
-        },
-    )));
     div()
         .flex()
         .flex_col()
         .size_full()
         .min_h_0()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(theme::sp(8.))
-                .px(theme::sp(12.))
-                .py(theme::sp(10.))
-                .border_b_1()
-                .border_color(theme::BORDER)
-                .child(chat.members_query.clone())
-                .child(grouping),
-        )
         .child(list)
         .into_any_element()
 }
@@ -1179,7 +1140,6 @@ struct MemberRow {
     detail: SharedString,
     /// Their custom status, on a line of its own.
     status: Option<crate::ui::StatusLine>,
-    top: Option<(gpui::Rgba, SharedString, usize)>,
 }
 
 /// Draws one line of the list; only those in sight are drawn, as 1.0.0's
@@ -1335,63 +1295,6 @@ fn member_item(
                             )
                         }),
                 )
-                .when_some(r.top.clone(), |d, (dot, role, more)| {
-                    d.child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(theme::sp(4.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(theme::sp(4.))
-                                    .max_w(theme::sp(84.))
-                                    .h(theme::sp(20.))
-                                    .px(theme::sp(6.))
-                                    .rounded_full()
-                                    .border_1()
-                                    .border_color(theme::CONTROL_BORDER)
-                                    .text_size(theme::sp(11.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::TEXT_2)
-                                    .whitespace_nowrap()
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .size(theme::sp(6.))
-                                            .rounded_full()
-                                            .bg(dot),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .child(role),
-                                    ),
-                            )
-                            .when(more > 0, |d| {
-                                d.child(
-                                    // `.vmrow__role--more`
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .h(theme::sp(20.))
-                                        .px(theme::sp(6.))
-                                        .rounded_full()
-                                        .border_1()
-                                        .border_color(theme::CONTROL_BORDER)
-                                        .text_size(theme::sp(11.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::TEXT_3)
-                                        .whitespace_nowrap()
-                                        .child(format!("+{more}")),
-                                )
-                            }),
-                    )
-                })
                 .into_any_element()
         }
     };

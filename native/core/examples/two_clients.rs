@@ -87,8 +87,13 @@ impl Peer {
             Ok(result) => result,
             Err(_) => {
                 eprintln!(
-                    "timed out waiting for {what}: {:?} {:?}",
-                    self.view.voice, self.view.text.notice
+                    "timed out waiting for {what}: elsewhere {:?}, {:?} {:?} {:?}",
+                    self.view.community.elsewhere,
+                    (self.view.members.iter())
+                        .map(|m| (m.id, m.devices, &m.channel_id, m.muted))
+                        .collect::<Vec<_>>(),
+                    self.view.voice,
+                    self.view.text.notice
                 );
                 Err(Error::Timeout)
             }
@@ -417,6 +422,52 @@ async fn run(
     }
     a.until("still in voice", 5, together(second)).await?;
     println!("Elsewhere");
+
+    // Voice moves to it, and mute with it: its buttons follow the first
+    // device until then, it comes in muted though it never was, and the
+    // first shows what it does next and gets its own mute back at the end.
+    let mute = |muted| Command::State {
+        muted,
+        deafened: false,
+    };
+    a.feed.voice(mute(true));
+    a.until("own mute, as the server lists it", 20, |v| {
+        v.voice.muted && v.members.iter().any(|m| m.id == first && m.muted)
+    })
+    .await?;
+    other
+        .until("the first device's mute", 20, |v| {
+            v.community.elsewhere.is_some() && v.voice.muted
+        })
+        .await?;
+    other.feed.voice(mute(false));
+    other
+        .until("why it can't be changed here", 20, |v| {
+            v.voice.muted && v.voice.notice.is_some()
+        })
+        .await?;
+    other.feed.voice(Command::Join(voice.clone(), None));
+    let moved = together(second);
+    other
+        .until("voice, still muted", 30, |v| moved(v) && v.voice.muted)
+        .await?;
+    a.until("voice on the other device", 20, |v| {
+        v.voice.channel.is_none() && v.community.elsewhere.is_some() && v.voice.muted
+    })
+    .await?;
+    other.feed.voice(mute(false));
+    b.until("the unmute", 20, |v| {
+        v.members.iter().any(|m| m.id == first && !m.muted)
+    })
+    .await?;
+    a.until("the other device's unmute", 20, |v| !v.voice.muted)
+        .await?;
+    other.feed.voice(Command::Leave);
+    a.until("its own mute again", 20, |v| {
+        v.community.elsewhere.is_none() && v.voice.muted
+    })
+    .await?;
+    println!("Moved");
     for peer in [a, b, other] {
         peer.feed.disconnect().await?;
     }

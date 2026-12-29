@@ -216,9 +216,14 @@ pub struct Chat {
     /// Where the message box was last drawn: the `+` menu opens above it.
     box_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     search: Entity<TextField>,
-    /// The Members panel's search and grouping (`MembersPanel`).
-    pub(super) members_query: Entity<TextField>,
-    pub(super) members_by_role: bool,
+    /// The menu under the search box may show: until Escape, a press outside
+    /// or a search closes it; typing, or coming back to the box, opens it.
+    search_menu: bool,
+    /// That menu's rows as last drawn, and the one the arrow keys are on.
+    search_rows: Vec<model::SearchRow>,
+    search_chosen: Option<usize>,
+    /// Where the search box was last drawn: a member found opens there.
+    search_bounds: Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
     /// The sound players' volume, and what Unmute goes back to.
     audio_volume: f32,
     /// The sound player whose volume slider shows (pointer over its button).
@@ -353,6 +358,131 @@ impl Chat {
         true
     }
 
+    /// The keyboard in the search box with this typed, for the previews.
+    #[cfg(any(test, feature = "preview"))]
+    pub(super) fn search_for_test(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_search(window, cx);
+        self.search.update(cx, |f, cx| f.set_value(text, cx));
+    }
+
+    /// Searches messages for what is in the search box.
+    fn run_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.search.read(cx).value().trim().to_owned();
+        if !query.is_empty() {
+            self.session.read(cx).send(Command::Search(query));
+            self.panel = Some(Panel::Search);
+            self.search_menu = false;
+            self.search_chosen = None;
+            cx.notify();
+        }
+    }
+
+    /// Keys in the search box, before it acts on them: its menu's. Enter
+    /// searches unless the arrow keys chose a row. The box is busy with the
+    /// key, so what changes it comes after.
+    fn search_key(&mut self, key: FieldKey, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let n = self.search_rows.len();
+        if !self.search_menu || n == 0 {
+            return false;
+        }
+        match (key, self.search_chosen) {
+            (FieldKey::Down, at) => self.search_chosen = Some(at.map_or(0, |i| (i + 1) % n)),
+            (FieldKey::Up, at) => {
+                self.search_chosen = Some(at.map_or(n - 1, |i| (i + n - 1) % n));
+            }
+            (FieldKey::Enter, Some(at)) => {
+                let this = cx.weak_entity();
+                window.defer(cx, move |_, cx| {
+                    let _ = this.update(cx, |chat, cx| chat.search_pick(at, cx));
+                });
+            }
+            (FieldKey::Escape, _) => self.search_menu = false,
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+
+    /// A row of the search box's menu was chosen.
+    fn search_pick(&mut self, at: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.search_rows.get(at).cloned() else {
+            return;
+        };
+        self.search_chosen = None;
+        match row.act {
+            model::SearchAct::Write(text) => {
+                self.search.update(cx, |f, cx| f.set_value(&text, cx));
+            }
+            model::SearchAct::Submit => self.run_search(cx),
+            model::SearchAct::Member { id, offline } => {
+                self.search_menu = false;
+                let at = self.search_bounds.get().bottom_left();
+                cx.emit(ChatEvent::MemberMenu {
+                    id,
+                    offline,
+                    at,
+                    opener: None,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    /// The menu under the search box: filters, their values, and members.
+    fn search_menu_surface(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let mut rows = div().flex().flex_col().p(theme::sp(6.));
+        for (i, row) in self.search_rows.iter().enumerate() {
+            rows = rows
+                .when_some(row.heading, |d, heading| {
+                    d.child(
+                        div()
+                            .px(theme::sp(10.))
+                            .pt(theme::sp(8.))
+                            .pb(theme::sp(4.))
+                            .text_size(theme::sp(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::TEXT_3)
+                            .child(heading),
+                    )
+                })
+                .child(
+                    MenuRow::new(("vsearch-row", i), row.label.clone())
+                        .small()
+                        .icon(row.icon)
+                        .icon_size(theme::sp(18.))
+                        .icon_colour(theme::TEXT_3)
+                        .active(self.search_chosen == Some(i))
+                        .trailing(
+                            div()
+                                .flex_none()
+                                .max_w(theme::sp(130.))
+                                .truncate()
+                                .text_size(theme::TEXT_META)
+                                .text_color(theme::TEXT_3)
+                                .child(row.hint.clone()),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| this.search_pick(i, cx))),
+                );
+        }
+        popover_surface()
+            .id("vsearch-menu")
+            .debug_selector(|| "vsearch-menu".into())
+            .role(gpui::Role::Menu)
+            .aria_label("Search options")
+            .w(theme::sp(320.))
+            .max_h(theme::sp(420.))
+            .overflow_y_scroll()
+            // The box keeps the keyboard: without it the menu would close
+            // before the click lands.
+            .capture_any_mouse_down(|_, window, _| window.prevent_default())
+            .child(rows)
+    }
+
     pub fn new(session: Entity<VoiceSession>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         crate::ui::context_menu::observe_messages(cx);
         let composer = cx.new(|cx| {
@@ -387,12 +517,12 @@ impl Chat {
                 .text_size(theme::sp(13.))
                 .label("Search messages")
         });
-        let members_query = cx.new(|cx| {
-            TextField::new(cx)
-                .placeholder("Search members")
-                .leading_icon("search")
-                .leading_room(9., 16., 30.)
-                .label("Search members")
+        let keys = cx.weak_entity();
+        search.update(cx, |field, _| {
+            field.set_key_hook(move |key, window, cx| {
+                keys.update(cx, |chat, cx| chat.search_key(key, window, cx))
+                    .unwrap_or(false)
+            });
         });
         let list = ListState::new(1, ListAlignment::Top, gpui::px(600.));
         list.set_follow_mode(gpui::FollowMode::Tail);
@@ -416,21 +546,19 @@ impl Chat {
                 |this, _, _: &super::together::AddLink, window, cx| this.ask_for_link(window, cx),
             ),
             cx.subscribe_in(&composer, window, Self::composer_event),
-            cx.subscribe_in(&search, window, |this, _, event: &FieldEvent, _, cx| {
-                if matches!(event, FieldEvent::Submit) {
-                    let query = this.search.read(cx).value().trim().to_owned();
-                    if !query.is_empty() {
-                        this.session.read(cx).send(Command::Search(query));
-                        this.panel = Some(Panel::Search);
+            cx.subscribe_in(
+                &search,
+                window,
+                |this, _, event: &FieldEvent, _, cx| match event {
+                    FieldEvent::Submit => this.run_search(cx),
+                    FieldEvent::Changed => {
+                        this.search_menu = true;
+                        this.search_chosen = None;
                         cx.notify();
                     }
-                }
-            }),
-            cx.subscribe(&members_query, |_, _, event: &FieldEvent, cx| {
-                if matches!(event, FieldEvent::Changed) {
-                    cx.notify();
-                }
-            }),
+                    _ => {}
+                },
+            ),
         ];
         let mut this = Self {
             selection: Selection::new(),
@@ -438,8 +566,10 @@ impl Chat {
             session,
             composer,
             search,
-            members_query,
-            members_by_role: false,
+            search_menu: true,
+            search_rows: Vec::new(),
+            search_chosen: None,
+            search_bounds: Default::default(),
             audio_volume: 1.,
             volume_open: None,
             audio_unmuted: 1.,
@@ -508,9 +638,8 @@ impl Chat {
         if let Some(prefs) = this.session.read(cx).profile().map(|p| p.log_preferences()) {
             this.log_prefs = prefs;
         }
-        // The grouping and open panel saved last time (`voicePrefs`).
+        // The open panel saved last time (`voicePrefs`).
         if let Some(saved) = this.session.read(cx).profile().map(|p| p.voice_settings()) {
-            this.members_by_role = saved.group_by_role;
             if saved.show_users {
                 this.panel = Some(Panel::Users);
             } else if saved.show_log {
@@ -554,7 +683,6 @@ impl Chat {
             .filter(|p| matches!(p, Panel::Users | Panel::Log));
         self.arrivals = Default::default();
         self.search.update(cx, |f, cx| f.clear(cx));
-        self.members_query.update(cx, |f, cx| f.clear(cx));
         self.selection.clear();
         self.hovered = Default::default();
         self.marked = None;
@@ -2020,6 +2148,80 @@ impl Chat {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let search_focused = self.search.read(cx).is_focused(window);
+        if search_focused {
+            let known = view.community.known.as_deref();
+            let people = model::group_users(known, &view.members, &view.community.roles);
+            let channels: Vec<String> = (view.channels.iter())
+                .filter_map(model::channel)
+                .map(|c| c.name.to_owned())
+                .collect();
+            self.search_rows = model::search_rows(
+                self.search.read(cx).value(),
+                &people,
+                &channels,
+                &view.community.roles,
+            );
+        } else {
+            self.search_menu = true;
+            self.search_chosen = None;
+            self.search_rows.clear();
+        }
+        let search_open = self.search_menu && !self.search_rows.is_empty();
+        let search_box = {
+            let bounds = self.search_bounds.clone();
+            let trigger = div()
+                .relative()
+                .flex()
+                .items_center()
+                .gap(theme::sp(6.))
+                .debug_selector(|| "vch-search-box".into())
+                .w_full()
+                .h(theme::sp(32.))
+                .px(theme::sp(8.))
+                .rounded(theme::RADIUS_CONTROL)
+                .border_1()
+                .border_color(if search_focused {
+                    theme::ACCENT
+                } else {
+                    theme::CONTROL_BORDER
+                })
+                .when(search_focused, |d| d.shadow(theme::focus_ring()))
+                .bg(theme::SUNKEN)
+                .child(
+                    gpui::canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                )
+                .child(
+                    Icon::new("search")
+                        .size(theme::sp(16.))
+                        .color(theme::TEXT_3),
+                )
+                .child(div().flex_1().min_w_0().child(self.search.clone()))
+                // Pressed again after Escape, its menu is back.
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.search_menu = true;
+                        cx.notify();
+                    }),
+                );
+            let this = cx.weak_entity();
+            let popover = Popover::new("vsearch-popover", search_open, trigger, move |_, cx| {
+                let _ = this.update(cx, |chat, cx| {
+                    chat.search_menu = false;
+                    cx.notify();
+                });
+            })
+            .block()
+            .placement(Placement::BelowEnd);
+            match search_open {
+                true => popover.content(self.search_menu_surface(cx)),
+                false => popover,
+            }
+        };
         let narrow = window.viewport_size().width < theme::scaled(1100., window);
         // What the server rail and the channel list leave of the window.
         let width = window.viewport_size().width / theme::scaled(1., window)
@@ -2342,10 +2544,6 @@ impl Chat {
                         // it has the focus. Beside a narrow chat's name,
                         // 140px.
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(theme::sp(6.))
-                            .debug_selector(|| "vch-search-box".into())
                             .w(theme::sp(match (search_focused, narrow) {
                                 (true, false) => 280.,
                                 _ if searching => (width - 36. - 12. - 4. - 64.).min(200.),
@@ -2354,20 +2552,8 @@ impl Chat {
                             }))
                             .flex_shrink(1.)
                             .min_w(theme::sp(120.))
-                            .h(theme::sp(32.))
-                            .px(theme::sp(8.))
                             .mr(theme::sp(4.))
-                            .rounded(theme::RADIUS_CONTROL)
-                            .border_1()
-                            .border_color(if search_focused {
-                                theme::ACCENT
-                            } else {
-                                theme::CONTROL_BORDER
-                            })
-                            .when(search_focused, |d| d.shadow(theme::focus_ring()))
-                            .bg(theme::SUNKEN)
-                            .child(Icon::new("search").size(theme::sp(16.)).color(theme::TEXT_3))
-                            .child(div().flex_1().min_w_0().child(self.search.clone())),
+                            .child(search_box),
                     ))
                     .when(members_list && fit.panels && !searching, |d| {
                         d.child(
@@ -2513,7 +2699,6 @@ impl Chat {
         if let Some(profile) = self.session.read(cx).profile() {
             // Not saving a view preference is not worth interrupting for.
             let _ = profile.change_voice_settings(|s| {
-                s.group_by_role = self.members_by_role;
                 s.show_users = self.panel == Some(Panel::Users);
                 s.show_log = self.panel == Some(Panel::Log);
             });
@@ -6051,6 +6236,49 @@ mod tests {
         frame(cx);
         assert!(cx.debug_bounds("vch-search-box").is_none());
         assert!(cx.debug_bounds("vch-more").is_some());
+    }
+
+    #[gpui::test]
+    fn the_search_box_offers_filters_and_enter_still_searches(cx: &mut TestAppContext) {
+        let (chat, cx) = open_sized("voice-server", (1440., 900.), 1., cx);
+        assert!(cx.debug_bounds("vsearch-menu").is_none());
+        let text = |c: &Chat, cx: &gpui::App| c.search.read(cx).value().to_owned();
+        press("vch-search-box", cx);
+        frame(cx);
+        assert!(cx.debug_bounds("vsearch-menu").is_some());
+        // The first filter, by the arrow keys; the box keeps the keyboard.
+        cx.simulate_keystrokes("down enter");
+        frame(cx);
+        chat.read_with(cx, |c, cx| assert_eq!(text(c, cx), "from:"));
+        cx.simulate_keystrokes("down enter");
+        frame(cx);
+        chat.read_with(cx, |c, cx| {
+            let typed = text(c, cx);
+            assert!(typed.len() > 6 && typed.ends_with(' '), "{typed}");
+            assert_ne!(c.panel, Some(Panel::Search));
+        });
+        // Escape closes the menu, a press in the box brings it back.
+        cx.simulate_keystrokes("escape");
+        frame(cx);
+        assert!(cx.debug_bounds("vsearch-menu").is_none());
+        press("vch-search-box", cx);
+        frame(cx);
+        let menu = cx.debug_bounds("vsearch-menu").unwrap();
+        assert!(menu.right().as_f32() <= 1440. && menu.bottom().as_f32() <= 900.);
+        // A row clicked: the menu is still there for the next one.
+        cx.simulate_click(
+            menu.origin + gpui::point(gpui::px(60.), gpui::px(90.)),
+            Default::default(),
+        );
+        frame(cx);
+        chat.read_with(cx, |c, cx| assert!(text(c, cx).ends_with(':')));
+        assert!(cx.debug_bounds("vsearch-menu").is_some());
+        // Enter with no row chosen searches.
+        cx.simulate_input("ana");
+        cx.simulate_keystrokes("enter");
+        frame(cx);
+        chat.read_with(cx, |c, _| assert_eq!(c.panel, Some(Panel::Search)));
+        assert!(cx.debug_bounds("vsearch-menu").is_none());
     }
 
     #[gpui::test]

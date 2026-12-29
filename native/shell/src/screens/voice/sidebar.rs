@@ -1248,7 +1248,7 @@ impl VoiceScreen {
         let custom = person.custom.clone();
         let title = if elsewhere {
             Some(
-                "In voice on your other device. Use Take voice back in the voice bar to join here."
+                "In voice on your other device. Use Move here in the voice bar to bring it to this device."
                     .to_string(),
             )
         } else if m.away {

@@ -20,6 +20,8 @@ use tokio::{
 };
 
 const AWAY_LOCKED: &str = "Come back from Away before changing mute or deafen.";
+const ELSEWHERE_LOCKED: &str =
+    "Voice is on your other device. Move it here to change mute or deafen here.";
 
 pub enum Command {
     ManageChannels {
@@ -373,6 +375,32 @@ enum Back {
     Skip,
 }
 
+/// The server feature that has the member list give the mute and deafen of
+/// the device in voice. An older server gives those of whichever device was
+/// used last, which says nothing sure about the other one.
+pub const VOICE_DEVICE: &str = "voice.device";
+
+/// What mute and deafen are when voice comes here: the other device's. On a
+/// server that can't be sure whose it lists, closed if either says so.
+fn arriving(sure: bool, listed: (bool, bool), own: (bool, bool)) -> (bool, bool) {
+    if sure {
+        listed
+    } else {
+        (listed.0 || own.0, listed.1 || own.1)
+    }
+}
+
+/// The mute and deafen of the person's other device, when it has voice: the
+/// server lists them in a channel, by that device, while this one is in none.
+fn other_device(view: &View, me: u64) -> Option<(bool, bool)> {
+    if view.voice.channel.is_some() {
+        return None;
+    }
+    (view.members.iter())
+        .find(|m| m.id == me && m.channel_id.is_some())
+        .map(|m| (m.muted, m.deafened))
+}
+
 /// 1.0.0's rules for going back to voice (`connectOnStartup` and
 /// `reconnect`). `settled` says the member list has come since this
 /// connection opened, or waiting for it is over.
@@ -584,6 +612,9 @@ struct Session<'a> {
     me: u64,
     server: String,
     next: u64,
+    /// This device's own mute and deafen, while `view.voice` shows those of
+    /// the person's other device, which has voice.
+    own_mute: Option<(bool, bool)>,
     /// The request ID and channel of a join the server has not answered.
     asked: Option<(u64, String)>,
     /// The password sent with that join.
@@ -940,16 +971,30 @@ impl Session<'_> {
     }
 
     /// Before going into voice: mute, deafen and the audio choices as they
-    /// were last set in this run, on whatever server that was.
+    /// were last set in this run, on whatever server that was. Voice taken
+    /// from the person's other device keeps that device's mute and deafen, so
+    /// moving never opens a microphone they had closed. The server is told
+    /// before it is asked to join.
     fn catch_up(&mut self) -> Result<(), Error> {
+        let sure = self.view.community.server.has(VOICE_DEVICE);
+        let own = (self.own_mute.take())
+            .or_else(|| self.profile.and_then(|p| p.voice_now().0))
+            .unwrap_or((self.view.voice.muted, self.view.voice.deafened));
+        let moved = other_device(&self.view, self.me).map(|listed| arriving(sure, listed, own));
         let Some(profile) = self.profile else {
-            return Ok(());
+            return match moved {
+                Some((muted, deafened)) => self.take_mute(muted, deafened),
+                None => Ok(()),
+            };
         };
         let (mute, audio) = profile.voice_now();
-        let voice = &mut self.view.voice;
         if let Some(audio) = audio {
-            *voice.audio = audio;
+            *self.view.voice.audio = audio;
         }
+        if let Some((muted, deafened)) = moved {
+            return self.take_mute(muted, deafened);
+        }
+        let voice = &mut self.view.voice;
         if let Some((muted, deafened)) = mute
             && !self.away.locked()
             && (voice.muted, voice.deafened) != (muted, deafened)
@@ -958,6 +1003,54 @@ impl Session<'_> {
             self.request(json!({"op":"voice.state","muted":muted,"deafened":deafened}))?;
         }
         Ok(())
+    }
+
+    /// Mute and deafen come here with voice from the person's other device.
+    fn take_mute(&mut self, muted: bool, deafened: bool) -> Result<(), Error> {
+        self.away.carry(muted, deafened);
+        if !self.away.locked() {
+            (self.view.voice.muted, self.view.voice.deafened) = (muted, deafened);
+        }
+        if let Some(profile) = self.profile {
+            profile.remember_mute(muted, deafened);
+        }
+        let v = &self.view.voice;
+        let record = json!({"op":"voice.state","muted":v.muted,"deafened":v.deafened});
+        self.request(record)?;
+        Ok(())
+    }
+
+    /// The member list that came while connecting: whether voice is on the
+    /// person's other device, which `presence` says from then on.
+    fn find_voice(&mut self) {
+        if self.view.voice.channel.is_none() && self.asked.is_none() {
+            self.view.community.elsewhere = (self.view.members.iter())
+                .find(|m| m.id == self.me)
+                .and_then(|m| m.channel_id.clone());
+            self.mirror_mute();
+        }
+    }
+
+    /// While the person's other device has voice, the buttons here show its
+    /// mute and deafen; this device's own come back when it leaves.
+    fn mirror_mute(&mut self) {
+        if self.away.locked() {
+            return;
+        }
+        let sure = self.view.community.server.has(VOICE_DEVICE);
+        let theirs = (sure && self.view.community.elsewhere.is_some())
+            .then(|| other_device(&self.view, self.me))
+            .flatten();
+        let voice = &mut self.view.voice;
+        if let Some(theirs) = theirs {
+            self.own_mute.get_or_insert((voice.muted, voice.deafened));
+            (voice.muted, voice.deafened) = theirs;
+        } else if let Some(own) = self.own_mute.take() {
+            (voice.muted, voice.deafened) = own;
+            if voice.notice.as_deref() == Some(ELSEWHERE_LOCKED) {
+                voice.notice = None;
+            }
+        }
     }
 
     /// Keep the custom status for the next connection.
@@ -1470,6 +1563,10 @@ impl Session<'_> {
             Command::State { muted, deafened } => {
                 if self.away.locked() {
                     self.view.voice.notice = Some(AWAY_LOCKED.into());
+                    return self.publish();
+                }
+                if self.own_mute.is_some() {
+                    self.view.voice.notice = Some(ELSEWHERE_LOCKED.into());
                     return self.publish();
                 }
                 let voice = &self.view.voice;
@@ -2557,6 +2654,7 @@ impl Session<'_> {
                             .any(|m| m.id == *sharer && m.channel_id == channel)
                 });
                 self.moderation.log_presence(&mut self.view, next, &event);
+                self.mirror_mute();
                 self.rejoin(true)?;
                 let me = self.view.members.iter().find(|m| m.id == self.me);
                 let muted = me.is_some_and(|m| m.server_muted);
@@ -2960,6 +3058,7 @@ impl Session<'_> {
             Back::Wait => return Ok(()),
             Back::Skip => {
                 self.rejoin = None;
+                self.find_voice();
                 return self.publish();
             }
             Back::Join => {
@@ -3115,6 +3214,7 @@ impl Connected {
             next: 1,
             files: None,
             named,
+            own_mute: None,
             asked: None,
             asked_password: None,
             password: self
@@ -3225,6 +3325,11 @@ impl Connected {
         // Back where this device was before the first view is shown, so
         // the shell never sees it out of voice on the way.
         session.rejoin(false)?;
+        // Going back waits to know whose voice is listed; otherwise it is
+        // another device's, or this one's old connection, whose end is told.
+        if session.rejoin.is_none() {
+            session.find_voice();
+        }
         if let Some((record, pending)) = session.community.opening(&mut session.view.community) {
             let id = session.request(record)?;
             session.community.sent(id, pending);
@@ -3333,7 +3438,10 @@ impl Connected {
         }
         .await;
         // How to come back if this session is reopened.
-        self.kept = Some((session.view.voice.muted, session.view.voice.deafened));
+        self.kept = Some(
+            (session.own_mute.take())
+                .unwrap_or((session.view.voice.muted, session.view.voice.deafened)),
+        );
         if let Err(error) = &result {
             session.moderation.log_end(&mut session.view, error);
         }
@@ -3412,6 +3520,34 @@ mod tests {
         // Quietly not: the channel is gone, or voice is offline.
         assert_eq!(back(&view(Running, None), 7, "gone", true), Back::Skip);
         assert_eq!(back(&view(Stopped, None), 7, "lobby", true), Back::Skip);
+    }
+
+    #[test]
+    fn the_other_device_in_voice_says_how_mute_is() {
+        use crate::community::Service::Running;
+        let mut view = view(Running, Some("lobby"));
+        std::sync::Arc::make_mut(&mut view.members)[0].muted = true;
+        assert_eq!(other_device(&view, 7), Some((true, false)));
+        // Someone else's voice says nothing about this person's.
+        assert_eq!(other_device(&view, 8), None);
+        // In voice here: this device decides.
+        view.voice.channel = Some("lobby".into());
+        assert_eq!(other_device(&view, 7), None);
+        // In voice nowhere.
+        view.voice.channel = None;
+        std::sync::Arc::make_mut(&mut view.members)[0].channel_id = None;
+        assert_eq!(other_device(&view, 7), None);
+    }
+
+    #[test]
+    fn moving_voice_never_opens_a_microphone_by_surprise() {
+        let (open, muted) = ((false, false), (true, false));
+        assert_eq!(arriving(true, muted, open), muted);
+        assert_eq!(arriving(true, open, muted), open);
+        // An older server may have listed the wrong device.
+        assert_eq!(arriving(false, muted, open), muted);
+        assert_eq!(arriving(false, open, muted), muted);
+        assert_eq!(arriving(false, open, open), open);
     }
 
     #[test]

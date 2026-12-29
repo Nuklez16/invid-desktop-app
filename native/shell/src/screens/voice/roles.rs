@@ -388,6 +388,14 @@ impl RolesEditor {
         }
     }
 
+    /// Opens a role's fields, for the previews.
+    #[cfg(any(test, feature = "preview"))]
+    pub(super) fn show_for_test(&mut self, id: &str, community: &Community, cx: &mut App) {
+        self.selected = id.to_owned();
+        self.draft = None;
+        self.sync(community, cx);
+    }
+
     fn reset(&mut self, cx: &mut App) {
         self.draft = None;
         let _ = cx;
@@ -886,8 +894,12 @@ fn edit_pane(
         .min_h_0()
         .pr(theme::sp(18.))
         .child(
+            // 4px of its own on the left: what scrolls is clipped there,
+            // and the chosen colour's ring reaches 4px past the fields.
             form.flex_1()
                 .min_h_0()
+                .ml(theme::sp(-4.))
+                .pl(theme::sp(4.))
                 .overflow_y_scroll()
                 .track_scroll(&scroll),
         )
