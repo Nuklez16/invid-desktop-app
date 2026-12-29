@@ -97,6 +97,18 @@ for `examples/community_probe.rs` only.
 | Remove a device | `Request::RemoveDevice(id)` |
 | Reset keys for a server | disconnect; `NativeProfile::reset_keys(index, user)`; connect; then `RemoveDevice(old)` |
 
+## Account devices
+
+The computers and phones signed in to the Invid.au account. This is the
+website's list; voice servers never get it or its names.
+
+| Feature | Core |
+| --- | --- |
+| This computer's name | the shell calls `account_devices::introduce(name)` at startup; signing in and renewing the session send it with the app's version and system |
+| List, rename, sign out one or all others | `Discovery::account_devices(DeviceRequest)` → the list after the change, this device included |
+| A name before it is sent | `account_devices::device_name(text)` tidies it, or says why it can't be used |
+| A website without the feature | `Error::Inaccessible` when listing |
+
 ## Saved settings (sealed, starting from 1.0.0's)
 
 | 1.0.0 feature | Core |

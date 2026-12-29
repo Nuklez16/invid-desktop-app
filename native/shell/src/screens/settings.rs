@@ -15,8 +15,9 @@ use gpui::{
 use std::rc::Rc;
 
 /// 1.0.0's tabs in order, with Overlay among them, then Advanced.
-pub const ORDER: [(&str, &str, &str); 9] = [
+pub const ORDER: [(&str, &str, &str); 10] = [
     ("messages", "Messages", "chat_bubble"),
+    ("devices", "Devices", "devices"),
     ("audio", "Voice audio", "mic"),
     ("sounds", "Voice sounds", "music_note"),
     ("hotkeys", "Hotkeys", "keyboard"),
@@ -58,6 +59,18 @@ pub fn request_tab(id: &'static str, cx: &mut App) {
 
 pub fn unregister(id: &'static str, cx: &mut App) {
     cx.default_global::<Tabs>().0.retain(|(t, _)| *t != id);
+}
+
+/// Counts each time a tab comes into view, so a panel with something to
+/// fetch does it then and not on every draw.
+#[derive(Default)]
+struct Shown(u64);
+
+impl Global for Shown {}
+
+/// Changes when the tab being drawn has just come into view.
+pub fn showing(cx: &App) -> u64 {
+    cx.try_global::<Shown>().map_or(0, |s| s.0)
 }
 
 /// The tabs that have a panel, in 1.0.0's order.
@@ -144,6 +157,8 @@ pub fn tab_step(key: &str, at: usize, n: usize) -> Option<usize> {
 
 pub struct Settings {
     tab: &'static str,
+    /// The tab last drawn.
+    drawn: &'static str,
     /// The open tab's scrolling, with the gutter 1.0.0 kept for its bar.
     scroll: gpui::ScrollHandle,
     tabs: Vec<FocusHandle>,
@@ -165,6 +180,7 @@ impl Settings {
         };
         Self {
             tab,
+            drawn: "",
             scroll: gpui::ScrollHandle::new(),
             tabs: Vec::new(),
             on_close: Rc::new(on_close),
@@ -200,6 +216,10 @@ impl Render for Settings {
             .position(|(id, ..)| *id == self.tab)
             .unwrap_or(0);
         let (_, label, _) = shown.get(at).copied().unwrap_or(ORDER[0]);
+        if self.drawn != self.tab {
+            self.drawn = self.tab;
+            cx.default_global::<Shown>().0 += 1;
+        }
         let panel = cx.try_global::<Tabs>().and_then(|t| {
             t.0.iter()
                 .find(|(id, _)| *id == self.tab)

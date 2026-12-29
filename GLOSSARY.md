@@ -221,6 +221,10 @@ _Avoid_: Speakers off, sound muted
 One install of the app as it is known to a **Voice server**, with its own keys. A person may have several. Each one receives keys separately and can be removed on its own.
 _Avoid_: Client, install, session
 
+**Account device**:
+One install of an Invid app, on a computer or a phone, signed in to a person's Invid.au account. It has a name only that person sees, and it can be signed out from any of the others. It is not the **Device** a **Voice server** knows, which has keys and no name. In the interface it is called a "device".
+_Avoid_: Session, client, login
+
 **Epoch**:
 One numbered generation of the keys for a **Channel**'s voice or text. A new epoch begins when the people who may read change, and on a regular schedule. Messages stay tied to the epoch they were written in.
 _Avoid_: Key version, generation, session key

@@ -1277,6 +1277,24 @@ impl Discovery {
     /// Signs in or out. The account isn't replaced or cleared underneath a
     /// voice session, so all of them are ended first; their feeds end
     /// without a last update.
+    /// The computers and phones signed in to the account, after doing what
+    /// `request` asks. A change that starts is finished even if the answer
+    /// is no longer wanted.
+    pub fn account_devices(
+        &self,
+        request: crate::account_devices::DeviceRequest,
+    ) -> impl Future<
+        Output = Result<Vec<crate::account_devices::AccountDevice>, crate::account::Error>,
+    > + use<> {
+        let profile = self.profile.clone();
+        let job = self.runtime.spawn(async move {
+            profile
+                .account_devices(&crate::account::Site, request)
+                .await
+        });
+        async move { job.await.map_err(|_| crate::account::Error::Cancelled)? }
+    }
+
     pub fn account(
         &self,
         request: AccountRequest,

@@ -906,7 +906,7 @@ impl NativeProfile {
             let reply = api
                 .post(
                     "/auth/login",
-                    json!({"username":username,"password":password.as_str()}),
+                    json!({"username":username,"password":password.as_str(),"device":profile.described().await}),
                     None,
                 )
                 .await?;
@@ -951,7 +951,7 @@ impl NativeProfile {
             let reply = api
                 .post(
                     "/auth/verify-2fa",
-                    json!({"ticket":challenge.ticket,"code":code.as_str()}),
+                    json!({"ticket":challenge.ticket,"code":code.as_str(),"device":profile.described().await}),
                     None,
                 )
                 .await?;
@@ -961,12 +961,20 @@ impl NativeProfile {
         .map_err(|_| Error::Cancelled)?
     }
 
+    /// This computer, as the website lists it among the account's devices.
+    async fn described(&self) -> Value {
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || crate::account_devices::describe(&root))
+            .await
+            .unwrap_or_default()
+    }
+
     async fn rotate(&self, state: &mut State, api: &impl Api) -> Result<(), Error> {
         let old = state.active.as_ref().ok_or(Error::Expired)?;
         let reply = api
             .post(
                 "/auth/refresh",
-                json!({"refreshToken":old.stored.refresh_token}),
+                json!({"refreshToken":old.stored.refresh_token,"device":self.described().await}),
                 None,
             )
             .await;
@@ -1738,12 +1746,16 @@ mod tests {
             match path {
                 "/auth/login" => {
                     assert!(access.is_none());
-                    assert_eq!(body, json!({"username":"Sam","password":"fixture"}));
+                    assert_eq!(body["username"], "Sam");
+                    assert_eq!(body["password"], "fixture");
+                    assert_eq!(body["device"]["app"], "desktop");
                     Ok(json!({"status":"TWOFA_REQUIRED","method":"email","ticket":"challenge"}))
                 }
                 "/auth/verify-2fa" => {
                     assert!(access.is_none());
-                    assert_eq!(body, json!({"ticket":"challenge","code":"012345"}));
+                    assert_eq!(body["ticket"], "challenge");
+                    assert_eq!(body["code"], "012345");
+                    assert_eq!(body["device"]["installId"].as_str().map(str::len), Some(36));
                     Ok(
                         json!({"user":{"id":7,"username":"Sam"},"accessToken":"session","refreshToken":"rotating"}),
                     )
