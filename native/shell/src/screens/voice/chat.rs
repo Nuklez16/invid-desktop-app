@@ -370,6 +370,13 @@ impl Chat {
         self.search.update(cx, |f, cx| f.set_value(text, cx));
     }
 
+    /// The header's ⋯ menu open, for the previews.
+    #[cfg(any(test, feature = "preview"))]
+    pub(super) fn menu_for_test(&mut self, cx: &mut Context<Self>) {
+        self.menu = true;
+        cx.notify();
+    }
+
     /// Searches messages for what is in the search box.
     fn run_search(&mut self, cx: &mut Context<Self>) {
         let query = self.search.read(cx).value().trim().to_owned();
@@ -2222,36 +2229,23 @@ impl Chat {
                 false => popover,
             }
         };
-        let narrow = window.viewport_size().width < theme::scaled(1100., window);
         // What the server rail and the channel list leave of the window.
         let width = window.viewport_size().width / theme::scaled(1., window)
             - theme::design(theme::RAIL_WIDTH)
             - theme::design(theme::SIDEBAR_WIDTH);
         let mine = view.voice.channel.as_deref() == Some(channel.id);
         let offline = view.community.service != invid_core::community::Service::Running;
-        let locked = channel.voice && !channel.allowed;
         let slow = channel.details.slowmode;
         let history = view.text.operator_reads;
         let id = channel.id.to_owned();
         let members_list = view.community.server.has("members.list");
-        let voice = channel.voice && (mine || !locked);
-        let status = (mine && (!view.voice.secured || view.voice.joining))
-            .then(|| model::voice_status_label(&view.voice));
-        // What joining leaves, on another server.
-        let leaves = (self.session.read(cx).leaves_words()).filter(|_| voice && !mine && !offline);
-        let letters = |words: &Option<String>| words.as_ref().map_or(0, |w| w.chars().count());
-        let fit = model::HeaderFit::of(
-            width,
-            model::HeaderHas {
-                members: members_list,
-                voice,
-                status: letters(&status),
-                leaves: letters(&leaves),
-            },
-        );
+        // A double-click in the channel list joins too; this is the way
+        // without a mouse. Leaving is in the voice bar.
+        let join = channel.voice && channel.allowed && !mine;
+        let fit = model::HeaderFit::of(width);
         // Opened from its button, the search box has the tools' place until
         // the keyboard goes elsewhere.
-        let searching = search_focused && !fit.search;
+        let searching = search_focused && fit.search.is_none();
         let leave = view.community.server.has("member.leave");
         // A muted feed counts nothing, whenever it was muted, and the log
         // open counts nothing either.
@@ -2271,14 +2265,6 @@ impl Chat {
             new_in_log.to_string()
         };
         let panel = self.panel;
-        let toggle = |p: Panel| {
-            move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                this.panel = if this.panel == Some(p) { None } else { Some(p) };
-                this.save_panels(cx);
-                let _ = p;
-                cx.notify();
-            }
-        };
         let menu = self.menu.then(|| {
             // `.popover.menu.voice__channel-menu`: rows 2px apart, the
             // icons 18px and muted (the danger row's too).
@@ -2291,16 +2277,43 @@ impl Chat {
                 .id("vrole-7-639")
                 .role(gpui::Role::Menu)
                 .aria_label("Channel actions")
-                .when(!fit.panels, |d| {
-                    let row = |id, label, icon, p| {
-                        MenuRow::new(id, label)
-                            .icon(icon)
-                            .icon_size(theme::sp(18.))
-                            .icon_colour(theme::TEXT_3)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.menu = false;
-                                this.open_panel(p, cx);
-                            }))
+                .when(join, |d| {
+                    d.child(
+                        div().debug_selector(|| "vch-menu-join".into()).child(
+                            MenuRow::new("vch-menu-join", "Join voice")
+                                .icon("volume_up")
+                                .icon_size(theme::sp(18.))
+                                .icon_colour(theme::TEXT_3)
+                                .disabled(offline)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.menu = false;
+                                    this.session.update(cx, |s, cx| s.join(id.clone(), cx));
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                    .child(menu_rule())
+                })
+                .map(|d| {
+                    // Chosen again, an open panel closes.
+                    let row = |id: &'static str, label, icon, p| {
+                        div().debug_selector(move || id.into()).child(
+                            MenuRow::new(id, label)
+                                .icon(icon)
+                                .icon_size(theme::sp(18.))
+                                .icon_colour(theme::TEXT_3)
+                                .active(panel == Some(p))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.menu = false;
+                                    if this.panel == Some(p) {
+                                        this.panel = None;
+                                        this.save_panels(cx);
+                                        cx.notify();
+                                    } else {
+                                        this.open_panel(p, cx);
+                                    }
+                                })),
+                        )
                     };
                     d.when(members_list, |d| {
                         d.child(row("vch-menu-users", "Members", "group", Panel::Users))
@@ -2506,14 +2519,9 @@ impl Chat {
                                         .child(slow_label.clone()),
                                 )
                             })
-                            .map(|d| match &leaves {
-                                Some(words) if fit.leaves == model::Leaves::Under => d
-                                    .child("·")
-                                    .child(leaves_line(words.clone()).flex_1().min_w_0()),
-                                _ if fit.topic && !channel.details.topic.is_empty() => d
-                                    .child("·")
-                                    .child(div().truncate().child(channel.details.topic.clone())),
-                                _ => d,
+                            .when(fit.topic && !channel.details.topic.is_empty(), |d| {
+                                d.child("·")
+                                    .child(div().truncate().child(channel.details.topic.clone()))
                             }),
                     ),
             )
@@ -2528,7 +2536,7 @@ impl Chat {
                     .items_center()
                     .mt(theme::sp(1.))
                     .gap(theme::sp(2.))
-                    .when(!fit.search && !searching, |d| {
+                    .when(fit.search.is_none() && !searching, |d| {
                         d.child(
                             div().debug_selector(|| "vch-search".into()).mr(theme::sp(4.)).child(
                                 IconButton::new("vch-search", "search", "Search messages")
@@ -2539,33 +2547,15 @@ impl Chat {
                             ),
                         )
                     })
-                    .when(fit.search || searching, |d| d.child(
-                        // `.vsearch`: 200px, 280px with the soft ring while
-                        // it has the focus. Beside a narrow chat's name,
-                        // 140px.
+                    .when(fit.search.is_some() || searching, |d| d.child(
+                        // Wider, with the soft ring, while it has the focus.
                         div()
-                            .w(theme::sp(match (search_focused, narrow) {
-                                (true, false) => 280.,
-                                _ if searching => (width - 36. - 12. - 4. - 64.).min(200.),
-                                (true, true) | (false, false) => 200.,
-                                (false, true) => 140.,
+                            .w(theme::sp(match fit.search {
+                                Some(usual) if !search_focused => usual,
+                                _ => fit.searching,
                             }))
-                            .flex_shrink(1.)
-                            .min_w(theme::sp(120.))
                             .mr(theme::sp(4.))
                             .child(search_box),
-                    ))
-                    .when(members_list && fit.panels && !searching, |d| {
-                        d.child(
-                            IconButton::new("vch-users", "group", "Members")
-                                .active(panel == Some(Panel::Users))
-                                .on_click(cx.listener(toggle(Panel::Users))),
-                        )
-                    })
-                    .when(fit.panels && !searching, |d| d.child(
-                        IconButton::new("vch-info", "info", "Channel info")
-                            .active(panel == Some(Panel::Info))
-                            .on_click(cx.listener(toggle(Panel::Info))),
                     ))
                     // `.vbadged`: 2px further along.
                     .when(!searching, |d| {
@@ -2577,73 +2567,6 @@ impl Chat {
                         )
                     }),
             )
-            .when(voice && !searching, |d| {
-                // `.voice__channel-voice`: 28px, 10px apart, behind a
-                // divider; 1px down as the tools are.
-                d.child(div().flex().flex_none().items_center().gap(theme::sp(10.)).h(theme::sp(28.)).mt(theme::sp(1.)).pl(theme::sp(12.)).border_l_1().border_color(theme::BORDER).child(if mine {
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(theme::sp(10.))
-                        .when_some(status, |d, status| {
-                            // `.voice-status--connecting`: a warning dot
-                            // before the label in the muted colour.
-                            d.child(
-                                div()
-                                    .id("vch-voice-status")
-                                    .role(gpui::Role::Status)
-                                    .flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .gap(theme::sp(6.))
-                                    .text_size(theme::TEXT_META)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::TEXT_3)
-                                    .child(div().size(theme::sp(8.)).rounded_full().bg(theme::WARN))
-                                    .map(|d| match fit.voice_words {
-                                        true => d.child(status),
-                                        false => d
-                                            .aria_label(SharedString::from(status.clone()))
-                                            .tooltip(crate::ui::tooltip(status)),
-                                    }),
-                            )
-                        })
-                        .child(div().debug_selector(|| "vch-leave-voice".into()).flex_none().child(
-                            voice_button("vch-leave-voice", "Leave voice", fit.voice_words)
-                                .icon("call_end")
-                                .icon_size(theme::sp(16.))
-                                .icon_colour(theme::DANGER_TEXT)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.session.read(cx).leave_here()
-                                })),
-                        ))
-                        .into_any_element()
-                } else {
-                    let join = voice_button("vch-join", "Join voice", fit.voice_words)
-                        .primary()
-                        .icon("volume_up")
-                        .icon_size(theme::sp(16.))
-                        .disabled(offline)
-                        .map(|b| match &leaves {
-                            _ if offline => b.title("Voice is offline on this server"),
-                            Some(words) => b.title(format!("Join voice. {words}")),
-                            None => b,
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.session.update(cx, |s, cx| s.join(id.clone(), cx))
-                        }));
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(theme::sp(10.))
-                        .when_some(
-                            leaves.filter(|_| fit.leaves == model::Leaves::Beside),
-                            |d, words| d.child(leaves_line(words).max_w(theme::sp(300.))),
-                        )
-                        .child(div().debug_selector(|| "vch-join".into()).flex_none().child(join))
-                        .into_any_element()
-                }))
-            })
             .into_any_element()
     }
 
@@ -5187,25 +5110,6 @@ impl Render for Chat {
     }
 }
 
-/// Leave voice or Join voice in the header: its icon alone, named by its
-/// tooltip, where its words have no room.
-fn voice_button(id: &'static str, label: &'static str, words: bool) -> Button {
-    let button = Button::new(id, if words { label } else { "" }).small();
-    if words { button } else { button.title(label) }
-}
-
-/// "You'll leave Lobby on Friday Night Squad.", in the header.
-fn leaves_line(words: String) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id("vch-leaves")
-        .debug_selector(|| "vch-leaves".into())
-        .truncate()
-        .text_size(theme::TEXT_META)
-        .text_color(theme::TEXT_3)
-        .tooltip(crate::ui::tooltip(words.clone()))
-        .child(words)
-}
-
 /// A run of a chat line's text, and how it is drawn.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Run {
@@ -6183,42 +6087,64 @@ mod tests {
 
     #[gpui::test]
     fn the_header_fits_the_smallest_window_at_every_scale(cx: &mut TestAppContext) {
-        const LEAVE: &str = "vch-leave-voice";
-        const JOIN: &str = "vch-join";
-        for (state, button) in [("voice-server", LEAVE), ("voice-two-servers", JOIN)] {
-            for securing in [false, true] {
-                for percent in (80..=150).step_by(5) {
-                    let scale = percent as f32 / 100.;
-                    let (chat, cx) = open_sized(state, (940., 600.), scale, cx);
-                    chat.update(cx, |c, cx| {
-                        c.session.update(cx, |s, cx| {
-                            let v = s.fixture_view(&s.viewed_address()).unwrap();
-                            v.community.server.features.push("members.list".into());
-                            if button == LEAVE {
-                                v.voice.secured = !securing;
-                            }
-                            cx.notify();
-                        })
-                    });
-                    frame(cx);
-                    let at = format!("{state} at {percent}%, securing {securing}");
-                    let name = cx.debug_bounds("vch-name").unwrap();
-                    let voice = cx.debug_bounds(button).unwrap_or_else(|| panic!("{at}"));
-                    let more = cx.debug_bounds("vch-more").unwrap();
-                    assert!(name.size.width.as_f32() >= 32. * scale, "{at}: {name:?}");
-                    assert!(name.right() <= more.left(), "{at}: {name:?} {more:?}");
-                    assert!(more.right() <= voice.left(), "{at}: {more:?} {voice:?}");
-                    assert!(voice.right().as_f32() <= 940., "{at}: {voice:?}");
-                    if let Some(leaves) = cx.debug_bounds("vch-leaves") {
-                        assert!(leaves.right() <= voice.left(), "{at}: {leaves:?}");
-                        assert!(leaves.size.width.as_f32() >= 60. * scale, "{at}");
-                    }
-                    let boxed = cx.debug_bounds("vch-search-box").is_some();
-                    assert!(percent != 100 || securing || boxed, "{at}");
-                    assert!(percent != 150 || !boxed, "{at}");
-                }
+        for state in ["voice-server", "voice-two-servers"] {
+            for percent in (80..=150).step_by(5) {
+                let scale = percent as f32 / 100.;
+                let (chat, cx) = open_sized(state, (940., 600.), scale, cx);
+                let at = format!("{state} at {percent}%");
+                let name = cx.debug_bounds("vch-name").unwrap();
+                let more = cx.debug_bounds("vch-more").unwrap();
+                assert!(name.size.width.as_f32() >= 32. * scale, "{at}: {name:?}");
+                assert!(name.right() <= more.left(), "{at}: {name:?} {more:?}");
+                // The ⋯ button is the last thing, against the padding.
+                let end = more.right().as_f32();
+                assert!((end - (940. - 16. * scale)).abs() <= 1.5, "{at}: {more:?}");
+                let boxed = cx.debug_bounds("vch-search-box");
+                assert!(percent != 100 || boxed.is_some(), "{at}");
+                assert!(percent != 150 || boxed.is_none(), "{at}");
+                // With the keyboard, the box still leaves the name its room.
+                chat.update_in(cx, |c, window, cx| {
+                    c.focus_search(window, cx);
+                    cx.notify();
+                });
+                frame(cx);
+                let open = cx.debug_bounds("vch-search-box").unwrap();
+                let name = cx.debug_bounds("vch-name").unwrap();
+                assert!(name.size.width.as_f32() >= 32. * scale, "{at}: {name:?}");
+                assert!(name.right() <= open.left(), "{at}: {open:?}");
+                assert!(open.right().as_f32() <= 940., "{at}: {open:?}");
             }
         }
+    }
+
+    #[gpui::test]
+    fn the_header_menu_opens_and_closes_members_and_offers_to_join(cx: &mut TestAppContext) {
+        let (chat, cx) = open_sized("voice-two-servers", (1440., 900.), 1., cx);
+        change(&chat, cx, |v| {
+            v.community.server.features.push("members.list".into());
+        });
+        chat.update(cx, |c, _| c.panel = None);
+        // Members is a row of the menu; chosen again, it closes.
+        for open in [true, false] {
+            press("vch-more", cx);
+            assert!(chat.read_with(cx, |c, _| c.menu));
+            press("vch-menu-users", cx);
+            chat.read_with(cx, |c, _| {
+                assert_eq!(c.panel == Some(Panel::Users), open);
+                assert!(!c.menu);
+            });
+        }
+        // Not in this channel's voice: the menu joins it.
+        press("vch-more", cx);
+        assert!(cx.debug_bounds("vch-menu-join").is_some());
+        // The button closes the menu it opened.
+        press("vch-more", cx);
+        assert!(!chat.read_with(cx, |c, _| c.menu));
+        // In voice here there is nothing to join.
+        let (_, cx) = open_sized("voice-server", (1440., 900.), 1., cx);
+        press("vch-more", cx);
+        assert!(cx.debug_bounds("vch-menu-info").is_some());
+        assert!(cx.debug_bounds("vch-menu-join").is_none());
     }
 
     #[gpui::test]

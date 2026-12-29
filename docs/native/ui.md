@@ -246,7 +246,8 @@ with saving it ticked), `voice-bookmarks-password` (one saved) and
 Dota 2 Launch Cup unread mentions.
 
 The chat's header sheds what a narrow pane has no room for
-(`model::HeaderFit`), and never the channel's name. Look at `voice-server` and
+(`model::HeaderFit`), and never the channel's name. Joining
+voice, Members and Channel info are in its ⋯ menu; leaving is in the voice bar. Look at `voice-server` and
 `voice-two-servers` at 940x600 with `INVID_PREVIEW_SCALE=150` after changing it.
 
 Spelling: `voice-spelling` and `voice-spelling-menu`. The saved Server log:

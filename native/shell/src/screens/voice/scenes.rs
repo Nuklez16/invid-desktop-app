@@ -99,6 +99,8 @@ pub const SCENES: &[&str] = &[
     "voice-search-menu",
     "voice-search-from",
     "voice-search-name",
+    // The header's ⋯ menu, on a voice channel not joined.
+    "voice-header-menu",
     // Voice is on this person's other device, muted there.
     "voice-elsewhere",
     "voice-search-results",
@@ -1484,6 +1486,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         | "voice-threads-archived"
         | "voice-threads-archived-empty" => "voice-log",
         "voice-search-menu" | "voice-search-from" | "voice-search-name" => "polish-channel-info",
+        "voice-header-menu" => "voice-elsewhere",
         other => other,
     };
     let fns = || {
@@ -3153,6 +3156,10 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
                 c.search_for_test(typed, window, cx);
             });
         }
+        "voice-header-menu" => s.chat().update(cx, |c, cx| {
+            c.open_panel(Panel::Users, cx);
+            c.menu_for_test(cx);
+        }),
         "nickname-dialog" => s.open_ask(Ask::Nickname(EVE), window, cx),
         "nickname-dialog-long" => {
             s.open_ask(Ask::Nickname(ANA), window, cx);
