@@ -682,8 +682,8 @@ fn edit_pane(
             )
             .child({
                 let on = set(|d, v| d.hoist = v);
-                Switch::new("vrole-hoist", draft.hoist, "Show apart in the member list")
-                    .hint("People with this role are listed under its name.")
+                Switch::new("vrole-hoist", draft.hoist, "Show apart under the channels")
+                    .hint("In the channel list, people with this role who aren't in voice are listed under its name. Members always lists people by role.")
                     .disabled(!enabled)
                     .on_change(style::owned(
                         cx.listener(move |this, v: &bool, _, cx| on(this, *v, cx)),

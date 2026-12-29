@@ -2387,7 +2387,8 @@ impl Chat {
             b.badge(
                 // `.vbadge`: 16px, centred on the button's corner, parted
                 // from the button by a 2px ring in the pane's colour, drawn
-                // over the button's border.
+                // over the button's border. Grey, as in the menu: red is for
+                // what is meant for this person.
                 div()
                     .absolute()
                     .top(theme::sp(-8.))
@@ -2405,7 +2406,7 @@ impl Chat {
                             .h(theme::sp(16.))
                             .px(theme::sp(4.))
                             .rounded(theme::RADIUS_PILL)
-                            .bg(theme::ACCENT)
+                            .bg(theme::CONTROL_HOVER)
                             .text_color(theme::WHITE)
                             .text_size(theme::sp(10.))
                             .font_weight(FontWeight::BOLD)
