@@ -279,7 +279,7 @@ impl MessagesScreen {
                     MessengerEvent::Opened(id) => this.open(id.clone(), window, cx),
                     MessengerEvent::Home => cx.notify(),
                     // The open conversation fetches itself.
-                    MessengerEvent::Changed(_) => {}
+                    MessengerEvent::Changed(_) | MessengerEvent::Seen(..) => {}
                     // The account goes back to the log-in card.
                     MessengerEvent::SignedOut => {}
                 },

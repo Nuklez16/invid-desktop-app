@@ -73,6 +73,22 @@ struct Snapshot {
     selected: Range<usize>,
 }
 
+/// A stretch of a value (in bytes) drawn as other text: a mention's `<@12>`
+/// as the person's name. It is one unit: the caret never stands inside it,
+/// and deleting any of it deletes it all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Token {
+    pub range: Range<usize>,
+    pub shown: String,
+}
+
+impl Token {
+    /// Whether a byte offset is inside it, not at either edge.
+    fn holds(&self, at: usize) -> bool {
+        self.range.start < at && at < self.range.end
+    }
+}
+
 /// A value being edited: its text, selection and composition.
 pub struct Buffer {
     pub value: Zeroizing<String>,
@@ -86,6 +102,9 @@ pub struct Buffer {
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     last_edit: Option<EditKind>,
+    /// In order, for the value as it was at `tokens_for`.
+    tokens: Vec<Token>,
+    tokens_for: Rc<()>,
 }
 
 const UNDO_DEPTH: usize = 100;
@@ -102,7 +121,66 @@ impl Buffer {
             undo: Vec::new(),
             redo: Vec::new(),
             last_edit: None,
+            tokens: Vec::new(),
+            tokens_for: Rc::new(()),
         }
+    }
+
+    /// The tokens of the value as it is now: none once it has changed since
+    /// they were set, and never a secret's.
+    pub fn tokens(&self) -> &[Token] {
+        if self.plain() && Rc::ptr_eq(&self.tokens_for, &self.revision) {
+            &self.tokens
+        } else {
+            &[]
+        }
+    }
+
+    /// Sets the tokens of the value as it is now, in order. A selection
+    /// reaching into one takes in all of it. Whether they changed.
+    pub fn set_tokens(&mut self, tokens: Vec<Token>) -> bool {
+        let changed = self.tokens() != tokens;
+        self.tokens = tokens;
+        self.tokens_for = self.revision.clone();
+        if !self.composing() {
+            self.selected = self.whole_tokens(self.selected.clone());
+        }
+        changed
+    }
+
+    /// `range` with the tokens it reaches into taken in whole. An empty
+    /// one inside a token moves to the token's end.
+    fn whole_tokens(&self, range: Range<usize>) -> Range<usize> {
+        if self.tokens().is_empty() {
+            return range;
+        }
+        let end = self.off_token(range.end, Some(true));
+        if range.is_empty() {
+            return end..end;
+        }
+        self.off_token(range.start, Some(false))..end
+    }
+
+    /// `offset`, or when it is inside a token that token's end (`forward`),
+    /// start, or with `None` the nearer of them.
+    fn off_token(&self, offset: usize, forward: Option<bool>) -> usize {
+        if self.tokens().is_empty() {
+            return offset;
+        }
+        let Some(at) = byte(&self.value, offset) else {
+            return offset;
+        };
+        let Some(token) = self.tokens().iter().find(|t| t.holds(at)) else {
+            return offset;
+        };
+        let middle = (token.range.start + token.range.end) / 2;
+        let end = forward.unwrap_or(at > middle);
+        let edge = if end {
+            token.range.end
+        } else {
+            token.range.start
+        };
+        utf16(&self.value, edge)
     }
 
     /// Show or hide a secret (Show password). Hiding it again forgets any
@@ -123,15 +201,23 @@ impl Buffer {
     }
 
     pub fn display(&self) -> String {
-        if self.plain() {
-            self.value.to_string()
-        } else {
-            "•".repeat(self.value.chars().count())
+        if !self.plain() {
+            return "•".repeat(self.value.chars().count());
         }
+        let mut out = String::with_capacity(self.value.len());
+        let mut at = 0;
+        for token in self.tokens() {
+            out.push_str(&self.value[at..token.range.start]);
+            out.push_str(&token.shown);
+            at = token.range.end;
+        }
+        out.push_str(&self.value[at..]);
+        out
     }
 
-    /// The text as drawn: the value, or one dot per character of a secret.
-    /// Offsets into it differ from the value's only for a secret.
+    /// The text as drawn: the value with its tokens as they show, or one dot
+    /// per character of a secret. Only those two make offsets into it
+    /// differ from the value's.
     pub fn shown(&self) -> Zeroizing<String> {
         Zeroizing::new(self.display())
     }
@@ -175,6 +261,7 @@ impl Buffer {
         let r = range
             .or_else(|| self.marked.clone())
             .unwrap_or_else(|| self.selected.clone());
+        let r = self.whole_tokens(r);
         if self.rules.locked
             || text.len() > MAX_LEN
             || text
@@ -312,6 +399,12 @@ impl Buffer {
         self.marked.is_some()
     }
 
+    /// Selects a valid range, and all of any token it reaches into.
+    pub fn select(&mut self, range: Range<usize>) {
+        self.selected = self.whole_tokens(range);
+        self.reversed = false;
+    }
+
     pub fn select_all(&mut self) {
         self.selected = 0..self.len();
         self.reversed = false;
@@ -327,8 +420,9 @@ impl Buffer {
     }
 
     /// Moves the caret, or with `extend` the moving end of the selection.
+    /// Never into a token: to its nearer edge.
     pub fn move_to(&mut self, offset: usize, extend: bool) {
-        let offset = offset.min(self.len());
+        let offset = self.off_token(offset.min(self.len()), None);
         if !extend {
             self.selected = offset..offset;
             self.reversed = false;
@@ -351,7 +445,7 @@ impl Buffer {
     /// Where Left or Right goes from the caret: one grapheme, or with `word`
     /// to the start of the previous word or the end of the next. Every
     /// character of a secret counts as one word, so its length stays hidden
-    /// no more than the dots already show.
+    /// no more than the dots already show. A token is stepped over whole.
     pub fn step(&self, forward: bool, word: bool) -> usize {
         let caret = byte(&self.value, self.caret()).unwrap_or(self.value.len());
         let text = self.value.as_str();
@@ -379,7 +473,7 @@ impl Buffer {
                 .next_back()
                 .map_or(caret, |g| caret - g.len())
         };
-        utf16(text, target)
+        self.off_token(utf16(text, target), Some(forward))
     }
 
     /// The start or end of the line holding the caret (of the whole value
@@ -424,7 +518,7 @@ impl Buffer {
         if self.plain() {
             let start = byte(&self.value, range.start).unwrap_or(self.value.len());
             let end = byte(&self.value, range.end).unwrap_or(self.value.len());
-            return start..end;
+            return self.drawn(&(start..end));
         }
         let dot = '•'.len_utf8();
         let chars = |offset: usize| {
@@ -434,10 +528,67 @@ impl Buffer {
         chars(range.start) * dot..chars(range.end) * dot
     }
 
-    /// The UTF-16 offset into the value for a byte index into the drawn text.
+    /// Byte ranges into the drawn text for byte ranges of a plain value. A
+    /// range reaching into a token takes in all of what it shows.
+    pub fn drawn(&self, range: &Range<usize>) -> Range<usize> {
+        let place = |at: usize, end: bool| {
+            // How much longer or shorter the tokens before it are drawn.
+            let (mut drawn, mut taken) = (0, 0);
+            for t in self.tokens() {
+                if t.range.end <= at {
+                    drawn += t.shown.len();
+                    taken += t.range.len();
+                } else if t.holds(at) {
+                    let edge = t.range.start + drawn - taken;
+                    return if end { edge + t.shown.len() } else { edge };
+                } else {
+                    break;
+                }
+            }
+            at + drawn - taken
+        };
+        if range.is_empty() {
+            let at = place(range.start, true);
+            return at..at;
+        }
+        place(range.start, false)..place(range.end, true)
+    }
+
+    /// The token drawn at a byte index into the drawn text, as UTF-16
+    /// offsets into the value. At its edges too.
+    pub fn token_at_shown(&self, index: usize) -> Option<Range<usize>> {
+        (self.tokens().iter())
+            .find(|t| {
+                let drawn = self.drawn(&t.range);
+                drawn.start <= index && index <= drawn.end
+            })
+            .map(|t| utf16(&self.value, t.range.start)..utf16(&self.value, t.range.end))
+    }
+
+    /// The UTF-16 offset into the value for a byte index into the drawn
+    /// text: a token's nearer edge for one inside what it shows.
     pub fn from_shown(&self, index: usize) -> usize {
         if self.plain() {
-            return utf16(&self.value, index);
+            let (mut drawn, mut taken) = (0, 0);
+            for t in self.tokens() {
+                let start = t.range.start + drawn - taken;
+                if index <= start {
+                    break;
+                }
+                if index < start + t.shown.len() {
+                    let end = index - start > t.shown.len() / 2;
+                    let edge = if end { t.range.end } else { t.range.start };
+                    return utf16(&self.value, edge);
+                }
+                drawn += t.shown.len();
+                taken += t.range.len();
+            }
+            let mut at = (index + taken - drawn).min(self.value.len());
+            // The drawn text may be from just before an edit.
+            while !self.value.is_char_boundary(at) {
+                at -= 1;
+            }
+            return utf16(&self.value, at);
         }
         let count = index / '•'.len_utf8();
         let end = self
@@ -673,6 +824,85 @@ mod tests {
         let mut single = Buffer::new(Rules::default());
         single.edit(None, "a\nb", false, None);
         assert!(single.is_empty());
+    }
+
+    /// "é <@12> and <@&mods>!" with both mentions drawn as names.
+    fn mentioning() -> Buffer {
+        let mut b = Buffer::new(Rules::default());
+        b.edit(None, "é <@12> and <@&mods>!", false, None);
+        let token = |range, shown: &str| Token {
+            range,
+            shown: shown.into(),
+        };
+        assert!(b.set_tokens(vec![token(3..8, "@Zoë Lee"), token(13..21, "@Mods")]));
+        b
+    }
+
+    #[test]
+    fn a_token_is_drawn_as_its_text_and_offsets_map_both_ways() {
+        let b = mentioning();
+        assert_eq!(b.value.as_str(), "é <@12> and <@&mods>!");
+        let shown = b.shown();
+        assert_eq!(shown.as_str(), "é @Zoë Lee and @Mods!");
+        assert_eq!(&shown[b.shown_range(&(2..7))], "@Zoë Lee");
+        assert_eq!(&shown[b.shown_range(&(7..20))], " and @Mods");
+        assert_eq!(&shown[b.drawn(&(21..22))], "!");
+        // Every place between the tokens and at their edges comes back.
+        for at in (0..=2).chain(7..=12).chain(20..=21) {
+            assert_eq!(b.from_shown(b.shown_range(&(at..at)).start), at, "{at}");
+        }
+        // Inside a name: its nearer edge.
+        assert_eq!((b.from_shown(4), b.from_shown(11)), (2, 7));
+        assert_eq!(b.token_at_shown(5), Some(2..7));
+        assert_eq!(b.token_at_shown(1), None);
+        // Past the end, from a longer text drawn before.
+        assert_eq!(b.from_shown(99), b.len());
+    }
+
+    #[test]
+    fn the_caret_steps_over_a_token_and_deleting_takes_it_whole() {
+        let mut b = mentioning();
+        b.move_to(2, false);
+        for word in [false, true] {
+            assert_eq!(b.step(true, word), 7);
+        }
+        b.move_to(7, false);
+        for word in [false, true] {
+            assert_eq!(b.step(false, word), 2);
+        }
+        // Never put inside one.
+        b.move_to(3, false);
+        assert_eq!(b.caret(), 2);
+        b.move_to(6, true);
+        assert_eq!(b.selected, 2..7);
+        assert_eq!(b.selected_text().unwrap().as_str(), "<@12>");
+        b.move_to(7, false);
+        b.backspace();
+        assert_eq!(b.value.as_str(), "é  and <@&mods>!");
+        // The tokens were for the value before.
+        assert!(b.tokens().is_empty());
+        b.undo();
+        assert_eq!(b.value.as_str(), "é <@12> and <@&mods>!");
+        let mut b = mentioning();
+        b.move_to(2, false);
+        b.delete(true, false);
+        assert_eq!(b.value.as_str(), "é  and <@&mods>!");
+        // An input method's range that cuts into one.
+        let mut b = mentioning();
+        b.edit(Some(5..9), "x", false, None);
+        assert_eq!(b.value.as_str(), "é xnd <@&mods>!");
+    }
+
+    #[test]
+    fn a_caret_a_new_token_forms_around_moves_past_it() {
+        let mut b = Buffer::new(Rules::default());
+        b.edit(None, "<@12>", false, None);
+        b.move_to(2, false);
+        b.set_tokens(vec![Token {
+            range: 0..5,
+            shown: "@ana".into(),
+        }]);
+        assert_eq!(b.selected, 5..5);
     }
 
     #[test]

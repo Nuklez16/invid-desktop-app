@@ -434,3 +434,171 @@ fn the_toolbar_over_the_row_above_keeps_the_pointer(cx: &mut TestAppContext) {
     point_at(gpui::point(bar.left() - gpui::px(20.), above.y), cx);
     assert!(hovered(1, cx));
 }
+
+/// The conversation as a group of sam (this account), ana and lo.
+fn group(messages: Vec<Message>) -> Thread {
+    Thread {
+        kind: Kind::Group,
+        participants: vec![person(ME, "sam"), person(1, "ana"), person(2, "lo-gan")],
+        ..thread(messages)
+    }
+}
+
+#[gpui::test]
+fn members_names_in_a_groups_box_look_as_in_its_messages(cx: &mut TestAppContext) {
+    let (view, _, jobs, cx) = open(cx);
+    let tinted = |cx: &mut VisualTestContext| -> Vec<String> {
+        view.read_with(cx, |t, cx| {
+            let field = t.composer.read(cx);
+            let styles = field.styles().iter();
+            assert!(styles.clone().all(|(_, s)| s.colour == Some(theme::WARN)));
+            let words = styles.map(|(r, _)| field.value()[r.clone()].to_owned());
+            words.collect()
+        })
+    };
+    // Between two people names are only text.
+    cx.simulate_input("@ana ");
+    assert!(tinted(cx).is_empty());
+    view.update(cx, |t, cx| t.loaded(group(Vec::new()), cx));
+    cx.run_until_parked();
+    assert_eq!(tinted(cx), ["@ana"]);
+    cx.simulate_input("and @lo");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(composer(&view, cx), "@ana and @lo-gan ");
+    assert_eq!(tinted(cx), ["@ana", "@lo-gan"]);
+    cx.simulate_input("and @nobody");
+    assert_eq!(tinted(cx), ["@ana", "@lo-gan"]);
+    // It is the text itself: a letter at a time.
+    cx.simulate_keystrokes("enter");
+    assert_eq!(jobs.borrow()[0].draft.text, "@ana and @lo-gan and @nobody");
+}
+
+/// The conversation with the window's menus, as the app's root shows them.
+struct Host(Entity<ThreadView>);
+
+impl Render for Host {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .child(self.0.clone())
+            .children(context_menu::render_host(window, cx))
+    }
+}
+
+#[gpui::test]
+fn a_members_name_in_a_group_message_opens_their_card(cx: &mut TestAppContext) {
+    let (view, _, _, cx) = open(cx);
+    cx.update(|window, cx| window.replace_root(cx, |_, _| Host(view.clone())));
+    view.update(cx, |t, cx| {
+        let text = "ask @lo-gan or @nobody";
+        t.loaded(group(vec![message(1, &person(1, "ana"), text)]), cx)
+    });
+    frame(cx);
+    let row = view.read_with(cx, |t, _| {
+        let ix = ix_of(&t.keys, &key_of(&t.entries[0]));
+        t.list.bounds_for_item(ix).expect("the row is drawn")
+    });
+    let mut found = Vec::new();
+    for y in 1..(row.size.height.as_f32() / 5.) as usize {
+        for x in 1..100 {
+            let at = row.origin + point(gpui::px(x as f32 * 5.), gpui::px(y as f32 * 5.));
+            cx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+            if let Some(n) = view.read_with(cx, |t, _| t.selection.over(0)) {
+                assert_eq!(n, 0);
+                found.push(at);
+            }
+        }
+    }
+    let at = found[found.len() / 2];
+    cx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+    frame(cx);
+    cx.simulate_click(at, gpui::Modifiers::none());
+    frame(cx);
+    assert!(cx.update(|_, cx| context_menu::opened("profile-card-dm-mention-1-0", cx)));
+    view.update(cx, |t, cx| {
+        assert!(t.selection.is_empty());
+        let card = t.mentioned(2, cx).unwrap();
+        assert_eq!((card.id, card.name.as_str()), (2, "lo-gan"));
+        assert!(t.mentioned(9, cx).is_none());
+    });
+}
+
+/// Going back to a conversation shows it as it was left, earlier pages
+/// included, before the website answers; "Seen" then moves from the live
+/// update alone.
+#[gpui::test]
+fn a_conversation_left_is_shown_at_once_when_opened_again(cx: &mut TestAppContext) {
+    let (_view, messenger, _jobs, cx) = open(cx);
+    let ana = person(1, "ana");
+    let me = person(ME, "sam");
+    let other = "c2".to_owned();
+    let (id, m) = (other.clone(), messenger.clone());
+    let first = cx.update(|window, cx| {
+        cx.new(|cx| {
+            let mut view = ThreadView::new(id, m, window, cx);
+            let mut t = thread(vec![message(5, &ana, "newer"), message(6, &me, "mine")]);
+            t.id = "c2".into();
+            view.show_fixture(t, None, cx);
+            logic::prepend(&mut view.entries, vec![message(4, &ana, "older")]);
+            view
+        })
+    });
+    assert!(messenger.read_with(cx, |m, _| m.kept.ids().is_empty()));
+    drop(first);
+    cx.update(|_, _| {});
+    assert_eq!(messenger.read_with(cx, |m, _| m.kept.ids().join(",")), "c2");
+
+    let (id, m) = (other.clone(), messenger.clone());
+    let again = cx.update(|window, cx| cx.new(|cx| ThreadView::new(id, m, window, cx)));
+    again.update(cx, |t, cx| {
+        let ids: Vec<u64> = t.entries.iter().map(|e| e.message.id).collect();
+        assert_eq!(ids, [4, 5, 6]);
+        assert!(t.thread.is_some() && !t.lines.is_empty());
+        assert_eq!(t.seen(cx), Some((false, "Sent".into())));
+        t.seen_moved(&[(1, 6)], cx);
+        assert_eq!(t.seen(cx), Some((true, "Seen".into())));
+        // An older report takes nothing back.
+        t.seen_moved(&[(1, 5)], cx);
+        assert_eq!(t.seen(cx), Some((true, "Seen".into())));
+        // More than a page arrived meanwhile: what was kept goes, and
+        // loads again as earlier messages.
+        let mut newest = thread(vec![message(90, &ana, "much later")]);
+        newest.id = "c2".into();
+        newest.has_more = true;
+        t.loaded(newest, cx);
+        let ids: Vec<u64> = t.entries.iter().map(|e| e.message.id).collect();
+        assert_eq!(ids, [90]);
+        assert!(t.has_more);
+    });
+    // A conversation that is gone is not kept.
+    again.update(cx, |t, cx| t.failed(Error::Gone, cx));
+    drop(again);
+    cx.update(|_, _| {});
+    assert!(messenger.read_with(cx, |m, _| m.kept.ids().is_empty()));
+}
+
+#[test]
+fn only_the_latest_conversations_and_messages_are_kept() {
+    use crate::screens::messages::kept::{Kept, KeptThreads};
+    let ana = person(1, "ana");
+    let kept = |messages: u64| Kept {
+        thread: thread(Vec::new()),
+        messages: (1..=messages).map(|id| message(id, &ana, "x")).collect(),
+        has_more: false,
+        photos: HashMap::new(),
+    };
+    let mut all = KeptThreads::default();
+    for n in 0..10 {
+        all.put(format!("c{n}"), kept(3), |_| Vec::new());
+    }
+    // Left again: it moves to the newest end instead of showing twice.
+    all.put("c4".into(), kept(500), |_| Vec::new());
+    assert_eq!(all.ids(), ["c2", "c3", "c5", "c6", "c7", "c8", "c9", "c4"]);
+    let long = all.take("c4").unwrap();
+    assert_eq!(long.messages.len(), 200);
+    assert_eq!(long.messages[0].id, 301);
+    assert!(long.has_more);
+    assert!(all.take("c4").is_none());
+    assert!(!all.take("c5").unwrap().has_more);
+}

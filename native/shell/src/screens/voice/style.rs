@@ -110,6 +110,11 @@ pub fn signal(level: u8) -> impl IntoElement {
         .child(bar(3, 11.))
 }
 
+/// Behind a mention's name.
+pub fn mention_tint() -> gpui::Rgba {
+    with_alpha(theme::ACCENT, 0.15)
+}
+
 /// `.count` in its square (unread) or mention (pill) form.
 pub fn count(text: impl Into<SharedString>, mention: bool) -> impl IntoElement {
     div()

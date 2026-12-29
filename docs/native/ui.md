@@ -70,8 +70,8 @@ Call `ui::init(cx)` once, after `Application::with_assets(Assets)`.
 | `IconButton::new(id, icon, label)` | 28px; `.medium()` for 36px, `.active(b)`, `.outlined()`, `.fill(b)`, `.expanded(b)`, `.child(badge)` |
 | `CopyButton::new(id, label, text)` | copies `text` and shows a check for 1.5s, while its name says "Copied" and a `Role::Status` element announces it; `.track_focus`. A press on it leaves the selection around it alone |
 | `Icon::new(name)` | `.size`, `.fill(true)`, `.color`, `.hover_color(group, c)`. Names are Material Symbols; `assets::has_icon` checks one |
-| `TextField` (entity) | `cx.new(\|cx\| TextField::new(cx).placeholder(..))`; `.secret()`, `.multiline(max_h)`, `.chrome(FieldChrome::Large/Bare)`, `.leading_icon`, `.on_key(\|FieldKey, w, cx\| handled)` for Enter, Up, Escape; `.on_context_menu` for extra right-click items; `set_underlines(ranges)`; `set_styles(ranges with a FieldStyle)` draws stretches in another font, weight, colour or background without changing the value, for the value as it is now: set them again on every `FieldEvent::Changed`; `set_newline_rule(\|text before the caret\| bool)` for where Enter adds a line rather than submitting; subscribe to `FieldEvent` (`Moved` when only the caret did) |
-| `formatting::attach(&field, cx)` | shows Formatting in a voice channel chat box as it is typed, following the one Show formatting as you type switch, and makes Enter add a line in a code block left open (whatever the switch). What is formatted comes from `markup::marks`, the same pass as the sent message's `markup::parse`. Never attach it to a direct message's box: they have no formatting |
+| `TextField` (entity) | `cx.new(\|cx\| TextField::new(cx).placeholder(..))`; `.secret()`, `.multiline(max_h)`, `.chrome(FieldChrome::Large/Bare)`, `.leading_icon`, `.on_key(\|FieldKey, w, cx\| handled)` for Enter, Up, Escape; `.on_context_menu` for extra right-click items; `set_underlines(ranges)`; `set_styles(ranges with a FieldStyle)` draws stretches in another font, weight, colour or background without changing the value, for the value as it is now: set them again on every `FieldEvent::Changed`; `set_tokens` likewise draws stretches as other text (`<@12>` as a name), each one unit to the caret, selection and deleting, while `value()` and Copy keep what is typed; `set_newline_rule(\|text before the caret\| bool)` for where Enter adds a line rather than submitting; subscribe to `FieldEvent` (`Moved` when only the caret did) |
+| `formatting::attach(&field, names, cx)` | shows mentions as `names` has them, as tokens in a mention's look (call `formatting::rename` when names may have changed), and Formatting in a voice channel chat box as it is typed, following the one Show formatting as you type switch (mentions show whatever the switch), and makes Enter add a line in a code block left open (whatever the switch). What is formatted comes from `markup::marks`, the same pass as the sent message's `markup::parse`. Never attach it to a direct message's box: they have no formatting |
 | `spelling::attach(&field, cx)` | checks the spelling in a `TextField` of prose: underlines, suggestions, Add to dictionary and Ignore, following the one Check spelling switch. Every box shares one speller, loaded once off the UI thread. Never attach it to names, passwords, searches or addresses |
 | `Switch`, `Checkbox` | `::new(id, checked, label).on_change(\|bool, w, cx\|)` |
 | `Slider::new(id, value, min, max)` | `.step`, `.label`, `.on_change(\|f32, ..\|)`; drag, click and keys |
@@ -126,6 +126,10 @@ chat) keeps one `ui::Selection` and wraps each text:
 - `key` orders the texts for selections that span several (an entry index
   in reading order); `hidden` lists byte ranges of `shown` that copies
   leave out (the thin spaces that pad mentions).
+- `.names(ui::Names { ranges, on_click, on_hover })` makes stretches of the
+  text clickable with the click's event, which `profile_card::show` needs:
+  mentions use it. A drag from one still selects. Draw the name
+  `selection.over(key)` gives underlined.
 - The region's own left mouse-down calls `selection.press_elsewhere()`:
   `None` means the press started a selection on a text (focus the region so
   Ctrl+C reaches it), `Some(true)` means a selection was cleared.
@@ -209,6 +213,10 @@ Whispers: `whisper-lists`, `whisper-lists-end`, `whisper-editor` and
 `whisper-editor-role` are the lists in Settings; `whisper-own`,
 `whisper-other`, `whisper-both` and `whisper-refused` the voice screen; and
 `whisper-overlay` the overlay with someone who whispers from another channel.
+
+Mentions: `mention-composer` is the message box with a person, a role, someone
+offline in bold and @here picked, beside a name only typed, and `mention-card`
+the card a mention in a message opens.
 
 Formatting in the chat: `voice-chat-formatting`, and `voice-code-copy` for
 code in more languages, one block pointed at so that its copy button and the

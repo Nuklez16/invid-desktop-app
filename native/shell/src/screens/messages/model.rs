@@ -399,6 +399,9 @@ pub enum MessengerEvent {
     Home,
     /// The website said something changed in this conversation: fetch it.
     Changed(String),
+    /// The website said how far people have read this conversation: the
+    /// newest message each has seen, by user id.
+    Seen(String, Vec<(u64, u64)>),
     /// The website ended the sign-in (`Account::expired` follows).
     SignedOut,
 }
@@ -485,6 +488,8 @@ pub struct Messenger {
     pub outbox: HashMap<String, super::outbox::DmOutbox>,
     /// Sends messages some other way than through the website: tests.
     pub send_hook: Option<super::outbox::SendHook>,
+    /// Conversations opened lately, as they were left (`kept`).
+    pub kept: super::kept::KeptThreads,
 }
 
 /// A typing list the website did not renew is dropped after this long
@@ -596,6 +601,7 @@ impl Messenger {
             typing: HashMap::new(),
             outbox: HashMap::new(),
             send_hook: None,
+            kept: Default::default(),
         }
     }
 
@@ -752,6 +758,10 @@ impl Messenger {
             }
             LiveUpdate::Inbox => self.refresh_soon(cx),
             LiveUpdate::Conversation(id) => cx.emit(MessengerEvent::Changed(id)),
+            LiveUpdate::Seen {
+                conversation,
+                cursors,
+            } => cx.emit(MessengerEvent::Seen(conversation, cursors)),
             LiveUpdate::Attachment => {
                 if let Some((id, _)) = &self.followed {
                     cx.emit(MessengerEvent::Changed(id.clone()));
@@ -1206,7 +1216,9 @@ impl Messenger {
 
     /// The conversation is gone for this person (left, removed, deleted).
     pub fn gone(&mut self, cx: &mut Context<Self>) {
-        self.active = None;
+        if let Some(id) = self.active.take() {
+            self.kept.remove(&id);
+        }
         *self.known_list.lock().unwrap_or_else(|p| p.into_inner()) = None;
         self.changed(cx);
         cx.notify();

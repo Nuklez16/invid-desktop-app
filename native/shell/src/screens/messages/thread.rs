@@ -3,6 +3,7 @@
 //! details panel beside them. Polls every five seconds while open.
 use super::{
     details,
+    kept::Kept,
     logic::{self, Entry, Line, MessageAction, MessageMenuContext, ThreadAction, ThreadFacts},
     menu_items, menu_key,
     model::{Messenger, MessengerEvent, View, fail, open_site, profile_path},
@@ -14,10 +15,10 @@ use crate::ui::Keyboard as _;
 use crate::{
     theme,
     ui::{
-        Avatar, Button, ConfirmDialog, FieldChrome, FieldEvent, FieldKey, Icon, IconButton,
-        IconButtonSize, Lightbox, MenuRow, Popover, Scrollbar, Selection, Spaced, TextField,
-        confirm::Confirm, context_menu, popover::Placement, popover_surface, selectable, toast,
-        tooltip::tooltip,
+        Avatar, Button, ConfirmDialog, FieldChrome, FieldEvent, FieldKey, FieldStyle, Icon,
+        IconButton, IconButtonSize, Lightbox, MenuRow, Popover, Scrollbar, Selection, Spaced,
+        TextField, confirm::Confirm, context_menu, popover::Placement, popover_surface, selectable,
+        toast, tooltip::tooltip,
     },
 };
 use gpui::{
@@ -155,6 +156,10 @@ pub struct ThreadView {
     keys: Vec<(LineKey, u64)>,
     composer: Entity<TextField>,
     poll: Option<Task<()>>,
+    /// Asks the poll to fetch now, without dropping a fetch in flight.
+    nudge: Option<invid_core::inbox::Nudge>,
+    /// Whether to keep what is shown for the next visit: not once gone.
+    keep: bool,
     pictures: HashMap<String, Picture>,
     /// Waiting out the website's rate limit before asking for photos again.
     pictures_retry: Option<Task<()>>,
@@ -281,13 +286,31 @@ impl ThreadView {
             cx.notify();
         })
         .detach();
-        // The website said this conversation changed: fetch it now.
-        cx.subscribe(&messenger, |this, _, event: &MessengerEvent, cx| {
-            if let MessengerEvent::Changed(id) = event
-                && *id == this.id
-                && this.poll.is_some()
-            {
-                this.watch(cx);
+        cx.subscribe(
+            &messenger,
+            |this, _, event: &MessengerEvent, cx| match event {
+                // The website said this conversation changed: fetch it now. A
+                // fetch in flight finishes first; starting over for each change
+                // would never show a conversation that keeps changing.
+                MessengerEvent::Changed(id) if *id == this.id && this.poll.is_some() => {
+                    if let Some(nudge) = &this.nudge {
+                        nudge.now();
+                    }
+                }
+                MessengerEvent::Seen(id, cursors) if *id == this.id => this.seen_moved(cursors, cx),
+                _ => {}
+            },
+        )
+        .detach();
+        // Left as it is, to be shown at once the next time it is opened.
+        cx.on_release(|this, cx| {
+            if let Some(kept) = this.keep() {
+                let id = this.id.clone();
+                this.messenger.update(cx, |m, _| {
+                    m.kept.put(id, kept, |message| {
+                        message.media.iter().filter_map(media_key).collect()
+                    })
+                });
             }
         })
         .detach();
@@ -320,6 +343,8 @@ impl ThreadView {
             keys: Vec::new(),
             composer,
             poll: None,
+            nudge: None,
+            keep: true,
             pictures: HashMap::new(),
             pictures_retry: None,
             outbox_seen: 0,
@@ -333,9 +358,73 @@ impl ThreadView {
             notes: Default::default(),
         };
         view.list.set_follow_mode(gpui::FollowMode::Tail);
+        let kept = view.messenger.update(cx, |m, _| m.kept.take(&view.id));
+        if let Some(kept) = kept {
+            view.has_more = kept.has_more;
+            view.entries = (kept.messages.into_iter())
+                .map(|message| Entry {
+                    message,
+                    sending: false,
+                })
+                .collect();
+            view.pictures = (kept.photos.into_iter())
+                .map(|(key, (image, photo))| (key, Picture::Ready(image, photo)))
+                .collect();
+            view.thread = Some(kept.thread);
+        }
         view.sync_outbox(true, cx);
+        if view.thread.is_some() {
+            view.relayout(cx);
+        }
         view.watch(cx);
         view
+    }
+
+    /// What the conversation shows, for the next time it is opened; nothing
+    /// when it never loaded or is gone.
+    fn keep(&self) -> Option<Kept> {
+        let thread = self.thread.clone().filter(|_| self.keep)?;
+        Some(Kept {
+            thread,
+            messages: (self.entries.iter())
+                .filter(|e| !e.sending)
+                .map(|e| e.message.clone())
+                .collect(),
+            has_more: self.has_more,
+            photos: (self.pictures.iter())
+                .filter_map(|(key, picture)| match picture {
+                    Picture::Ready(image, photo) => {
+                        Some((key.clone(), (image.clone(), photo.clone())))
+                    }
+                    _ => None,
+                })
+                .collect(),
+        })
+    }
+
+    /// The website said how far people have read: "Seen" moves without
+    /// fetching the conversation. A cursor never moves back.
+    fn seen_moved(&mut self, cursors: &[(u64, u64)], cx: &mut Context<Self>) {
+        let Some(thread) = &mut self.thread else {
+            return;
+        };
+        let mut moved = false;
+        for &(user, at) in cursors {
+            match thread.read_cursors.iter_mut().find(|(who, _)| *who == user) {
+                Some((_, known)) if known.is_some_and(|k| k >= at) => {}
+                Some((_, known)) => {
+                    *known = Some(at);
+                    moved = true;
+                }
+                None => {
+                    thread.read_cursors.push((user, Some(at)));
+                    moved = true;
+                }
+            }
+        }
+        if moved {
+            self.relayout(cx);
+        }
     }
 
     /// Fixture data for the preview: the thread as if it had just loaded.
@@ -491,6 +580,7 @@ impl ThreadView {
             return;
         };
         let mut poll = inbox.watch_thread(self.id.clone(), m.reading.clone());
+        self.nudge = Some(poll.nudge());
         self.poll = Some(cx.spawn(async move |this, cx| {
             while let Some(result) = poll.next().await {
                 let alive = this.update(cx, |t, cx| match result {
@@ -505,13 +595,15 @@ impl ThreadView {
     }
 
     fn failed(&mut self, error: Error, cx: &mut Context<Self>) {
+        // A conversation shown from when it was last open counts as loaded.
         match error {
-            Error::Gone if !self.first_load => {
+            Error::Gone if self.thread.is_some() => {
                 self.poll = None;
+                self.keep = false;
                 self.messenger.update(cx, |m, cx| m.gone(cx));
             }
             Error::SignedOut => self.poll = None,
-            _ if self.first_load => {
+            _ if self.thread.is_none() => {
                 self.error = Some(error);
                 self.poll = None;
                 cx.notify();
@@ -530,11 +622,18 @@ impl ThreadView {
     fn loaded(&mut self, thread: Thread, cx: &mut Context<Self>) {
         let me = self.me(cx);
         let latest = thread.messages.last().map_or(0, |m| m.id);
-        if self.first_load {
+        if self.thread.is_none() {
             self.has_more = thread.has_more;
-            if self.unread_at_open > 0 && self.unread_from.is_none() {
-                self.unread_from = logic::first_unread(&thread.messages, thread.previous_read, me);
-            }
+        } else if logic::gap(&self.entries, &thread.messages, thread.has_more) {
+            // More arrived than one page holds since this was last read
+            // (kept from an earlier visit, or the computer slept): what is
+            // shown no longer joins up with the newest page, so it goes and
+            // loads again as earlier messages.
+            self.entries.retain(|e| e.sending);
+            self.has_more = true;
+        }
+        if self.first_load && self.unread_at_open > 0 && self.unread_from.is_none() {
+            self.unread_from = logic::first_unread(&thread.messages, thread.previous_read, me);
         }
         logic::merge(&mut self.entries, thread.messages.clone());
         self.sync_outbox(true, cx);
@@ -567,6 +666,7 @@ impl ThreadView {
         }
         self.thread = Some(thread);
         self.fetch_pictures(cx);
+        self.style_mentions(cx);
         self.relayout(cx);
     }
 
@@ -837,6 +937,7 @@ impl ThreadView {
         } else {
             m.typing(&self.id);
         }
+        self.style_mentions(cx);
         self.update_mention(cx);
     }
 
@@ -885,6 +986,55 @@ impl ThreadView {
                 active: 0,
             });
         cx.notify();
+    }
+
+    /// The conversation's members, by id and name.
+    fn members(&self) -> Vec<(u64, String)> {
+        (self.thread.iter())
+            .flat_map(|t| t.participants.iter().map(|p| (p.id, p.username.clone())))
+            .collect()
+    }
+
+    /// Draws members' @names in the box as the message will show them. They
+    /// are the text itself, picked or typed, so nothing else about them
+    /// differs from the rest.
+    fn style_mentions(&mut self, cx: &mut Context<Self>) {
+        let group = self.group(cx);
+        let members = self.members();
+        self.composer.update(cx, |field, cx| {
+            let look = FieldStyle {
+                weight: Some(FontWeight::SEMIBOLD),
+                colour: Some(theme::WARN),
+                background: Some(theme::WARN_TINT),
+                ..FieldStyle::default()
+            };
+            let styles = (logic::spans(field.value(), group, &members).into_iter())
+                .filter_map(|span| match span {
+                    logic::Span::Mention(range, _) => Some((range, look.clone())),
+                    _ => None,
+                })
+                .collect();
+            field.set_styles(styles, cx);
+        });
+    }
+
+    /// The profile card of a member mentioned.
+    fn mentioned(
+        &mut self,
+        id: u64,
+        cx: &mut Context<Self>,
+    ) -> Option<crate::ui::profile_card::Person> {
+        let person = (self.thread.as_ref()?.participants.iter())
+            .find(|p| p.id == id)?
+            .clone();
+        let pictures = self.messenger.read(cx).pictures.clone();
+        Some(crate::ui::profile_card::Person {
+            id,
+            status: Some(logic::presence_label(&person)),
+            avatar: super::model::picture(&pictures, person.avatar.as_deref(), cx),
+            name: person.username,
+            ..Default::default()
+        })
     }
 
     fn choose_mention(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1942,11 +2092,7 @@ impl ThreadView {
             .unwrap_or_else(|| logic::DELETED_USER.into());
         let pictures = self.messenger.read(cx).pictures.clone();
         let avatar_picture = super::model::picture(&pictures, m.sender_avatar.as_deref(), cx);
-        let members: Vec<String> = self
-            .thread
-            .iter()
-            .flat_map(|t| t.participants.iter().map(|p| p.username.clone()))
-            .collect();
+        let members = self.members();
         let usable = !m.deleted && !entry.sending;
         let blocked = self.blocked();
         let lead: AnyElement = if head {
@@ -2093,6 +2239,8 @@ impl ThreadView {
                     entry.sending,
                     i as u64,
                     &self.selection,
+                    m.id,
+                    cx.weak_entity(),
                 )
             }
         });
@@ -3273,18 +3421,20 @@ fn divider(label: String, new: bool) -> AnyElement {
 }
 
 /// Message text: plain, with members' @names highlighted in groups and web
-/// addresses that open in the browser, then "(edited)". The text can be
-/// selected with the pointer (`selection`, under `key`).
+/// addresses that open in the browser, then "(edited)". A click on a name
+/// opens the member's profile card. The text can be selected with the pointer (`selection`, under `key`).
 #[allow(clippy::too_many_arguments)]
 fn body(
     id: (&'static str, usize),
     text: &str,
     group: bool,
-    members: &[String],
+    members: &[(u64, String)],
     edited: bool,
     sending: bool,
     key: u64,
     selection: &Selection,
+    message: u64,
+    this: gpui::WeakEntity<ThreadView>,
 ) -> AnyElement {
     let spans = logic::spans(text, group, members);
     // `.mention` has 3px of padding each side; a thin space (about 3px at
@@ -3295,10 +3445,12 @@ fn body(
     let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
     let mut links: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     let mut tints: Vec<(std::ops::Range<usize>, gpui::Hsla)> = Vec::new();
+    let mut people: Vec<(std::ops::Range<usize>, u64, String)> = Vec::new();
+    let over = selection.over(key);
     for span in spans {
         match span {
             logic::Span::Text(r) => shown.push_str(&text[r]),
-            logic::Span::Mention(r) => {
+            logic::Span::Mention(r, member) => {
                 let start = shown.len();
                 shown.push_str(PAD);
                 hidden.push(start..shown.len());
@@ -3307,11 +3459,21 @@ fn body(
                 shown.push_str(PAD);
                 hidden.push(pad..shown.len());
                 tints.push((start..shown.len(), theme::WARN_TINT.into()));
+                let (id, name) = &members[member];
+                let pointed = *id != 0 && over == Some(people.len());
+                if *id != 0 {
+                    people.push((start + PAD.len()..pad, *id, name.clone()));
+                }
                 highlights.push((
                     start..shown.len(),
                     HighlightStyle {
                         color: Some(theme::WARN.into()),
                         font_weight: Some(FontWeight::SEMIBOLD),
+                        underline: pointed.then_some(UnderlineStyle {
+                            thickness: gpui::px(1.),
+                            color: Some(theme::WARN.into()),
+                            wavy: false,
+                        }),
                         ..Default::default()
                     },
                 ));
@@ -3361,6 +3523,9 @@ fn body(
         for (r, _) in &mut links {
             *r = remap.range(r.clone());
         }
+        for (r, ..) in &mut people {
+            *r = remap.range(r.clone());
+        }
         for r in &mut hidden {
             *r = remap.range(r.clone());
         }
@@ -3370,14 +3535,37 @@ fn body(
     let layout = styled.layout().clone();
     let ranges: Vec<_> = links.iter().map(|(r, _)| r.clone()).collect();
     let urls: Vec<String> = links.into_iter().map(|(_, u)| u).collect();
-    let content = if ranges.is_empty() {
+    let content = if ranges.is_empty() && people.is_empty() {
         styled.into_any_element()
     } else {
         InteractiveText::new(SharedString::from(format!("{}-{}", id.0, id.1)), styled)
             .on_click(ranges, move |n, _, cx| cx.open_url(&urls[n]))
             .into_any_element()
     };
-    let content = selectable(key, layout, content, shown, hidden, selection).tints(tints);
+    let (ranges, people): (Vec<_>, Vec<_>) = (people.into_iter())
+        .map(|(range, id, name)| (range, (id, name)))
+        .unzip();
+    let people = Rc::new(people);
+    let names = crate::ui::Names {
+        ranges,
+        on_click: Rc::new({
+            let people = people.clone();
+            move |n, click, window, cx| {
+                let card = this.update(cx, |t, cx| t.mentioned(people[n].0, cx));
+                if let Ok(Some(person)) = card {
+                    let opener = format!("dm-mention-{message}-{n}");
+                    crate::ui::profile_card::show(opener, person, click, window, cx);
+                }
+            }
+        }),
+        on_hover: Rc::new(move |n, over, cx| {
+            let (id, name) = &people[n];
+            crate::ui::profile_card::hover(*id, name, over, cx);
+        }),
+    };
+    let content = selectable(key, layout, content, shown, hidden, selection)
+        .tints(tints)
+        .names(names);
     div()
         .max_w(sp(72. * 7.8))
         .text_color(if sending {
