@@ -17,8 +17,13 @@ use crate::{
     theme,
     ui::{
         Avatar, Button, FieldChrome, FieldEvent, FieldKey, Icon, IconButton, Lightbox, MenuRow,
-        Popover, Scrollbar, Selection, TextField, Toast, context_menu::Item, menu_rule,
-        popover::Placement, popover_surface, toast,
+        Popover, Scrollbar, Selection, TextField, Toast,
+        context_menu::Item,
+        menu_rule,
+        popover::Placement,
+        popover_surface,
+        profile_card::{self, Person},
+        toast,
     },
 };
 use gpui::{
@@ -36,6 +41,7 @@ use invid_core::{
 use std::{
     collections::HashMap,
     path::PathBuf,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -282,6 +288,8 @@ pub struct Chat {
     /// Frames until the list, scrolled to the unread line, has been laid
     /// out: then whether it shows the newest message is known.
     settle: u8,
+    /// What the mentions in the message box read as.
+    names: crate::formatting::Names,
     /// The `@` or `:` picker's matches and which is chosen.
     picker: Option<(Vec<Pick>, usize)>,
     /// The picker's heading: "Emoji matching :top".
@@ -365,7 +373,11 @@ impl Chat {
                     .unwrap_or(false)
             });
         });
-        crate::formatting::attach(&composer, cx);
+        let names: crate::formatting::Names = Rc::new({
+            let session = session.clone();
+            move |mention, cx| model::mention_text(session.read(cx).connected_view()?, mention)
+        });
+        crate::formatting::attach(&composer, names.clone(), cx);
         crate::spelling::attach(&composer, cx);
         forget_old_pastes();
         let search = cx.new(|cx| {
@@ -467,6 +479,7 @@ impl Chat {
             box_bounds: Default::default(),
             picker: None,
             picker_heading: None,
+            names,
             typing_sent: None,
             kept_draft: None,
             restored: None,
@@ -715,6 +728,7 @@ impl Chat {
         self.place_unread_line(cx);
         self.sent(cx);
         self.mark_seen(cx);
+        crate::formatting::rename(&self.composer, &self.names, cx);
         cx.notify();
     }
 
@@ -2647,7 +2661,7 @@ impl Chat {
         }
         let author_id = m.author_id;
         let author_name = m.author.clone();
-        let person = crate::ui::profile_card::Person {
+        let person = Person {
             avatar: picture.clone(),
             ..super::status::person(&self.session, &view, author_id, &m.author, cx)
         };
@@ -2936,13 +2950,13 @@ impl Chat {
                                                         .on_hover({
                                                             let name = author_name.clone();
                                                             move |hovered, _, cx| {
-                                                                crate::ui::profile_card::hover(
+                                                                profile_card::hover(
                                                                     author_id, &name, *hovered, cx,
                                                                 )
                                                             }
                                                         })
                                                         .on_click(move |event, window, cx| {
-                                                            crate::ui::profile_card::show(
+                                                            profile_card::show(
                                                                 format!("channel-author-{id}"),
                                                                 person.clone(),
                                                                 event,
@@ -3180,6 +3194,18 @@ impl Chat {
             .into_any_element()
     }
 
+    /// The profile card of someone mentioned, on the server on screen.
+    pub(super) fn mentioned(&mut self, id: u64, cx: &mut Context<Self>) -> Option<Person> {
+        let view = self.session.read(cx).connected_view()?.clone();
+        let account = model::account_name(&view, id)?.to_owned();
+        let member = view.members.iter().find(|m| m.id == id);
+        let avatar = self.avatar(member.and_then(|m| m.avatar.as_deref()), cx);
+        Some(Person {
+            avatar,
+            ..super::status::person(&self.session, &view, id, &account, cx)
+        })
+    }
+
     /// One paragraph or quote as a selectable text: each styled stretch
     /// drawn in its own run, mentions tinted, custom emoji as pictures,
     /// links that open, and spoilers that hide until clicked.
@@ -3258,7 +3284,11 @@ impl Chat {
         let mut links: Vec<(Range<usize>, String)> = Vec::new();
         // Spoilers still hidden, by where they are and their number.
         let mut spoilers: Vec<(Range<usize>, usize)> = Vec::new();
-        let mention_tint: gpui::Hsla = style::with_alpha(theme::ACCENT, 0.15).into();
+        let mention_tint: gpui::Hsla = style::mention_tint().into();
+        // People mentioned whose card a click opens: where, their id and
+        // their account name.
+        let mut people: Vec<(Range<usize>, u64, String)> = Vec::new();
+        let over = self.selection.over(key);
         for (s, pieces) in runs {
             let look = of(s);
             let from = text.len();
@@ -3310,10 +3340,7 @@ impl Chat {
             }
             for p in pieces {
                 let mut start = text.len();
-                if matches!(
-                    p,
-                    Piece::User(_) | Piece::Role(_) | Piece::Everyone | Piece::Here
-                ) {
+                if p.mentions() {
                     text.push_str(PAD);
                     hidden.push(start..text.len());
                 }
@@ -3339,22 +3366,9 @@ impl Chat {
                         text.push_str(t);
                         continue;
                     }
-                    Piece::User(id) => {
-                        text.push('@');
-                        text.push_str(view.name_of(*id).unwrap_or("unknown"));
+                    Piece::User(_) | Piece::Role(_) | Piece::Everyone | Piece::Here => {
+                        text.push_str(&model::mention_text(view, p).unwrap_or_default());
                     }
-                    Piece::Role(id) => {
-                        let name = view
-                            .community
-                            .roles
-                            .iter()
-                            .find(|r| &r.id == id)
-                            .map_or("unknown".to_string(), |r| r.name.clone());
-                        text.push('@');
-                        text.push_str(&name);
-                    }
-                    Piece::Everyone => text.push_str("@everyone"),
-                    Piece::Here => text.push_str("@here"),
                     Piece::Emoji { name, glyph } => {
                         start = text.len();
                         // A custom emoji is its picture, kept room for in the
@@ -3396,10 +3410,20 @@ impl Chat {
                 text.push_str(PAD);
                 hidden.push(pad..text.len());
                 tints.push((start..text.len(), mention_tint));
+                // Nobody by that id is known here: there is no card to open.
+                let account = match p {
+                    Piece::User(id) if *id != 0 => {
+                        model::account_name(view, *id).map(|name| (*id, name.to_owned()))
+                    }
+                    _ => None,
+                };
+                let pointed = account.is_some() && over == Some(people.len());
+                people.extend(account.map(|(id, name)| (named.clone(), id, name)));
                 looks.push((
                     named,
                     Look {
                         colour: Some(theme::colour(theme::ACCENT_TEXT)),
+                        underline: look.underline || pointed,
                         ..heavier(look, FontWeight::SEMIBOLD)
                     },
                 ));
@@ -3429,6 +3453,9 @@ impl Chat {
                 *r = remap.range(r.clone());
             }
             for (r, _) in &mut spoilers {
+                *r = remap.range(r.clone());
+            }
+            for (r, ..) in &mut people {
                 *r = remap.range(r.clone());
             }
             for r in &mut hidden {
@@ -3465,10 +3492,11 @@ impl Chat {
         ranges.extend(links.iter().map(|(r, _)| r.clone()));
         let urls: Vec<String> = links.into_iter().map(|(_, u)| u).collect();
         let id = m.id;
-        let content = if ranges.is_empty() {
+        let content = if ranges.is_empty() && people.is_empty() {
             styled.into_any_element()
         } else {
             let this = this.clone();
+            // Also names the text to assistive technology.
             InteractiveText::new(("vtext", key), styled)
                 .on_click(ranges, move |n, _, cx| match shows.get(n) {
                     Some(spoiler) => {
@@ -3485,9 +3513,31 @@ impl Chat {
                 })
                 .into_any_element()
         };
+        let (ranges, people): (Vec<_>, Vec<_>) = (people.into_iter())
+            .map(|(range, id, account)| (range, (id, account)))
+            .unzip();
+        let people = Rc::new(people);
+        let names = crate::ui::Names {
+            ranges,
+            on_click: Rc::new({
+                let (this, people) = (this.clone(), people.clone());
+                move |n, click, window, cx| {
+                    let card = this.update(cx, |chat, cx| chat.mentioned(people[n].0, cx));
+                    if let Ok(Some(person)) = card {
+                        let opener = format!("channel-mention-{key}-{n}");
+                        profile_card::show(opener, person, click, window, cx);
+                    }
+                }
+            }),
+            on_hover: Rc::new(move |n, over, cx| {
+                let (id, account) = &people[n];
+                profile_card::hover(*id, account, over, cx);
+            }),
+        };
         crate::ui::selectable(key, layout, content, text, hidden, &self.selection)
             .tints(tints)
             .pictures(pictures)
+            .names(names)
             .into_any_element()
     }
 
@@ -8153,6 +8203,260 @@ mod tests {
             keystroke: gpui::Keystroke::parse("enter").unwrap(),
         });
         assert_eq!(copied(cx).as_deref(), Some(code));
+    }
+
+    /// A scene with the window's menus over the chat.
+    fn open_with_menus<'a>(
+        state: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Chat>, &'a mut VisualTestContext) {
+        cx.update(crate::ui::init);
+        let mut chat = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let session = super::super::fixtures::session(state, cx);
+            let made = cx.new(|cx| Chat::new(session, window, cx));
+            chat = Some(made.clone());
+            Host(made)
+        });
+        cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(700.)));
+        frame(cx);
+        (chat.unwrap(), cx)
+    }
+
+    /// What the message box shows.
+    fn box_shows(chat: &Entity<Chat>, cx: &mut VisualTestContext) -> String {
+        chat.read_with(cx, |c, cx| c.composer.read(cx).buffer().display())
+    }
+
+    /// Ana is Captain here, and Raiders can be mentioned.
+    fn with_names(chat: &Entity<Chat>, cx: &mut VisualTestContext) {
+        change(chat, cx, |v| {
+            for m in Arc::make_mut(&mut v.members) {
+                if m.username == "ana" {
+                    m.nickname = Some("Captain Ana".into());
+                }
+            }
+            v.community.roles.push(invid_core::community::Role {
+                id: "raid".into(),
+                name: "Raiders".into(),
+                colour: None,
+                position: 1,
+                permissions: Vec::new(),
+                mentionable: true,
+                hoist: false,
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn a_picked_mention_shows_as_the_name_and_goes_as_the_id(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        with_names(&chat, cx);
+        cx.simulate_input("hi @capt");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("and @raid");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("and @her");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            box_shows(&chat, cx),
+            "hi @Captain Ana and @Raiders and @here "
+        );
+        let body = "hi <@1> and <@&raid> and @here";
+        assert_eq!(text(&chat, cx), format!("{body} "));
+        chat.read_with(cx, |c, cx| {
+            let field = c.composer.read(cx);
+            let tinted = (field.styles().iter())
+                .filter(|(_, s)| s.background == Some(style::mention_tint()))
+                .map(|(r, _)| &field.value()[r.clone()]);
+            assert_eq!(tinted.collect::<Vec<_>>(), ["<@1>", "<@&raid>", "@here"]);
+        });
+        cx.simulate_keystrokes("enter");
+        assert_eq!(posts(&chat, cx)[0].body, body);
+        // Backspace after the picker's space takes the mention whole.
+        cx.simulate_input("@capt");
+        cx.simulate_keystrokes("enter backspace");
+        assert_eq!(box_shows(&chat, cx), "@Captain Ana");
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(text(&chat, cx), "");
+    }
+
+    #[gpui::test]
+    fn a_name_typed_and_not_picked_is_the_text_it_looks_like(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        cx.simulate_input("@ana");
+        cx.simulate_keystrokes("escape");
+        chat.read_with(cx, |c, cx| {
+            assert!(c.composer.read(cx).styles().is_empty());
+        });
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(text(&chat, cx), "@an");
+        cx.simulate_input("a");
+        cx.simulate_keystrokes("escape enter");
+        assert_eq!(posts(&chat, cx)[0].body, "@ana");
+    }
+
+    #[gpui::test]
+    fn an_edited_message_shows_its_mentions_as_names(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        with_names(&chat, cx);
+        chat.update(cx, |c, cx| {
+            let messages = Arc::make_mut(&mut c.messages);
+            let mine = messages.iter_mut().rev().find(|m| m.mine).unwrap();
+            mine.content = Content::Text {
+                body: "ask <@1> or <@987>".into(),
+                verified: true,
+                attachments: 0,
+            };
+            cx.notify();
+        });
+        cx.simulate_keystrokes("up");
+        // Someone the server doesn't know, as the message shows them.
+        assert_eq!(box_shows(&chat, cx), "ask @Captain Ana or @unknown");
+        // A new nickname shows at once.
+        change(&chat, cx, |v| {
+            Arc::make_mut(&mut v.members)[0].nickname = Some("Wren".into());
+        });
+        assert_eq!(box_shows(&chat, cx), "ask @Wren or @unknown");
+        cx.simulate_input("!");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(sent(&chat, cx)[0].0, "ask <@1> or <@987>!");
+    }
+
+    /// Points at the person's mention numbered `n` in message `id`'s first
+    /// part, and gives where that is.
+    fn mention_at(
+        chat: &Entity<Chat>,
+        id: u64,
+        n: usize,
+        cx: &mut VisualTestContext,
+    ) -> Option<gpui::Point<gpui::Pixels>> {
+        let row = chat.read_with(cx, |c, _| {
+            let ix = c.messages.iter().position(|m| m.id == id).unwrap();
+            c.list.bounds_for_item(ix + 1).expect("the row is drawn")
+        });
+        let step = gpui::px(5.);
+        let mut y = row.top() + step;
+        while y < row.bottom() {
+            let mut x = row.left();
+            while x < row.right() {
+                let at = gpui::point(x, y);
+                cx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+                if chat.read_with(cx, |c, _| c.selection.over(text_key(id, 0))) == Some(n) {
+                    // Well inside it.
+                    let at = at + gpui::point(step, step);
+                    point_at(at, cx);
+                    return Some(at);
+                }
+                x += step;
+            }
+            y += step;
+        }
+        None
+    }
+
+    fn card_open(id: u64, n: usize, cx: &mut VisualTestContext) -> bool {
+        let opener = format!("profile-card-channel-mention-{}-{n}", text_key(id, 0));
+        cx.update(|_, cx| crate::ui::context_menu::opened(&opener, cx))
+    }
+
+    #[gpui::test]
+    fn a_mention_in_a_message_opens_that_persons_card(cx: &mut TestAppContext) {
+        let (chat, cx) = open_with_menus("voice-server", cx);
+        with_names(&chat, cx);
+        // Ben is this device's own person.
+        says_all(
+            &chat,
+            &["yo <@1> and <@2>", "<@&raid> @everyone <@987> `<@1>`"],
+            cx,
+        );
+        let click = |at, cx: &mut VisualTestContext| {
+            cx.simulate_click(at, gpui::Modifiers::none());
+            frame(cx);
+        };
+        let ana = mention_at(&chat, 1, 0, cx).unwrap();
+        click(ana, cx);
+        assert!(card_open(1, 0, cx));
+        chat.update(cx, |c, cx| {
+            assert!(c.selection.is_empty());
+            let card = c.mentioned(1, cx).unwrap();
+            assert_eq!((card.id, card.name.as_str()), (1, "ana"));
+            assert_eq!(card.nickname.as_deref(), Some("Captain Ana"));
+            assert!(card.status.is_some());
+        });
+        // Again closes it, as on an author's name. The card covers what is
+        // right of and under the pointer.
+        let beside = gpui::point(gpui::px(3.), gpui::px(3.));
+        click(ana - beside, cx);
+        assert!(!card_open(1, 0, cx));
+        let me = mention_at(&chat, 1, 1, cx).unwrap();
+        click(me, cx);
+        assert!(card_open(1, 1, cx) && !card_open(1, 0, cx));
+        click(me - beside, cx);
+        assert!(!card_open(1, 1, cx));
+        // A role, everyone, someone unknown and code: nothing to open.
+        assert_eq!(mention_at(&chat, 2, 0, cx), None);
+        chat.update(cx, |c, cx| assert!(c.mentioned(987, cx).is_none()));
+    }
+
+    #[gpui::test]
+    fn a_mentions_card_is_of_the_person_on_the_server_on_screen(cx: &mut TestAppContext) {
+        let (chat, cx) = open_with_menus("voice-two-servers", cx);
+        let nick = |address: &str, name: &str, cx: &mut VisualTestContext| {
+            chat.update(cx, |c, cx| {
+                c.session.update(cx, |s, cx| {
+                    let view = s.fixture_view(address).unwrap();
+                    let members = Arc::make_mut(&mut view.members);
+                    members.iter_mut().find(|m| m.id == 1).unwrap().nickname = Some(name.into());
+                    cx.notify();
+                })
+            });
+        };
+        nick(STUDY, "Scholar", cx);
+        nick(FNS, "Captain", cx);
+        for (address, name) in [(STUDY, "Scholar"), (FNS, "Captain")] {
+            view_server(&chat, address, cx);
+            let card = chat.update(cx, |c, cx| c.mentioned(1, cx)).unwrap();
+            assert_eq!(card.nickname.as_deref(), Some(name));
+            cx.update(|window, cx| window.focus(&chat.read(cx).composer.focus_handle(cx), cx));
+            cx.simulate_input("<@1>");
+            assert_eq!(box_shows(&chat, cx), format!("@{name}"));
+        }
+        // The box of the server gone back to, with its own names.
+        view_server(&chat, STUDY, cx);
+        assert_eq!(box_shows(&chat, cx), "@Scholar");
+    }
+
+    #[gpui::test]
+    fn text_is_selected_across_a_mention_and_from_inside_one(cx: &mut TestAppContext) {
+        let (chat, cx) = open_with_menus("voice-server", cx);
+        says_all(&chat, &["one one <@1> two"], cx);
+        let ana = mention_at(&chat, 1, 0, cx).unwrap();
+        let none = gpui::Modifiers::none();
+        let drag = |from: f32, to: f32, cx: &mut VisualTestContext| {
+            let at = |dx: f32| ana + gpui::point(gpui::px(dx), gpui::px(0.));
+            cx.simulate_mouse_down(at(from), MouseButton::Left, none);
+            frame(cx);
+            cx.simulate_mouse_move(at(to), MouseButton::Left, none);
+            frame(cx);
+            cx.simulate_mouse_up(at(to), MouseButton::Left, none);
+            frame(cx);
+            chat.read_with(cx, |c, _| c.selection.text())
+        };
+        // From inside "one one" to past the end: what is before the
+        // mention, it and what is after it.
+        let across = drag(-25., 200., cx).unwrap();
+        let (before, after) = across.split_once("@ana").unwrap();
+        assert!("one one ".ends_with(before) && before.len() > 1, "{across}");
+        assert_eq!(after, " two");
+        // From one end of the name to the other is a drag, not a click.
+        assert!(drag(0., 15., cx).is_some());
+        assert!(!card_open(1, 0, cx));
+        assert!(drag(0., 200., cx).unwrap().ends_with(" two"));
+        // And a click after all that is one.
+        cx.simulate_click(ana, none);
+        frame(cx);
+        assert!(card_open(1, 0, cx));
     }
 
     #[gpui::test]

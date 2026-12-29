@@ -14,10 +14,10 @@ use crate::ui::Keyboard as _;
 use crate::{
     theme,
     ui::{
-        Avatar, Button, ConfirmDialog, FieldChrome, FieldEvent, FieldKey, Icon, IconButton,
-        IconButtonSize, Lightbox, MenuRow, Popover, Scrollbar, Selection, Spaced, TextField,
-        confirm::Confirm, context_menu, popover::Placement, popover_surface, selectable, toast,
-        tooltip::tooltip,
+        Avatar, Button, ConfirmDialog, FieldChrome, FieldEvent, FieldKey, FieldStyle, Icon,
+        IconButton, IconButtonSize, Lightbox, MenuRow, Popover, Scrollbar, Selection, Spaced,
+        TextField, confirm::Confirm, context_menu, popover::Placement, popover_surface, selectable,
+        toast, tooltip::tooltip,
     },
 };
 use gpui::{
@@ -567,6 +567,7 @@ impl ThreadView {
         }
         self.thread = Some(thread);
         self.fetch_pictures(cx);
+        self.style_mentions(cx);
         self.relayout(cx);
     }
 
@@ -837,6 +838,7 @@ impl ThreadView {
         } else {
             m.typing(&self.id);
         }
+        self.style_mentions(cx);
         self.update_mention(cx);
     }
 
@@ -885,6 +887,55 @@ impl ThreadView {
                 active: 0,
             });
         cx.notify();
+    }
+
+    /// The conversation's members, by id and name.
+    fn members(&self) -> Vec<(u64, String)> {
+        (self.thread.iter())
+            .flat_map(|t| t.participants.iter().map(|p| (p.id, p.username.clone())))
+            .collect()
+    }
+
+    /// Draws members' @names in the box as the message will show them. They
+    /// are the text itself, picked or typed, so nothing else about them
+    /// differs from the rest.
+    fn style_mentions(&mut self, cx: &mut Context<Self>) {
+        let group = self.group(cx);
+        let members = self.members();
+        self.composer.update(cx, |field, cx| {
+            let look = FieldStyle {
+                weight: Some(FontWeight::SEMIBOLD),
+                colour: Some(theme::WARN),
+                background: Some(theme::WARN_TINT),
+                ..FieldStyle::default()
+            };
+            let styles = (logic::spans(field.value(), group, &members).into_iter())
+                .filter_map(|span| match span {
+                    logic::Span::Mention(range, _) => Some((range, look.clone())),
+                    _ => None,
+                })
+                .collect();
+            field.set_styles(styles, cx);
+        });
+    }
+
+    /// The profile card of a member mentioned.
+    fn mentioned(
+        &mut self,
+        id: u64,
+        cx: &mut Context<Self>,
+    ) -> Option<crate::ui::profile_card::Person> {
+        let person = (self.thread.as_ref()?.participants.iter())
+            .find(|p| p.id == id)?
+            .clone();
+        let pictures = self.messenger.read(cx).pictures.clone();
+        Some(crate::ui::profile_card::Person {
+            id,
+            status: Some(logic::presence_label(&person)),
+            avatar: super::model::picture(&pictures, person.avatar.as_deref(), cx),
+            name: person.username,
+            ..Default::default()
+        })
     }
 
     fn choose_mention(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1942,11 +1993,7 @@ impl ThreadView {
             .unwrap_or_else(|| logic::DELETED_USER.into());
         let pictures = self.messenger.read(cx).pictures.clone();
         let avatar_picture = super::model::picture(&pictures, m.sender_avatar.as_deref(), cx);
-        let members: Vec<String> = self
-            .thread
-            .iter()
-            .flat_map(|t| t.participants.iter().map(|p| p.username.clone()))
-            .collect();
+        let members = self.members();
         let usable = !m.deleted && !entry.sending;
         let blocked = self.blocked();
         let lead: AnyElement = if head {
@@ -2093,6 +2140,8 @@ impl ThreadView {
                     entry.sending,
                     i as u64,
                     &self.selection,
+                    m.id,
+                    cx.weak_entity(),
                 )
             }
         });
@@ -3273,18 +3322,20 @@ fn divider(label: String, new: bool) -> AnyElement {
 }
 
 /// Message text: plain, with members' @names highlighted in groups and web
-/// addresses that open in the browser, then "(edited)". The text can be
-/// selected with the pointer (`selection`, under `key`).
+/// addresses that open in the browser, then "(edited)". A click on a name
+/// opens the member's profile card. The text can be selected with the pointer (`selection`, under `key`).
 #[allow(clippy::too_many_arguments)]
 fn body(
     id: (&'static str, usize),
     text: &str,
     group: bool,
-    members: &[String],
+    members: &[(u64, String)],
     edited: bool,
     sending: bool,
     key: u64,
     selection: &Selection,
+    message: u64,
+    this: gpui::WeakEntity<ThreadView>,
 ) -> AnyElement {
     let spans = logic::spans(text, group, members);
     // `.mention` has 3px of padding each side; a thin space (about 3px at
@@ -3295,10 +3346,12 @@ fn body(
     let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
     let mut links: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     let mut tints: Vec<(std::ops::Range<usize>, gpui::Hsla)> = Vec::new();
+    let mut people: Vec<(std::ops::Range<usize>, u64, String)> = Vec::new();
+    let over = selection.over(key);
     for span in spans {
         match span {
             logic::Span::Text(r) => shown.push_str(&text[r]),
-            logic::Span::Mention(r) => {
+            logic::Span::Mention(r, member) => {
                 let start = shown.len();
                 shown.push_str(PAD);
                 hidden.push(start..shown.len());
@@ -3307,11 +3360,21 @@ fn body(
                 shown.push_str(PAD);
                 hidden.push(pad..shown.len());
                 tints.push((start..shown.len(), theme::WARN_TINT.into()));
+                let (id, name) = &members[member];
+                let pointed = *id != 0 && over == Some(people.len());
+                if *id != 0 {
+                    people.push((start + PAD.len()..pad, *id, name.clone()));
+                }
                 highlights.push((
                     start..shown.len(),
                     HighlightStyle {
                         color: Some(theme::WARN.into()),
                         font_weight: Some(FontWeight::SEMIBOLD),
+                        underline: pointed.then_some(UnderlineStyle {
+                            thickness: gpui::px(1.),
+                            color: Some(theme::WARN.into()),
+                            wavy: false,
+                        }),
                         ..Default::default()
                     },
                 ));
@@ -3361,6 +3424,9 @@ fn body(
         for (r, _) in &mut links {
             *r = remap.range(r.clone());
         }
+        for (r, ..) in &mut people {
+            *r = remap.range(r.clone());
+        }
         for r in &mut hidden {
             *r = remap.range(r.clone());
         }
@@ -3370,14 +3436,37 @@ fn body(
     let layout = styled.layout().clone();
     let ranges: Vec<_> = links.iter().map(|(r, _)| r.clone()).collect();
     let urls: Vec<String> = links.into_iter().map(|(_, u)| u).collect();
-    let content = if ranges.is_empty() {
+    let content = if ranges.is_empty() && people.is_empty() {
         styled.into_any_element()
     } else {
         InteractiveText::new(SharedString::from(format!("{}-{}", id.0, id.1)), styled)
             .on_click(ranges, move |n, _, cx| cx.open_url(&urls[n]))
             .into_any_element()
     };
-    let content = selectable(key, layout, content, shown, hidden, selection).tints(tints);
+    let (ranges, people): (Vec<_>, Vec<_>) = (people.into_iter())
+        .map(|(range, id, name)| (range, (id, name)))
+        .unzip();
+    let people = Rc::new(people);
+    let names = crate::ui::Names {
+        ranges,
+        on_click: Rc::new({
+            let people = people.clone();
+            move |n, click, window, cx| {
+                let card = this.update(cx, |t, cx| t.mentioned(people[n].0, cx));
+                if let Ok(Some(person)) = card {
+                    let opener = format!("dm-mention-{message}-{n}");
+                    crate::ui::profile_card::show(opener, person, click, window, cx);
+                }
+            }
+        }),
+        on_hover: Rc::new(move |n, over, cx| {
+            let (id, name) = &people[n];
+            crate::ui::profile_card::hover(*id, name, over, cx);
+        }),
+    };
+    let content = selectable(key, layout, content, shown, hidden, selection)
+        .tints(tints)
+        .names(names);
     div()
         .max_w(sp(72. * 7.8))
         .text_color(if sending {

@@ -12,9 +12,9 @@
 //! selection), and handle Ctrl+C with [`Selection::copy`].
 use crate::theme;
 use gpui::{
-    App, Bounds, ClipboardItem, Hitbox, HitboxBehavior, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, TextLayout, Window, canvas, div,
-    fill, point, prelude::*, size,
+    App, Bounds, ClickEvent, ClipboardItem, Hitbox, HitboxBehavior, IntoElement, MouseButton,
+    MouseClickEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
+    TextLayout, Window, canvas, div, fill, point, prelude::*, size,
 };
 use std::{
     cell::RefCell,
@@ -36,6 +36,10 @@ struct State {
     pressed_text: bool,
     /// The copy text of every text drawn so far, by key.
     texts: BTreeMap<u64, Copyable>,
+    /// The [name](Names) the pointer is on, by its text and number there.
+    over: Option<(u64, usize)>,
+    /// The name the left button went down on, until it comes up.
+    pressed_name: Option<(u64, usize, MouseDownEvent)>,
     /// Hard line breaks for right-to-left texts, by key (see [`Breaks`]).
     breaks: HashMap<u64, Breaks>,
 }
@@ -286,6 +290,13 @@ impl Selection {
             .is_some_and(|(start, end)| start.0 <= key && key <= end.0)
     }
 
+    /// The [name](Names) of `key`'s text the pointer is on, by its number.
+    pub fn over(&self, key: u64) -> Option<usize> {
+        (self.0.borrow().over)
+            .filter(|(on, _)| *on == key)
+            .map(|(_, n)| n)
+    }
+
     /// Selects all of `key`'s text (tests and keyboard use).
     pub fn select_all_of(&self, key: u64) {
         let mut s = self.0.borrow_mut();
@@ -375,6 +386,7 @@ pub fn selectable(
         selection: selection.clone(),
         tints: Vec::new(),
         pictures: Vec::new(),
+        names: None,
     }
 }
 
@@ -386,6 +398,24 @@ pub struct Selectable {
     selection: Selection,
     tints: Vec<(Range<usize>, gpui::Hsla)>,
     pictures: Vec<InlinePicture>,
+    names: Option<Names>,
+}
+
+/// Opens what a name is for: which name it is, and the click.
+pub type NameClick = Rc<dyn Fn(usize, &ClickEvent, &mut Window, &mut App)>;
+/// The pointer came onto a name (true) or left it.
+pub type NameHover = Rc<dyn Fn(usize, bool, &mut App)>;
+
+/// People's names in a text that can be clicked, as a mention's: the hand
+/// over them, and a click where the button went down and came up on the same
+/// one. A drag that starts on one still selects, and is no click. Unlike
+/// `InteractiveText::on_click` the listener gets the event, which a menu's
+/// opener needs.
+#[derive(Clone)]
+pub struct Names {
+    pub ranges: Vec<Range<usize>>,
+    pub on_click: NameClick,
+    pub on_hover: NameHover,
 }
 
 /// A picture in a line of text (1.0.0's `img.emoji`): drawn over the room
@@ -408,6 +438,12 @@ impl Selectable {
     /// line box square, which is taller.
     pub fn tints(mut self, tints: Vec<(Range<usize>, gpui::Hsla)>) -> Self {
         self.tints = tints;
+        self
+    }
+
+    /// Names that can be clicked, if any.
+    pub fn names(mut self, names: Names) -> Self {
+        self.names = (!names.ranges.is_empty()).then_some(names);
         self
     }
 
@@ -435,6 +471,7 @@ impl IntoElement for Selectable {
             selection,
             tints,
             pictures,
+            names,
         } = self;
         let layout2 = layout.clone();
         div()
@@ -455,6 +492,9 @@ impl IntoElement for Selectable {
                     move |_, hitbox: Hitbox, window, _| {
                         paint_tints(&layout, &tints, window);
                         paint(key, &layout, &hitbox, &selection, window);
+                        if let Some(names) = names {
+                            listen(key, &layout, &hitbox, &selection, names, window);
+                        }
                     },
                 )
                 .absolute()
@@ -586,6 +626,82 @@ fn paint(
     window.on_mouse_event(move |_: &MouseUpEvent, phase, _, _| {
         if phase == gpui::DispatchPhase::Bubble {
             state.0.borrow_mut().dragging = false;
+        }
+    });
+}
+
+/// The pointer on `names`.
+fn listen(
+    key: u64,
+    layout: &TextLayout,
+    hitbox: &Hitbox,
+    selection: &Selection,
+    names: Names,
+    window: &mut Window,
+) {
+    let Names {
+        ranges,
+        on_click,
+        on_hover,
+    } = names;
+    let at = Rc::new({
+        let layout = layout.clone();
+        move |position: Point<Pixels>| {
+            let ix = layout.index_for_position(position).ok()?;
+            ranges.iter().position(|r| r.contains(&ix))
+        }
+    });
+    if at(window.mouse_position()).is_some() {
+        window.set_cursor_style(gpui::CursorStyle::PointingHand, hitbox);
+    }
+    let (state, hit, on) = (selection.clone(), hitbox.clone(), at.clone());
+    window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+        if phase != gpui::DispatchPhase::Bubble {
+            return;
+        }
+        let now = on(e.position).filter(|_| hit.is_hovered(window));
+        let before = state.over(key);
+        if now == before {
+            return;
+        }
+        state.0.borrow_mut().over = now.map(|n| (key, n));
+        if let Some(n) = before {
+            on_hover(n, false, cx);
+        }
+        if let Some(n) = now {
+            on_hover(n, true, cx);
+        }
+        window.refresh();
+    });
+    let (state, hit, on) = (selection.clone(), hitbox.clone(), at.clone());
+    window.on_mouse_event(move |e: &MouseDownEvent, phase, window, _| {
+        if phase != gpui::DispatchPhase::Bubble || e.button != MouseButton::Left {
+            return;
+        }
+        let pressed = on(e.position).filter(|_| hit.is_hovered(window));
+        let mut s = state.0.borrow_mut();
+        match pressed {
+            Some(n) => s.pressed_name = Some((key, n, e.clone())),
+            None if s.pressed_name.as_ref().is_some_and(|p| p.0 == key) => s.pressed_name = None,
+            None => {}
+        }
+    });
+    let (state, hit) = (selection.clone(), hitbox.clone());
+    window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
+        if phase != gpui::DispatchPhase::Bubble || e.button != MouseButton::Left {
+            return;
+        }
+        let pressed = {
+            let mut s = state.0.borrow_mut();
+            s.pressed_name.take_if(|p| p.0 == key)
+        };
+        let Some((_, n, down)) = pressed else { return };
+        if hit.is_hovered(window) && at(e.position) == Some(n) && state.is_empty() {
+            let click = ClickEvent::Mouse(MouseClickEvent {
+                down,
+                up: e.clone(),
+            });
+            on_click(n, &click, window, cx);
         }
     });
 }

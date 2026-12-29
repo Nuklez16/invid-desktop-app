@@ -501,8 +501,8 @@ pub fn seen_text(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Span {
     Text(Range<usize>),
-    /// An @name of a member, highlighted.
-    Mention(Range<usize>),
+    /// An @name of a member, highlighted, and which of the members it is.
+    Mention(Range<usize>, usize),
     /// A web address that opens in the browser.
     Link(Range<usize>, String),
 }
@@ -676,18 +676,19 @@ pub fn links(text: &str) -> Vec<(Range<usize>, String)> {
 }
 
 /// Message text split into plain runs, member mentions (groups only) and links.
-pub fn spans(text: &str, group: bool, members: &[String]) -> Vec<Span> {
+pub fn spans(text: &str, group: bool, members: &[(u64, String)]) -> Vec<Span> {
     let mut marks: Vec<Span> = Vec::new();
     if group && text.contains('@') {
         for (range, name) in mentions(text) {
-            if members.iter().any(|m| m.eq_ignore_ascii_case(name)) {
-                marks.push(Span::Mention(range));
+            let named = |(_, m): &(u64, String)| m.eq_ignore_ascii_case(name);
+            if let Some(member) = members.iter().position(named) {
+                marks.push(Span::Mention(range, member));
             }
         }
     }
     for (range, url) in links(text) {
         let overlaps = marks.iter().any(|m| match m {
-            Span::Mention(r) => r.start < range.end && range.start < r.end,
+            Span::Mention(r, _) => r.start < range.end && range.start < r.end,
             _ => false,
         });
         if !overlaps {
@@ -695,19 +696,19 @@ pub fn spans(text: &str, group: bool, members: &[String]) -> Vec<Span> {
         }
     }
     marks.sort_by_key(|m| match m {
-        Span::Mention(r) | Span::Link(r, _) | Span::Text(r) => r.start,
+        Span::Mention(r, _) | Span::Link(r, _) | Span::Text(r) => r.start,
     });
     let mut out = Vec::new();
     let mut at = 0;
     for mark in marks {
         let start = match &mark {
-            Span::Mention(r) | Span::Link(r, _) | Span::Text(r) => r.start,
+            Span::Mention(r, _) | Span::Link(r, _) | Span::Text(r) => r.start,
         };
         if start > at {
             out.push(Span::Text(at..start));
         }
         at = match &mark {
-            Span::Mention(r) | Span::Link(r, _) | Span::Text(r) => r.end,
+            Span::Mention(r, _) | Span::Link(r, _) | Span::Text(r) => r.end,
         };
         out.push(mark);
     }
@@ -1432,11 +1433,11 @@ mod tests {
         assert_eq!(names, vec!["sam", "lockjaw"]);
         assert!(mentions_me("yo @NuKleZ", "nuklez"));
         assert!(!mentions_me("yo nuklez", "nuklez"));
-        let s = spans("@sam see https://a.au/x).", true, &["Sam".into()]);
+        let s = spans("@sam see https://a.au/x).", true, &[(3, "Sam".into())]);
         assert_eq!(
             s,
             vec![
-                Span::Mention(0..4),
+                Span::Mention(0..4, 0),
                 Span::Text(4..9),
                 Span::Link(9..23, "https://a.au/x".into()),
                 Span::Text(23..25),
@@ -1444,10 +1445,13 @@ mod tests {
         );
         // Direct messages never highlight names, and unknown names stay text.
         assert_eq!(
-            spans("@sam", false, &["sam".into()]),
+            spans("@sam", false, &[(3, "sam".into())]),
             vec![Span::Text(0..4)]
         );
-        assert_eq!(spans("@bob", true, &["sam".into()]), vec![Span::Text(0..4)]);
+        assert_eq!(
+            spans("@bob", true, &[(3, "sam".into())]),
+            vec![Span::Text(0..4)]
+        );
     }
 
     #[test]

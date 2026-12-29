@@ -68,11 +68,19 @@ You can combine them: `**bold *and italic***`, or `||**a bold spoiler**||`. Ment
 
 ## While you type
 
-The message box draws the formatting in place, both in new messages and in ones you edit. Your text doesn't change: the symbols stay where you typed them, in grey, and the words between them turn bold, italic, underlined or struck through. Code is in a fixed-width font on a lighter background, in the colours of its language. A spoiler has a grey background and stays readable. Mentions and emoji shortcuts stay as you typed them.
+The message box draws the formatting in place, both in new messages and in ones you edit. Your text doesn't change: the symbols stay where you typed them, in grey, and the words between them turn bold, italic, underlined or struck through. Code is in a fixed-width font on a lighter background, in the colours of its language. A spoiler has a grey background and stays readable. Emoji shortcuts stay as you typed them.
 
 Nothing is formatted until you type the closing symbol. If it isn't formatted in the box, it won't be in the message.
 
-To see plain text instead, turn off **Settings** › **Messages** › **Show formatting as you type**. Messages are still sent and shown with their formatting, and **Enter** still adds lines inside a block of code.
+To see plain text instead, turn off **Settings** › **Messages** › **Show formatting as you type**. Mentions still show as names. Messages are still sent and shown with their formatting, and **Enter** still adds lines inside a block of code.
+
+## Mentions
+
+Type **@** and the start of a name, then pick someone or a role from the list. The message box shows them as they will look in the message: `@` and the name they have on that server, highlighted. The name is one piece, so **Backspace** removes all of it and the arrow keys step over it. A name you type without picking it from the list stays plain text and mentions nobody. **@everyone** and **@here** work typed or picked.
+
+Click someone's name in a message to open their profile card, as you can with the name of who wrote it. Click again, or press **Escape**, to close it. Roles, **@everyone** and **@here** don't open anything.
+
+In group conversations under Messages, the @name of a member is highlighted and opens their card in the same way. There it is ordinary text: it works whether you type or pick it, and **Backspace** removes one letter at a time.
 
 ## When the symbols stay as typed
 

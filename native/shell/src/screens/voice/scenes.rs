@@ -51,6 +51,10 @@ pub const SCENES: &[&str] = &[
     // typed, and with the setting off.
     "voice-composer-formatting",
     "voice-composer-formatting-off",
+    // After desktop 1.14: picked mentions in the message box, and the card
+    // a mention in a message opens.
+    "mention-composer",
+    "mention-card",
     "voice-files-uploading",
     "voice-files-finishing",
     "voice-files-queued",
@@ -1601,6 +1605,30 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
             }
             (fns(), Some(live(view, None)), None)
         }
+        "mention-composer" | "mention-card" => {
+            let mut view = nicknamed_view();
+            view.community.roles.push(invid_core::community::Role {
+                id: "raid".into(),
+                name: "Raiders".into(),
+                colour: None,
+                position: 1,
+                permissions: Vec::new(),
+                mentionable: true,
+                hoist: false,
+            });
+            view.text.messages = Arc::new(vec![
+                message(20, (EVE, "eve"), "who is in tonight?", 9, false),
+                message(
+                    21,
+                    (ANA, "ana"),
+                    "me, and ask <@5> about the last spot. <@&raid> be on at 8, **<@6> too**",
+                    8,
+                    false,
+                ),
+            ]);
+            as_me(&mut view, ANA);
+            (fns(), Some(live(view, None)), None)
+        }
         "nickname-members"
         | "nickname-member-menu"
         | "nickname-client-info"
@@ -2893,6 +2921,17 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
                 press_soon(point(px(518.), px(862.)), gpui::MouseButton::Right, window);
             }
         }
+        #[cfg(feature = "preview")]
+        "mention-composer" => {
+            let text = "thanks <@5>, <@&raid> start at 8 and **<@6> leads**. \
+                        @here say so if you can't, @eve as typed";
+            s.chat().update(cx, |c, cx| {
+                c.fixture_draft(text, cx);
+                c.focus_composer(window, cx);
+            });
+        }
+        #[cfg(feature = "preview")]
+        "mention-card" => press_soon(point(px(560.), px(313.)), gpui::MouseButton::Left, window),
         #[cfg(feature = "preview")]
         "voice-composer-formatting" | "voice-composer-formatting-off" => {
             crate::formatting::set(state == "voice-composer-formatting", cx);

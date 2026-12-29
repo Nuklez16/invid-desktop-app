@@ -434,3 +434,92 @@ fn the_toolbar_over_the_row_above_keeps_the_pointer(cx: &mut TestAppContext) {
     point_at(gpui::point(bar.left() - gpui::px(20.), above.y), cx);
     assert!(hovered(1, cx));
 }
+
+/// The conversation as a group of sam (this account), ana and lo.
+fn group(messages: Vec<Message>) -> Thread {
+    Thread {
+        kind: Kind::Group,
+        participants: vec![person(ME, "sam"), person(1, "ana"), person(2, "lo-gan")],
+        ..thread(messages)
+    }
+}
+
+#[gpui::test]
+fn members_names_in_a_groups_box_look_as_in_its_messages(cx: &mut TestAppContext) {
+    let (view, _, jobs, cx) = open(cx);
+    let tinted = |cx: &mut VisualTestContext| -> Vec<String> {
+        view.read_with(cx, |t, cx| {
+            let field = t.composer.read(cx);
+            let styles = field.styles().iter();
+            assert!(styles.clone().all(|(_, s)| s.colour == Some(theme::WARN)));
+            let words = styles.map(|(r, _)| field.value()[r.clone()].to_owned());
+            words.collect()
+        })
+    };
+    // Between two people names are only text.
+    cx.simulate_input("@ana ");
+    assert!(tinted(cx).is_empty());
+    view.update(cx, |t, cx| t.loaded(group(Vec::new()), cx));
+    cx.run_until_parked();
+    assert_eq!(tinted(cx), ["@ana"]);
+    cx.simulate_input("and @lo");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(composer(&view, cx), "@ana and @lo-gan ");
+    assert_eq!(tinted(cx), ["@ana", "@lo-gan"]);
+    cx.simulate_input("and @nobody");
+    assert_eq!(tinted(cx), ["@ana", "@lo-gan"]);
+    // It is the text itself: a letter at a time.
+    cx.simulate_keystrokes("enter");
+    assert_eq!(jobs.borrow()[0].draft.text, "@ana and @lo-gan and @nobody");
+}
+
+/// The conversation with the window's menus, as the app's root shows them.
+struct Host(Entity<ThreadView>);
+
+impl Render for Host {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .child(self.0.clone())
+            .children(context_menu::render_host(window, cx))
+    }
+}
+
+#[gpui::test]
+fn a_members_name_in_a_group_message_opens_their_card(cx: &mut TestAppContext) {
+    let (view, _, _, cx) = open(cx);
+    cx.update(|window, cx| window.replace_root(cx, |_, _| Host(view.clone())));
+    view.update(cx, |t, cx| {
+        let text = "ask @lo-gan or @nobody";
+        t.loaded(group(vec![message(1, &person(1, "ana"), text)]), cx)
+    });
+    frame(cx);
+    let row = view.read_with(cx, |t, _| {
+        let ix = ix_of(&t.keys, &key_of(&t.entries[0]));
+        t.list.bounds_for_item(ix).expect("the row is drawn")
+    });
+    let mut found = Vec::new();
+    for y in 1..(row.size.height.as_f32() / 5.) as usize {
+        for x in 1..100 {
+            let at = row.origin + point(gpui::px(x as f32 * 5.), gpui::px(y as f32 * 5.));
+            cx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+            if let Some(n) = view.read_with(cx, |t, _| t.selection.over(0)) {
+                assert_eq!(n, 0);
+                found.push(at);
+            }
+        }
+    }
+    let at = found[found.len() / 2];
+    cx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+    frame(cx);
+    cx.simulate_click(at, gpui::Modifiers::none());
+    frame(cx);
+    assert!(cx.update(|_, cx| context_menu::opened("profile-card-dm-mention-1-0", cx)));
+    view.update(cx, |t, cx| {
+        assert!(t.selection.is_empty());
+        let card = t.mentioned(2, cx).unwrap();
+        assert_eq!((card.id, card.name.as_str()), (2, "lo-gan"));
+        assert!(t.mentioned(9, cx).is_none());
+    });
+}

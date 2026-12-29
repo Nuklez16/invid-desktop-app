@@ -9,7 +9,7 @@
 //! Owners create it with `cx.new(|cx| TextField::new(cx).placeholder(..))`,
 //! read `value()`, subscribe to [`FieldEvent`], and may intercept Enter, the
 //! arrows and Escape with [`TextField::on_key`] before the field acts on them.
-use crate::prompt::{Buffer, Rules};
+use crate::prompt::{Buffer, Rules, Token};
 use crate::theme;
 use crate::theme::sp;
 use crate::ui::{context_menu, icon::Icon};
@@ -579,6 +579,18 @@ impl TextField {
         }
     }
 
+    /// Draws stretches of the value as other text, such as mentions as
+    /// names, each one unit to the caret and to deleting (see [`Token`]).
+    /// The value stays as it is, and is what Copy gives. As the styles, they
+    /// are for the value as it is now: set them on every
+    /// [`FieldEvent::Changed`]. Styles and underlines are still given by
+    /// where they are in the value.
+    pub fn set_tokens(&mut self, tokens: Vec<Token>, cx: &mut Context<Self>) {
+        if self.buffer.set_tokens(tokens) {
+            cx.notify();
+        }
+    }
+
     /// The styles drawn: those given to `set_styles`, unless the value has
     /// changed since. Never a secret's.
     pub fn styles(&self) -> &[(Range<usize>, FieldStyle)] {
@@ -802,8 +814,14 @@ impl TextField {
         let Some(index) = self.index_at(event.position) else {
             return;
         };
-        match event.click_count {
-            2 if self.buffer.plain() => {
+        let token = (self.layout.as_ref())
+            .and_then(|l| self.buffer.token_at_shown(l.index(event.position)));
+        match (event.click_count, token) {
+            (2, Some(token)) => {
+                self.buffer.move_to(token.start, false);
+                self.buffer.move_to(token.end, true);
+            }
+            (2, None) if self.buffer.plain() => {
                 self.buffer.move_to(index, false);
                 let start = self.buffer.step(false, true);
                 self.buffer.move_to(index, false);
@@ -811,7 +829,7 @@ impl TextField {
                 self.buffer.move_to(start.min(index), false);
                 self.buffer.move_to(end.max(index), true);
             }
-            n if n >= 3 => self.buffer.select_all(),
+            (n, _) if n >= 3 => self.buffer.select_all(),
             _ => {
                 self.selecting = true;
                 self.buffer.move_to(index, event.modifiers.shift);
@@ -973,8 +991,7 @@ impl EntityInputHandler for TextField {
         cx: &mut Context<Self>,
     ) {
         if self.buffer.valid(&range) {
-            self.buffer.selected = range;
-            self.buffer.reversed = false;
+            self.buffer.select(range);
             window.notify_text_selection_changed(&self.focus);
             cx.notify();
         }
@@ -1083,7 +1100,7 @@ impl Render for TextField {
                 d.aria_placeholder(self.placeholder.clone())
             })
             .when(self.buffer.plain(), |d| {
-                d.aria_value(SharedString::from(self.buffer.value.to_string()))
+                d.aria_value(SharedString::from(self.buffer.display()))
             })
             .cursor(CursorStyle::IBeam)
             .relative()
@@ -1417,8 +1434,14 @@ impl Element for TextElement {
             field.text_colour
         });
         let marked = buffer.marked.as_ref().map(|m| buffer.shown_range(m));
-        let styles = if placeholder { &[] } else { field.styles() };
-        let (lines, starts) = self.shape(&shown, colour, styles, marked, wrap, window);
+        let styles: Vec<_> = if placeholder {
+            Vec::new()
+        } else {
+            (field.styles().iter())
+                .map(|(range, style)| (buffer.drawn(range), style.clone()))
+                .collect()
+        };
+        let (lines, starts) = self.shape(&shown, colour, &styles, marked, wrap, window);
         let focused = field.focus.is_focused(window);
         let mut layout = Layout {
             lines,
@@ -1479,9 +1502,10 @@ impl Element for TextElement {
         let mut underlines = Vec::new();
         if !placeholder && buffer.plain() {
             for range in &field.underlines {
-                if range.end > shown.len() {
+                if range.end > buffer.value.len() {
                     continue;
                 }
+                let range = buffer.drawn(range);
                 // Nothing in a face of its own (code) is prose.
                 let next = styles.partition_point(|(r, _)| r.end <= range.start);
                 if (styles.get(next)).is_some_and(|(r, s)| s.font.is_some() && r.start < range.end)
