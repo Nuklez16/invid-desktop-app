@@ -102,7 +102,7 @@ pub enum Attempt {
     Failed(String),
 }
 
-fn login_error(error: AccountError) -> String {
+pub(crate) fn login_error(error: AccountError) -> String {
     match error {
         AccountError::Refused => "Invalid credentials".into(),
         AccountError::Expired => "Your session expired. Log in again.".into(),

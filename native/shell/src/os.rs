@@ -1,12 +1,61 @@
 //! The operating system's name and version, as Client info shows it to
 //! everyone on a voice server: "Windows 11 24H2", "Ubuntu 24.04". Never a
 //! build number, a kernel or anything that tells one computer from another.
+//!
+//! And [`computer`], which does tell them apart: for the person's own list
+//! of devices on Invid.au only, never for a voice server.
 use std::sync::OnceLock;
 
 /// This computer's, read once.
 pub fn name() -> &'static str {
     static NAME: OnceLock<String> = OnceLock::new();
     NAME.get_or_init(read)
+}
+
+/// What this computer is called: "OFFICE-PC". None when it has no name of
+/// its own.
+pub fn computer() -> Option<String> {
+    let name = computer_name()?;
+    let name = name.trim();
+    // Not a network's domain, and not what an unnamed Linux computer says.
+    let bare = name.split('.').next().unwrap_or(name);
+    let plain = if name.contains(' ') { name } else { bare };
+    (!plain.is_empty() && !plain.eq_ignore_ascii_case("localhost")).then(|| plain.to_owned())
+}
+
+#[cfg(windows)]
+fn computer_name() -> Option<String> {
+    // As typed in Settings; COMPUTERNAME is cut to 15 capitals.
+    windows_registry::LOCAL_MACHINE
+        .open("SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters")
+        .and_then(|key| key.get_string("Hostname"))
+        .ok()
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| std::env::var("COMPUTERNAME").ok())
+}
+
+#[cfg(target_os = "linux")]
+fn computer_name() -> Option<String> {
+    // The name as typed in the desktop's settings, then the hostname.
+    std::fs::read_to_string("/etc/machine-info")
+        .ok()
+        .and_then(|text| pretty(&text))
+        .or_else(|| std::fs::read_to_string("/proc/sys/kernel/hostname").ok())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn computer_name() -> Option<String> {
+    None
+}
+
+/// `PRETTY_HOSTNAME` of a machine-info file.
+#[cfg(any(target_os = "linux", test))]
+fn pretty(text: &str) -> Option<String> {
+    text.lines()
+        .filter_map(|line| line.trim().strip_prefix("PRETTY_HOSTNAME="))
+        .next_back()
+        .map(unquote)
+        .filter(|v| !v.is_empty())
 }
 
 #[cfg(windows)]
@@ -142,6 +191,16 @@ mod tests {
         assert_eq!(windows(26100, Some("")), "Windows 11");
         assert_eq!(windows(26100, Some("build 26100.1")), "Windows 11");
         assert_eq!(windows(0, Some("24H2")), "Windows");
+    }
+
+    #[test]
+    fn a_computers_typed_name_is_read() {
+        assert_eq!(
+            pretty("ICON_NAME=computer\nPRETTY_HOSTNAME=\"Sam's Laptop\"\n").as_deref(),
+            Some("Sam's Laptop")
+        );
+        assert_eq!(pretty("PRETTY_HOSTNAME=\nCHASSIS=laptop"), None);
+        assert!(computer().is_none_or(|name| !name.trim().is_empty()));
     }
 
     #[test]

@@ -175,6 +175,16 @@ const STATES: &[(&str, &str, Build)] = &[
         screens::settings_server_log_stop,
     ),
     (
+        "settings-devices",
+        "A phone and two computers signed in to the account",
+        screens::settings_devices,
+    ),
+    (
+        "settings-devices-rename",
+        "The same, naming this computer",
+        screens::settings_devices_rename,
+    ),
+    (
         "settings-security",
         "extra-settings-security.png (at 1440x900)",
         screens::settings_security,

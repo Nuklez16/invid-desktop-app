@@ -127,6 +127,9 @@ fn main() -> ExitCode {
         }
     };
     invid_core::client_info::introduce(env!("CARGO_PKG_VERSION"), invid_shell::os::name());
+    if let Some(computer) = invid_shell::os::computer() {
+        invid_core::account_devices::introduce(&computer);
+    }
     let installed = custom_root.is_none();
     let updates = update::Gate::new(installed, recovering, link);
     // Only the registered install, never a copy run from elsewhere.
@@ -238,6 +241,7 @@ fn run_session(
         }
     })
     .detach();
+    invid_shell::screens::devices::follow(&account, discovery.clone(), cx);
     let voice = invid_shell::screens::voice::session(profile, discovery, &state, cx);
     // Bookmarks say who they sign in as, and sync only while signed in.
     let bookmarks = voice.downgrade();

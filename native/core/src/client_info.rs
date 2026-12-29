@@ -40,6 +40,11 @@ impl Client {
         })
     }
 
+    /// The version, then the operating system.
+    pub(crate) fn described(&self) -> (&str, &str) {
+        (&self.version, &self.os)
+    }
+
     /// The request for a server that takes it.
     pub(crate) fn record(&self, server: &ServerInfo) -> Option<Value> {
         (server.has(FEATURE)).then(|| json!({"op":FEATURE,"version":self.version,"os":self.os}))

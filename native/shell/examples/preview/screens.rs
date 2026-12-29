@@ -688,6 +688,29 @@ pub fn settings_security(state: &Entity<AppState>, window: &mut Window, cx: &mut
     settings_voice("security", state, window, cx)
 }
 
+/// A phone and two computers on one account.
+pub fn settings_devices(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    use invid_shell::screens::devices;
+    let (screen, _) = messages::screen(state, None, window, cx);
+    voice_tabs(cx);
+    devices::register(devices::answering(devices::sample()), cx);
+    screen.update(cx, |s, cx| s.open_settings("devices", window, cx));
+    Built::view(view(&screen))
+}
+
+pub fn settings_devices_rename(
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    let mut built = settings_devices(state, window, cx);
+    built.after = Some(Box::new(|window: &mut Window, _: &mut App| {
+        // The first lands on nothing, while the list arrives.
+        press_each(&[(800., 771.), (1063., 383.)], window);
+    }));
+    built
+}
+
 pub fn settings_messages(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
     let (screen, _) = messages::screen(state, None, window, cx);
     voice_tabs(cx);
