@@ -4,6 +4,7 @@ pub mod compose;
 pub mod conversations;
 pub mod details;
 pub mod friends;
+pub mod kept;
 pub mod logic;
 pub mod login;
 pub mod model;

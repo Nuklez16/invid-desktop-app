@@ -338,6 +338,16 @@ pub fn merge(previous: &mut Vec<Entry>, page: Vec<Message>) {
     previous.extend(keep_sending);
 }
 
+/// Whether the newest page leaves a hole after what is shown: the website
+/// has messages before the page, and nothing shown reaches into it.
+pub fn gap(previous: &[Entry], page: &[Message], has_more: bool) -> bool {
+    let mut shown = previous.iter().filter(|e| !e.sending).peekable();
+    let Some(first) = page.first().filter(|_| has_more && shown.peek().is_some()) else {
+        return false;
+    };
+    !shown.any(|e| e.message.id >= first.id)
+}
+
 /// Put an older page in front, skipping anything already shown.
 pub fn prepend(previous: &mut Vec<Entry>, older: Vec<Message>) {
     let first = previous
@@ -1355,6 +1365,20 @@ mod tests {
         prepend(&mut shown, vec![message(0, 2, 0), message(1, 2, 1)]);
         let ids: Vec<u64> = shown.iter().map(|e| e.message.id).collect();
         assert_eq!(ids, vec![0, 1, 5, 6, 7]);
+    }
+
+    #[test]
+    fn a_newest_page_that_does_not_reach_what_is_shown_leaves_a_gap() {
+        let shown = entries(vec![message(1, 2, 1), message(5, 2, 5)]);
+        // It overlaps, or follows on with nothing before it: no hole.
+        assert!(!gap(&shown, &[message(5, 2, 5), message(6, 2, 6)], true));
+        assert!(!gap(&shown, &[message(8, 2, 8), message(9, 2, 9)], false));
+        assert!(gap(&shown, &[message(8, 2, 8), message(9, 2, 9)], true));
+        // Nothing from the website is shown yet: nothing to join up with.
+        assert!(!gap(&[], &[message(8, 2, 8)], true));
+        let mut sending = entries(vec![message(u64::MAX, 9, 9)]);
+        sending[0].sending = true;
+        assert!(!gap(&sending, &[message(8, 2, 8)], true));
     }
 
     #[test]

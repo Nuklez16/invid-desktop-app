@@ -89,8 +89,15 @@ pub enum Update {
     /// changed: fetch them again.
     Inbox,
     /// Something changed in an open conversation: a message, an edit, a
-    /// reaction, who has seen it or who is in it.
+    /// reaction or who is in it. Fetch it again.
     Conversation(String),
+    /// How far people have read an open conversation: the newest message
+    /// each has seen, by user id. Nothing needs fetching, and the list may
+    /// leave people out, so a cursor only ever moves forward.
+    Seen {
+        conversation: String,
+        cursors: Vec<(u64, u64)>,
+    },
     /// An attachment finished processing (the website does not say where).
     Attachment,
     /// Who is typing in a conversation now, by name, never this person.
@@ -340,11 +347,19 @@ fn read_event(name: &str, data: &Value, me: &str) -> Result<Option<Update>, End>
     };
     Ok(match name {
         "inbox:update" | "notifications:update" => Some(Update::Inbox),
-        "dm:message"
-        | "dm:message:update"
-        | "dm:reaction:update"
-        | "dm:seen:update"
-        | "dm:participants:update" => conversation().map(Update::Conversation),
+        "dm:message" | "dm:message:update" | "dm:reaction:update" | "dm:participants:update" => {
+            conversation().map(Update::Conversation)
+        }
+        // The website says this to everyone in the conversation each time
+        // one of them fetches it, the fetcher included: fetching again for
+        // it would never end. An update that cannot be read is fetched.
+        "dm:seen:update" => conversation().map(|conversation| match seen_by(&data["seenBy"]) {
+            Some(cursors) => Update::Seen {
+                conversation,
+                cursors,
+            },
+            None => Update::Conversation(conversation),
+        }),
         "dm:attachment:update" => Some(Update::Attachment),
         "dm:typing" | "dm:typing:list" => conversation().map(|conversation| Update::Typing {
             conversation,
@@ -364,6 +379,17 @@ fn read_event(name: &str, data: &Value, me: &str) -> Result<Option<Update>, End>
         "dm:rooms:lost" => return Err(End::Dropped),
         _ => None,
     })
+}
+
+/// The read cursors of a `dm:seen:update`: user id to message id.
+fn seen_by(value: &Value) -> Option<Vec<(u64, u64)>> {
+    let id = |n: u64| (1..=super::MAX_ID).contains(&n).then_some(n);
+    value
+        .as_object()
+        .filter(|all| all.len() <= super::MAX_PEOPLE)?
+        .iter()
+        .map(|(user, at)| Some((id(user.parse().ok()?)?, id(at.as_u64()?)?)))
+        .collect()
 }
 
 async fn run(
@@ -896,6 +922,37 @@ mod tests {
                 .flatten(),
             Some(Update::Conversation("c9".into()))
         );
+        // Who has seen what comes with the update: nothing to fetch.
+        assert_eq!(
+            read_event(
+                "dm:seen:update",
+                &json!({"conversationId":"c9","seenBy":{"7":42,"8":40}}),
+                "sam"
+            )
+            .ok()
+            .flatten(),
+            Some(Update::Seen {
+                conversation: "c9".into(),
+                cursors: vec![(7, 42), (8, 40)],
+            })
+        );
+        for unreadable in [
+            json!({"x":1}),
+            json!({"7":"42"}),
+            json!({"7":0}),
+            json!(null),
+        ] {
+            assert_eq!(
+                read_event(
+                    "dm:seen:update",
+                    &json!({"conversationId":"c9","seenBy":unreadable}),
+                    "sam"
+                )
+                .ok()
+                .flatten(),
+                Some(Update::Conversation("c9".into()))
+            );
+        }
         assert_eq!(
             read_event("dm:message", &json!({"conversationId":""}), "sam")
                 .ok()

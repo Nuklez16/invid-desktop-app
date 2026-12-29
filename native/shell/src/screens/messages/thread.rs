@@ -3,6 +3,7 @@
 //! details panel beside them. Polls every five seconds while open.
 use super::{
     details,
+    kept::Kept,
     logic::{self, Entry, Line, MessageAction, MessageMenuContext, ThreadAction, ThreadFacts},
     menu_items, menu_key,
     model::{Messenger, MessengerEvent, View, fail, open_site, profile_path},
@@ -155,6 +156,10 @@ pub struct ThreadView {
     keys: Vec<(LineKey, u64)>,
     composer: Entity<TextField>,
     poll: Option<Task<()>>,
+    /// Asks the poll to fetch now, without dropping a fetch in flight.
+    nudge: Option<invid_core::inbox::Nudge>,
+    /// Whether to keep what is shown for the next visit: not once gone.
+    keep: bool,
     pictures: HashMap<String, Picture>,
     /// Waiting out the website's rate limit before asking for photos again.
     pictures_retry: Option<Task<()>>,
@@ -281,13 +286,31 @@ impl ThreadView {
             cx.notify();
         })
         .detach();
-        // The website said this conversation changed: fetch it now.
-        cx.subscribe(&messenger, |this, _, event: &MessengerEvent, cx| {
-            if let MessengerEvent::Changed(id) = event
-                && *id == this.id
-                && this.poll.is_some()
-            {
-                this.watch(cx);
+        cx.subscribe(
+            &messenger,
+            |this, _, event: &MessengerEvent, cx| match event {
+                // The website said this conversation changed: fetch it now. A
+                // fetch in flight finishes first; starting over for each change
+                // would never show a conversation that keeps changing.
+                MessengerEvent::Changed(id) if *id == this.id && this.poll.is_some() => {
+                    if let Some(nudge) = &this.nudge {
+                        nudge.now();
+                    }
+                }
+                MessengerEvent::Seen(id, cursors) if *id == this.id => this.seen_moved(cursors, cx),
+                _ => {}
+            },
+        )
+        .detach();
+        // Left as it is, to be shown at once the next time it is opened.
+        cx.on_release(|this, cx| {
+            if let Some(kept) = this.keep() {
+                let id = this.id.clone();
+                this.messenger.update(cx, |m, _| {
+                    m.kept.put(id, kept, |message| {
+                        message.media.iter().filter_map(media_key).collect()
+                    })
+                });
             }
         })
         .detach();
@@ -320,6 +343,8 @@ impl ThreadView {
             keys: Vec::new(),
             composer,
             poll: None,
+            nudge: None,
+            keep: true,
             pictures: HashMap::new(),
             pictures_retry: None,
             outbox_seen: 0,
@@ -333,9 +358,73 @@ impl ThreadView {
             notes: Default::default(),
         };
         view.list.set_follow_mode(gpui::FollowMode::Tail);
+        let kept = view.messenger.update(cx, |m, _| m.kept.take(&view.id));
+        if let Some(kept) = kept {
+            view.has_more = kept.has_more;
+            view.entries = (kept.messages.into_iter())
+                .map(|message| Entry {
+                    message,
+                    sending: false,
+                })
+                .collect();
+            view.pictures = (kept.photos.into_iter())
+                .map(|(key, (image, photo))| (key, Picture::Ready(image, photo)))
+                .collect();
+            view.thread = Some(kept.thread);
+        }
         view.sync_outbox(true, cx);
+        if view.thread.is_some() {
+            view.relayout(cx);
+        }
         view.watch(cx);
         view
+    }
+
+    /// What the conversation shows, for the next time it is opened; nothing
+    /// when it never loaded or is gone.
+    fn keep(&self) -> Option<Kept> {
+        let thread = self.thread.clone().filter(|_| self.keep)?;
+        Some(Kept {
+            thread,
+            messages: (self.entries.iter())
+                .filter(|e| !e.sending)
+                .map(|e| e.message.clone())
+                .collect(),
+            has_more: self.has_more,
+            photos: (self.pictures.iter())
+                .filter_map(|(key, picture)| match picture {
+                    Picture::Ready(image, photo) => {
+                        Some((key.clone(), (image.clone(), photo.clone())))
+                    }
+                    _ => None,
+                })
+                .collect(),
+        })
+    }
+
+    /// The website said how far people have read: "Seen" moves without
+    /// fetching the conversation. A cursor never moves back.
+    fn seen_moved(&mut self, cursors: &[(u64, u64)], cx: &mut Context<Self>) {
+        let Some(thread) = &mut self.thread else {
+            return;
+        };
+        let mut moved = false;
+        for &(user, at) in cursors {
+            match thread.read_cursors.iter_mut().find(|(who, _)| *who == user) {
+                Some((_, known)) if known.is_some_and(|k| k >= at) => {}
+                Some((_, known)) => {
+                    *known = Some(at);
+                    moved = true;
+                }
+                None => {
+                    thread.read_cursors.push((user, Some(at)));
+                    moved = true;
+                }
+            }
+        }
+        if moved {
+            self.relayout(cx);
+        }
     }
 
     /// Fixture data for the preview: the thread as if it had just loaded.
@@ -491,6 +580,7 @@ impl ThreadView {
             return;
         };
         let mut poll = inbox.watch_thread(self.id.clone(), m.reading.clone());
+        self.nudge = Some(poll.nudge());
         self.poll = Some(cx.spawn(async move |this, cx| {
             while let Some(result) = poll.next().await {
                 let alive = this.update(cx, |t, cx| match result {
@@ -505,13 +595,15 @@ impl ThreadView {
     }
 
     fn failed(&mut self, error: Error, cx: &mut Context<Self>) {
+        // A conversation shown from when it was last open counts as loaded.
         match error {
-            Error::Gone if !self.first_load => {
+            Error::Gone if self.thread.is_some() => {
                 self.poll = None;
+                self.keep = false;
                 self.messenger.update(cx, |m, cx| m.gone(cx));
             }
             Error::SignedOut => self.poll = None,
-            _ if self.first_load => {
+            _ if self.thread.is_none() => {
                 self.error = Some(error);
                 self.poll = None;
                 cx.notify();
@@ -530,11 +622,18 @@ impl ThreadView {
     fn loaded(&mut self, thread: Thread, cx: &mut Context<Self>) {
         let me = self.me(cx);
         let latest = thread.messages.last().map_or(0, |m| m.id);
-        if self.first_load {
+        if self.thread.is_none() {
             self.has_more = thread.has_more;
-            if self.unread_at_open > 0 && self.unread_from.is_none() {
-                self.unread_from = logic::first_unread(&thread.messages, thread.previous_read, me);
-            }
+        } else if logic::gap(&self.entries, &thread.messages, thread.has_more) {
+            // More arrived than one page holds since this was last read
+            // (kept from an earlier visit, or the computer slept): what is
+            // shown no longer joins up with the newest page, so it goes and
+            // loads again as earlier messages.
+            self.entries.retain(|e| e.sending);
+            self.has_more = true;
+        }
+        if self.first_load && self.unread_at_open > 0 && self.unread_from.is_none() {
+            self.unread_from = logic::first_unread(&thread.messages, thread.previous_read, me);
         }
         logic::merge(&mut self.entries, thread.messages.clone());
         self.sync_outbox(true, cx);

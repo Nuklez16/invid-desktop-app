@@ -1552,11 +1552,28 @@ pub fn backoff(every: Duration, failures: u32) -> Duration {
 /// delivers `Error::SignedOut` and ends.
 pub struct Poll<T> {
     rx: mpsc::Receiver<Result<T, Error>>,
+    nudge: Nudge,
     _task: Cancel,
 }
 impl<T> Poll<T> {
     pub async fn next(&mut self) -> Option<Result<T, Error>> {
         self.rx.recv().await
+    }
+
+    /// Asks this poll to refresh ahead of its time.
+    pub fn nudge(&self) -> Nudge {
+        self.nudge.clone()
+    }
+}
+
+/// Asks a poll to refresh now instead of at its next turn. A refresh in
+/// flight is left to finish and one more follows it, however many times
+/// this was asked meanwhile. The website's rate limit is still waited out.
+#[derive(Clone, Default)]
+pub struct Nudge(Arc<tokio::sync::Notify>);
+impl Nudge {
+    pub fn now(&self) {
+        self.0.notify_one();
     }
 }
 
@@ -1572,6 +1589,7 @@ pub(crate) async fn poll_loop<T, E, F, Fut>(
     mut ended: watch::Receiver<u64>,
     mut fetch: F,
     tx: mpsc::Sender<Result<T, Error>>,
+    nudge: Nudge,
 ) where
     E: Fn() -> Duration,
     F: FnMut() -> Fut,
@@ -1609,6 +1627,12 @@ pub(crate) async fn poll_loop<T, E, F, Fut>(
                 // Not before the website's rate limit has passed.
                 last.and_then(Error::wait).map_or(wait, |limit| wait.max(limit))
             }) => {}
+            _ = async {
+                if let Some(limit) = last.and_then(Error::wait) {
+                    tokio::time::sleep(limit).await;
+                }
+                nudge.0.notified().await;
+            } => {}
         }
     }
 }
@@ -1681,6 +1705,8 @@ impl Inbox {
     {
         let (tx, rx) = mpsc::channel(4);
         let profile = self.profile.clone();
+        let nudge = Nudge::default();
+        let nudged = nudge.clone();
         let job = self.runtime.spawn(async move {
             let ended = profile.sign_outs().await;
             let user = match profile.remembered().await {
@@ -1698,11 +1724,13 @@ impl Inbox {
                 ended,
                 move || fetch(signed.clone(), user.clone()),
                 tx,
+                nudged,
             )
             .await
         });
         Poll {
             rx,
+            nudge,
             _task: Cancel(job.abort_handle()),
         }
     }
@@ -2857,6 +2885,7 @@ mod tests {
                 }
             },
             tx,
+            Nudge::default(),
         ));
         (rx, task)
     }
@@ -2890,6 +2919,53 @@ mod tests {
                 (Ok(3), 40),
             ]
         );
+    }
+
+    /// The live connection can report a change while its own fetch is in
+    /// flight (the website says "seen" before it answers): that fetch must
+    /// finish, or a conversation the website keeps reporting never loads.
+    #[tokio::test(start_paused = true)]
+    async fn a_nudge_lets_the_fetch_in_flight_finish_and_asks_once_more() {
+        let (_signal, ended) = watch::channel(0u64);
+        let (tx, mut rx) = mpsc::channel(4);
+        let nudge = Nudge::default();
+        let script = Arc::new(Mutex::new(
+            vec![Ok(1), Ok(2), Err(Error::TooMany(60)), Ok(3)].into_iter(),
+        ));
+        let _task = Cancel(
+            tokio::spawn(poll_loop(
+                || THREAD_EVERY,
+                ended,
+                move || {
+                    let next = script.lock().unwrap().next();
+                    async move {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        match next {
+                            Some(result) => result,
+                            None => std::future::pending().await,
+                        }
+                    }
+                },
+                tx,
+                nudge.clone(),
+            ))
+            .abort_handle(),
+        );
+        let start = tokio::time::Instant::now();
+        tokio::task::yield_now().await;
+        // Asked three times during the first fetch: one more follows it.
+        (0..3).for_each(|_| nudge.now());
+        assert_eq!(rx.recv().await, Some(Ok(1)));
+        assert_eq!(start.elapsed().as_secs(), 1);
+        assert_eq!(rx.recv().await, Some(Ok(2)));
+        assert_eq!(start.elapsed().as_secs(), 2);
+        // Nothing asked: the next comes on the interval.
+        assert_eq!(rx.recv().await, Some(Err(Error::TooMany(60))));
+        assert_eq!(start.elapsed().as_secs(), 8);
+        // Asked during the website's limit: not before it has passed.
+        nudge.now();
+        assert_eq!(rx.recv().await, Some(Ok(3)));
+        assert_eq!(start.elapsed().as_secs(), 69);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2951,6 +3027,7 @@ mod tests {
                     async move { Ok(n) }
                 },
                 tx,
+                Nudge::default(),
             ))
             .abort_handle(),
         );
@@ -3025,9 +3102,11 @@ mod tests {
                 }
             },
             tx,
+            Nudge::default(),
         ));
         let poll = Poll {
             rx,
+            nudge: Nudge::default(),
             _task: Cancel(task.abort_handle()),
         };
         tokio::task::yield_now().await;
@@ -3130,6 +3209,7 @@ mod tests {
                 async move { conversations(&c, Filter::All, "", 1).await }
             },
             tx,
+            Nudge::default(),
         ));
         assert!(rx.recv().await.unwrap().is_ok());
         // The website revokes the sign-in: the next round's 401 asks for a

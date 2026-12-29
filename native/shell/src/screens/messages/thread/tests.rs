@@ -523,3 +523,82 @@ fn a_members_name_in_a_group_message_opens_their_card(cx: &mut TestAppContext) {
         assert!(t.mentioned(9, cx).is_none());
     });
 }
+
+/// Going back to a conversation shows it as it was left, earlier pages
+/// included, before the website answers; "Seen" then moves from the live
+/// update alone.
+#[gpui::test]
+fn a_conversation_left_is_shown_at_once_when_opened_again(cx: &mut TestAppContext) {
+    let (_view, messenger, _jobs, cx) = open(cx);
+    let ana = person(1, "ana");
+    let me = person(ME, "sam");
+    let other = "c2".to_owned();
+    let (id, m) = (other.clone(), messenger.clone());
+    let first = cx.update(|window, cx| {
+        cx.new(|cx| {
+            let mut view = ThreadView::new(id, m, window, cx);
+            let mut t = thread(vec![message(5, &ana, "newer"), message(6, &me, "mine")]);
+            t.id = "c2".into();
+            view.show_fixture(t, None, cx);
+            logic::prepend(&mut view.entries, vec![message(4, &ana, "older")]);
+            view
+        })
+    });
+    assert!(messenger.read_with(cx, |m, _| m.kept.ids().is_empty()));
+    drop(first);
+    cx.update(|_, _| {});
+    assert_eq!(messenger.read_with(cx, |m, _| m.kept.ids().join(",")), "c2");
+
+    let (id, m) = (other.clone(), messenger.clone());
+    let again = cx.update(|window, cx| cx.new(|cx| ThreadView::new(id, m, window, cx)));
+    again.update(cx, |t, cx| {
+        let ids: Vec<u64> = t.entries.iter().map(|e| e.message.id).collect();
+        assert_eq!(ids, [4, 5, 6]);
+        assert!(t.thread.is_some() && !t.lines.is_empty());
+        assert_eq!(t.seen(cx), Some((false, "Sent".into())));
+        t.seen_moved(&[(1, 6)], cx);
+        assert_eq!(t.seen(cx), Some((true, "Seen".into())));
+        // An older report takes nothing back.
+        t.seen_moved(&[(1, 5)], cx);
+        assert_eq!(t.seen(cx), Some((true, "Seen".into())));
+        // More than a page arrived meanwhile: what was kept goes, and
+        // loads again as earlier messages.
+        let mut newest = thread(vec![message(90, &ana, "much later")]);
+        newest.id = "c2".into();
+        newest.has_more = true;
+        t.loaded(newest, cx);
+        let ids: Vec<u64> = t.entries.iter().map(|e| e.message.id).collect();
+        assert_eq!(ids, [90]);
+        assert!(t.has_more);
+    });
+    // A conversation that is gone is not kept.
+    again.update(cx, |t, cx| t.failed(Error::Gone, cx));
+    drop(again);
+    cx.update(|_, _| {});
+    assert!(messenger.read_with(cx, |m, _| m.kept.ids().is_empty()));
+}
+
+#[test]
+fn only_the_latest_conversations_and_messages_are_kept() {
+    use crate::screens::messages::kept::{Kept, KeptThreads};
+    let ana = person(1, "ana");
+    let kept = |messages: u64| Kept {
+        thread: thread(Vec::new()),
+        messages: (1..=messages).map(|id| message(id, &ana, "x")).collect(),
+        has_more: false,
+        photos: HashMap::new(),
+    };
+    let mut all = KeptThreads::default();
+    for n in 0..10 {
+        all.put(format!("c{n}"), kept(3), |_| Vec::new());
+    }
+    // Left again: it moves to the newest end instead of showing twice.
+    all.put("c4".into(), kept(500), |_| Vec::new());
+    assert_eq!(all.ids(), ["c2", "c3", "c5", "c6", "c7", "c8", "c9", "c4"]);
+    let long = all.take("c4").unwrap();
+    assert_eq!(long.messages.len(), 200);
+    assert_eq!(long.messages[0].id, 301);
+    assert!(long.has_more);
+    assert!(all.take("c4").is_none());
+    assert!(!all.take("c5").unwrap().has_more);
+}
