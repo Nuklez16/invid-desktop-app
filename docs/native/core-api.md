@@ -93,7 +93,7 @@ for `examples/community_probe.rs` only.
 
 | 1.0.0 feature | Core |
 | --- | --- |
-| Own devices | `Community::security.own_devices`, kept current from the server's device list |
+| Own devices | `Community::security.own_devices`, kept current from the server's device list. Shown in Settings, Devices, under the account's devices |
 | Remove a device | `Request::RemoveDevice(id)` |
 | Reset keys for a server | disconnect; `NativeProfile::reset_keys(index, user)`; connect; then `RemoveDevice(old)` |
 

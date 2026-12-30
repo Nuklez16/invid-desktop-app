@@ -90,6 +90,7 @@ impl MessagesScreen {
         )
         .detach();
         cx.observe(&account, |_, _, cx| cx.notify()).detach();
+        settings::on_open_at(cx, Self::show_settings).detach();
         cx.subscribe_in(&state, window, |this, _, event, window, cx| {
             if *event == StateEvent::Home
                 && let Some(s) = &this.signed
@@ -394,12 +395,11 @@ impl MessagesScreen {
         self.settings.clone()
     }
 
-    pub fn open_settings(
-        &mut self,
-        tab: &'static str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn open_settings(&mut self, tab: &'static str, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_settings(tab, cx);
+    }
+
+    fn show_settings(&mut self, tab: &'static str, cx: &mut Context<Self>) {
         let me = cx.weak_entity();
         self.settings = Some(cx.new(|cx| {
             Settings::new(
@@ -413,7 +413,6 @@ impl MessagesScreen {
                 cx,
             )
         }));
-        let _ = window;
         cx.notify();
     }
 

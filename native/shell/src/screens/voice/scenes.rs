@@ -1759,6 +1759,21 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                     log_badge(&mut view, 6);
                     let own = state == "voice-client-info-self";
                     let long = state == "voice-client-info-long";
+                    if own {
+                        // Listed under Settings, Devices.
+                        view.community.security.own_devices = [
+                            ("a", 1_764_000_000_000, false),
+                            ("b", 1_797_000_000_000, true),
+                        ]
+                        .map(
+                            |(id, created_at, current)| invid_core::community::OwnDevice {
+                                device_id: id.into(),
+                                created_at,
+                                current,
+                            },
+                        )
+                        .into();
+                    }
                     view.community.info = Some(MemberInfo {
                         id: if own { ANA } else { BEN },
                         username: if own { "ana" } else { "ben" }.into(),

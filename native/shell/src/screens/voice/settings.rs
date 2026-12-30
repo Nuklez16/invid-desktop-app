@@ -90,7 +90,7 @@ pub const TABS: [(&str, &str, &str); 7] = [
     ("overlay", "Overlay", "sports_esports"),
     ("away", "Away", "schedule"),
     ("notifications", "Notifications", "notifications"),
-    ("security", "Security", "lock"),
+    (crate::screens::settings::SERVER_KEYS, "Devices", "devices"),
 ];
 
 /// Where the voice tabs read and save the settings kept on this computer.
@@ -2467,31 +2467,29 @@ impl VoicePrefs {
         cx.notify();
     }
 
-    /// `Security`: your devices on the connected server,
-    /// resetting this computer's keys there, and the codec credit.
-    fn security_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// Under the account's devices: this person's devices as the voice
+    /// server on screen knows them, by their keys, and new keys for this
+    /// computer there.
+    fn server_keys(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let session = self.session.read(cx);
         let Some(view) = session.connected_view() else {
-            return paragraphs(
-                [
-                    Some(small("Connect to a server to see your devices there.")),
-                    codec_notice(),
-                ]
-                .into_iter()
-                .flatten(),
-            );
+            return vcode("lock", "Encryption keys on voice servers")
+                .child(small("Connect to a voice server to see your keys there."))
+                .into_any_element();
         };
-        let address = Some(session.viewed_address());
+        let address = session.viewed_address();
         let server = view.community.server.name.clone();
         let label = session.viewed_name();
         let security = view.community.security.clone();
-        let mut devices = vcode("devices", "Your devices on this server");
+        let mut devices = vcode("lock", format!("Encryption keys on {server}")).child(small(
+            "Each of your devices has its own keys on each voice server. Removing one here stops it getting new keys on this server. It doesn't sign it out.",
+        ));
         if security.own_devices.is_empty() {
             devices = devices.child(super::dialogs::muted("None registered yet."));
         }
         let count = security.own_devices.len();
         for (i, d) in security.own_devices.iter().enumerate() {
-            let added = invid_core::local_time::date_time(d.created_at as i64);
+            let added = d.added();
             let id = d.device_id.clone();
             devices = devices.child(
                 div()
@@ -2531,14 +2529,11 @@ impl VoicePrefs {
         devices = devices.child(super::dialogs::code_hint(
             "Devices unseen for 90 days are removed by the server.",
         ));
-        let mut items = vec![
-            Some(small(format!(
-                "Encryption keys are per server: this is {server}."
-            ))),
-            Some(devices.into_any_element()),
-        ];
-        if let Some(address) = address {
-            items.push(Some(
+        div()
+            .flex()
+            .flex_col()
+            .child(devices)
+            .child(
                 vcode("lock_open", "Reset keys for this server")
                     .child(small(format!(
                         "If this computer's keys for {label} stop working (after {} or a reinstall), give it a new device here. You are reconnected.",
@@ -2557,19 +2552,12 @@ impl VoicePrefs {
                                     cx.notify();
                                 })),
                         ),
-                    )
-                    .into_any_element(),
-            ));
-        }
-        items.push(codec_notice());
-        div()
-            .flex()
-            .flex_col()
-            .children(items.into_iter().flatten())
+                    ),
+            )
             .into_any_element()
     }
 
-    /// The question a Security button asked, over the dialog.
+    /// The question a button here asked, over the dialog.
     fn ask_dialog(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let ask = self.ask.clone()?;
         let confirm = match &ask {
@@ -2584,7 +2572,7 @@ impl VoicePrefs {
                             .own_devices
                             .iter()
                             .find(|d| d.device_id == *id)
-                            .map(|d| invid_core::local_time::date_time(d.created_at as i64))
+                            .map(|d| d.added())
                     })
                     .unwrap_or_default();
                 Confirm {
@@ -2645,7 +2633,7 @@ impl VoicePrefs {
 }
 
 /// `.vcode`: a titled section under a rule.
-fn vcode(icon: &'static str, title: &'static str) -> gpui::Div {
+fn vcode(icon: &'static str, title: impl Into<SharedString>) -> gpui::Div {
     div()
         .flex()
         .flex_col()
@@ -2657,16 +2645,6 @@ fn vcode(icon: &'static str, title: &'static str) -> gpui::Div {
         .child(super::dialogs::code_title(icon, title))
 }
 
-/// `CodecNotice`: on Linux, screen shares use Cisco's OpenH264, which the
-/// app downloads, and Cisco's terms ask for this credit.
-fn codec_notice() -> Option<AnyElement> {
-    cfg!(target_os = "linux").then(|| {
-        small(
-            "Screen shares use the OpenH264 Video Codec provided by Cisco Systems, Inc. Invid Desktop downloads it from Cisco the first time you watch or share a screen, and checks it before use.",
-        )
-    })
-}
-
 impl Render for VoicePrefs {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.tab {
@@ -2675,7 +2653,7 @@ impl Render for VoicePrefs {
             "overlay" => self.overlay_tab(cx),
             "away" => self.away_tab(window, cx),
             "notifications" => self.notifications_tab(cx),
-            "security" => self.security_tab(cx),
+            crate::screens::settings::SERVER_KEYS => self.server_keys(cx),
             _ => self.audio_tab(cx),
         };
         let ask = self.ask_dialog(cx);

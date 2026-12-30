@@ -185,9 +185,14 @@ const STATES: &[(&str, &str, Build)] = &[
         screens::settings_devices_rename,
     ),
     (
-        "settings-security",
-        "extra-settings-security.png (at 1440x900)",
-        screens::settings_security,
+        "settings-devices-keys",
+        "Signed out, with keys on a voice server",
+        screens::settings_devices_keys,
+    ),
+    (
+        "settings-devices-alone",
+        "Signed out, with no voice server connected",
+        screens::settings_devices_alone,
     ),
     (
         "voice-settings-capture",

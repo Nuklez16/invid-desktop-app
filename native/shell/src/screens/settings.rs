@@ -15,7 +15,7 @@ use gpui::{
 use std::rc::Rc;
 
 /// 1.0.0's tabs in order, with Overlay among them, then Advanced.
-pub const ORDER: [(&str, &str, &str); 10] = [
+pub const ORDER: [(&str, &str, &str); 9] = [
     ("messages", "Messages", "chat_bubble"),
     ("devices", "Devices", "devices"),
     ("audio", "Voice audio", "mic"),
@@ -24,9 +24,17 @@ pub const ORDER: [(&str, &str, &str); 10] = [
     ("overlay", "Overlay", "sports_esports"),
     ("away", "Away", "schedule"),
     ("notifications", "Notifications", "notifications"),
-    ("security", "Security", "lock"),
     ("advanced", "Advanced", "tune"),
 ];
+
+/// The rest of the Devices tab, under the account's devices: this person's
+/// keys on the voice server on screen. Each half shows without the other.
+pub const SERVER_KEYS: &str = "server-keys";
+
+/// The panels a tab is made of, in order.
+fn parts(tab: &str) -> [&str; 2] {
+    [tab, if tab == "devices" { SERVER_KEYS } else { "" }]
+}
 
 /// Draws a tab's panel under its title.
 pub type Panel = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
@@ -37,7 +45,8 @@ pub struct Tabs(pub Vec<(&'static str, Panel)>);
 
 impl Global for Tabs {}
 
-/// Add (or replace) the panel for one of the tabs in [`ORDER`].
+/// Add (or replace) the panel for one of the tabs in [`ORDER`], or
+/// [`SERVER_KEYS`].
 pub fn register(id: &'static str, panel: Panel, cx: &mut App) {
     let tabs = cx.default_global::<Tabs>();
     tabs.0.retain(|(t, _)| *t != id);
@@ -55,6 +64,31 @@ impl Global for Requested {}
 pub fn request_tab(id: &'static str, cx: &mut App) {
     cx.set_global(Requested(Some(id)));
     cx.refresh_windows();
+}
+
+/// A tab to open Settings on, asked for from outside the dialog.
+#[derive(Default)]
+struct Asked(Option<&'static str>);
+
+impl Global for Asked {}
+
+/// Opens Settings on tab `id`, from anywhere in the app.
+pub fn open_at(id: &'static str, cx: &mut App) {
+    cx.set_global(Asked(Some(id)));
+}
+
+/// Runs `open` with the tab each time `open_at` is called.
+pub fn on_open_at<T: 'static>(
+    cx: &mut Context<T>,
+    open: impl Fn(&mut T, &'static str, &mut Context<T>) + 'static,
+) -> gpui::Subscription {
+    cx.default_global::<Asked>();
+    cx.observe_global::<Asked>(move |this, cx| {
+        if let Some(tab) = cx.global::<Asked>().0 {
+            cx.set_global(Asked(None));
+            open(this, tab, cx);
+        }
+    })
 }
 
 pub fn unregister(id: &'static str, cx: &mut App) {
@@ -78,7 +112,7 @@ pub fn shown(cx: &App) -> Vec<(&'static str, &'static str, &'static str)> {
     let tabs = cx.try_global::<Tabs>();
     ORDER
         .iter()
-        .filter(|(id, ..)| tabs.is_some_and(|t| t.0.iter().any(|(r, _)| r == id)))
+        .filter(|(id, ..)| tabs.is_some_and(|t| t.0.iter().any(|(r, _)| parts(id).contains(r))))
         .copied()
         .collect()
 }
@@ -220,12 +254,11 @@ impl Render for Settings {
             self.drawn = self.tab;
             cx.default_global::<Shown>().0 += 1;
         }
-        let panel = cx.try_global::<Tabs>().and_then(|t| {
-            t.0.iter()
-                .find(|(id, _)| *id == self.tab)
-                .map(|(_, p)| p.clone())
-        });
-        let body = panel.map(|p| p(window, cx));
+        let tabs = cx.try_global::<Tabs>().cloned().unwrap_or_default();
+        let body: Vec<AnyElement> = (parts(self.tab).iter())
+            .filter_map(|part| tabs.0.iter().find(|(id, _)| id == part))
+            .map(|(_, panel)| panel(window, cx))
+            .collect();
         let tabs = div()
             .id("settings-tabs")
             .role(gpui::Role::TabList)
@@ -338,4 +371,37 @@ fn shown_len(cx: &App) -> usize {
 
 fn shown_ids(cx: &App) -> Vec<&'static str> {
     shown(cx).into_iter().map(|(id, ..)| id).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn devices_shows_with_either_half_and_opens_from_elsewhere(cx: &mut TestAppContext) {
+        let empty = || -> Panel { Rc::new(|_, _| gpui::Empty.into_any_element()) };
+        let ids = |cx: &mut TestAppContext| cx.update(|cx| shown_ids(cx));
+        // Signed out, a voice server's keys are still there.
+        cx.update(|cx| register(SERVER_KEYS, empty(), cx));
+        assert_eq!(ids(cx), ["devices"]);
+        cx.update(|cx| register("devices", empty(), cx));
+        assert_eq!(ids(cx), ["devices"]);
+        cx.update(|cx| {
+            unregister("devices", cx);
+            unregister(SERVER_KEYS, cx);
+        });
+        assert!(ids(cx).is_empty());
+
+        struct Holder(Vec<&'static str>);
+        let holder = cx.new(|cx| {
+            on_open_at(cx, |h: &mut Holder, tab, _| h.0.push(tab)).detach();
+            Holder(Vec::new())
+        });
+        for _ in 0..2 {
+            cx.update(|cx| open_at("devices", cx));
+            cx.run_until_parked();
+        }
+        holder.read_with(cx, |h, _| assert_eq!(h.0, ["devices", "devices"]));
+    }
 }
