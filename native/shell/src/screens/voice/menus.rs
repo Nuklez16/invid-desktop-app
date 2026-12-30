@@ -379,6 +379,19 @@ pub fn server_items(
         })
         .danger(true),
     );
+    if session
+        .connection(address)
+        .and_then(Live::now)
+        .is_some_and(|view| view.community.server.has("member.leave"))
+    {
+        out.push(
+            act("Leave server", "logout", |s, address, _, cx| {
+                s.go_to_server(address, cx);
+                s.ask_leave(address, cx)
+            })
+            .danger(true),
+        );
+    }
     if !screen.has_rail(cx) {
         out.push(Item::Separator);
         out.extend(rail_items(screen, this, cx));
@@ -931,7 +944,7 @@ mod tests {
                 &LIVE,
                 &BOOKMARK,
                 &["Server settings"],
-                &["Remove bookmark"],
+                &["Remove bookmark", "Leave server"],
             ])
         );
         // Connected with no permissions, voice elsewhere.
@@ -942,7 +955,11 @@ mod tests {
                 &LIVE,
                 &BOOKMARK,
                 &["Manage this server", "Use privilege key"],
-                &["Disconnect from this server", "Remove bookmark"],
+                &[
+                    "Disconnect from this server",
+                    "Remove bookmark",
+                    "Leave server"
+                ],
             ])
         );
         // An admin where voice isn't.
@@ -960,7 +977,11 @@ mod tests {
                 &LIVE,
                 &BOOKMARK,
                 &["Server settings"],
-                &["Disconnect from this server", "Remove bookmark"],
+                &[
+                    "Disconnect from this server",
+                    "Remove bookmark",
+                    "Leave server"
+                ],
             ])
         );
         // Not connected, wanting a password, and being won back.
@@ -986,6 +1007,38 @@ mod tests {
         );
         // Its bookmark went while the menu was about to open.
         assert!(labels(&screen, "gone.example", cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_connected_server_is_left_from_its_own_menu(cx: &mut TestAppContext) {
+        use super::super::fixtures::{COMMS, HOME, WORK};
+        let (screen, cx) = screen("rail", cx);
+        for address in [COMMS, WORK] {
+            screen.update(cx, |s, cx| {
+                s.session.update(cx, |s, _| {
+                    let features = &mut s.fixture_view(address).unwrap().community.server.features;
+                    if !features.iter().any(|f| f == "member.leave") {
+                        features.push("member.leave".into());
+                    }
+                })
+            });
+            assert_eq!(labels(&screen, address, cx).last().unwrap(), "Leave server");
+        }
+        // One that isn't connected has nothing to ask.
+        assert!(!labels(&screen, HOME, cx).contains(&"Leave server".to_owned()));
+        // Asked of a server not on screen: it comes there first, and the
+        // question is about it.
+        screen.update_in(cx, |s, window, cx| {
+            assert_ne!(s.session.read(cx).viewed_address(), WORK);
+            let items = server_items(s, &cx.entity(), WORK, cx);
+            crate::ui::context_menu::open_wide(Default::default(), items, false, window, cx);
+        });
+        cx.simulate_keystrokes("up enter");
+        cx.run_until_parked();
+        screen.read_with(cx, |s, cx| {
+            assert_eq!(s.session.read(cx).viewed_address(), WORK);
+            assert!(s.confirming_leave(WORK));
+        });
     }
 
     #[gpui::test]
@@ -1053,8 +1106,8 @@ mod tests {
             open(cx),
             (all.iter().map(|a| a.to_string()).collect(), true)
         );
-        // The last but one: Disconnect from this server.
-        pick(CUP, "up up enter", cx);
+        // The third from the end: Disconnect from this server.
+        pick(CUP, "up up up enter", cx);
         all.retain(|a| *a != CUP);
         assert_eq!(
             open(cx),

@@ -91,6 +91,8 @@ try {
   console.log("Launched while its old connection lingered, it was back in the channel too");
   assert.equal(await word(), "Elsewhere");
   console.log("Their other device launched and left voice with the first");
+  assert.equal(await word(), "Moved");
+  console.log("Voice moved to it still muted, and each device showed the same mute");
   assert.equal(await word(), "Done");
   console.log("The conversation went on with its history");
   console.log("Two-client checks passed");

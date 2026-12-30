@@ -3,7 +3,7 @@
 //! `util.ts`, so they can be tested without a window.
 use super::lines;
 use invid_core::{
-    community::{Community, MediaStats, MemberInfo, Quality, Role},
+    community::{MediaStats, MemberInfo, Quality, Role},
     moderation::Standing,
     session::{Member, View},
     sidebar::{Details, Row},
@@ -857,39 +857,6 @@ pub fn mark(unread: usize, mentions: usize, muted: bool, shown: bool) -> Mark {
     }
 }
 
-/// The people not in a voice channel, and those in one this person can't
-/// see, grouped as the sidebar lists them.
-#[derive(Default)]
-pub struct People<'a> {
-    pub unseen: Vec<&'a Member>,
-    /// Hoisted roles, highest first, with their people.
-    pub hoisted: Vec<(&'a Role, Vec<&'a Member>)>,
-    pub rest: Vec<&'a Member>,
-}
-
-pub fn people<'a>(members: &'a [Member], rows: &[Row], community: &'a Community) -> People<'a> {
-    let visible = |id: &str| rows.iter().filter_map(channel).any(|c| c.id == id);
-    let mut out = People::default();
-    for m in members {
-        match m.channel_id.as_deref() {
-            Some(id) if !visible(id) => out.unseen.push(m),
-            Some(_) => {}
-            None => match roles_held(&community.roles, &m.roles, m.admin)
-                .into_iter()
-                .find(|r| r.hoist && r.id != "everyone")
-            {
-                Some(role) => match out.hoisted.iter_mut().find(|(r, _)| r.id == role.id) {
-                    Some((_, list)) => list.push(m),
-                    None => out.hoisted.push((role, vec![m])),
-                },
-                None => out.rest.push(m),
-            },
-        }
-    }
-    out.hoisted.sort_by_key(|h| std::cmp::Reverse(h.0.position));
-    out
-}
-
 /// Whether `@word` (lower case) finds someone: by what they are called here
 /// or by their account name, from its start or that of a word in it.
 pub fn mention_matches(m: &Member, word: &str) -> bool {
@@ -1535,117 +1502,46 @@ pub fn voice_status_label(v: &invid_core::voice::Voice) -> String {
     .into()
 }
 
-/// Where the header says what joining voice leaves on another server.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Leaves {
-    /// Beside the button.
-    Beside,
-    /// Under the channel's name, in the topic's place.
-    Under,
-    /// In the button's tooltip only, which always has it.
-    Tip,
-}
-
 /// What of the chat's header has room, by how much there is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HeaderFit {
-    pub leaves: Leaves,
     pub topic: bool,
-    /// The search box, rather than a button that opens it.
-    pub search: bool,
-    /// The words on Leave voice or Join voice, and of voice's state.
-    pub voice_words: bool,
-    /// Members and Channel info as buttons, rather than in the menu.
-    pub panels: bool,
-}
-
-/// What the header holds besides the channel's name.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct HeaderHas {
-    pub members: bool,
-    /// Leave voice or Join voice.
-    pub voice: bool,
-    /// How many letters say how voice is, before Leave voice.
-    pub status: usize,
-    /// How many letters say what joining leaves.
-    pub leaves: usize,
+    /// The search box's width, or `None` for a button that opens it.
+    pub search: Option<f32>,
+    /// Its width while it has the keyboard.
+    pub searching: f32,
 }
 
 impl HeaderFit {
-    /// The least the channel's icon and name are given while anything can
-    /// still make room for them.
+    /// The least the channel's icon and name are given.
     const NAME: f32 = 96.;
     /// The least worth a second line of words under the name.
     const LINE: f32 = 116.;
+    /// The search box's least and usual widths, and with the keyboard: as
+    /// wide as its menu.
+    const BOX: f32 = 140.;
+    const USUAL: f32 = 240.;
+    const FOCUSED: f32 = 320.;
 
-    /// `width` is the header's, in 100% pixels. In order: the line on what
-    /// joining leaves goes under the name, the topic goes, the search box
-    /// and then the voice button shrink to their icons, and at last Members
-    /// and Channel info go into the menu.
-    pub fn of(width: f32, has: HeaderHas) -> Self {
-        // Whichever step: the padding, and the gaps between the parts.
-        let room = |search: f32, words: bool, leaves: bool, panels: bool| {
-            let letters = |n: usize| 6.5 * n as f32;
-            let status = match (has.status, words) {
-                (0, _) => 0.,
-                (_, false) => 8. + 10.,
-                (n, true) => 8. + 6. + letters(n) + 10.,
-            };
-            let voice = match has.voice {
-                true => 12. + 13. + status + if words { 122. } else { 38. },
-                false => 0.,
-            };
-            let leaves = match has.leaves {
-                n if n > 0 && leaves => letters(n).min(300.) + 10.,
-                _ => 0.,
-            };
-            let panels = match (panels, has.members) {
-                (false, _) => 0.,
-                (true, false) => 30.,
-                (true, true) => 60.,
-            };
-            width - 36. - 12. - (search + 6.) - panels - 32. - voice - leaves
-        };
-        const BOX: f32 = 140.;
-        const ICON: f32 = 28.;
-        let all = Self {
-            leaves: Leaves::Beside,
-            topic: true,
-            search: true,
-            voice_words: true,
-            panels: true,
-        };
-        if room(BOX, true, true, true) >= Self::LINE {
-            return all;
-        }
-        let under = |room: f32| {
-            if has.leaves > 0 && room >= Self::LINE {
-                Leaves::Under
-            } else {
-                Leaves::Tip
-            }
-        };
-        let boxed = room(BOX, true, false, true);
-        if boxed >= Self::NAME {
+    /// `width` is the header's, in 100% pixels. The search box narrows
+    /// first, then the topic goes, then the box shrinks to its icon.
+    pub fn of(width: f32) -> Self {
+        // The padding, the gaps, and the ⋯ button.
+        let room = width - 36. - 12. - 6. - 32.;
+        let searching = (room - Self::NAME).clamp(Self::BOX, Self::FOCUSED);
+        if room - Self::NAME < Self::BOX {
             return Self {
-                leaves: under(boxed),
-                topic: boxed >= Self::LINE,
-                ..all
+                topic: room - 28. >= Self::LINE,
+                search: None,
+                // The ⋯ button makes way too.
+                searching: (width - 36. - 12. - 4. - 64.).min(200.),
             };
         }
-        for (voice_words, panels) in [(true, true), (false, true), (false, false)] {
-            let left = room(ICON, voice_words, false, panels);
-            if left >= Self::NAME || !panels {
-                return Self {
-                    leaves: under(left),
-                    topic: false,
-                    search: false,
-                    voice_words,
-                    panels,
-                };
-            }
+        Self {
+            topic: room - Self::BOX >= Self::LINE,
+            search: Some((room - Self::LINE).clamp(Self::BOX, Self::USUAL)),
+            searching,
         }
-        unreachable!("the last step takes any width")
     }
 }
 
@@ -1903,82 +1799,252 @@ pub fn name_matches(name: &str, query: &str) -> bool {
     needle.is_empty() || name.to_lowercase().contains(&needle)
 }
 
-/// A Members panel section: its label, a role's colour, its presence.
+/// A Members panel section: its label, a role's colour, its people.
 pub struct Section {
-    pub key: String,
     pub label: String,
     pub colour: Option<String>,
-    pub presence: Option<Presence>,
     pub entries: Vec<Entry>,
 }
 
-/// The sections by presence (Online, Idle, Offline) or by highest role,
-/// "No role" last; empty ones left out (`memberSections`).
-pub fn member_sections(
-    groups: &[Vec<Entry>; 3],
-    roles: &[Role],
-    by_role: bool,
-    query: &str,
-) -> Vec<Section> {
-    let keep = |list: &[Entry]| -> Vec<Entry> {
-        list.iter()
-            .filter(|e| name_matches(&e.name, query) || name_matches(&e.account, query))
-            .cloned()
-            .collect()
-    };
-    if !by_role {
-        return [
-            (Presence::Online, "Online", 0),
-            (Presence::Away, "Idle", 1),
-            (Presence::Offline, "Offline", 2),
-        ]
-        .into_iter()
-        .map(|(p, label, at)| Section {
-            key: label.to_lowercase(),
-            label: label.into(),
-            colour: None,
-            presence: Some(p),
-            entries: keep(&groups[at]),
-        })
-        .filter(|s| !s.entries.is_empty())
-        .collect();
-    }
-    let mut ranked: Vec<Section> = Vec::new();
-    let mut none = Section {
-        key: "none".into(),
-        label: "No role".into(),
-        colour: None,
-        presence: None,
+/// The Members panel's sections: whoever is connected (away or not) under
+/// their highest role, those without one under "Online", then everyone else
+/// under "Offline". Each by name; empty ones left out.
+pub fn member_sections(groups: &[Vec<Entry>; 3], roles: &[Role]) -> Vec<Section> {
+    let [online, away, offline] = groups;
+    let section = |label: &str, colour: Option<String>| Section {
+        label: label.into(),
+        colour,
         entries: Vec::new(),
     };
-    let all: Vec<Entry> = groups.iter().flat_map(|g| keep(g)).collect();
-    for e in all {
-        let top = roles_held(roles, &e.roles, e.admin).into_iter().next();
-        match top {
-            None => none.entries.push(e),
-            Some(r) => match ranked.iter_mut().find(|s| s.key == r.id) {
-                Some(s) => s.entries.push(e),
-                None => ranked.push(Section {
-                    key: r.id.clone(),
-                    label: r.name.clone(),
-                    colour: r.colour.clone(),
-                    presence: None,
-                    entries: vec![e],
-                }),
+    // By role ID, highest first.
+    let mut ranked: Vec<(&Role, Section)> = Vec::new();
+    let mut none = section("Online", None);
+    for e in online.iter().chain(away) {
+        match roles_held(roles, &e.roles, e.admin).into_iter().next() {
+            None => none.entries.push(e.clone()),
+            Some(r) => match ranked.iter_mut().find(|(role, _)| role.id == r.id) {
+                Some((_, s)) => s.entries.push(e.clone()),
+                None => {
+                    let mut s = section(&r.name, r.colour.clone());
+                    s.entries.push(e.clone());
+                    ranked.push((r, s));
+                }
             },
         }
     }
-    let position = |id: &str| roles.iter().find(|r| r.id == id).map_or(0, |r| r.position);
-    ranked.sort_by_key(|s| {
-        std::cmp::Reverse(if s.key == "admin" {
+    ranked.sort_by_key(|(r, _)| {
+        std::cmp::Reverse(if r.id == "admin" {
             i64::MAX
         } else {
-            position(&s.key)
+            r.position
         })
     });
-    ranked.push(none);
-    ranked.retain(|s| !s.entries.is_empty());
-    ranked
+    let mut gone = section("Offline", None);
+    gone.entries = offline.clone();
+    let mut out: Vec<Section> = ranked.into_iter().map(|(_, s)| s).collect();
+    out.extend([none, gone]);
+    out.retain(|s| !s.entries.is_empty());
+    for s in &mut out {
+        s.entries
+            .sort_by_cached_key(|e| (e.name.to_lowercase(), e.id));
+    }
+    out
+}
+
+/// What a row of the search box's menu does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SearchAct {
+    /// The box's text becomes this.
+    Write(String),
+    /// Search messages for what is typed.
+    Submit,
+    /// Open this person's menu.
+    Member { id: u64, offline: bool },
+}
+
+/// A row of the menu under the search box.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchRow {
+    /// The heading over it and those after it.
+    pub heading: Option<&'static str>,
+    pub icon: &'static str,
+    pub label: String,
+    pub hint: String,
+    pub act: SearchAct,
+}
+
+/// The filters the search box offers: what is typed, its icon, what it does.
+const SEARCH_FILTERS: [(&str, &str, &str); 7] = [
+    ("from", "person", "From a person"),
+    ("in", "tag", "Sent in a channel"),
+    ("has", "attach_file", "With an image, file or link"),
+    ("mentions", "campaign", "Mentions a person or role"),
+    ("before", "calendar_month", "Before a date"),
+    ("after", "calendar_month", "After a date"),
+    ("pinned", "push_pin", "Pinned messages"),
+];
+
+/// The most people or channels the search box's menu lists.
+const SEARCH_ROWS: usize = 8;
+
+/// Where the last piece of a search text starts: after the last space that
+/// isn't in quotes.
+fn last_piece(text: &str) -> usize {
+    let mut quoted = false;
+    let mut start = 0;
+    for (at, c) in text.char_indices() {
+        if c == '"' {
+            quoted = !quoted;
+        } else if c.is_whitespace() && !quoted {
+            start = at + c.len_utf8();
+        }
+    }
+    start
+}
+
+/// The menu under the search box for what is typed: the filters, then a
+/// filter's values, or the members a name finds.
+pub fn search_rows(
+    text: &str,
+    people: &[Vec<Entry>; 3],
+    channels: &[String],
+    roles: &[Role],
+) -> Vec<SearchRow> {
+    let (before, piece) = text.split_at(last_piece(text));
+    let row = |icon, label: String, hint: String, act| SearchRow {
+        heading: None,
+        icon,
+        label,
+        hint,
+        act,
+    };
+    let head = |mut rows: Vec<SearchRow>, heading| {
+        if let Some(first) = rows.first_mut() {
+            first.heading = Some(heading);
+        }
+        rows
+    };
+    let filter = piece.split_once(':').and_then(|(key, value)| {
+        let key = key.to_ascii_lowercase();
+        let found = SEARCH_FILTERS.iter().find(|(k, ..)| *k == key)?;
+        Some((*found, value))
+    });
+    if let Some(((key, icon, _), value)) = filter {
+        // A quoted value that is closed is finished.
+        if value.len() > 1 && value.starts_with('"') && value.ends_with('"') {
+            return Vec::new();
+        }
+        let typed = value.trim_start_matches(['"', '@', '#']);
+        let write = |value: &str| {
+            let quote = if value.contains(char::is_whitespace) {
+                "\""
+            } else {
+                ""
+            };
+            SearchAct::Write(format!("{before}{key}:{quote}{value}{quote} "))
+        };
+        let plain = |values: &[(&str, &str)]| {
+            (values.iter())
+                .filter(|(v, _)| v.starts_with(&typed.to_lowercase()))
+                .map(|(v, hint)| row(icon, (*v).into(), (*hint).into(), write(v)))
+                .collect::<Vec<_>>()
+        };
+        // A name with a quote in it can't be written as a filter.
+        let named = |name: &&str| !name.contains('"') && name_matches(name, typed);
+        let persons = || {
+            (people.iter().flatten())
+                .filter(|e| name_matches(&e.name, typed) || name_matches(&e.account, typed))
+                .filter_map(|e| {
+                    let name = [&e.name, &e.account]
+                        .into_iter()
+                        .find(|n| !n.contains('"'))?;
+                    let hint = if e.account == e.name {
+                        String::new()
+                    } else {
+                        e.account.clone()
+                    };
+                    Some(row("person", e.name.clone(), hint, write(name)))
+                })
+                .take(SEARCH_ROWS)
+                .collect::<Vec<_>>()
+        };
+        return match key {
+            "from" => head(persons(), "From"),
+            "mentions" => {
+                let mut rows = persons();
+                rows.extend(
+                    (roles.iter().filter(|r| r.id != "everyone"))
+                        .map(|r| r.name.as_str())
+                        .chain(["everyone", "here"])
+                        .filter(named)
+                        .take(SEARCH_ROWS)
+                        .map(|n| row(icon, n.into(), String::new(), write(n))),
+                );
+                head(rows, "Mentions")
+            }
+            "in" => head(
+                (channels.iter().map(String::as_str))
+                    .filter(named)
+                    .take(SEARCH_ROWS)
+                    .map(|n| row(icon, n.into(), String::new(), write(n)))
+                    .collect(),
+                "In",
+            ),
+            "has" => head(
+                plain(&[
+                    ("image", ""),
+                    ("video", ""),
+                    ("sound", ""),
+                    ("file", ""),
+                    ("link", ""),
+                ]),
+                "With",
+            ),
+            "pinned" => head(plain(&[("true", "Only pinned messages")]), "Pinned"),
+            _ => head(
+                plain(&[("today", ""), ("yesterday", "")]),
+                "A date like 2026-12-01, or",
+            ),
+        };
+    }
+    let mut rows = Vec::new();
+    let words = text.trim();
+    if !words.is_empty() {
+        rows.push(row(
+            "search",
+            format!("Search messages for {words}"),
+            "Enter".into(),
+            SearchAct::Submit,
+        ));
+    }
+    let typed = piece.to_lowercase();
+    rows.extend(head(
+        (SEARCH_FILTERS.iter())
+            .filter(|(key, ..)| key.starts_with(&typed))
+            .map(|(key, icon, label)| {
+                let act = SearchAct::Write(format!("{before}{key}:"));
+                row(icon, (*label).into(), format!("{key}:"), act)
+            })
+            .collect(),
+        "Filters",
+    ));
+    // A name may have spaces: all that is typed, once it has no filter.
+    if !words.is_empty() && !words.contains([':', '"']) {
+        rows.extend(head(
+            (people.iter().flatten())
+                .filter(|e| name_matches(&e.name, words) || name_matches(&e.account, words))
+                .take(SEARCH_ROWS)
+                .map(|e| {
+                    let offline = e.presence == Presence::Offline;
+                    let act = SearchAct::Member { id: e.id, offline };
+                    let hint = if offline { "Offline" } else { "" };
+                    row("person", e.name.clone(), hint.into(), act)
+                })
+                .collect(),
+            "Members",
+        ));
+    }
+    rows
 }
 
 /// The roles someone holds, highest first, Admin first of all (`rolesOf`).
@@ -2126,9 +2192,9 @@ mod members_panel_tests {
             (vec!["Moss".into()], "fay")
         );
         let search = |query: &str| {
-            member_sections(&groups, &[], false, query)
-                .iter()
-                .flat_map(|s| names(&s.entries))
+            (search_rows(query, &groups, &[], &[]).into_iter())
+                .filter(|r| matches!(r.act, SearchAct::Member { .. }))
+                .map(|r| r.label)
                 .collect::<Vec<_>>()
         };
         assert_eq!(search("owl"), ["Night Owl"]);
@@ -2168,17 +2234,100 @@ mod members_panel_tests {
         assert_eq!(names(&groups[2]), ["Ben"]);
         assert_eq!(member_summary(&groups, true), "3 online · 4 members");
         assert_eq!(member_summary(&groups, false), "3 online");
-        let sections = member_sections(&groups, &[], false, "a");
+        let sections = member_sections(&groups, &[]);
+        let labels: Vec<_> = sections.iter().map(|s| s.label.as_str()).collect();
+        // Away is connected too: no list of its own.
+        assert_eq!(labels, ["Online", "Offline"]);
+        assert_eq!(names(&sections[0].entries), ["ana", "cara", "dana"]);
+    }
+
+    fn role(id: &str, name: &str, position: i64) -> Role {
+        Role {
+            id: id.into(),
+            name: name.into(),
+            colour: None,
+            position,
+            permissions: Vec::new(),
+            mentionable: false,
+            hoist: false,
+        }
+    }
+
+    #[test]
+    fn connected_members_are_under_their_highest_role_and_the_rest_offline() {
+        let roles = [role("mods", "Mods", 2), role("raid", "Raiders", 1)];
+        let with = |id, name: &str, away, held: &[&str]| Member {
+            roles: held.iter().map(|r| r.to_string()).collect(),
+            ..live(id, name, away)
+        };
+        let members = [
+            with(1, "zed", false, &["raid", "mods"]),
+            with(2, "Ann", true, &["mods"]),
+            with(3, "bob", false, &["raid"]),
+            with(4, "cat", false, &[]),
+        ];
+        // Offline, whatever the role.
+        let list = [known(5, "dan", &["mods"]), known(6, "Abe", &[])];
+        let sections = member_sections(&group_users(Some(&list), &members, &roles), &roles);
+        let shown: Vec<(&str, Vec<&str>)> = (sections.iter())
+            .map(|s| {
+                let names = s.entries.iter().map(|e| e.name.as_str()).collect();
+                (s.label.as_str(), names)
+            })
+            .collect();
         assert_eq!(
-            sections
-                .iter()
-                .map(|s| s.label.as_str())
-                .collect::<Vec<_>>(),
-            ["Online", "Idle"]
+            shown,
+            [
+                ("Mods", vec!["Ann", "zed"]),
+                ("Raiders", vec!["bob"]),
+                ("Online", vec!["cat"]),
+                ("Offline", vec!["Abe", "dan"]),
+            ]
         );
-        let by_role = member_sections(&groups, &[], true, "");
-        assert_eq!(by_role.len(), 1);
-        assert_eq!(by_role[0].label, "No role");
+    }
+
+    #[test]
+    fn the_search_box_offers_filters_then_their_values() {
+        let nick = Member {
+            nickname: Some("Night Owl".into()),
+            ..live(1, "ana", false)
+        };
+        let people = group_users(Some(&[known(2, "ben", &[])]), &[nick], &[]);
+        let channels = ["general".to_string(), "raid plans".to_string()];
+        let roles = [role("mods", "Mods", 1)];
+        let rows = |text: &str| search_rows(text, &people, &channels, &roles);
+        let writes = |text: &str| {
+            (rows(text).into_iter())
+                .filter_map(|r| match r.act {
+                    SearchAct::Write(t) => Some(t),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // Empty: every filter, under one heading.
+        assert_eq!(rows("").len(), SEARCH_FILTERS.len());
+        assert_eq!(rows("")[0].heading, Some("Filters"));
+        assert!(rows("")[1..].iter().all(|r| r.heading.is_none()));
+        assert_eq!(writes("loot fr"), ["loot from:"]);
+        // Values, in quotes when they have a space; what is before stays.
+        assert_eq!(writes("from:"), ["from:\"Night Owl\" ", "from:ben "]);
+        assert_eq!(writes("loot from:an"), ["loot from:\"Night Owl\" "]);
+        assert_eq!(writes("in:\"raid p"), ["in:\"raid plans\" "]);
+        assert_eq!(writes("IN:#gen"), ["in:general "]);
+        assert_eq!(writes("has:v"), ["has:video "]);
+        assert_eq!(writes("mentions:mo"), ["mentions:Mods "]);
+        assert_eq!(writes("pinned:"), ["pinned:true "]);
+        assert!(rows("in:\"raid plans\"").is_empty());
+        // Words: search for them, or open a member they find.
+        let found = rows("be");
+        assert_eq!(found[0].act, SearchAct::Submit);
+        assert_eq!(
+            found.last().unwrap().act,
+            SearchAct::Member {
+                id: 2,
+                offline: true
+            }
+        );
     }
 
     #[test]
@@ -2200,7 +2349,7 @@ mod members_panel_tests {
                 ("ben", Presence::Offline, false, Some(0)),
             ]
         );
-        let sections = member_sections(&groups, &[], false, "");
+        let sections = member_sections(&groups, &[]);
         let labels: Vec<_> = sections.iter().map(|s| s.label.as_str()).collect();
         assert_eq!(labels, ["Online", "Offline"]);
         // Until the list is in, only who is connected.
@@ -2494,42 +2643,25 @@ mod tests {
 
     #[test]
     fn the_header_sheds_in_order_and_keeps_the_name() {
-        let has = HeaderHas {
-            members: true,
-            voice: true,
-            status: 0,
-            leaves: 40,
-        };
-        let steps = |has: HeaderHas| {
-            let mut steps: Vec<HeaderFit> =
-                (250..1400).map(|w| HeaderFit::of(w as f32, has)).collect();
-            steps.dedup();
-            steps.reverse();
-            steps
-        };
-        let shown = |f: &HeaderFit| (f.leaves, f.topic, f.search, f.voice_words, f.panels);
-        use Leaves::{Beside, Tip, Under};
-        assert_eq!(
-            steps(has).iter().map(shown).collect::<Vec<_>>(),
-            [
-                (Beside, true, true, true, true),
-                (Under, true, true, true, true),
-                (Tip, false, true, true, true),
-                // The box gone leaves more room than it needed.
-                (Under, false, false, true, true),
-                (Tip, false, false, true, true),
-                (Under, false, false, false, true),
-                (Tip, false, false, false, true),
-                (Under, false, false, false, false),
-                (Tip, false, false, false, false),
-            ]
-        );
-        // A text channel in the smallest window at 100% keeps everything.
-        let text = HeaderHas {
-            members: true,
-            ..Default::default()
-        };
-        assert!(HeaderFit::of(568., text).topic && HeaderFit::of(568., text).search);
+        let mut steps: Vec<(bool, bool)> = (250..1400)
+            .map(|w| HeaderFit::of(w as f32))
+            .map(|f| (f.topic, f.search.is_some()))
+            .collect();
+        steps.dedup();
+        steps.reverse();
+        // The box gone leaves the topic more room than it needed.
+        let order = [(true, true), (false, true), (true, false)];
+        assert_eq!(steps, order);
+        for w in 250..1400 {
+            let f = HeaderFit::of(w as f32);
+            if let Some(search) = f.search {
+                assert!((140. ..=240.).contains(&search) && f.searching >= search);
+                assert!(w as f32 - 86. - f.searching >= HeaderFit::NAME, "{w}");
+            }
+        }
+        // The smallest window at 100% keeps everything.
+        let small = HeaderFit::of(568.);
+        assert!(small.topic && small.search == Some(240.));
     }
 
     #[test]
@@ -2541,67 +2673,6 @@ mod tests {
         assert_eq!(Mark::Mentions(120).text(), "@99+");
         assert_eq!(Mark::Unread(7).text(), "7");
         assert_eq!(Mark::Mentions(1).label(), "1 mention");
-    }
-
-    fn member(id: u64, name: &str, channel: Option<&str>, roles: &[&str]) -> Member {
-        Member {
-            id,
-            username: name.into(),
-            devices: 1,
-            muted: false,
-            deafened: false,
-            server_muted: false,
-            away: false,
-            admin: false,
-            channel_id: channel.map(Into::into),
-            roles: roles.iter().map(|r| r.to_string()).collect(),
-            avatar: None,
-            away_message: String::new(),
-            status: None,
-            nickname: None,
-            timeout_until: None,
-            caps: Vec::new(),
-            recording: false,
-            priority: false,
-        }
-    }
-
-    #[test]
-    fn people_group_by_hoisted_role() {
-        let role = |id: &str, position, hoist| Role {
-            id: id.into(),
-            name: id.into(),
-            colour: None,
-            position,
-            permissions: vec![],
-            mentionable: false,
-            hoist,
-        };
-        let community = Community {
-            roles: vec![
-                role("everyone", 0, false),
-                role("mods", 2, true),
-                role("vip", 1, true),
-            ],
-            ..Default::default()
-        };
-        let members = vec![
-            member(1, "ana", Some("v1"), &[]),
-            member(2, "ben", None, &["vip"]),
-            member(3, "cat", None, &["mods", "vip"]),
-            member(4, "dan", None, &[]),
-            member(5, "eve", Some("hidden"), &[]),
-        ];
-        let p = people(&members, &rows(), &community);
-        assert_eq!(p.unseen.iter().map(|m| m.id).collect::<Vec<_>>(), [5]);
-        assert_eq!(
-            p.hoisted
-                .iter()
-                .map(|(r, l)| (r.id.as_str(), l.len()))
-                .collect::<Vec<_>>(),
-            [("mods", 1), ("vip", 1)]
-        );
-        assert_eq!(p.rest.iter().map(|m| m.id).collect::<Vec<_>>(), [4]);
     }
 
     #[test]

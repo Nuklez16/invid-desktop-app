@@ -288,7 +288,16 @@ impl VoiceBar {
         } else {
             theme::TEXT_3
         };
-        let mic_label = if in_afk {
+        // The other device's mute and deafen show here, and are changed there.
+        let theirs = elsewhere.is_some()
+            && view.is_some_and(|v| v.community.server.has(invid_core::voice::VOICE_DEVICE));
+        let mic_label = if theirs {
+            if muted {
+                "Muted on your other device"
+            } else {
+                "Microphone on, on your other device"
+            }
+        } else if in_afk {
             "Nobody can talk in the AFK channel"
         } else if server_muted {
             "Muted by an admin"
@@ -359,6 +368,8 @@ impl VoiceBar {
                                 format!("{where_} · Rejoin for new audio mode")
                             } else if let Some(mode) = audio_label {
                                 format!("{where_} · {mode} audio")
+                            } else if let Some((_, name)) = &elsewhere {
+                                name.clone()
                             } else {
                                 where_
                             }),
@@ -451,7 +462,7 @@ impl VoiceBar {
             IconButton::new("voicebar-mic", "mic", mic_label),
             muted || server_muted || in_afk,
         )
-        .disabled(server_muted || lost || in_afk)
+        .disabled(server_muted || lost || in_afk || theirs)
         .on_click(cx.listener(|this, _, _, cx| {
             this.session.read(cx).toggle(Toggle::Mute);
         }));
@@ -463,12 +474,14 @@ impl VoiceBar {
             ),
             deafened,
         )
-        .title(if deafened {
+        .title(if theirs {
+            "Voice is on your other device. Move it here to deafen here."
+        } else if deafened {
             "Undeafen: hear the channel again"
         } else {
             "Deafen: stop hearing the channel"
         })
-        .disabled(lost)
+        .disabled(lost || theirs)
         .on_click(cx.listener(|this, _, _, cx| {
             this.session.read(cx).toggle(Toggle::Deafen);
         }));
@@ -685,12 +698,35 @@ impl VoiceBar {
             .role(gpui::Role::Group)
             .aria_label("Voice")
             .child(where_button)
-            .when_some(elsewhere, |d, (id, name)| {
-                d.child(
-                    Button::new("voicebar-take", "Take voice back")
+            .child(mic)
+            .child(deafen)
+            .child(more);
+        // Voice is on another device: said here, with the way to bring it.
+        let moving = elsewhere.map(|(id, name)| {
+            div()
+                .id("voicebar-elsewhere")
+                .debug_selector(|| "voicebar-elsewhere".into())
+                .role(gpui::Role::Group)
+                .aria_label("Voice is on your other device")
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(theme::sp(8.))
+                .h(theme::sp(40.))
+                .pl(theme::sp(14.))
+                .pr(theme::sp(8.))
+                .border_t_1()
+                .border_color(theme::BORDER)
+                .bg(theme::RAISED)
+                .text_size(theme::TEXT_CONTROL)
+                .text_color(theme::TEXT_2)
+                .child(Icon::new("devices").size(theme::sp(18.)).color(theme::TEXT_3))
+                .child(div().flex_1().min_w_0().truncate().child("On your other device"))
+                .child(
+                    Button::new("voicebar-take", "Move here")
                         .small()
                         .title(format!(
-                            "Join {name} here, taking voice from your other device"
+                            "Move voice in {name} to this device. Your other device leaves, and mute and deafen stay as they are"
                         ))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.session.update(cx, |s, cx| {
@@ -700,10 +736,7 @@ impl VoiceBar {
                             })
                         })),
                 )
-            })
-            .child(mic)
-            .child(deafen)
-            .child(more);
+        });
         div()
             .flex()
             .flex_col()
@@ -711,6 +744,7 @@ impl VoiceBar {
             .children(whispering.map(|words| whisper::strip("voicebar-whispering", words)))
             .children(whispered.map(|words| whisper::strip("voicebar-whispered", words)))
             .children(strip)
+            .children(moving)
             .child(bar)
     }
 }

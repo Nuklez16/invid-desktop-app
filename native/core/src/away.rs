@@ -79,6 +79,13 @@ impl Away {
             v.deafened = true;
         }
     }
+    /// Voice came from another device while away mutes: its mute and deafen
+    /// are what coming back restores.
+    pub fn carry(&mut self, muted: bool, deafened: bool) {
+        if let Some(before) = &mut self.before {
+            *before = (muted, deafened);
+        }
+    }
     pub fn locked(&self) -> bool {
         self.before.is_some()
     }
@@ -132,5 +139,16 @@ mod tests {
             state.set(&mut reconnected, Status::Here, false);
             assert_eq!((reconnected.muted, reconnected.deafened), prior);
         }
+    }
+    #[test]
+    fn coming_back_restores_the_mute_that_came_with_voice() {
+        let mut state = Away::default();
+        let mut v = Voice::default();
+        state.carry(true, false);
+        assert!(!state.locked());
+        state.set(&mut v, Status::Manual, true);
+        state.carry(true, false);
+        state.set(&mut v, Status::Here, true);
+        assert_eq!((v.muted, v.deafened), (true, false));
     }
 }

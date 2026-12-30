@@ -2350,8 +2350,8 @@ mod tests {
             })
         });
         frame(cx);
-        // The last but one: Disconnect from this server.
-        cx.simulate_keystrokes("up up enter");
+        // The third from the end: Disconnect from this server.
+        cx.simulate_keystrokes("up up up enter");
         frame(cx);
         screen.read_with(cx, |s, cx| {
             let session = s.session.read(cx);

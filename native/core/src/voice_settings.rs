@@ -566,8 +566,6 @@ pub struct VoiceSettings {
     pub show_log: bool,
     /// The Members panel is open beside the chat.
     pub show_users: bool,
-    /// The Members panel groups people by role rather than status.
-    pub group_by_role: bool,
     /// The away message last used (up to 80 characters).
     pub away_message: String,
     /// The custom status last set, sent after each connection.
@@ -600,7 +598,6 @@ impl Default for VoiceSettings {
             share_audio: true,
             show_log: false,
             show_users: false,
-            group_by_role: false,
             away_message: String::new(),
             status: None,
             developer_stats: false,
@@ -650,7 +647,6 @@ impl VoiceSettings {
             share_audio: flag("shareAudio", d.share_audio),
             show_log: flag("showLog", false),
             show_users: flag("showUsers", false),
-            group_by_role: value["membersGroup"] == "role",
             away_message: value["awayMessage"]
                 .as_str()
                 .map(|t| crate::inbox::display_text(t.trim(), crate::community::AWAY_MAX))
@@ -692,7 +688,6 @@ impl VoiceSettings {
             "rememberMute": self.remember_mute, "muted": self.muted, "deafened": self.deafened,
             "shareHeight": self.share_height, "shareFps": self.share_fps, "shareAudio": self.share_audio,
             "showLog": self.show_log, "showUsers": self.show_users,
-            "membersGroup": if self.group_by_role { "role" } else { "status" },
             "awayMessage": self.away_message, "status": self.status.as_ref().map(|s| s.to_saved()),
             "developerStats": self.developer_stats,
             "overlay": self.overlay.to_json(),
@@ -705,7 +700,6 @@ impl VoiceSettings {
             "rememberMute": clean.remember_mute, "muted": clean.muted, "deafened": clean.deafened,
             "shareHeight": clean.share_height, "shareFps": clean.share_fps, "shareAudio": clean.share_audio,
             "showLog": clean.show_log, "showUsers": clean.show_users,
-            "membersGroup": if clean.group_by_role { "role" } else { "status" },
             "awayMessage": clean.away_message, "status": clean.status.as_ref().map(|s| s.to_saved()),
             "developerStats": clean.developer_stats,
             "overlay": clean.overlay.to_json(),
@@ -1010,7 +1004,7 @@ mod tests {
             {"action":"disconnect","keys":"F9"},{"action":"launch","keys":"KeyL"},
             {"action":"toggle_mute","keys":"Control+\n"},{"action":"volume_up"}],
             "rememberMute":false,"muted":true,"shareHeight":480,"shareFps":60,
-            "membersGroup":"role","awayMessage":"  back\u{202e} soon "}));
+            "awayMessage":"  back\u{202e} soon "}));
         // Both push-to-talk rows are kept; the first one binds.
         assert_eq!(read.hotkeys.len(), 3);
         assert_eq!(read.hotkeys[1].keys, "KeyX");
@@ -1021,7 +1015,7 @@ mod tests {
         assert_eq!(read.keys_for(HotkeyAction::Disconnect), Some("F9"));
         assert!(!read.remember_mute && read.muted);
         assert_eq!((read.share_height, read.share_fps), (1080, 60));
-        assert!(read.group_by_role && read.global_hotkeys);
+        assert!(read.global_hotkeys);
         assert_eq!(read.away_message, "back soon");
         assert!(!read.developer_stats);
         assert!(VoiceSettings::from_json(&json!({"developerStats": true})).developer_stats);

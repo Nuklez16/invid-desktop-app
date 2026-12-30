@@ -179,7 +179,6 @@ pub struct Draft {
     pub name: String,
     pub colour: Option<String>,
     pub mentionable: bool,
-    pub hoist: bool,
     pub permissions: Vec<String>,
 }
 
@@ -189,7 +188,6 @@ impl Draft {
             name: role.name.clone(),
             colour: role.colour.clone(),
             mentionable: role.mentionable,
-            hoist: role.hoist,
             permissions: role.permissions.clone(),
         }
     }
@@ -273,7 +271,6 @@ pub fn dirty(role: &Role, draft: &Draft) -> bool {
     draft.name.trim() != role.name
         || draft.colour != role.colour
         || draft.mentionable != role.mentionable
-        || draft.hoist != role.hoist
         || !same_set(&draft.permissions, &role.permissions)
 }
 
@@ -290,9 +287,6 @@ pub fn change(role: &Role, draft: &Draft) -> RoleChange {
     }
     if draft.mentionable != role.mentionable {
         c.mentionable = Some(draft.mentionable);
-    }
-    if draft.hoist != role.hoist {
-        c.hoist = Some(draft.hoist);
     }
     if role.id != ADMIN && !same_set(&draft.permissions, &role.permissions) {
         c.permissions = Some(draft.permissions.clone());
@@ -386,6 +380,14 @@ impl RolesEditor {
             self.name.update(cx, |f, cx| f.set_value(&name, cx));
             self.colour.update(cx, |f, cx| f.set(colour, cx));
         }
+    }
+
+    /// Opens a role's fields, for the previews.
+    #[cfg(any(test, feature = "preview"))]
+    pub(super) fn show_for_test(&mut self, id: &str, community: &Community, cx: &mut App) {
+        self.selected = id.to_owned();
+        self.draft = None;
+        self.sync(community, cx);
     }
 
     fn reset(&mut self, cx: &mut App) {
@@ -673,15 +675,6 @@ fn edit_pane(
                     .child(r.colour.clone()),
             )
             .child({
-                let on = set(|d, v| d.hoist = v);
-                Switch::new("vrole-hoist", draft.hoist, "Show apart in the member list")
-                    .hint("People with this role are listed under its name.")
-                    .disabled(!enabled)
-                    .on_change(style::owned(
-                        cx.listener(move |this, v: &bool, _, cx| on(this, *v, cx)),
-                    ))
-            })
-            .child({
                 let on = set(|d, v| d.mentionable = v);
                 Switch::new(
                     "vrole-mention",
@@ -886,8 +879,12 @@ fn edit_pane(
         .min_h_0()
         .pr(theme::sp(18.))
         .child(
+            // 4px of its own on the left: what scrolls is clipped there,
+            // and the chosen colour's ring reaches 4px past the fields.
             form.flex_1()
                 .min_h_0()
+                .ml(theme::sp(-4.))
+                .pl(theme::sp(4.))
                 .overflow_y_scroll()
                 .track_scroll(&scroll),
         )
