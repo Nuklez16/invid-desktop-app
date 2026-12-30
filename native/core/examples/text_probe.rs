@@ -12,7 +12,8 @@ use invid_core::{
     migration::NativeProfile,
     session::{Error, Feed, Update, View},
     text::{
-        Action, Content, MediaKind, NewPoll, Post, Sending, Threads, VoiceInfo, VoiceUpload, Write,
+        Action, Content, MediaKind, NewPoll, Post, Sending, Show, Threads, VoiceInfo, VoiceUpload,
+        Write,
     },
     voice::Command,
 };
@@ -213,6 +214,24 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
     a.until("read marker", 20, |v| v.text.last_read == 53)
         .await?;
     let mut b = connect(&fixture, 1).await?;
+    // Straight to a message further back than the first page, then to one
+    // that isn't there.
+    let show = |message, number| {
+        Command::ShowText(Show {
+            channel: archive.clone(),
+            parent: None,
+            message,
+            number,
+        })
+    };
+    b.feed.voice(show(2, 1));
+    b.until("a message far back", 20, |v| v.text.reached == 1)
+        .await?;
+    assert!(opened(&b.view, archive) && b.view.text.messages.iter().any(|m| m.id == 2));
+    assert_eq!(b.view.text.messages.len(), 53);
+    b.feed.voice(show(999_999, 2));
+    b.until("a message that isn't there", 20, |v| v.text.reached == 2)
+        .await?;
     for peer in [&mut a, &mut b] {
         peer.feed.voice(Command::OpenText(channel.clone()));
         peer.until("the empty channel", 20, |v| opened(v, &channel))
@@ -925,10 +944,17 @@ async fn link_previews(a: &mut Peer, b: &mut Peer, child: &str, away: &str) -> R
     let message = b.view.text.messages.iter().find(|m| m.id == id).unwrap();
     assert!(message.attachments.is_empty() && message.filenames.is_empty());
     // Read again from the history.
+    let parent = b.view.text.parent.clone();
     b.feed.voice(Command::OpenText(away.to_owned()));
     b.until("away to another channel", 20, |v| opened(v, away))
         .await?;
-    b.feed.voice(Command::OpenText(child.to_owned()));
+    // A thread opens from another channel, by the message.
+    b.feed.voice(Command::ShowText(Show {
+        channel: child.to_owned(),
+        parent,
+        message: id,
+        number: 3,
+    }));
     b.until("the card from history", 30, |v| {
         opened(v, child) && card_of(v).is_some_and(|c| c.0.as_ref() == Some(&expected))
     })

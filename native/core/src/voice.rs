@@ -118,6 +118,8 @@ pub enum Command {
     /// open meanwhile (`TextView::sends`).
     Post(crate::text::Post),
     OlderText(String),
+    /// Open a channel or thread at one of its messages.
+    ShowText(crate::text::Show),
     TextPins(String, bool),
     Threads(String, crate::text::Threads),
     MarkRead(String, u64),
@@ -1617,6 +1619,17 @@ impl Session<'_> {
             Command::OlderText(channel) => {
                 if let Some(text) = self.text.as_mut() {
                     text.request(crate::text::Request::Older(channel))
+                }
+            }
+            Command::ShowText(show) => {
+                let required = show.parent.as_ref().unwrap_or(&show.channel);
+                let readable = self.view.channels.iter().any(|row| match row {
+                    Row::Text { id, .. } | Row::Voice { id, .. } => id == required,
+                    Row::Category { .. } => false,
+                });
+                match self.text.as_mut() {
+                    Some(text) if readable => text.request(crate::text::Request::Show(show)),
+                    _ => self.view.text.reached = show.number,
                 }
             }
             Command::MarkRead(channel, id) => {

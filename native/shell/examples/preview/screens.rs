@@ -164,7 +164,7 @@ pub fn account_menu(state: &Entity<AppState>, window: &mut Window, cx: &mut App)
     Built::view(view(&screen))
 }
 
-/// The seven voice tabs as the voice screens will register them.
+/// The six voice tabs as the voice screens will register them.
 fn voice_tabs(cx: &mut App) {
     for id in [
         "audio",
@@ -173,7 +173,6 @@ fn voice_tabs(cx: &mut App) {
         "overlay",
         "away",
         "notifications",
-        "security",
     ] {
         settings::register(id, Rc::new(|_, _| gpui::Empty.into_any_element()), cx);
     }
@@ -684,18 +683,25 @@ pub fn settings_server_log_stop(
     server_log_settings(&[(800., 648.), (620., 730.)], state, window, cx)
 }
 
-pub fn settings_security(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
-    settings_voice("security", state, window, cx)
-}
-
 /// A phone and two computers on one account.
 pub fn settings_devices(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
     use invid_shell::screens::devices;
-    let (screen, _) = messages::screen(state, None, window, cx);
-    voice_tabs(cx);
     devices::register(devices::answering(devices::sample()), cx);
-    screen.update(cx, |s, cx| s.open_settings("devices", window, cx));
-    Built::view(view(&screen))
+    settings_over_voice("voice-client-info-self", "devices", state, window, cx)
+}
+
+/// Signed out, connected to a voice server: this person's keys there.
+pub fn settings_devices_keys(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    settings_over_voice("voice-client-info-self", "devices", state, window, cx)
+}
+
+/// Signed out, with no voice server connected.
+pub fn settings_devices_alone(
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    settings_voice("devices", state, window, cx)
 }
 
 pub fn settings_devices_rename(

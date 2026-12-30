@@ -155,9 +155,11 @@ dialog 60, viewer 65, overlay 75, menu 80, toast 90.
 
 The thread list offers Open and Archived filters and labels locked threads.
 Search results with no text show an attachment count or explain that the message
-cannot be read on this device. Capture these cases with:
+cannot be read on this device. A result opens its channel or thread at the
+message, which stays lit for a moment. A thread shows its name and the way back
+over its messages. Capture these cases with:
 
-    scripts/capture-native-ui.sh 1280x800 voice-search-matches voice-threads-open voice-threads-archived voice-threads-archived-empty
+    scripts/capture-native-ui.sh 1280x800 voice-search-matches voice-threads-open voice-thread-found voice-threads-archived voice-threads-archived-empty
 
 The Windows CI preview list includes these states and `voice-bar-in-messages`,
 which shows DM navigation selected while voice stays connected. A GPUI test

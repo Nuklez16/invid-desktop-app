@@ -650,7 +650,7 @@ impl Shared {
             if let Some(before) = next.before {
                 ask["before"] = json!(before);
             }
-            let reply = self.ask(ask).await?;
+            let reply = self.ask_history(ask).await?;
             if !self.search_live(run) {
                 return Ok(());
             }

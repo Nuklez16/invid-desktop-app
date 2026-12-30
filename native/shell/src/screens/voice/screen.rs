@@ -123,7 +123,6 @@ pub enum ConfirmRun {
     DeleteCategory(String),
     ResetKeys(String),
     DeleteMessage(String, u64),
-    RemoveDevice(String),
     DeleteRole(String),
     Unban(u64),
     /// A channel's file: the channel and the file.
@@ -884,9 +883,6 @@ impl VoiceScreen {
                     invid_core::text::Action::Delete,
                 ))
             }),
-            ConfirmRun::RemoveDevice(id) => {
-                session.update(cx, |s, _| s.request(Request::RemoveDevice(id)))
-            }
             ConfirmRun::DeleteRole(id) => {
                 session.update(cx, |s, _| s.request(Request::DeleteRole(id)))
             }
@@ -1723,7 +1719,7 @@ impl VoiceScreen {
 pub fn reset_confirm(name: &str) -> Confirm {
     Confirm {
         title: "Reset keys for this server".into(),
-        body: format!("This computer gets a new device on {name}, with new keys. Older encrypted messages are readable again only when someone online shares keys with the new device. Your old device for this server is removed when it can be found; otherwise the server removes it after 90 days unseen, or you can remove it under Security.").into(),
+        body: format!("This computer gets a new device on {name}, with new keys. Older encrypted messages are readable again only when someone online shares keys with the new device. Your old device for this server is removed when it can be found; otherwise the server removes it after 90 days unseen, or you can remove it in Settings, under Devices.").into(),
         label: "Reset keys".into(),
     }
 }
@@ -1939,6 +1935,38 @@ impl Render for VoiceScreen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn ones_own_client_info_leads_to_settings_devices(cx: &mut gpui::TestAppContext) {
+        use crate::screens::settings;
+        cx.update(crate::ui::init);
+        let (screen, cx) = cx.add_window_view(|window, cx| {
+            let session = super::super::fixtures::session("voice-client-info-self", cx);
+            VoiceScreen::new(session, window, cx)
+        });
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let heard = asked.clone();
+        let _holder = cx.update(|_, cx| {
+            cx.new(|cx| {
+                settings::on_open_at(cx, move |_: &mut (), tab, _| heard.borrow_mut().push(tab))
+                    .detach();
+            })
+        });
+        let show = |user: u64, cx: &mut gpui::VisualTestContext| {
+            screen.update(cx, |s, cx| {
+                s.ask = Some(Ask::Info(user));
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.debug_bounds("vinfo-devices")
+        };
+        assert!(show(super::super::fixtures::BEN, cx).is_none());
+        let button = show(super::super::fixtures::ANA, cx).expect("Manage devices");
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(*asked.borrow(), ["devices"]);
+        assert!(screen.read_with(cx, |s, _| s.ask.is_none()));
+    }
 
     #[gpui::test]
     fn a_servers_dialogs_close_when_another_is_on_screen(cx: &mut gpui::TestAppContext) {

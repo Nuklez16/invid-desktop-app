@@ -1,6 +1,7 @@
 //! Settings' Devices tab: the computers and phones signed in to the account,
 //! naming them, and signing them out. Shown only while someone is signed in
-//! to Invid.au. A voice server's own list of devices is on the Security tab.
+//! to Invid.au. This person's keys on a voice server come under it
+//! (`settings::SERVER_KEYS`).
 use super::messages::model::{Account, AccountEvent, login_error};
 use super::settings;
 use crate::{

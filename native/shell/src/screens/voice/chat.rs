@@ -190,6 +190,7 @@ impl Pick {
 }
 
 mod code;
+mod jump;
 pub(super) mod kept_log;
 mod pending;
 mod poll;
@@ -293,6 +294,11 @@ pub struct Chat {
     /// Frames until the list, scrolled to the unread line, has been laid
     /// out: then whether it shows the newest message is known.
     settle: u8,
+    /// The message being gone to, the one lit up on arrival, and what puts
+    /// it out again.
+    going: Option<jump::Going>,
+    lit: Option<u64>,
+    lit_until: Option<gpui::Task<()>>,
     /// What the mentions in the message box read as.
     names: crate::formatting::Names,
     /// The `@` or `:` picker's matches and which is chosen.
@@ -613,6 +619,9 @@ impl Chat {
             unread_line_for: None,
             unread_line_ix: None,
             settle: 0,
+            going: None,
+            lit: None,
+            lit_until: None,
             box_bounds: Default::default(),
             picker: None,
             picker_heading: None,
@@ -713,8 +722,9 @@ impl Chat {
         if on_screen != self.on_server {
             self.change_server(on_screen, cx);
         }
+        let shown = self.session.read(cx).shown();
+        let going = self.still_going(shown.as_deref(), &self.on_server.clone());
         let session = self.session.read(cx);
-        let shown = session.shown();
         let Some(view) = session.connected_view() else {
             // What is going on the other servers is followed all the same.
             let session = self.session.clone();
@@ -751,14 +761,16 @@ impl Chat {
         let server = Some(session.viewed_address());
         let text = &view.text;
         let open = text.channel.clone();
-        // Opening the channel on screen, once.
+        let here = jump::in_place(text, shown.as_deref());
+        // Opening the channel on screen, once. A thread of it stays open.
         if shown.is_some()
-            && open != shown
+            && !here
+            && !going
             && let Some(id) = shown.clone()
         {
             session.send(Command::OpenText(id));
         }
-        let messages = if open == shown {
+        let messages = if here {
             text.messages.clone()
         } else {
             Arc::new(Vec::new())
@@ -830,7 +842,8 @@ impl Chat {
             {
                 let below = messages.len() - old.len();
                 let n = old.len();
-                self.list.splice(1..n + 1, n);
+                // Measured again, with the view kept where it is.
+                self.list.remeasure_items(1..n + 1);
                 if below > 0 {
                     self.list.splice(n + 1..n + 1, below);
                     // One's own messages, sent from here, are not news.
@@ -861,6 +874,7 @@ impl Chat {
             self.pending_seen = shape;
         }
         self.place_unread_line(cx);
+        self.arrive(cx);
         self.sent(cx);
         self.mark_seen(cx);
         crate::formatting::rename(&self.composer, &self.names, cx);
@@ -883,7 +897,7 @@ impl Chat {
             let Some(channel) = text.channel.as_ref() else {
                 return;
             };
-            if text.loading || session.shown().as_ref() != Some(channel) {
+            if text.loading || !jump::in_place(text, session.shown().as_deref()) {
                 return;
             }
             // A marker of 0 is only believed for a channel counted unread:
@@ -1450,8 +1464,7 @@ impl Chat {
         let Some(view) = session.connected_view() else {
             return (false, false, false);
         };
-        let allowed = model::find_channel(&view.channels, self.shown.as_deref().unwrap_or(""))
-            .is_some_and(|c| c.allowed);
+        let allowed = jump::place(view).is_some_and(|(_, allowed)| allowed);
         (
             allowed && view.text.can_attach,
             allowed && view.text.can_poll,
@@ -2886,11 +2899,16 @@ impl Chat {
                 .role(gpui::Role::Button)
                 .aria_label(SharedString::from(label))
                 .when(!deleted, |d| d.cursor_pointer())
-                .on_click(cx.listener(move |this, _, _, _| {
-                    if let Some(i) = this.messages.iter().position(|x| x.id == rid) {
-                        this.list.scroll_to_reveal_item(i);
-                    }
-                }))
+                .debug_selector(move || format!("vreply-{id}"))
+                .when(!deleted, |d| {
+                    d.on_click(cx.listener(move |this, _, _, cx| {
+                        let session = this.session.read(cx);
+                        let parent = (session.connected_view()).and_then(|v| v.text.parent.clone());
+                        if let Some(channel) = this.shown.clone() {
+                            this.go_to(channel, parent, rid, cx);
+                        }
+                    }))
+                })
                 .child(
                     div()
                         .absolute()
@@ -2968,7 +2986,7 @@ impl Chat {
                     .border_color(theme::ACCENT)
             })
             .when(hovered && !mentioned && !for_me, |d| d.bg(theme::SUNKEN))
-            .when(selected, |d| {
+            .when(selected || self.lit == Some(id), |d| {
                 d.bg(theme::ACCENT_TINT).border_color(theme::ACCENT)
             })
             .on_hover(cx.listener(move |this, on: &bool, _, cx| {
@@ -3119,13 +3137,13 @@ impl Chat {
         let Some(view) = session.connected_view() else {
             return div().into_any_element();
         };
-        let name = view
-            .text
-            .channel
-            .as_deref()
-            .and_then(|id| model::find_channel(&view.channels, id))
-            .map(|c| c.name.to_owned())
-            .unwrap_or_default();
+        let name = match &view.text.thread {
+            Some(thread) => thread.name.clone(),
+            None => (view.text.channel.as_deref())
+                .and_then(|id| model::find_channel(&view.channels, id))
+                .map(|c| c.name.to_owned())
+                .unwrap_or_default(),
+        };
         let row = div()
             .w_full()
             .flex()
@@ -4311,18 +4329,8 @@ impl Chat {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let focused = self.composer.read(cx).is_focused(window);
-        let can_send = model::find_channel(&view.channels, self.shown.as_deref().unwrap_or(""))
-            .is_some_and(|c| c.allowed);
         // 1.0.0's label: "#general" for text, the plain name for voice.
-        let channel_name = model::find_channel(&view.channels, self.shown.as_deref().unwrap_or(""))
-            .map(|c| {
-                if c.voice {
-                    c.name.to_owned()
-                } else {
-                    format!("#{}", c.name)
-                }
-            })
-            .unwrap_or_default();
+        let (channel_name, can_send) = jump::place(view).unwrap_or_default();
         let placeholder = if can_send {
             format!("Message {channel_name}")
         } else {
@@ -4764,7 +4772,7 @@ impl Render for Chat {
         if previews != self.previews_on {
             self.previews_on = previews;
             let n = self.messages.len();
-            self.list.splice(1..n + 1, n);
+            self.list.remeasure_items(1..n + 1);
             self.composing = Default::default();
         }
         // Shares and Watch together are of the server with voice; on
@@ -4814,7 +4822,8 @@ impl Render for Chat {
             }
         }
         let channel_owned = (channel.id.to_owned(), channel.voice);
-        let channel_name = channel.name.to_owned();
+        let channel_name =
+            (view.text.thread.as_ref()).map_or_else(|| channel.name.to_owned(), |t| t.name.clone());
         let news = self.chat_news(&view);
         self.panes.update(cx, |p, _| p.set_chat_news(news));
         let column = self.panes.read(cx).column_measure();
@@ -4824,8 +4833,9 @@ impl Render for Chat {
             hidden || full_player.is_some() || (voice_here && self.panes.read(cx).covered(cx));
         let empty = self.messages.is_empty()
             && !view.text.loading
-            && view.text.channel.as_deref() == Some(shown.as_str());
+            && jump::in_place(&view.text, Some(&shown));
         let header = self.header(&view, &channel, window, cx);
+        let thread_bar = self.thread_bar(&view, cx);
         let weak: WeakEntity<Self> = cx.entity().downgrade();
         let messages = list(self.list.clone(), move |ix, _, cx| {
             weak.update(cx, |chat, cx| chat.line(ix, cx))
@@ -4947,6 +4957,7 @@ impl Render for Chat {
             .size_full()
             .bg(theme::CANVAS)
             .child(header)
+            .children(thread_bar)
             .children(super::recording::banner(&view, &channel))
             // `.vvoice-off`: the server's voice service is stopped.
             .when(voice_off, |d| {
@@ -6526,6 +6537,128 @@ mod tests {
             cx.update(|window, _| window.refresh());
             cx.run_until_parked();
         }
+    }
+
+    /// Gives the chat these messages, as the core does.
+    fn give(
+        chat: &Entity<Chat>,
+        ids: std::ops::Range<u64>,
+        reached: u64,
+        cx: &mut VisualTestContext,
+    ) {
+        use super::super::fixtures::{ANA, message};
+        change(chat, cx, |v| {
+            v.text.messages = Arc::new(
+                ids.map(|id| message(id, (ANA, "ana"), &format!("line {id}"), 0, false))
+                    .collect(),
+            );
+            v.text.loading = false;
+            v.text.reached = reached;
+        });
+    }
+
+    fn a_thread(parent: &str) -> invid_core::text::Thread {
+        serde_json::from_value(serde_json::json!({
+            "id":"raid-night","name":"Raid night","parentId":parent,"originId":null,
+            "creatorId":null,"count":3,"locked":false,"archived":false,"kind":"thread"
+        }))
+        .unwrap()
+    }
+
+    #[gpui::test]
+    fn a_search_result_goes_to_its_message(cx: &mut TestAppContext) {
+        let (chat, cx) = open_in("voice-search-matches", cx);
+        give(&chat, 500..560, 0, cx);
+        chat.update(cx, |c, cx| c.open_panel(Panel::Search, cx));
+        frame(cx);
+        let hit = cx.debug_bounds("vhit-0").expect("the first result");
+        cx.simulate_click(hit.center(), gpui::Modifiers::none());
+        frame(cx);
+        let show = chat.read_with(cx, |c, cx| {
+            c.session
+                .read(cx)
+                .shows
+                .borrow()
+                .last()
+                .cloned()
+                .expect("asked")
+        });
+        assert_eq!((show.channel.as_str(), show.message), ("lobby", 1));
+        // Not loaded back to it yet: nothing moves.
+        give(&chat, 500..560, 0, cx);
+        assert_eq!(chat.read_with(cx, |c, _| c.lit), None);
+        give(&chat, 1..560, show.number, cx);
+        chat.read_with(cx, |c, _| {
+            assert_eq!(c.list.logical_scroll_top().item_ix, 1);
+            assert_eq!(c.lit, Some(1));
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(3));
+        frame(cx);
+        assert_eq!(chat.read_with(cx, |c, _| c.lit), None);
+        // Later news doesn't take the view back there.
+        chat.update(cx, |c, cx| c.scroll_to_for_test(300, 0., cx));
+        give(&chat, 1..561, show.number, cx);
+        assert_eq!(
+            chat.read_with(cx, |c, _| c.list.logical_scroll_top().item_ix),
+            300
+        );
+    }
+
+    #[gpui::test]
+    fn a_result_in_a_thread_opens_it_and_back_returns(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        let opened = |chat: &Entity<Chat>, cx: &mut VisualTestContext| {
+            chat.read_with(cx, |c, cx| c.session.read(cx).texts.borrow().clone())
+        };
+        chat.update(cx, |c, cx| {
+            c.go_to("raid-night".into(), Some("gaming".into()), 20, cx)
+        });
+        frame(cx);
+        let number = chat.read_with(cx, |c, cx| c.session.read(cx).shows.borrow()[0].number);
+        assert_eq!(
+            chat.read_with(cx, |c, cx| c.session.read(cx).shown()),
+            Some("gaming".into())
+        );
+        // The channel isn't opened over the thread on its way.
+        assert!(opened(&chat, cx).is_empty());
+        change(&chat, cx, |v| {
+            v.text.channel = Some("raid-night".into());
+            v.text.parent = Some("gaming".into());
+            v.text.thread = Some(a_thread("gaming"));
+        });
+        give(&chat, 1..60, number, cx);
+        assert!(opened(&chat, cx).is_empty(), "the thread stays open");
+        chat.read_with(cx, |c, _| {
+            assert_eq!(c.messages.len(), 59);
+            assert_eq!(c.list.logical_scroll_top().item_ix, 20);
+        });
+        assert!(cx.debug_bounds("vthread-name").is_some());
+        let back = cx.debug_bounds("vthread-back").expect("the way back");
+        cx.simulate_click(back.center(), gpui::Modifiers::none());
+        frame(cx);
+        assert_eq!(
+            opened(&chat, cx).first().map(String::as_str),
+            Some("gaming")
+        );
+    }
+
+    #[gpui::test]
+    fn a_message_that_cant_be_reached_leaves_the_view_alone(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        give(&chat, 1..60, 0, cx);
+        chat.update(cx, |c, cx| {
+            c.scroll_to_for_test(30, 0., cx);
+            let channel = c.shown.clone().unwrap();
+            c.go_to(channel, None, 999, cx)
+        });
+        frame(cx);
+        let number = chat.read_with(cx, |c, cx| c.session.read(cx).shows.borrow()[0].number);
+        give(&chat, 1..60, number, cx);
+        chat.read_with(cx, |c, _| {
+            assert!(c.going.is_none() && c.lit.is_none());
+            assert_eq!(c.list.logical_scroll_top().item_ix, 30);
+        });
     }
 
     #[gpui::test]

@@ -179,6 +179,14 @@ pub fn register(list: Entity<ServerList>, voice: &Entity<VoiceSession>, cx: &mut
             diagnostics.push(note("Debug mode on".into()));
         }
         groups.push(group("Diagnostics", diagnostics));
+        // On Linux, screen shares use Cisco's OpenH264, which the app
+        // downloads, and Cisco's terms ask for this credit.
+        if cfg!(target_os = "linux") {
+            groups.push(group(
+                "Video codec",
+                [note("Screen shares use the OpenH264 Video Codec provided by Cisco Systems, Inc. Invid Desktop downloads it from Cisco the first time you watch or share a screen, and checks it before use.".into())],
+            ));
+        }
         div()
             .flex()
             .flex_col()

@@ -4,12 +4,12 @@
 //! permissions.
 use super::{
     model,
-    screen::{Ask, ConfirmRun, VoiceScreen},
+    screen::{Ask, VoiceScreen},
     style,
 };
 use crate::{
     theme,
-    ui::{Button, Checkbox, Confirm, Dialog, Icon, Slider, overline},
+    ui::{Button, Checkbox, Dialog, Icon, Slider, overline},
 };
 use gpui::{
     AnyElement, Context, Focusable, FontWeight, IntoElement, SharedString, Window, div, prelude::*,
@@ -344,8 +344,8 @@ pub(super) fn muted(text: impl Into<SharedString>) -> impl IntoElement {
         .child(text.into())
 }
 
-/// Client info (1.0.0's `ClientInfoDialog`): a connected person's details
-/// and, for oneself, one's devices.
+/// Client info (1.0.0's `ClientInfoDialog`): a connected person's details,
+/// and for oneself the way to one's devices.
 fn client_info(
     screen: &mut VoiceScreen,
     user: u64,
@@ -369,7 +369,6 @@ fn client_info(
         .info_at
         .map_or(0, |at| at.elapsed().as_millis() as u64);
     let me = view.board.standing.me == user;
-    let devices = view.community.security.own_devices.clone();
     let mut body = div().flex().flex_col();
     match info {
         None => body = body.child(muted("Loading client info…")),
@@ -555,77 +554,24 @@ fn client_info(
         }
     }
 
-    // One's devices (`OwnDevices`).
-    if me {
-        let mut own = div()
-            .flex()
-            .flex_col()
-            .gap(theme::sp(8.))
-            .mt(theme::sp(16.))
-            .pt(theme::sp(14.))
-            .border_t_1()
-            .border_color(theme::BORDER)
-            .child(code_title("devices", "Your devices on this server"));
-        if devices.is_empty() {
-            own = own.child(muted("None registered yet."));
-        } else {
-            let count = devices.len();
-            for (i, d) in devices.iter().enumerate() {
-                let id = d.device_id.clone();
-                let added = invid_core::local_time::date_time(d.created_at as i64);
-                let body_text = format!(
-                    "Remove the device added {added}? It won't get keys for new messages or voice on this server. If it connects again it is added back as a new device."
-                );
-                own = own.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(theme::sp(16.))
-                        .min_h(theme::sp(36.))
-                        .py(theme::sp(4.))
-                        .when(i + 1 < count, |d| {
-                            d.border_b_1().border_color(theme::BORDER)
-                        })
-                        .child(
-                            div()
-                                .text_size(theme::TEXT_CONTROL)
-                                .text_color(theme::TEXT_3)
-                                .child(format!("Added {added}")),
-                        )
-                        .child(if d.current {
-                            div()
-                                .text_size(theme::TEXT_CONTROL)
-                                .text_color(theme::TEXT_3)
-                                .child("This computer")
-                                .into_any_element()
-                        } else {
-                            Button::new(("vdevice-remove", i), "Remove")
-                                .small()
-                                .ghost()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_confirm(
-                                        Confirm {
-                                            title: "Remove device".into(),
-                                            body: body_text.clone().into(),
-                                            label: "Remove".into(),
-                                        },
-                                        ConfirmRun::RemoveDevice(id.clone()),
-                                        cx,
-                                    )
-                                }))
-                                .into_any_element()
-                        }),
-                );
-            }
-        }
-        own = own.child(code_hint(
-            "Devices unseen for 90 days are removed by the server.",
-        ));
-        body = body.child(own);
-    }
     Dialog::new("vinfo", format!("Client info: {name}"), dismiss)
         .child(body)
+        .when(me, |d| {
+            d.footer(
+                div()
+                    .mr_auto()
+                    .debug_selector(|| "vinfo-devices".into())
+                    .child(
+                        Button::new("vinfo-devices", "Manage devices")
+                            .ghost()
+                            .icon("devices")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                close(this, cx);
+                                crate::screens::settings::open_at("devices", cx);
+                            })),
+                    ),
+            )
+        })
         .footer(
             Button::new("vinfo-close", "Close")
                 .primary()

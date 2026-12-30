@@ -238,6 +238,13 @@ pub struct OwnDevice {
     pub current: bool,
 }
 
+impl OwnDevice {
+    /// When it was made, for people: "Oct 12, 2026, 3:05 PM".
+    pub fn added(&self) -> String {
+        crate::local_time::date_time((self.created_at / 1000) as i64)
+    }
+}
+
 /// Security details for the open server (`Request::SecurityCode`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Security {
@@ -1889,6 +1896,16 @@ mod picture_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_says_when_it_was_added() {
+        let device = OwnDevice {
+            device_id: "a".into(),
+            created_at: 1_797_000_000_000,
+            current: false,
+        };
+        assert!(device.added().contains("2026"), "{}", device.added());
+    }
 
     #[test]
     fn roles_are_read_leniently_and_sorted() {

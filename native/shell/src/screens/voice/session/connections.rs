@@ -222,6 +222,7 @@ fn scope(command: &Command) -> Scope {
         | Command::SendVoice(..)
         | Command::Post(_)
         | Command::OlderText(_)
+        | Command::ShowText(_)
         | Command::TextPins(..)
         | Command::Threads(..)
         | Command::MarkRead(..)
