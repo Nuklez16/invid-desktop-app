@@ -270,6 +270,11 @@ pub struct VoiceSession {
     pub thread_lists: std::cell::RefCell<Vec<(String, bool)>>,
     #[cfg(test)]
     pub unpins: std::cell::RefCell<Vec<(String, u64)>>,
+    /// Channels opened, and messages gone to, for tests.
+    #[cfg(test)]
+    pub texts: std::cell::RefCell<Vec<String>>,
+    #[cfg(test)]
+    pub shows: std::cell::RefCell<Vec<invid_core::text::Show>>,
     #[cfg(test)]
     pub deletes: std::cell::RefCell<Vec<(String, u64)>>,
     /// Watch together requests asked for, for tests.
@@ -403,6 +408,10 @@ impl VoiceSession {
             posts: Default::default(),
             #[cfg(test)]
             previews_removed: Default::default(),
+            #[cfg(test)]
+            texts: Default::default(),
+            #[cfg(test)]
+            shows: Default::default(),
             #[cfg(test)]
             thread_lists: Default::default(),
             #[cfg(test)]
@@ -700,6 +709,10 @@ impl VoiceSession {
     }
 
     pub fn select(&mut self, channel: String, cx: &mut Context<Self>) {
+        // Its thread is open: back to the channel itself.
+        if (self.connected_view()).is_some_and(|v| v.text.parent.as_ref() == Some(&channel)) {
+            self.send(Command::OpenText(channel.clone()));
+        }
         self.selected.insert(self.viewed_address(), channel);
         cx.notify();
     }
@@ -820,6 +833,8 @@ impl VoiceSession {
             self.together.borrow_mut().push(op.clone());
         }
         match command {
+            Command::OpenText(channel) => self.texts.borrow_mut().push(channel.clone()),
+            Command::ShowText(show) => self.shows.borrow_mut().push(show.clone()),
             Command::Record(start) => self.records.borrow_mut().push(start.is_some()),
             Command::Watch { user, .. } => {
                 self.shown_asked

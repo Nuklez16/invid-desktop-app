@@ -46,6 +46,10 @@ const REFETCH: Duration = Duration::from_secs(10);
 const UNSHARED: Duration = Duration::from_secs(120);
 /// How long a roster may wait for the device list that names its members.
 const PINS: Duration = Duration::from_secs(5);
+/// The most messages the server puts in a page of history.
+const PAGE_MAX: usize = 100;
+/// How many messages of a channel are loaded to get back to one of them.
+const REACH_MAX: usize = 5000;
 const REPLY: Duration = Duration::from_secs(20);
 /// The longest message, in characters of plain text, the server takes.
 pub const MAX_BODY: usize = 4000;
@@ -93,6 +97,9 @@ pub struct TextView {
     pub alert: Option<Arc<Alert>>,
     /// The server-wide search (`voice::Command::Search`).
     pub search: Arc<search::Status>,
+    /// The number of the last `Request::Show` that finished: its message is
+    /// in `messages` now, or can't be shown.
+    pub reached: u64,
 }
 
 /// What a reply answers, in a line, for when the original isn't loaded.
@@ -524,6 +531,17 @@ pub enum Threads {
     Hide,
 }
 
+/// Open a channel or thread, with its history back to one message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Show {
+    pub channel: String,
+    /// The channel a thread belongs to.
+    pub parent: Option<String>,
+    pub message: u64,
+    /// Comes back in `TextView::reached`.
+    pub number: u64,
+}
+
 pub enum Request {
     Save(String, u64, usize, PathBuf),
     /// Search every channel this person can view, replacing a search running.
@@ -554,6 +572,7 @@ pub enum Request {
     Poll(String, NewPoll),
     Open(String, Option<String>),
     Older(String),
+    Show(Show),
     Mark(String, u64),
     /// Mark a channel read up to its newest message, open or not.
     MarkLatest(String),
@@ -747,6 +766,9 @@ struct Open {
     pin_request: Option<Arc<()>>,
     owner: Arc<()>,
     before: Option<u64>,
+    /// The message history is being loaded back to, and the number of the
+    /// `Show` that asked.
+    reach: Option<(u64, u64)>,
     channel: String,
     raw: BTreeMap<u64, Value>,
     /// SHA-384 of each live record's authenticated MLS plaintext.
@@ -757,6 +779,41 @@ struct Open {
     completed: u64,
     write_ok: bool,
     sent: u64,
+}
+
+impl Open {
+    fn new(channel: String, parent: Option<String>, thread: Option<Thread>) -> Self {
+        Self {
+            saving: false,
+            thread,
+            parent,
+            threads: None,
+            archived: false,
+            listing: None,
+            pins: None,
+            pin_request: None,
+            owner: Arc::new(()),
+            before: None,
+            reach: None,
+            channel,
+            raw: BTreeMap::new(),
+            live: HashMap::new(),
+            notice: None,
+            loading: true,
+            sending: false,
+            completed: 0,
+            write_ok: false,
+            sent: 0,
+        }
+    }
+
+    /// The next page's cursor while the message to reach is further back.
+    /// `raw` may hold an older message on its own (an update for it), so
+    /// only the cursor says how far back history is whole.
+    fn further(&self) -> Option<u64> {
+        let (message, _) = self.reach?;
+        self.before.filter(|before| *before > message)
+    }
 }
 
 /// Only unpin may use the separately loaded pins list: other actions must
@@ -825,11 +882,37 @@ struct State {
     search: Arc<search::Status>,
     /// Bumped to stop the search running.
     search_run: u64,
+    /// The last `Request::Show` that finished, and the last one asked for.
+    reached: u64,
+    showing: u64,
     /// The server carries link previews' pictures (feature `link.preview`).
     link_previews: bool,
 }
 
 impl State {
+    /// Makes `channel` the open one, empty, unless a thread is already
+    /// known to belong to another channel.
+    fn start(
+        &mut self,
+        channel: &str,
+        parent: Option<String>,
+        thread: Option<Thread>,
+    ) -> Option<Arc<()>> {
+        // Keep this binding for in-flight writes even after navigation.
+        if let Some(id) = &parent {
+            let bound = (self.access.parents)
+                .entry(channel.to_owned())
+                .or_insert_with(|| id.clone());
+            if bound != id {
+                return None;
+            }
+        }
+        let open = Open::new(channel.to_owned(), parent, thread);
+        let owner = open.owner.clone();
+        self.open = Some(open);
+        Some(owner)
+    }
+
     /// Says what became of a `Post`; a send already known to be taken
     /// stays so. Only the latest finished ones are kept.
     fn sending(&mut self, nonce: u64, now: Sending) {
@@ -1304,6 +1387,10 @@ impl Text {
                 shared.publish();
                 self.spawn(async move { shared.load_history(channel, Some(before), owner).await });
             }
+            Request::Show(show) => {
+                shared.lock().showing = show.number;
+                self.spawn(shared.show(show));
+            }
             Request::MarkLatest(channel) => {
                 let known = {
                     let state = shared.lock();
@@ -1375,8 +1462,7 @@ impl Text {
                 });
             }
             Request::Open(channel, parent) => {
-                let owner = Arc::new(());
-                {
+                let owner = {
                     let mut state = shared.lock();
                     if state.open.as_ref().is_some_and(|o| o.channel == channel) {
                         return;
@@ -1395,39 +1481,11 @@ impl Text {
                     } else {
                         None
                     };
-                    // Keep this binding for in-flight writes even after navigation.
-                    if let Some(id) = &parent {
-                        let bound = state
-                            .access
-                            .parents
-                            .entry(channel.clone())
-                            .or_insert_with(|| id.clone());
-                        if bound != id {
-                            return;
-                        }
-                    }
-                    state.open = Some(Open {
-                        saving: false,
-                        thread,
-                        parent,
-                        threads: None,
-                        archived: false,
-                        listing: None,
-                        pins: None,
-                        pin_request: None,
-                        owner: owner.clone(),
-                        before: None,
-                        channel: channel.clone(),
-                        raw: BTreeMap::new(),
-                        live: HashMap::new(),
-                        notice: None,
-                        loading: true,
-                        sending: false,
-                        completed: 0,
-                        write_ok: false,
-                        sent: 0,
-                    });
-                }
+                    let Some(owner) = state.start(&channel, parent, thread) else {
+                        return;
+                    };
+                    owner
+                };
                 shared.publish();
                 self.spawn(async move { shared.load_history(channel, None, owner).await });
             }
@@ -1870,12 +1928,14 @@ impl Shared {
             let search = state.search.clone();
             let alert = state.activity.alert.clone();
             let sends = state.sends.clone();
+            let reached = state.reached;
             drop(state);
             self.view.send_replace(TextView {
                 badges,
                 search,
                 alert,
                 sends,
+                reached,
                 ..Default::default()
             });
             return;
@@ -1955,6 +2015,7 @@ impl Shared {
             last_read: state.reads.get(&channel).copied().unwrap_or_default(),
             sending: open.sending,
             sends: state.sends.clone(),
+            reached: state.reached,
             completed: open.completed,
             write_ok: open.write_ok,
             sent: open.sent,
@@ -2152,46 +2213,153 @@ async fn blocking<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -
 }
 
 impl Shared {
-    async fn load_history(self: &Arc<Self>, channel: String, before: Option<u64>, owner: Arc<()>) {
-        let mut query = json!({"op":"text.history","channelId":channel,"limit":50});
-        if let Some(cursor) = before {
-            query["before"] = json!(cursor);
-        } else {
+    /// Loads a page of the open channel's history, and the pages before it
+    /// up to a message a `Show` wants. They are published together.
+    async fn load_history(
+        self: &Arc<Self>,
+        channel: String,
+        mut before: Option<u64>,
+        owner: Arc<()>,
+    ) {
+        if before.is_none() {
             let _ = self.sync(&channel, false).await;
         }
-        let reply = self.ask(query).await;
-        {
+        let mut limit = 50;
+        loop {
+            let mut query = json!({"op":"text.history","channelId":channel,"limit":limit});
+            if let Some(cursor) = before {
+                query["before"] = json!(cursor);
+            }
+            let reply = self.ask_history(query).await;
             let mut state = self.lock();
-            let Some(open) = state
-                .open
-                .as_mut()
-                .filter(|o| Arc::ptr_eq(&owner, &o.owner))
-            else {
+            let state = &mut *state;
+            let Some(open) = (state.open.as_mut()).filter(|o| Arc::ptr_eq(&owner, &o.owner)) else {
                 return;
             };
-            open.loading = false;
-            match reply {
+            let problem = match reply {
                 Ok(reply) if reply["ok"] == true => match page(&reply, &channel, before) {
                     Ok((messages, cursor)) => {
                         open.before = cursor;
                         for (id, m) in messages {
                             open.raw.entry(id).or_insert_with(|| m.clone());
                         }
+                        None
                     }
-                    Err(Fail(text)) => open.notice = Some(text),
+                    Err(Fail(text)) => Some(text),
                 },
-                Ok(reply) => {
-                    open.notice = Some(
-                        reply["message"]
-                            .as_str()
-                            .unwrap_or("The channel's history could not be loaded.")
-                            .to_owned(),
-                    )
-                }
-                Err(Fail(text)) => open.notice = Some(text),
+                Ok(reply) => Some(
+                    reply["message"]
+                        .as_str()
+                        .unwrap_or("The channel's history could not be loaded.")
+                        .to_owned(),
+                ),
+                Err(Fail(text)) => Some(text),
+            };
+            if problem.is_none()
+                && open.raw.len() < REACH_MAX
+                && let Some(cursor) = open.further()
+            {
+                before = Some(cursor);
+                limit = PAGE_MAX;
+                continue;
             }
+            if problem.is_some() {
+                open.notice = problem;
+            }
+            open.loading = false;
+            if let Some((_, number)) = open.reach.take() {
+                state.reached = number;
+            }
+            break;
         }
         self.publish();
+    }
+
+    /// Asks for history, waiting when the server says this app asked too
+    /// much at once: many pages in a row use up its request budget.
+    async fn ask_history(&self, query: Value) -> Result<Value> {
+        for _ in 0..10 {
+            let reply = self.ask(query.clone()).await?;
+            if reply["error"] != "busy" {
+                return Ok(reply);
+            }
+            let wait = reply["retryAfter"].as_u64().unwrap_or(1).clamp(1, 5);
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+        }
+        self.ask(query).await
+    }
+
+    /// `Request::Show`: opens the place, then loads back to the message.
+    async fn show(self: Arc<Self>, show: Show) {
+        let Show {
+            channel,
+            parent,
+            message,
+            number,
+        } = show;
+        let open_here = |state: &State| state.open.as_ref().is_some_and(|o| o.channel == channel);
+        let mut thread = None;
+        if let Some(parent) = &parent
+            && !open_here(&self.lock())
+        {
+            for archived in [false, true] {
+                let list = self
+                    .threads(parent, Threads::List(archived), archived)
+                    .await;
+                thread = (list.unwrap_or_default().into_iter()).find(|t| t.id == channel);
+                if thread.is_some() {
+                    break;
+                }
+            }
+        }
+        let start = {
+            let mut state = self.lock();
+            // Another message was asked for meanwhile.
+            if state.showing != number {
+                return;
+            }
+            let fresh = if open_here(&state) {
+                None
+            } else if parent.is_some() && thread.is_none() {
+                state.reached = number;
+                drop(state);
+                self.publish();
+                return;
+            } else {
+                match state.start(&channel, parent, thread) {
+                    Some(owner) => Some((None, owner)),
+                    None => {
+                        state.reached = number;
+                        drop(state);
+                        self.publish();
+                        return;
+                    }
+                }
+            };
+            let state = &mut *state;
+            let Some(open) = state.open.as_mut() else {
+                return;
+            };
+            open.reach = Some((message, number));
+            if fresh.is_some() {
+                fresh
+            } else if open.loading {
+                // The page on its way goes on to the message.
+                return;
+            } else if let Some(before) = open.further() {
+                open.loading = true;
+                open.notice = None;
+                Some((Some(before), open.owner.clone()))
+            } else {
+                open.reach = None;
+                state.reached = number;
+                None
+            }
+        };
+        self.publish();
+        if let Some((before, owner)) = start {
+            self.load_history(channel, before, owner).await;
+        }
     }
 
     /// Ask the server for the channel's text epochs this device holds a
@@ -2986,7 +3154,7 @@ fn page<'a>(reply: &'a Value, channel: &str, before: Option<u64>) -> Result<Page
     let invalid = || Fail("The server returned an invalid history page.".into());
     let messages = reply["messages"]
         .as_array()
-        .filter(|a| a.len() <= 50)
+        .filter(|a| a.len() <= PAGE_MAX)
         .ok_or_else(invalid)?;
     let mut last = 0;
     let mut items = Vec::new();
@@ -3047,25 +3215,8 @@ mod tests {
 
     fn open_on(channel: &str) -> Open {
         Open {
-            saving: false,
-            thread: None,
-            parent: None,
-            threads: None,
-            archived: false,
-            listing: None,
-            pins: None,
-            pin_request: None,
-            owner: Arc::new(()),
-            before: None,
-            channel: channel.into(),
-            raw: BTreeMap::new(),
-            live: HashMap::new(),
-            notice: None,
             loading: false,
-            sending: false,
-            completed: 0,
-            write_ok: false,
-            sent: 0,
+            ..Open::new(channel.into(), None, None)
         }
     }
 
@@ -3154,6 +3305,7 @@ mod tests {
             pin_request: None,
             owner: Arc::new(()),
             before: None,
+            reach: None,
             channel: "channel".into(),
             raw: BTreeMap::new(),
             live: HashMap::new(),
@@ -3222,6 +3374,7 @@ mod tests {
             pin_request: None,
             owner: Arc::new(()),
             before: None,
+            reach: None,
             channel: "c1".into(),
             raw: BTreeMap::new(),
             live: HashMap::new(),
@@ -3299,6 +3452,23 @@ mod tests {
         ready(&mut state, "third");
         let wait = Negotiation::start(&state, "x", "third");
         assert_eq!(wait.outcome(&state), Some(Some("third".into())));
+    }
+
+    #[test]
+    fn history_goes_on_until_it_is_whole_back_to_the_message() {
+        let mut open = open_on("c1");
+        open.before = Some(60);
+        assert_eq!(open.further(), None);
+        open.reach = Some((20, 1));
+        assert_eq!(open.further(), Some(60));
+        // An update for it brought it alone: what is between is missing.
+        open.raw.insert(20, json!({"id":20}));
+        assert_eq!(open.further(), Some(60));
+        open.before = Some(20);
+        assert_eq!(open.further(), None);
+        // The start of the channel.
+        open.before = None;
+        assert_eq!(open.further(), None);
     }
 
     #[test]

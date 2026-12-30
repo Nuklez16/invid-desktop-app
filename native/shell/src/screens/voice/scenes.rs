@@ -108,6 +108,8 @@ pub const SCENES: &[&str] = &[
     "voice-pins-captions",
     "voice-threads",
     "voice-threads-open",
+    // A thread being read, at a message a search found (after 1.17.0).
+    "voice-thread-found",
     "voice-threads-archived",
     "voice-threads-archived-empty",
     // No 1.0.0 pictures: viewer counts, full screen, picture-in-picture
@@ -1483,6 +1485,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         | "voice-pins-captions"
         | "voice-threads"
         | "voice-threads-open"
+        | "voice-thread-found"
         | "voice-threads-archived"
         | "voice-threads-archived-empty" => "voice-log",
         "voice-search-menu" | "voice-search-from" | "voice-search-name" => "polish-channel-info",
@@ -2372,6 +2375,27 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                 ));
             }
         }
+        if asked == "voice-thread-found" {
+            let parent = view.text.channel.replace("thread-0".into());
+            view.text.thread = serde_json::from_value(serde_json::json!({
+                "id": "thread-0", "name": "Raid plans", "kind": "thread",
+                "parentId": parent, "originId": null, "creatorId": ANA,
+                "count": 12, "locked": false, "archived": false
+            }))
+            .ok();
+            view.text.parent = parent;
+            view.text.messages = Arc::new(vec![
+                message(
+                    70,
+                    (ANA, "ana"),
+                    "Raid starts at 8, meet in Lobby",
+                    0,
+                    false,
+                ),
+                message(71, (BEN, "ben"), "I can bring two more", 0, false),
+                message(72, (ANA, "ana"), "Perfect, that makes ten", 0, false),
+            ]);
+        }
         if matches!(asked, "voice-search-results" | "voice-search-matches") {
             view.text.search = std::sync::Arc::new(invid_core::text::search::Status {
                 query: if asked == "voice-search-matches" {
@@ -2743,6 +2767,10 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             });
         }
         chat.update(cx, |c, cx| c.arrange_for_test(state, window, cx));
+    }
+    if state == "voice-thread-found" {
+        let chat = screen.read(cx).chat().clone();
+        chat.update(cx, |c, cx| c.light_for_test(cx));
     }
     if state == "voice-jump" {
         let chat = screen.read(cx).chat().clone();
@@ -3134,6 +3162,7 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         | "voice-pins-captions"
         | "voice-threads"
         | "voice-threads-open"
+        | "voice-thread-found"
         | "voice-threads-archived"
         | "voice-threads-archived-empty" => s.chat().update(cx, |c, cx| {
             c.panel = Some(if state == "voice-pins-captions" {

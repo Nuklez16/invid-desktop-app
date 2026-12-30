@@ -167,7 +167,7 @@ pub fn render(
                 ),
         )
         .when_some(
-            (panel == Panel::Threads)
+            (panel == Panel::Threads && view.text.parent.is_none())
                 .then(|| view.text.channel.clone())
                 .flatten(),
             |d, channel| d.child(thread_filters(&channel, view.text.archived, cx)),
@@ -408,6 +408,8 @@ fn search(view: &View, cx: &mut Context<Chat>) -> AnyElement {
     }
     for (i, hit) in status.results.iter().enumerate() {
         let channel = hit.channel_id.clone();
+        let parent = hit.thread.as_ref().map(|(_, _, parent)| parent.clone());
+        let id = hit.id;
         let where_ = match &hit.thread {
             Some((_, name, _)) => format!("#{} › {}", hit.channel_name, name),
             None => format!("#{}", hit.channel_name),
@@ -431,6 +433,7 @@ fn search(view: &View, cx: &mut Context<Chat>) -> AnyElement {
         out = out.child(
             div()
                 .id(("vhit", i))
+                .debug_selector(move || format!("vhit-{i}"))
                 .keyboard()
                 .flex()
                 .flex_col()
@@ -441,8 +444,7 @@ fn search(view: &View, cx: &mut Context<Chat>) -> AnyElement {
                 .cursor_pointer()
                 .hover(|s| s.bg(theme::RAISED))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let channel = channel.clone();
-                    this.session.update(cx, |s, cx| s.select(channel, cx));
+                    this.go_to(channel.clone(), parent.clone(), id, cx);
                 }))
                 .child(
                     div()
@@ -573,6 +575,11 @@ fn thread_filters(channel: &str, archived: bool, cx: &mut Context<Chat>) -> AnyE
 
 fn threads(view: &View, cx: &mut Context<Chat>) -> AnyElement {
     match &view.text.threads {
+        None if view.text.parent.is_some() => empty(
+            "forum",
+            "You're in a thread",
+            "Go back to the channel to see its other threads.",
+        ),
         None => empty("forum", "Loading threads…", ""),
         Some(t) if t.is_empty() => empty(
             "forum",

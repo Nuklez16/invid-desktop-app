@@ -555,7 +555,7 @@ impl Chat {
     }
 
     /// The list's item of message `id`; the first is the start row.
-    fn item_of(&self, id: u64) -> Option<usize> {
+    pub(super) fn item_of(&self, id: u64) -> Option<usize> {
         (self.messages.iter())
             .position(|m| m.id == id)
             .map(|i| i + 1)
