@@ -3,7 +3,7 @@
 //! `util.ts`, so they can be tested without a window.
 use super::lines;
 use invid_core::{
-    community::{Community, MediaStats, MemberInfo, Quality, Role},
+    community::{MediaStats, MemberInfo, Quality, Role},
     moderation::Standing,
     session::{Member, View},
     sidebar::{Details, Row},
@@ -855,39 +855,6 @@ pub fn mark(unread: usize, mentions: usize, muted: bool, shown: bool) -> Mark {
     } else {
         Mark::None
     }
-}
-
-/// The people not in a voice channel, and those in one this person can't
-/// see, grouped as the sidebar lists them.
-#[derive(Default)]
-pub struct People<'a> {
-    pub unseen: Vec<&'a Member>,
-    /// Hoisted roles, highest first, with their people.
-    pub hoisted: Vec<(&'a Role, Vec<&'a Member>)>,
-    pub rest: Vec<&'a Member>,
-}
-
-pub fn people<'a>(members: &'a [Member], rows: &[Row], community: &'a Community) -> People<'a> {
-    let visible = |id: &str| rows.iter().filter_map(channel).any(|c| c.id == id);
-    let mut out = People::default();
-    for m in members {
-        match m.channel_id.as_deref() {
-            Some(id) if !visible(id) => out.unseen.push(m),
-            Some(_) => {}
-            None => match roles_held(&community.roles, &m.roles, m.admin)
-                .into_iter()
-                .find(|r| r.hoist && r.id != "everyone")
-            {
-                Some(role) => match out.hoisted.iter_mut().find(|(r, _)| r.id == role.id) {
-                    Some((_, list)) => list.push(m),
-                    None => out.hoisted.push((role, vec![m])),
-                },
-                None => out.rest.push(m),
-            },
-        }
-    }
-    out.hoisted.sort_by_key(|h| std::cmp::Reverse(h.0.position));
-    out
 }
 
 /// Whether `@word` (lower case) finds someone: by what they are called here
@@ -2706,67 +2673,6 @@ mod tests {
         assert_eq!(Mark::Mentions(120).text(), "@99+");
         assert_eq!(Mark::Unread(7).text(), "7");
         assert_eq!(Mark::Mentions(1).label(), "1 mention");
-    }
-
-    fn member(id: u64, name: &str, channel: Option<&str>, roles: &[&str]) -> Member {
-        Member {
-            id,
-            username: name.into(),
-            devices: 1,
-            muted: false,
-            deafened: false,
-            server_muted: false,
-            away: false,
-            admin: false,
-            channel_id: channel.map(Into::into),
-            roles: roles.iter().map(|r| r.to_string()).collect(),
-            avatar: None,
-            away_message: String::new(),
-            status: None,
-            nickname: None,
-            timeout_until: None,
-            caps: Vec::new(),
-            recording: false,
-            priority: false,
-        }
-    }
-
-    #[test]
-    fn people_group_by_hoisted_role() {
-        let role = |id: &str, position, hoist| Role {
-            id: id.into(),
-            name: id.into(),
-            colour: None,
-            position,
-            permissions: vec![],
-            mentionable: false,
-            hoist,
-        };
-        let community = Community {
-            roles: vec![
-                role("everyone", 0, false),
-                role("mods", 2, true),
-                role("vip", 1, true),
-            ],
-            ..Default::default()
-        };
-        let members = vec![
-            member(1, "ana", Some("v1"), &[]),
-            member(2, "ben", None, &["vip"]),
-            member(3, "cat", None, &["mods", "vip"]),
-            member(4, "dan", None, &[]),
-            member(5, "eve", Some("hidden"), &[]),
-        ];
-        let p = people(&members, &rows(), &community);
-        assert_eq!(p.unseen.iter().map(|m| m.id).collect::<Vec<_>>(), [5]);
-        assert_eq!(
-            p.hoisted
-                .iter()
-                .map(|(r, l)| (r.id.as_str(), l.len()))
-                .collect::<Vec<_>>(),
-            [("mods", 1), ("vip", 1)]
-        );
-        assert_eq!(p.rest.iter().map(|m| m.id).collect::<Vec<_>>(), [4]);
     }
 
     #[test]

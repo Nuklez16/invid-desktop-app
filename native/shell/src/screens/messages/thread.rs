@@ -2722,8 +2722,13 @@ impl ThreadView {
                 avatar = avatar.picture(p);
             }
         }
-        let narrow = window.viewport_size().width < theme::scaled(1100., window);
         let find_focused = self.find.read(cx).is_focused(window);
+        // As wide as the channel header's, by what the picture, the ⋯
+        // button and the gaps leave beside the name.
+        let width = window.viewport_size().width / theme::scaled(1., window)
+            - theme::design(theme::RAIL_WIDTH)
+            - theme::design(theme::SIDEBAR_WIDTH);
+        let find_width = (width - 124. - 96.).clamp(100., if find_focused { 320. } else { 240. });
         let count = if self.searching() {
             let n = logic::shown(&self.entries, &self.needle).len();
             Some(format!("{n} {}", if n == 1 { "match" } else { "matches" }))
@@ -2735,8 +2740,8 @@ impl ThreadView {
             .flex_none()
             .items_center()
             .gap(sp(6.))
-            .w(sp(if narrow { 160. } else { 220. }))
-            .h(theme::CONTROL_SM)
+            .w(sp(find_width))
+            .h(sp(32.))
             .mr(sp(4.))
             .px(sp(8.))
             .border_1()
@@ -2760,7 +2765,7 @@ impl ThreadView {
             .children(count.map(|c| div().flex_none().child(c)));
         let facts = self.facts(cx);
         let menu_open = self.menu_open && self.thread.is_some();
-        let entries = logic::thread_menu(&facts, details_open);
+        let entries = logic::thread_menu(&facts);
         let me = cx.weak_entity();
         let menu = popover_surface()
             .id("thread-menu")
@@ -2781,6 +2786,7 @@ impl ThreadView {
                     } => MenuRow::new(("thread-menu", n), label)
                         .icon(icon)
                         .danger(danger)
+                        .active(action == ThreadAction::Details && details_open)
                         .on_click(cx.listener(move |t, _, _, cx| t.thread_action(action, cx)))
                         .into_any_element(),
                     _ => crate::ui::menu_rule().into_any_element(),
@@ -2818,8 +2824,7 @@ impl ThreadView {
             .items_center()
             .gap(sp(12.))
             .h(theme::PANE_HEAD)
-            .pl(sp(16.))
-            .pr(sp(8.))
+            .px(sp(16.))
             .border_b_1()
             .border_color(theme::BORDER)
             .child(avatar)
@@ -2851,16 +2856,6 @@ impl ThreadView {
                     .items_center()
                     .gap(sp(2.))
                     .child(find)
-                    .child(
-                        IconButton::new("details", "info", "Conversation details")
-                            .active(details_open)
-                            .on_click(cx.listener(|t, _, _, cx| {
-                                t.messenger.update(cx, |m, cx| {
-                                    let open = !m.details_open;
-                                    m.set_details(open, cx)
-                                })
-                            })),
-                    )
                     .child(more),
             )
     }

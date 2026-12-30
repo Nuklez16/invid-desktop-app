@@ -2246,7 +2246,6 @@ impl Chat {
         // Opened from its button, the search box has the tools' place until
         // the keyboard goes elsewhere.
         let searching = search_focused && fit.search.is_none();
-        let leave = view.community.server.has("member.leave");
         // A muted feed counts nothing, whenever it was muted, and the log
         // open counts nothing either.
         let new_in_log = if self.log_prefs.muted || self.panel == Some(Panel::Log) {
@@ -2358,19 +2357,6 @@ impl Chat {
                             this.open_panel(Panel::Log, cx);
                         })),
                 )
-                .when(leave, |d| {
-                    d.child(menu_rule()).child(
-                        MenuRow::new("vch-leave", "Leave server")
-                            .icon("logout")
-                            .icon_size(theme::sp(18.))
-                            .icon_colour(theme::TEXT_3)
-                            .danger(true)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.menu = false;
-                                cx.emit(ChatEvent::LeaveServer);
-                            })),
-                    )
-                })
         });
         let more = IconButton::new(
             "vch-more",
@@ -4714,12 +4700,8 @@ impl Chat {
 }
 
 pub enum ChatEvent {
-    LeaveServer,
     /// Asks to delete a message in a channel (`ConfirmRun::DeleteMessage`).
-    DeleteMessage {
-        channel: String,
-        id: u64,
-    },
+    DeleteMessage { channel: String, id: u64 },
     /// `CreateThreadDialog`, from a message or not.
     CreateThread {
         channel: String,
@@ -6146,6 +6128,36 @@ mod tests {
         press("vch-more", cx);
         assert!(cx.debug_bounds("vch-menu-info").is_some());
         assert!(cx.debug_bounds("vch-menu-join").is_none());
+    }
+
+    #[gpui::test]
+    fn a_toast_is_over_the_message_box_and_at_the_top_with_a_dialog(cx: &mut TestAppContext) {
+        use crate::ui::{layers::Layer, toast};
+        for (size, scale) in [((1440., 900.), 1.), ((940., 600.), 1.), ((940., 600.), 1.5)] {
+            let (_, cx) = open_sized("voice-server", size, scale, cx);
+            cx.update(|_, cx| toast::show(toast::Toast::info("You were moved", "To Lobby."), cx));
+            frame(cx);
+            let shown = cx.debug_bounds("toast").unwrap();
+            // In a pane this narrow the message box is two lines tall.
+            if scale == 1. {
+                let message_box = cx.debug_bounds("vbox").unwrap();
+                assert!(
+                    shown.bottom() <= message_box.top(),
+                    "{shown:?} {message_box:?}"
+                );
+            }
+            let header = cx.debug_bounds("vch-more").unwrap();
+            assert!(shown.top() > header.bottom(), "{shown:?}");
+            assert!(shown.right().as_f32() <= size.0, "{shown:?}");
+            // A dialog's buttons are at the bottom.
+            let dialog =
+                cx.update(|window, cx| Layer::open(theme::Z::Dialog, None, window, cx, |_, _| {}));
+            cx.update(|window, _| window.refresh());
+            frame(cx);
+            let shown = cx.debug_bounds("toast").unwrap();
+            assert!(shown.bottom().as_f32() < size.1 / 2., "{shown:?}");
+            cx.update(|window, cx| dialog.close(window, cx));
+        }
     }
 
     #[gpui::test]

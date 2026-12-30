@@ -179,7 +179,6 @@ pub struct Draft {
     pub name: String,
     pub colour: Option<String>,
     pub mentionable: bool,
-    pub hoist: bool,
     pub permissions: Vec<String>,
 }
 
@@ -189,7 +188,6 @@ impl Draft {
             name: role.name.clone(),
             colour: role.colour.clone(),
             mentionable: role.mentionable,
-            hoist: role.hoist,
             permissions: role.permissions.clone(),
         }
     }
@@ -273,7 +271,6 @@ pub fn dirty(role: &Role, draft: &Draft) -> bool {
     draft.name.trim() != role.name
         || draft.colour != role.colour
         || draft.mentionable != role.mentionable
-        || draft.hoist != role.hoist
         || !same_set(&draft.permissions, &role.permissions)
 }
 
@@ -290,9 +287,6 @@ pub fn change(role: &Role, draft: &Draft) -> RoleChange {
     }
     if draft.mentionable != role.mentionable {
         c.mentionable = Some(draft.mentionable);
-    }
-    if draft.hoist != role.hoist {
-        c.hoist = Some(draft.hoist);
     }
     if role.id != ADMIN && !same_set(&draft.permissions, &role.permissions) {
         c.permissions = Some(draft.permissions.clone());
@@ -680,15 +674,6 @@ fn edit_pane(
                     .child(super::screen::field_label("Colour"))
                     .child(r.colour.clone()),
             )
-            .child({
-                let on = set(|d, v| d.hoist = v);
-                Switch::new("vrole-hoist", draft.hoist, "Show apart under the channels")
-                    .hint("In the channel list, people with this role who aren't in voice are listed under its name. Members always lists people by role.")
-                    .disabled(!enabled)
-                    .on_change(style::owned(
-                        cx.listener(move |this, v: &bool, _, cx| on(this, *v, cx)),
-                    ))
-            })
             .child({
                 let on = set(|d, v| d.mentionable = v);
                 Switch::new(

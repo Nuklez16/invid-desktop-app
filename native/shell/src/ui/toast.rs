@@ -127,6 +127,10 @@ pub fn dismiss(cx: &mut App) {
     }
 }
 
+/// From the window's bottom to a toast: the message box, 62px with the space
+/// under it, and 12px more.
+const OVER_BOX: f32 = 74.;
+
 /// The toast region, drawn by the root view over everything.
 pub fn render_host(window: &mut Window, cx: &mut App) -> AnyElement {
     let current = cx.try_global::<Toasts>().and_then(|t| t.current.clone());
@@ -143,6 +147,7 @@ pub fn render_host(window: &mut Window, cx: &mut App) -> AnyElement {
                 };
                 d.aria_label(toast.title.clone()).child(
                     div()
+                        .debug_selector(|| "toast".into())
                         .relative()
                         .child(super::cover::cover(theme::RADIUS_PANEL))
                         .flex()
@@ -204,13 +209,21 @@ pub fn render_host(window: &mut Window, cx: &mut App) -> AnyElement {
                         ),
                 )
             });
+    // Over the message box, clear of the headers and their menus. A dialog
+    // has its buttons at the bottom, so there it stays at the top.
+    let dialog =
+        super::layers::highest(window, cx).is_some_and(|z| z.priority() >= Z::Dialog.priority());
+    let (y, anchor) = if dialog {
+        let under_bar = theme::design(theme::NAV_HEIGHT) + 12.;
+        (theme::scaled(under_bar, window), gpui::Anchor::TopRight)
+    } else {
+        let over_box = window.viewport_size().height - theme::scaled(OVER_BOX, window);
+        (over_box, gpui::Anchor::BottomRight)
+    };
     deferred(
         anchored()
-            .position(point(
-                width - theme::scaled(16., window),
-                theme::scaled(theme::design(theme::NAV_HEIGHT) + 12., window),
-            ))
-            .anchor(gpui::Anchor::TopRight)
+            .position(point(width - theme::scaled(16., window), y))
+            .anchor(anchor)
             .child(region.line_height(relative(theme::LINE_HEIGHT))),
     )
     .priority(Z::Toast.priority())

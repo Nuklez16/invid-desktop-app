@@ -436,7 +436,6 @@ impl VoiceScreen {
             .map(|p| p.server_notify(&view.community.server.id))
             .unwrap_or_default();
         let list = model::group_channels(&view.channels);
-        let people = model::people(&view.members, &view.channels, &view.community);
         let collapsed = self.collapsed.clone();
         // Chromium kept an 11px gutter for the scrollbar once the list
         // overflowed, so rows end 10px further in (`.vchannels` is 8px in).
@@ -518,67 +517,6 @@ impl VoiceScreen {
                 block = block.child(self.channel_block(c, &ctx, cx));
             }
             nav = nav.child(block);
-        }
-        let group = |label: String,
-                     colour: Option<gpui::Rgba>,
-                     members: Vec<&Member>,
-                     nav: gpui::Stateful<gpui::Div>,
-                     this: &mut Self,
-                     cx: &mut Context<Self>| {
-            let mut ul = div()
-                .flex()
-                .flex_col()
-                .gap(theme::sp(4.))
-                .mt(theme::sp(4.))
-                .mb(theme::sp(6.))
-                .pl(theme::sp(22.));
-            for m in members {
-                ul = ul.child(this.member_row(m, false, &ctx, cx));
-            }
-            nav.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .mt(theme::sp(12.))
-                            .mb(theme::sp(4.))
-                            .px(theme::sp(10.))
-                            .child(overline(label).color(colour.unwrap_or(theme::TEXT_3))),
-                    )
-                    .child(ul),
-            )
-        };
-        if !people.unseen.is_empty() {
-            nav = group(
-                "In a channel you can't see".into(),
-                None,
-                people.unseen.clone(),
-                nav,
-                self,
-                cx,
-            );
-        }
-        for (role, members) in &people.hoisted {
-            let colour = role.colour.as_deref().and_then(style::hex_colour);
-            nav = group(
-                format!("{} — {}", role.name, members.len()),
-                colour,
-                members.clone(),
-                nav,
-                self,
-                cx,
-            );
-        }
-        if !people.rest.is_empty() {
-            nav = group(
-                "Not in a channel".into(),
-                None,
-                people.rest.clone(),
-                nav,
-                self,
-                cx,
-            );
         }
         div()
             .relative()

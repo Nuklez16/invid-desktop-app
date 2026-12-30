@@ -1025,7 +1025,7 @@ pub fn exit_action(f: &ThreadFacts) -> (&'static str, String) {
 }
 
 /// The thread head's More menu.
-pub fn thread_menu(f: &ThreadFacts, details_open: bool) -> Vec<MenuEntry<ThreadAction>> {
+pub fn thread_menu(f: &ThreadFacts) -> Vec<MenuEntry<ThreadAction>> {
     let mut out = vec![
         MenuEntry::item(
             ThreadAction::Pin,
@@ -1058,13 +1058,11 @@ pub fn thread_menu(f: &ThreadFacts, details_open: bool) -> Vec<MenuEntry<ThreadA
             "Add people",
         ));
     }
-    if !details_open {
-        out.push(MenuEntry::item(
-            ThreadAction::Details,
-            "group",
-            "Members and media",
-        ));
-    }
+    out.push(MenuEntry::item(
+        ThreadAction::Details,
+        "group",
+        "Members and media",
+    ));
     if !f.account_deleted {
         out.push(MenuEntry::Rule);
         let (icon, label) = exit_action(f);
@@ -1747,8 +1745,15 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            labels(&thread_menu(&f, true)),
-            vec!["Pin", "Mute", "Archive", "-", "Block sam!"]
+            labels(&thread_menu(&f)),
+            vec![
+                "Pin",
+                "Mute",
+                "Archive",
+                "Members and media",
+                "-",
+                "Block sam!"
+            ]
         );
         f.blocked_by_me = true;
         assert_eq!(
@@ -1758,7 +1763,7 @@ mod tests {
         f.group = true;
         f.owner = true;
         assert_eq!(
-            labels(&thread_menu(&f, false)),
+            labels(&thread_menu(&f)),
             vec![
                 "Pin",
                 "Mute",

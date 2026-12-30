@@ -117,7 +117,8 @@ pub enum NewKind {
 pub enum ConfirmRun {
     /// A bookmark, by its address, as are the servers below.
     RemoveSaved(String),
-    LeaveServer,
+    /// The server at this address, for good.
+    LeaveServer(String),
     DeleteChannel(String),
     DeleteCategory(String),
     ResetKeys(String),
@@ -295,7 +296,6 @@ impl VoiceScreen {
             &chat,
             window,
             |this: &mut Self, _, event: &super::chat::ChatEvent, window, cx| match event {
-                super::chat::ChatEvent::LeaveServer => this.ask_leave(cx),
                 super::chat::ChatEvent::DeleteMessage { channel, id } => this.open_confirm(
                     Confirm::delete_message(),
                     ConfirmRun::DeleteMessage(channel.clone(), *id),
@@ -802,17 +802,23 @@ impl VoiceScreen {
     }
 
     /// Asks to leave the connected server for good (`askLeave`).
-    pub(super) fn ask_leave(&mut self, cx: &mut Context<Self>) {
-        let name = self.session.read(cx).viewed_name();
+    pub(super) fn ask_leave(&mut self, address: &str, cx: &mut Context<Self>) {
+        let name = self.session.read(cx).name_of_server(address);
         self.open_confirm(
             Confirm {
                 title: "Leave server".into(),
                 body: format!("Leave {name}? You'll lose your roles, and this computer's encryption keys for this server are deleted. You can join again any time by connecting, as a new member; older encrypted messages are only readable again if someone online shares keys.").into(),
                 label: "Leave".into(),
             },
-            ConfirmRun::LeaveServer,
+            ConfirmRun::LeaveServer(address.to_owned()),
             cx,
         );
+    }
+
+    /// Whether it is asking to leave this server, for tests.
+    #[cfg(test)]
+    pub(super) fn confirming_leave(&self, address: &str) -> bool {
+        matches!(&self.confirm, Some((_, ConfirmRun::LeaveServer(a))) if a == address)
     }
 
     pub(super) fn ask_reset(&mut self, address: &str, cx: &mut Context<Self>) {
@@ -840,8 +846,12 @@ impl VoiceScreen {
             ConfirmRun::ForgetIdentity(address) => {
                 session.update(cx, |s, cx| s.forget_identity(&address, cx))
             }
-            ConfirmRun::LeaveServer => {
-                let address = session.read(cx).viewed_address();
+            ConfirmRun::LeaveServer(address) => {
+                // The request goes to the server on screen: only ever the
+                // one that was asked about.
+                if session.read(cx).viewed_address() != address {
+                    return;
+                }
                 session.update(cx, |s, _| s.request(Request::Leave));
                 // The session ends with "left"; the saved server goes with it.
                 cx.spawn(async move |_, cx| {
