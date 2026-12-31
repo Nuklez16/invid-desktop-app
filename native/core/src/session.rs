@@ -1183,7 +1183,7 @@ pub(crate) fn apply_event(
 mod tests {
     use super::*;
     use crate::connections::Connections;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     #[test]
     fn the_emoji_list_sent_after_registration_joins_hello() {
@@ -1199,6 +1199,35 @@ mod tests {
         let event = json!({"event":"webhooks","device":null,"channels":["c"]});
         assert_eq!(apply_event(&mut hello, event), Ok(false));
         assert_eq!(hello["webhooks"]["channels"], json!(["c"]));
+    }
+
+    #[test]
+    fn a_webhooks_event_replaces_all_but_a_port_it_leaves_out() {
+        let mut hello =
+            json!({"webhooks":{"device":null,"channels":["a"],"integrationsPort":9989}});
+        let mut tell = |event| {
+            assert_eq!(apply_event(&mut hello, event), Ok(false));
+            let now = &hello["webhooks"];
+            (
+                now["device"].clone(),
+                now["channels"].clone(),
+                now["integrationsPort"].clone(),
+            )
+        };
+        let (device, other) = (json!({"deviceId":"one"}), json!({"deviceId":"two"}));
+        assert_eq!(
+            tell(json!({"event":"webhooks","device":device,"channels":["b"]})),
+            (device, json!(["b"]), json!(9989))
+        );
+        // Off, and still off with the next event that doesn't say.
+        for port in [json!(0), Value::Null] {
+            tell(json!({"event":"webhooks","device":other,"channels":[],"integrationsPort":9989}));
+            tell(json!({"event":"webhooks","device":other,"channels":[],"integrationsPort":port}));
+            assert_eq!(
+                tell(json!({"event":"webhooks","device":other,"channels":["c"]})),
+                (other.clone(), json!(["c"]), port)
+            );
+        }
     }
 
     #[test]
