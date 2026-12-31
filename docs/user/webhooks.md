@@ -35,6 +35,16 @@ curl -H "Content-Type: application/json" \
 
 `content` is the message. `username` is the name to show for this message, and `embeds` adds cards with a title, text and fields. Files can't be sent.
 
+## Pictures
+
+`avatar_url` is the picture beside this message's name, and embeds can name pictures too. The server fetches each one once and stores it encrypted for the channel, so the site it comes from sees the server and never who reads the message.
+
+A message can have 6 pictures of up to 2 MB each: PNG, JPEG, GIF or WebP. Where an embed's picture couldn't be fetched there is a link to it. If a picture doesn't show:
+
+- The server may not know its public address. Whoever runs it sets that in the web panel, where pictures can also be turned off.
+- Addresses that redirect to another aren't followed. GitHub's profile picture links do that.
+- The picture has to be on the internet, not on your own network.
+
 ## The WEBHOOK tag
 
 Messages from a webhook have the tag **WEBHOOK** beside the name. The app adds it from who really posted the message, so a webhook that calls itself by a member's name still has the tag, and nobody can take it off.
@@ -47,7 +57,7 @@ Messages in a channel are encrypted, and the server needs the channel's key befo
 
 Normally the server can't read a channel's messages. A webhook's messages reach the server unencrypted, and the server encrypts them itself with the channel's key. So **the server, and whoever runs it, can read the messages in a channel that has a webhook**, including those people write. If a channel must stay private from the server, don't make a webhook there.
 
-After a channel's last webhook is deleted or moved away, the channel gets a new key that the server doesn't have. The server could still read what was written while it had the old one.
+After a channel's last webhook is deleted or moved away, the next message anyone sends makes a new key that the server doesn't have. Until then the channel's header says that the server can still read it. The server could still read what was written while it had the old one.
 
 ## Changing and deleting
 
