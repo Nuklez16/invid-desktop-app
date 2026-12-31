@@ -363,6 +363,8 @@ fn has_text(m: &Message) -> bool {
 /// says the same of such channels (`webhooks::READS`).
 const WEBHOOK_NOTICE: &str =
     "Webhooks can post here, so this server can read this channel's messages.";
+/// What it says once it has none, while the server still holds its key.
+const WEBHOOK_STILL_NOTICE: &str = "This server was given this channel's key for a webhook, and can read its messages until the key changes.";
 /// What it says when the server's webhook device isn't the one first seen.
 const WEBHOOK_KEY_NOTICE: &str = "This server's webhook key changed. Webhook messages it signs with the new key can't be verified here.";
 
@@ -2271,7 +2273,12 @@ impl Chat {
         let slow = channel.details.slowmode;
         let history = view.text.operator_reads;
         let here = view.text.channel.as_deref() == Some(channel.id);
-        let hooked = here && view.text.webhook_reads;
+        let hooked = match &view.text {
+            _ if !here => None,
+            text if text.webhook_reads => Some(WEBHOOK_NOTICE),
+            text if text.webhook_still_reads => Some(WEBHOOK_STILL_NOTICE),
+            _ => None,
+        };
         let hook_changed = here && view.text.webhook_key_changed;
         let id = channel.id.to_owned();
         let members_list = view.community.server.has("members.list");
@@ -2526,14 +2533,14 @@ impl Chat {
                                         .child(Icon::new("visibility").size(theme::sp(13.)).color(theme::WARN)),
                                 )
                             })
-                            .when(hooked, |d| {
+                            .when_some(hooked, |d, notice| {
                                 d.child(
                                     div()
                                         .id("vseal-webhooks")
                                         .debug_selector(|| "vseal-webhooks".into())
                                         .role(gpui::Role::Image)
-                                        .aria_label(WEBHOOK_NOTICE)
-                                        .tooltip(crate::ui::tooltip(WEBHOOK_NOTICE))
+                                        .aria_label(notice)
+                                        .tooltip(crate::ui::tooltip(notice))
                                         .child(Icon::new("webhook").size(theme::sp(13.)).color(theme::WARN)),
                                 )
                             })
@@ -8161,8 +8168,12 @@ mod tests {
         assert!(cx.debug_bounds("vseal-webhook-key").is_some());
         change(&chat, cx, |v| {
             v.text.webhook_reads = false;
+            v.text.webhook_still_reads = true;
             v.text.webhook_key_changed = false;
         });
+        frame(cx);
+        assert!(cx.debug_bounds("vseal-webhooks").is_some());
+        change(&chat, cx, |v| v.text.webhook_still_reads = false);
         frame(cx);
         assert!(cx.debug_bounds("vseal-webhooks").is_none());
         assert!(cx.debug_bounds("vseal-webhook-key").is_none());

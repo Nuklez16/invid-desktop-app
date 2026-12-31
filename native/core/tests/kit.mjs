@@ -92,8 +92,8 @@ export async function oldApp({ peer, id, channel, port, cert, issuer, serverId, 
  *
  * Runs `probe` against `program` (invid-control). Its lines have to be those
  * in `steps`: `[line, note]`, or `[line, async server => {}]` for what the
- * probe asks to be done, answered when that is. A line may say more after
- * the step's own words, which the step is given.
+ * probe asks to be done, answered with what it returns (else "done"). A line
+ * may say more after the step's own words, which the step is given.
  *
  * With `whole`, `program` is the server as people run it (invid-voice), with
  * its settings and its webhook port, in place of the staged one.
@@ -201,8 +201,7 @@ export async function run({ program, probe, permission, steps, clients = [11, 12
         continue;
       }
       assert(text === step || text.startsWith(`${step} `), `${step} was expected`);
-      await then(server, text.slice(step.length + 1));
-      asked.stdin.write("done\n");
+      asked.stdin.write(`${await then(server, text.slice(step.length + 1)) ?? "done"}\n`);
     }
     assert.equal(await word(), "Done");
   } finally {

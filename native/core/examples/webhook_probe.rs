@@ -154,9 +154,38 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     let outcome = maker.ask(Request::DeleteWebhook(gone.webhook.id)).await?;
     assert!(outcome.ok);
     please(&format!("Post after deletion {old}")).await;
-    reader
-        .until("no notice", 20, |v| !v.text.webhook_reads)
+    // Until the next key the server could still read what is written, so
+    // nothing is written under this one.
+    open(&mut maker, fresh).await?;
+    maker
+        .until("no webhook", 20, |v| !v.text.webhook_reads)
         .await?;
+    maker.feed.voice(Command::SendText {
+        channel: fresh.clone(),
+        body: "just us".into(),
+    });
+    reader
+        .until("a message after the webhook", 60, |v| {
+            v.text.messages.iter().any(|m| says(m, "just us"))
+        })
+        .await?;
+    reader
+        .until("no notice", 20, |v| {
+            !v.text.webhook_reads && !v.text.webhook_still_reads
+        })
+        .await?;
+    for peer in [&maker, &reader] {
+        let listed = |name: &str| {
+            let line = format!("Webhooks can post in {name},");
+            let log = peer.view.board.log.entries.iter();
+            log.filter(|e| e.text.starts_with(&line)).count()
+        };
+        assert_eq!(
+            (listed("News"), listed("Fresh"), listed("Plain")),
+            (1, 1, 0)
+        );
+    }
+    please("Look at the keys of Fresh").await;
     println!("Deleted");
 
     please("Change what is stored").await;

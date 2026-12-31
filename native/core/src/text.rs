@@ -13,7 +13,7 @@ pub mod search;
 pub(crate) mod webhook;
 use crate::{
     device::Bundle,
-    e2ee::{self, Commit, Protected, Sealed, Secret},
+    e2ee::{self, Commit, DeviceKeys, Sealed, Secret},
     migration::NativeProfile,
     pins::{Trust, Verdict},
 };
@@ -99,6 +99,9 @@ pub struct TextView {
     /// The open channel has a webhook, so the server holds its newest keys
     /// and can read it. Never so of a thread.
     pub webhook_reads: bool,
+    /// It has none, but the server was given the key it is written with now,
+    /// so it can read it until the next key.
+    pub webhook_still_reads: bool,
     /// The server's webhook device isn't the one pinned here: what it posts
     /// is refused and it is given no key.
     pub webhook_key_changed: bool,
@@ -1107,7 +1110,10 @@ struct Shared {
     policy: activity::Policy,
     media: files::Endpoint,
     publishing: Mutex<()>,
-    keys: Arc<Protected>,
+    /// One write at a time of what is kept about webhooks.
+    keeping: tokio::sync::Mutex<()>,
+    keys: Arc<dyn DeviceKeys>,
+    credential: Zeroizing<String>,
     me: u64,
     server: String,
     /// `host:port\0user`, which 1.0.0 kept this account's keys under.
@@ -1135,25 +1141,28 @@ pub(crate) struct Text {
 
 pub(crate) struct Setup {
     pub(crate) media: files::Endpoint,
-    pub(crate) device: String,
+    pub(crate) keys: Arc<dyn DeviceKeys>,
     pub(crate) credential: Zeroizing<String>,
     pub(crate) me: u64,
     pub(crate) server: String,
     pub(crate) address: String,
     pub(crate) profile: Option<Arc<NativeProfile>>,
     pub(crate) trust: Trust,
-    pub(crate) secrets: HashMap<(String, u64), Secret>,
+    pub(crate) kept: Kept,
     pub(crate) control: mpsc::Sender<String>,
     pub(crate) text: mpsc::Sender<String>,
 }
 
-/// Every epoch secret this computer holds for an account, read once per
-/// connection before any key can be used.
-pub(crate) fn load(
-    profile: &NativeProfile,
-    address: &str,
-    me: u64,
-) -> std::io::Result<HashMap<(String, u64), Secret>> {
+/// What this computer keeps for an account on a server.
+#[derive(Default)]
+pub(crate) struct Kept {
+    pub(crate) secrets: HashMap<(String, u64), Secret>,
+    pub(crate) webhooks: webhook::Kept,
+}
+
+/// What this computer keeps for an account, every epoch secret first of all,
+/// read once per connection before any key can be used.
+pub(crate) fn load(profile: &NativeProfile, address: &str, me: u64) -> std::io::Result<Kept> {
     let prefix = format!("{address}\0{me}\0text\0");
     let mut out = HashMap::new();
     for (slot, secret) in profile.epoch_slots(&prefix)? {
@@ -1169,7 +1178,14 @@ pub(crate) fn load(
             Zeroizing::new(bytes[..].try_into().expect("32 bytes")),
         );
     }
-    Ok(out)
+    let prefix = format!("{address}\0{me}\0{}", webhook::KEPT);
+    let webhooks = (profile.epoch_slots(&prefix)?.iter())
+        .map(|(slot, value)| (&slot[prefix.len()..], value.as_str()))
+        .collect();
+    Ok(Kept {
+        secrets: out,
+        webhooks,
+    })
 }
 
 impl Text {
@@ -1179,10 +1195,9 @@ impl Text {
             policy: activity::Policy::for_server(setup.profile.as_deref(), &setup.server),
             media: setup.media,
             publishing: Mutex::new(()),
-            keys: Arc::new(Protected {
-                device: setup.device,
-                credential: setup.credential,
-            }),
+            keeping: Default::default(),
+            keys: setup.keys,
+            credential: setup.credential,
             me: setup.me,
             server: setup.server,
             slot: format!("{}\0{}", setup.address, setup.me),
@@ -1193,7 +1208,8 @@ impl Text {
             replies: Default::default(),
             state: Mutex::new(State {
                 trust: Arc::new(setup.trust),
-                secrets: setup.secrets,
+                secrets: setup.kept.secrets,
+                webhooks: webhook::Webhooks::new(setup.kept.webhooks),
                 ..Default::default()
             }),
             groups: Default::default(),
@@ -1233,7 +1249,6 @@ impl Text {
         state.access.roles(&hello["roles"]);
         state.access.overrides(&hello["overrides"], None);
         state.access.members(&hello["members"]);
-        state.webhooks.rooms(&hello["channels"]);
         state.link_previews =
             (hello["features"].as_array()).is_some_and(|f| f.iter().any(|f| f == "link.preview"));
         drop(state);
@@ -1294,15 +1309,6 @@ impl Text {
             "e2ee.need" => self.spawn(async move { shared.need(&event).await }),
             "e2ee.rekey" => self.spawn(async move { shared.rekey(&event).await }),
             "reads" => shared.lock().markers(&event["reads"]),
-            "channels" => {
-                {
-                    let mut state = shared.lock();
-                    state.webhooks.rooms(&event["channels"]);
-                    shared.relisted(&mut state);
-                }
-                shared.changed();
-                shared.publish();
-            }
             "read" => {
                 if let (Some(id), Some(last)) =
                     (event["channelId"].as_str(), event["lastReadId"].as_u64())
@@ -1331,6 +1337,10 @@ impl Text {
                 let mut state = shared.lock();
                 if let Some(id) = event["thread"]["id"].as_str() {
                     state.webhooks.thread(id);
+                    let shared = shared.clone();
+                    self.spawn(async move {
+                        shared.keep().await;
+                    });
                 }
                 let Some(o) = state.open.as_mut() else {
                     return;
@@ -2051,8 +2061,11 @@ impl Shared {
             && let Ok(list) = Vec::<Thread>::deserialize(&response["threads"])
             && list.iter().all(|t| t.valid(channel, archived))
         {
-            let mut state = self.lock();
-            list.iter().for_each(|t| state.webhooks.thread(&t.id));
+            {
+                let mut state = self.lock();
+                list.iter().for_each(|t| state.webhooks.thread(&t.id));
+            }
+            self.keep().await;
             return Ok(list);
         }
         fail("Could not load threads.")
@@ -2163,6 +2176,7 @@ impl Shared {
             notice: open.notice.clone(),
             operator_reads: state.history.is_some(),
             webhook_reads: state.webhooks.posts_in(&channel),
+            webhook_still_reads: state.lingers(&channel),
             webhook_key_changed: state.webhooks.changed(),
             search: state.search.clone(),
             alert: state.activity.alert.clone(),
@@ -2231,6 +2245,7 @@ impl Shared {
                     .collect(),
             );
         }
+        self.lock().webhooks.learn(message);
         let claimed = webhook::claimed(message);
         if claimed {
             webhook::claim(&mut line);
@@ -2462,6 +2477,7 @@ impl Shared {
             break;
         }
         self.publish();
+        self.keep().await;
     }
 
     /// Asks for history, waiting when the server says this app asked too
@@ -2588,12 +2604,18 @@ impl Shared {
             return fail("A key from an unknown device was ignored.");
         }
         let channel = commit.channel_id.clone();
-        {
+        let told = {
             let mut state = self.lock();
             state.note(&channel, commit.epoch, Some(commit.created_at));
-            if state.held(&channel, commit.epoch) {
-                return Ok(());
+            // Whoever made or shared the key may have given the server it.
+            state.webhooks.named(&channel, commit.epoch, &commit.pairs)
+        };
+        self.keep().await;
+        if self.lock().held(&channel, commit.epoch) {
+            if told {
+                self.publish();
             }
+            return Ok(());
         }
         let keys = self.keys.clone();
         let epoch = commit.epoch;
@@ -2660,9 +2682,11 @@ impl Shared {
         mut recipients: Vec<Bundle>,
         fallback: bool,
     ) -> Result<()> {
-        let secret: Secret = Zeroizing::new(e2ee::random::<32>()?);
         let mut strict = !fallback;
-        let reply = loop {
+        let (reply, at, secret, sent) = loop {
+            // A new one for each try: the server has seen the wraps of the
+            // last, and may have kept one for a device this leaves out.
+            let secret: Secret = Zeroizing::new(e2ee::random::<32>()?);
             let sent: Vec<Bundle> = recipients.clone();
             let (keys, owned, at) = (self.keys.clone(), channel.to_owned(), now_ms());
             let copy = secret.clone();
@@ -2683,15 +2707,14 @@ impl Shared {
             // The channel's last webhook may be gone before this device is
             // told: the key goes on without the server's.
             if reply["error"] == "invalid" && sent.iter().any(|b| b.user_id == webhook::USER) {
-                recipients = sent;
+                recipients = sent.clone();
                 recipients.retain(|b| b.user_id != webhook::USER);
                 if !recipients.is_empty() {
                     continue;
                 }
             }
-            break (reply, at);
+            break (reply, at, secret, sent);
         };
-        let (reply, at) = reply;
         if reply["ok"] != true {
             if reply["error"] == "stale" {
                 return self.sync(channel, true).await;
@@ -2699,7 +2722,14 @@ impl Shared {
             return fail("The channel's new key was refused.");
         }
         if reply["created"] == true {
-            self.lock().note(channel, epoch, Some(at));
+            {
+                let mut state = self.lock();
+                state.note(channel, epoch, Some(at));
+                if sent.iter().any(|b| state.webhooks.is(b)) {
+                    state.webhooks.give(channel, epoch);
+                }
+            }
+            self.keep().await;
             self.hold(channel, epoch, secret).await;
         } else {
             self.lock().note(channel, epoch, None);
@@ -2726,6 +2756,14 @@ impl Shared {
             if latest == 0 {
                 let recipients = self.recipients(channel, false);
                 self.new_epoch(channel, 1, recipients, true).await?;
+                continue;
+            }
+            // The server was given this key for a webhook that is gone: write
+            // nothing more under it.
+            if self.lock().lingers(channel) {
+                let recipients = self.recipients(channel, false);
+                self.new_epoch(channel, latest + 1, recipients, true)
+                    .await?;
                 continue;
             }
             if held {
@@ -2761,13 +2799,28 @@ impl Shared {
             let Some(epoch) = epoch.as_u64() else {
                 continue;
             };
+            let hooked = self.lock().webhooks.is_id(device);
+            if hooked && !self.webhook_ready(channel, epoch).await {
+                continue;
+            }
             let recipient = {
-                let state = self.lock();
-                state.lacking(channel, device, epoch)
+                let mut state = self.lock();
+                let recipient = state.lacking(channel, device, epoch);
+                if hooked && recipient.is_some() {
+                    state.webhooks.give(channel, epoch);
+                }
+                recipient
             };
             let Some(recipient) = recipient else {
                 continue;
             };
+            // Never given without a lasting note of it.
+            if hooked && !self.keep().await {
+                continue;
+            }
+            if hooked {
+                self.publish();
+            }
             let Some(secret) = self
                 .lock()
                 .secrets
@@ -3087,7 +3140,7 @@ impl Shared {
             channel,
             epoch,
             self.me,
-            &self.keys.device,
+            self.keys.device(),
             Some((generation, mls)),
             &draft.plaintext,
         )?;
@@ -3161,8 +3214,8 @@ impl Shared {
                     .rosters
                     .insert(channel.to_owned(), roster.clone());
                 let command = json!({"op":"roster","channelId":channel,"generation":generation,
-                    "server":self.server,"roster":roster,"device":self.keys.device,
-                    "credential":*self.keys.credential});
+                    "server":self.server,"roster":roster,"device":self.keys.device(),
+                    "credential":*self.credential});
                 let groups = self.groups.clone();
                 let Ok(Ok(reply)) = blocking(move || {
                     (groups.lock().unwrap_or_else(|p| p.into_inner()))
@@ -3271,7 +3324,7 @@ impl Shared {
             && let (Some(generation), Some(mls)) = (&sealed.generation, &sealed.mls)
         {
             let mut state = self.lock();
-            if sealed.device == self.keys.device {
+            if sealed.device == self.keys.device() {
                 match state.sent.remove(mls) {
                     Some((c, g, e, d)) if c == channel && &g == generation && e == sealed.epoch => {
                         digest = Some(d);
@@ -3306,6 +3359,7 @@ impl Shared {
         }
         {
             let mut state = self.lock();
+            state.webhooks.learn(&record);
             // A webhook's message is never edited: other text under its
             // number isn't what it posted.
             let hooked = webhook::sealed(&record) && record["deleted"] != true;
@@ -3365,6 +3419,7 @@ impl Shared {
             open.raw.insert(id, record);
         }
         self.publish();
+        self.keep().await;
     }
 }
 
@@ -3764,11 +3819,27 @@ mod tests {
         profile
             .save_epochs(vec![(saved.into(), Zeroizing::new(fresh.clone()))])
             .unwrap();
+        // What is kept about webhooks lies beside them, for each account.
+        let marks = [
+            ("5", "given\0ch_a", "7"),
+            ("5", "thread\0talk", ""),
+            ("6", "given\0x", "1"),
+        ];
+        let marks = marks.map(|(me, slot, value)| {
+            let slot = format!("127.0.0.1:9\0{me}\0{}{slot}", webhook::KEPT);
+            (slot, Zeroizing::new(value.to_owned()))
+        });
+        profile.save_epochs(marks.into()).unwrap();
         let file = std::fs::read(dir.path().join("native-epochs-v1.sealed")).unwrap();
         assert!(!file.windows(fresh.len()).any(|w| w == fresh.as_bytes()));
         drop(profile);
         let profile = NativeProfile::open(dir.path()).unwrap();
-        let held = load(&profile, "127.0.0.1:9", 5).unwrap();
+        let kept = load(&profile, "127.0.0.1:9", 5).unwrap();
+        assert_eq!(
+            format!("{:?}", kept.webhooks),
+            r#"Kept { given: {"ch_a": 7}, listed: {}, threads: {"talk"} }"#
+        );
+        let held = kept.secrets;
         assert_eq!(held.len(), 2);
         assert_eq!(*held[&("ch_a".to_owned(), 1)], [3; 32]);
         // A channel ID is everything before the last separator.

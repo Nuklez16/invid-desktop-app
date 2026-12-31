@@ -70,7 +70,14 @@ await run({ program, probe, whole: true, permission: "text.manage", clients: [11
     const said = curl(server, at, { content: "late" });
     assert.equal(said.status, 401, said.text);
   }],
-  ["Deleted", "A deleted webhook's address is refused at once, and its channel no longer says that the server can read it"],
+  ["Look at the keys of Fresh", async server => {
+    const fresh = server.texts[1];
+    const { sealed } = stored(server, db =>
+      db.prepare("SELECT sealed FROM messages WHERE channel_id=? AND author_id=11").get(fresh));
+    assert(JSON.parse(sealed).epoch > 1);
+    assert.deepEqual(given(server).filter(([channel]) => channel === fresh), []);
+  }],
+  ["Deleted", "A deleted webhook's address is refused at once, and what is written there next has a key the server never got"],
   ["Change what is stored", async server => {
     const [news] = server.texts;
     const ids = [];
@@ -90,7 +97,7 @@ await run({ program, probe, whole: true, permission: "text.manage", clients: [11
       write(again, read(untouched));
     });
   }],
-  ["Refused", "Changed text, another device's name and a repeated post were refused"],
+  ["Refused", "What people wrote after a webhook was gone was sealed with a key the server never had; changed text, another device's name and a repeated post were refused"],
   ["Replace the webhook key", async server => {
     const { deviceId, keys } = makeWebhookDevice();
     await server.restart(db => assert.equal(

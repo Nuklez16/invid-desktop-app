@@ -2489,7 +2489,25 @@ impl Session<'_> {
         if let Some(text) = self.text.as_mut() {
             text.webhooks(pin, &event["channels"]);
         }
+        self.listed();
         Ok(())
+    }
+
+    /// The channel list was read and is whole: only its channels can have a
+    /// webhook.
+    fn rooms(&mut self) {
+        if let Some(text) = self.text.as_mut() {
+            text.rooms(&self.view.channels);
+        }
+        self.listed();
+    }
+
+    /// Puts channels that got a webhook in the Server log.
+    fn listed(&mut self) {
+        let new = (self.text.as_ref()).map_or_else(Vec::new, |t| t.listed());
+        for channel in new {
+            self.moderation.log_webhook_listed(&mut self.view, &channel);
+        }
     }
 
     /// Hand a roster to the engine once every member's key is pinned.
@@ -2605,7 +2623,6 @@ impl Session<'_> {
                         | "history"
                         | "roles"
                         | "overrides"
-                        | "channels"
                         | "presence"
                 ))
         {
@@ -3023,6 +3040,7 @@ impl Session<'_> {
                     Ok(rows) => {
                         self.settling = None;
                         self.view.channels = rows.into();
+                        self.rooms();
                     }
                     // Hide the previous view until the set is consistent.
                     Err(_) => {
@@ -3191,14 +3209,17 @@ impl Connected {
             (Some(device), Some(pins)) => {
                 let (text, view) = crate::text::Text::start(crate::text::Setup {
                     media: self.media.clone(),
-                    device: device.bundle.device_id.clone(),
+                    keys: std::sync::Arc::new(crate::e2ee::Protected {
+                        device: device.bundle.device_id.clone(),
+                        credential: zeroize::Zeroizing::new(device.credential.clone()),
+                    }),
                     credential: zeroize::Zeroizing::new(device.credential.clone()),
                     me,
                     server: server.clone(),
                     address: pins.server().to_owned(),
                     profile: self.profile.clone(),
                     trust: pins.trust(),
-                    secrets: std::mem::take(&mut self.epochs),
+                    kept: std::mem::take(&mut self.epochs),
                     control: control.clone(),
                     text: text_tx,
                 });
@@ -3300,15 +3321,7 @@ impl Connected {
             if let Some(text) = session.text.as_mut()
                 && matches!(
                     event["event"].as_str(),
-                    Some(
-                        "roles"
-                            | "presence"
-                            | "overrides"
-                            | "channels"
-                            | "history"
-                            | "read"
-                            | "reads"
-                    )
+                    Some("roles" | "presence" | "overrides" | "history" | "read" | "reads")
                 )
             {
                 text.event(event.clone());
@@ -3358,6 +3371,7 @@ impl Connected {
             .moderation
             .log_start(&mut session.view, session.hello, self.log.take());
         // After the log starts, which may have something to say of it.
+        session.rooms();
         if let Some(event) = session.hello.get("webhooks").cloned() {
             session.webhooks(&event)?;
         }

@@ -122,8 +122,8 @@ pub struct Connected {
     /// In: mute and deafen to keep after a lost connection. Out: as they
     /// were when this session ended. Nobody comes back talking after a drop.
     pub(crate) kept: Option<(bool, bool)>,
-    /// Text epoch secrets this computer holds for the account.
-    pub(crate) epochs: std::collections::HashMap<(String, u64), crate::e2ee::Secret>,
+    /// What text has kept on this computer for the account.
+    pub(crate) epochs: crate::text::Kept,
     /// In: the Server log of the last session of this feed, to carry on.
     /// Out: this session's, when it ended.
     pub(crate) log: Option<crate::moderation::Carried>,

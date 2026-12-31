@@ -209,7 +209,7 @@ impl ServerLog {
 pub(super) const RECONNECTING: &str = "sync";
 
 /// Every icon a line has, for reading saved ones back.
-const ICONS: [&str; 20] = [
+const ICONS: [&str; 21] = [
     "block",
     "devices",
     "folder",
@@ -229,6 +229,7 @@ const ICONS: [&str; 20] = [
     RECONNECTING,
     "update",
     "volume_off",
+    "webhook",
     "wifi_off",
 ];
 
@@ -596,6 +597,14 @@ impl Moderation {
         };
         view.board.log.push(kind, icon, change);
         true
+    }
+
+    /// The server lists a channel as having a webhook, and so gets its text
+    /// keys. Said each time, or one listed for a moment would leave no trace.
+    pub(crate) fn log_webhook_listed(&mut self, view: &mut View, channel: &str) {
+        let name = clean(channel_name(&view.channels, channel).unwrap_or("a channel"));
+        let line = format!("Webhooks can post in {name}, so this server can read its messages");
+        view.board.log.push(LogKind::Server, "webhook", line);
     }
 
     /// The server presents another webhook device than the one pinned here:

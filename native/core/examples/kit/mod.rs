@@ -177,11 +177,16 @@ pub fn member(view: &View, id: u64) -> Option<&Member> {
 /// Tells the script to do something, and waits until it has.
 pub async fn please(what: &str) {
     println!("{what}");
+    answer().await;
+}
+
+/// The script's next line.
+pub async fn answer() -> String {
     tokio::task::spawn_blocking(|| io::stdin().lock().lines().next())
         .await
         .unwrap()
         .expect("an answer")
-        .expect("stdin");
+        .expect("stdin")
 }
 
 /// The fixture is the first line of stdin.
