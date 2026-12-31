@@ -3,6 +3,7 @@
 //! screen that shows one server, All servers or the bookmark manager; the
 //! voice bar shown on every screen; and the voice tabs of Settings.
 pub mod bookmarks;
+pub mod bots;
 pub mod browse;
 pub mod channel_form;
 pub mod channels;

@@ -2849,10 +2849,14 @@ impl Chat {
         }
         let author_id = m.author_id;
         let author_name = m.author.clone();
-        let person = Person {
+        let mut person = Person {
             avatar: picture.clone(),
             ..super::status::person(&self.session, &view, author_id, &m.author, cx)
         };
+        if m.kind == AuthorKind::Bot && person.bot.is_none() {
+            person.bot = Some(Default::default());
+            person.status = Some("Not in this server any more".into());
+        }
         let time = invid_core::local_time::clock_time((m.created_at / 1000) as i64);
         let day = invid_core::local_time::day_label((m.created_at / 1000) as i64);
         let new_day = prev.is_none_or(|p| {

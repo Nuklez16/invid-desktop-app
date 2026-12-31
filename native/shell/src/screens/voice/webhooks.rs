@@ -2,6 +2,7 @@
 //! just made, and lists, changes and deletes those there are.
 use super::{
     bookmarks::card,
+    bots::BotEditor,
     invites::channel_name,
     model,
     screen::{ConfirmRun, VoiceScreen, field_label},
@@ -158,6 +159,8 @@ pub struct WebhookEditor {
     made: Option<Made>,
     /// The address of `made`, to select and copy.
     address: Entity<TextField>,
+    /// It is hidden until this is set.
+    revealed: bool,
     edit: Option<Edit>,
     /// Channels with webhooks in the list that were gone when it was last
     /// asked for because of that.
@@ -185,6 +188,7 @@ impl WebhookEditor {
             TextField::new(cx)
                 .chrome(FieldChrome::Large)
                 .label("Webhook address")
+                .secret()
                 .read_only()
         });
         let this = Self {
@@ -197,6 +201,7 @@ impl WebhookEditor {
             soon: None,
             made: None,
             address,
+            revealed: false,
             edit: None,
             missing: Vec::new(),
         };
@@ -349,9 +354,19 @@ impl WebhookEditor {
 
     /// Shows the address of a webhook, in place of the form.
     pub(super) fn show_made(&mut self, made: Made, cx: &mut Context<Self>) {
+        self.reveal(false, cx);
         self.made = Some(made);
         self.show_address(cx);
         cx.emit(WebhookEvent::Shown);
+        cx.notify();
+    }
+
+    fn reveal(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.revealed = on;
+        self.address.update(cx, |f, cx| {
+            f.set_revealed(on, cx);
+            f.show_start(cx);
+        });
         cx.notify();
     }
 
@@ -371,7 +386,7 @@ impl WebhookEditor {
     fn done(&mut self, cx: &mut Context<Self>) {
         self.made = None;
         self.show_address(cx);
-        cx.notify();
+        self.reveal(false, cx);
     }
 
     /// Sets what is waited for. Its form can't be changed meanwhile, as an
@@ -655,6 +670,10 @@ impl WebhookEditor {
                         .items_center()
                         .gap(sp(8.))
                         .child(div().flex_1().min_w_0().child(self.address.clone()))
+                        .child(
+                            reveal_button("vwebhook-reveal", "address", self.revealed)
+                                .on_click(cx.listener(|t, _, _, cx| t.reveal(!t.revealed, cx))),
+                        )
                         .child(
                             Button::new("vwebhook-copy", "Copy")
                                 .primary()
@@ -953,11 +972,21 @@ impl WebhookEditor {
     }
 }
 
-fn meta(text: impl Into<SharedString>) -> gpui::Div {
+pub(super) fn meta(text: impl Into<SharedString>) -> gpui::Div {
     div()
         .text_size(theme::TEXT_META)
         .text_color(theme::TEXT_3)
         .child(text.into())
+}
+
+/// Shows or hides a secret in the field beside it, hidden until asked for as
+/// the window may be shared. The caller says what a press does.
+pub(super) fn reveal_button(id: &'static str, what: &str, revealed: bool) -> IconButton {
+    let (icon, label) = match revealed {
+        true => ("visibility_off", format!("Hide {what}")),
+        false => ("visibility", format!("Reveal {what}")),
+    };
+    IconButton::new(id, icon, label).medium()
 }
 
 impl Render for WebhookEditor {
@@ -989,16 +1018,25 @@ impl Render for WebhookEditor {
     }
 }
 
-/// Asks for the list again now and then, for as long as this is kept, when
-/// the page can be seen.
-pub(super) fn watch(editor: &Entity<WebhookEditor>, cx: &mut Context<VoiceScreen>) -> Task<()> {
-    let editor = editor.downgrade();
+/// Asks for the lists again now and then where they are wanting, for as long
+/// as this is kept, when the page can be seen.
+pub(super) fn watch(
+    hooks: Option<&Entity<WebhookEditor>>,
+    bots: Option<&Entity<BotEditor>>,
+    cx: &mut Context<VoiceScreen>,
+) -> Task<()> {
+    let (hooks, bots) = (hooks.map(Entity::downgrade), bots.map(Entity::downgrade));
     cx.spawn(async move |screen, cx| {
         loop {
             cx.background_executor().timer(AGAIN).await;
             let there = screen.update(cx, |screen, cx| {
                 if screen.on_top(cx) {
-                    let _ = editor.update(cx, |e, cx| e.again(cx));
+                    if let Some(hooks) = hooks.as_ref().and_then(|h| h.upgrade()) {
+                        hooks.read(cx).again(cx);
+                    }
+                    if let Some(bots) = bots.as_ref().and_then(|b| b.upgrade()) {
+                        bots.read(cx).again(cx);
+                    }
                 }
             });
             if there.is_err() {
