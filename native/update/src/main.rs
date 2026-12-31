@@ -1,4 +1,4 @@
-use invid_update::{Package, verify};
+use invid_update::{Bot, Package, verify, verify_bot};
 use std::{
     env, fs,
     io::{self, Read},
@@ -8,13 +8,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
     let [kind, version, path] = args.as_slice() else {
         return Err("Expected package kind, version and path".into());
-    };
-    let package = match kind.as_str() {
-        "windows" => Package::Windows,
-        "appimage" => Package::AppImage,
-        "deb" => Package::Deb,
-        "rpm" => Package::Rpm,
-        _ => return Err("Unknown package kind".into()),
     };
     fn read(path: &str, max: u64) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
@@ -27,12 +20,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(bytes)
     }
     let sig = read(&format!("{path}.sig"), 16384)?;
-    if !verify(
-        &read(path, 512 * 1024 * 1024)?,
-        std::str::from_utf8(&sig)?,
-        version,
-        package,
-    ) {
+    let sig = std::str::from_utf8(&sig)?;
+    let data = read(path, 512 * 1024 * 1024)?;
+    let verified = match kind.as_str() {
+        "windows" => verify(&data, sig, version, Package::Windows),
+        "appimage" => verify(&data, sig, version, Package::AppImage),
+        "deb" => verify(&data, sig, version, Package::Deb),
+        "rpm" => verify(&data, sig, version, Package::Rpm),
+        "bot-linux" => verify_bot(&data, sig, version, Bot::Linux),
+        "bot-windows" => verify_bot(&data, sig, version, Bot::Windows),
+        _ => return Err("Unknown package kind".into()),
+    };
+    if !verified {
         return Err("Package signature, signed version or platform mismatch".into());
     }
     Ok(())
