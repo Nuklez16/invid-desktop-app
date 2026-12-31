@@ -359,7 +359,8 @@ fn has_text(m: &Message) -> bool {
         if m.embeds.is_empty() || !body.trim().is_empty())
 }
 
-/// What the header of a channel with a webhook says of it.
+/// What the header of a channel with a webhook says of it. Integrations
+/// says the same of such channels (`webhooks::READS`).
 const WEBHOOK_NOTICE: &str =
     "Webhooks can post here, so this server can read this channel's messages.";
 /// What it says when the server's webhook device isn't the one first seen.

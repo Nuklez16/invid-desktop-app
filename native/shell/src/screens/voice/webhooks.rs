@@ -30,12 +30,23 @@ use std::time::Duration;
 /// channel's key: the server doesn't say when it has come.
 const AGAIN: Duration = Duration::from_secs(10);
 
+/// When it is asked for after a webhook was made or moved: this app gives
+/// the server the channel's key at once, so it is ready in a moment.
+const SOON: [Duration; 4] = [
+    Duration::from_secs(1),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(3),
+];
+
 /// How long an answer is waited for.
 const PATIENCE: Duration = Duration::from_secs(20);
 
 const CHOOSE: &str = "Choose a channel";
-const READS: &str = "This server encrypts the messages a webhook posts, so it can read what is written in a channel that has one.";
-const NO_PORT: &str = "This server doesn't take messages from other programs yet. Whoever runs it has to turn on the integrations port in the web panel.";
+/// As the header of such a channel says it (`chat::WEBHOOK_NOTICE`).
+const READS: &str =
+    "When webhooks can post in a channel, this server can read that channel's messages.";
+const NO_PORT: &str = "This server doesn't take messages from other programs yet. Whoever runs it has to set the webhook port in the web panel.";
 const WAITING: &str = "Waiting for the channel's key";
 const WAITING_WHY: &str =
     "It can post once someone who uses an up-to-date app is online and can see the channel.";
@@ -141,6 +152,8 @@ pub struct WebhookEditor {
     /// Only the webhooks of this channel are listed, whose menu opened this.
     only: Option<String>,
     waiting: Option<Waiting>,
+    /// Asks for the list a few times after a webhook was made or moved.
+    soon: Option<Task<()>>,
     /// The only copy the app keeps, until Done or until the page is left.
     made: Option<Made>,
     /// The address of `made`, to select and copy.
@@ -181,6 +194,7 @@ impl WebhookEditor {
             channel: None,
             only: None,
             waiting: None,
+            soon: None,
             made: None,
             address,
             edit: None,
@@ -239,6 +253,18 @@ impl WebhookEditor {
         }
     }
 
+    /// The first looks at whether a webhook just made or moved is ready.
+    fn look_soon(&mut self, cx: &mut Context<Self>) {
+        self.soon = Some(cx.spawn(async move |this, cx| {
+            for wait in SOON {
+                cx.background_executor().timer(wait).await;
+                if this.update(cx, |this, cx| this.again(cx)).is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+
     /// The section is left: an address shown goes, and so does one that is
     /// still to come.
     pub(super) fn leave(&mut self, cx: &mut Context<Self>) {
@@ -247,6 +273,7 @@ impl WebhookEditor {
         if (self.waiting.as_ref()).is_some_and(|w| w.kind != Kind::UpdateWebhook) {
             self.set_waiting(None, cx);
         }
+        self.soon = None;
         self.done(cx);
     }
 
@@ -261,6 +288,9 @@ impl WebhookEditor {
             self.set_waiting(None, cx);
             let server = self.server.clone();
             let made = (self.session).update(cx, |s, _| s.take_webhook(&server, number));
+            if ok && kind != Kind::RegenerateWebhook {
+                self.look_soon(cx);
+            }
             match kind {
                 Kind::UpdateWebhook if ok => self.edit = None,
                 Kind::CreateWebhook | Kind::RegenerateWebhook if ok => {
@@ -1252,15 +1282,15 @@ mod tests {
         made(&screen, second, 9, cx);
         let id = (1_u64 << 52) + 9;
         let at = |host: &str, port: u16| format!("https://{host}:{port}/api/webhooks/{id}/{TOKEN}");
-        assert_eq!(shown(cx), at("voice.example.com", 9988));
+        assert_eq!(shown(cx), at("voice.example.com", 9989));
         editor.read_with(cx, |e, cx| assert_eq!(e.name.read(cx).value(), ""));
         // The port changes, goes and comes back.
         say(&screen, cx, |v| v.community.integrations_port = Some(8443));
         assert_eq!(shown(cx), at("voice.example.com", 8443));
         say(&screen, cx, |v| v.community.integrations_port = None);
         assert_eq!(shown(cx), "");
-        say(&screen, cx, |v| v.community.integrations_port = Some(9988));
-        assert_eq!(shown(cx), at("voice.example.com", 9988));
+        say(&screen, cx, |v| v.community.integrations_port = Some(9989));
+        assert_eq!(shown(cx), at("voice.example.com", 9989));
         // Deleted, here or by someone else: its address goes.
         say(&screen, cx, |v| {
             v.community.webhooks.as_mut().unwrap().pop();
@@ -1641,5 +1671,40 @@ mod tests {
         });
         wait(cx);
         assert_eq!(sent(&screen, "list webhooks", cx), 4);
+    }
+
+    #[gpui::test]
+    fn a_webhook_just_made_is_looked_at_within_seconds(cx: &mut TestAppContext) {
+        let (screen, editor, cx) = open("server-settings-webhooks", "alerts", cx);
+        // Every other one is ready, so only the new one is waited for.
+        let ready = |cx: &mut VisualTestContext| {
+            say(&screen, cx, |v| {
+                for w in v.community.webhooks.iter_mut().flatten() {
+                    w.ready = true;
+                }
+            })
+        };
+        let wait = |cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        };
+        ready(cx);
+        let number = create(&screen, &editor, cx);
+        made(&screen, number, 9, cx);
+        say(&screen, cx, |v| {
+            let list = v.community.webhooks.as_mut().unwrap();
+            list.last_mut().unwrap().ready = false;
+        });
+        let before = sent(&screen, "list webhooks", cx);
+        wait(cx);
+        assert_eq!(sent(&screen, "list webhooks", cx), before + 1);
+        wait(cx);
+        assert_eq!(sent(&screen, "list webhooks", cx), before + 2);
+        // Once it is ready, no more.
+        ready(cx);
+        for _ in 0..8 {
+            wait(cx);
+        }
+        assert_eq!(sent(&screen, "list webhooks", cx), before + 2);
     }
 }
