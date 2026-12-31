@@ -58,7 +58,7 @@ await run({ program, probe, whole: true, permission: "text.manage", clients: [11
     assert.deepEqual(said, { status: 204, text: "" });
     assert.deepEqual(given(server), [[news, 1]]);
   }],
-  ["Opened", "A post made with curl was sealed by the server and verified by another member, with its name, tag and embed"],
+  ["Opened", "With two people's messages in the channel, a post made with curl was sealed by the server and verified by another member, with its name, tag and embed"],
   ["Post to Fresh", async (server, at) => {
     const [news, fresh] = server.texts;
     assert.equal(curl(server, at, { content: "first" }).status, 204);

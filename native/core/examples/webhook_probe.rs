@@ -99,6 +99,17 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     }
     open(&mut reader, news).await?;
     assert!(!reader.view.text.webhook_reads);
+    // Someone else has written there too: the server tries the key it is
+    // given on that, and has to find that it opens it.
+    reader.feed.voice(Command::SendText {
+        channel: news.clone(),
+        body: "me too".into(),
+    });
+    maker
+        .until("the other's message", 60, |v| {
+            v.text.messages.iter().any(|m| says(m, "me too"))
+        })
+        .await?;
 
     // The port is off: the webhook is made all the same.
     let made = create(&mut maker, 1, news).await?;
