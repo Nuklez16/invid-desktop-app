@@ -249,6 +249,10 @@ _Avoid_: Key version, generation, session key
 A **Device** that belongs to a **Voice server** itself. The server's operator may turn it on so that newcomers can read older text history without waiting for a member. While it is on, that operator can read the server's text history.
 _Avoid_: Server key, escrow, backup device
 
+**Webhook device**:
+The server's own **Device** that seals and signs what **Webhooks** post. It is given the newest text key of each **Channel** with a webhook, so the server can read what is said there under it, and of nothing else. The app pins it on first sight and accepts no other for that server.
+_Avoid_: Bot device, server key
+
 **Not encrypted**:
 The label on a message or file from before a **Voice server** encrypted end to end. Nothing new is ever sent this way.
 _Avoid_: Plain, insecure, legacy
