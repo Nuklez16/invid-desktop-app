@@ -8095,6 +8095,7 @@ mod tests {
     ) -> invid_core::text::Message {
         let mut m = super::super::fixtures::message(81, (1 << 52, "Builds"), body, 0, false);
         let picture = invid_core::text::PictureSlot {
+            name: "p0".into(),
             id: Some("att_picture".into()),
             mime: "image/png".into(),
             size: Some(size),
@@ -8142,7 +8143,7 @@ mod tests {
             (u32::MAX, u32::MAX),
         ] {
             change(&chat, cx, |v| {
-                let embeds = serde_json::json!([{"image": {"url": "https://a.example/p.png", "picture": 0}}]);
+                let embeds = serde_json::json!([{"image": {"url": "https://a.example/p.png", "picture": "p0"}}]);
                 v.text.messages = Arc::new(vec![hooked("", embeds, size)]);
             });
             frame(cx);

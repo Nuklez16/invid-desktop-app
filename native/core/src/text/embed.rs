@@ -16,9 +16,9 @@
 //!
 //! A picture is never fetched from its address: the server does that and
 //! delivers it with the message ([`PictureSlot`]). An embed names one by its
-//! number in the message's `pictures`: `"image": {"url": …, "picture": 0}`,
-//! `"thumbnail"` alike, and `"icon"` beside `"icon_url"` in `"author"` and
-//! `"footer"`.
+//! `id` in the message's `pictures`: `"image": {"url": …, "picture": id}`,
+//! `"thumbnail"` alike, and `"icon_picture"` beside `"icon_url"` in
+//! `"author"` and `"footer"`.
 use super::{AuthorKind, Content, Message, markup};
 use serde_json::{Map, Value};
 
@@ -98,6 +98,9 @@ pub struct EmbedPicture {
 /// couldn't. Drawn with `voice::Command::media` at [`picture_index`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PictureSlot {
+    /// What the message calls it: its embeds and its webhook's `avatar` name
+    /// a picture by this.
+    pub name: String,
     /// What the server keeps it as, like an attachment. None: not delivered.
     pub id: Option<String>,
     /// Empty when it isn't known: the bytes then say.
@@ -146,14 +149,14 @@ impl Embed {
             || self.thumbnail.is_some()
     }
 
-    fn parse(value: &Value, pictures: usize) -> Result<Self, WrongType> {
+    fn parse(value: &Value, pictures: &[PictureSlot]) -> Result<Self, WrongType> {
         let o = value.as_object().ok_or(WrongType)?;
         let author = object(o, "author")?
             .map(|a| {
                 Ok(line(a, "name", MAX_AUTHOR)?.map(|name| EmbedAuthor {
                     name,
                     url: address(a, "url"),
-                    icon: picture(a, "icon_url", "icon", pictures),
+                    icon: picture(a, "icon_url", "icon_picture", pictures),
                 }))
             })
             .transpose()?
@@ -162,7 +165,7 @@ impl Embed {
             .map(|f| {
                 Ok(line(f, "text", MAX_FOOTER)?.map(|text| EmbedFooter {
                     text,
-                    icon: picture(f, "icon_url", "icon", pictures),
+                    icon: picture(f, "icon_url", "icon_picture", pictures),
                 }))
             })
             .transpose()?
@@ -196,8 +199,8 @@ impl Embed {
 }
 
 /// The embeds in `value`, a payload's `embeds`, within the limits. They may
-/// name any of the message's `pictures`, as many as there are.
-pub fn parse(value: &Value, pictures: usize) -> Vec<Embed> {
+/// name any of the message's `pictures`.
+pub fn parse(value: &Value, pictures: &[PictureSlot]) -> Vec<Embed> {
     let mut left = MAX_CHARACTERS;
     (value.as_array().into_iter().flatten())
         .take(MAX_EMBEDS)
@@ -214,18 +217,15 @@ impl Message {
     /// Makes this a webhook's message, from what its opened and verified
     /// plaintext holds: `webhook` (`{"name", "avatar"}`, the name and
     /// picture it was posted under) and `embeds`. `pictures` are the ones
-    /// the message really has, in the plaintext's order, an empty slot for
-    /// each that is missing. The avatar is one's number, or the path of the
-    /// picture the server has for the webhook.
+    /// the message really has, in the plaintext's order, one with no `id`
+    /// for each that is missing. The avatar is one's name, or null for the
+    /// webhook's own picture.
     pub fn set_webhook(&mut self, webhook: &Value, embeds: &Value, pictures: Vec<PictureSlot>) {
         self.kind = AuthorKind::Webhook;
         self.shown_name = name(webhook["name"].as_str().unwrap_or_default());
         self.author = name(&self.author).unwrap_or_else(|| "Webhook".into());
         self.set_embeds(embeds, pictures);
-        self.shown_picture = slot(&webhook["avatar"], self.pictures.len());
-        if let Some(path) = (webhook["avatar"].as_str()).and_then(crate::avatars::avatar_path) {
-            self.author_avatar = Some(path);
-        }
+        self.shown_picture = slot(&webhook["avatar"], &self.pictures);
     }
 
     /// The embeds and pictures of a webhook's or bot's message, as
@@ -233,7 +233,7 @@ impl Message {
     /// body is made fit to show too.
     pub fn set_embeds(&mut self, embeds: &Value, mut pictures: Vec<PictureSlot>) {
         pictures.truncate(MAX_PICTURES);
-        self.embeds = parse(embeds, pictures.len());
+        self.embeds = parse(embeds, &pictures);
         self.pictures = pictures;
         if let Content::Text { body, .. } | Content::Unencrypted(body) = &mut self.content {
             *body = shown_lines(body);
@@ -302,7 +302,7 @@ fn shown_lines(raw: &str) -> String {
 
 /// A webhook's name on one line, with nothing invisible in it; None when
 /// that leaves nothing.
-fn name(raw: &str) -> Option<String> {
+pub(super) fn name(raw: &str) -> Option<String> {
     let clean = crate::community::clean_name(&crate::inbox::display_text(raw, usize::MAX));
     let name: String = clean.chars().take(MAX_NAME).collect();
     let name = name.trim();
@@ -339,21 +339,20 @@ fn address(o: &Map<String, Value>, key: &str) -> Option<String> {
     o.get(key)?.as_str().and_then(markup::web_address)
 }
 
-fn slot(value: &Value, pictures: usize) -> Option<usize> {
-    (value.as_u64())
-        .and_then(|n| usize::try_from(n).ok())
-        .filter(|n| *n < pictures)
+fn slot(value: &Value, pictures: &[PictureSlot]) -> Option<usize> {
+    let name = value.as_str()?;
+    pictures.iter().position(|p| p.name == name)
 }
 
 fn picture(
     o: &Map<String, Value>,
     url: &str,
-    number: &str,
-    pictures: usize,
+    name: &str,
+    pictures: &[PictureSlot],
 ) -> Option<EmbedPicture> {
     let picture = EmbedPicture {
         url: address(o, url),
-        slot: o.get(number).and_then(|n| slot(n, pictures)),
+        slot: o.get(name).and_then(|n| slot(n, pictures)),
     };
     (picture.url.is_some() || picture.slot.is_some()).then_some(picture)
 }
@@ -375,8 +374,18 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Pictures named p0, p1, and so on.
+    fn slots(n: usize) -> Vec<PictureSlot> {
+        (0..n)
+            .map(|n| PictureSlot {
+                name: format!("p{n}"),
+                ..Default::default()
+            })
+            .collect()
+    }
+
     fn one(value: Value) -> Embed {
-        let mut all = parse(&json!([value]), 3);
+        let mut all = parse(&json!([value]), &slots(3));
         assert_eq!(all.len(), 1);
         all.remove(0)
     }
@@ -390,14 +399,14 @@ mod tests {
             "url": "https://ci.example.com/run/7",
             "color": 0x2ecc71,
             "timestamp": "2026-12-31T10:00:00.000Z",
-            "author": {"name": "CI", "url": "https://ci.example.com", "icon_url": "https://ci.example.com/i.png", "icon": 0},
+            "author": {"name": "CI", "url": "https://ci.example.com", "icon_url": "https://ci.example.com/i.png", "icon_picture": "p0"},
             "footer": {"text": "Runner 3", "icon_url": "http://ci.example.com/f.png"},
             "fields": [
                 {"name": "Branch", "value": "develop", "inline": true},
                 {"name": "Notes", "value": "one\ntwo"},
             ],
-            "image": {"url": "https://ci.example.com/graph.png", "picture": 2},
-            "thumbnail": {"picture": 1},
+            "image": {"url": "https://ci.example.com/graph.png", "picture": "p2"},
+            "thumbnail": {"picture": "p1"},
         }));
         let picture = |url: Option<&str>, slot| {
             Some(EmbedPicture {
@@ -473,19 +482,19 @@ mod tests {
         let fields = vec![json!({"name": "n", "value": "v"}); 30];
         assert_eq!(one(json!({"fields": fields})).fields.len(), MAX_FIELDS);
         let embeds = vec![json!({"title": "t"}); 12];
-        assert_eq!(parse(&json!(embeds), 0).len(), MAX_EMBEDS);
+        assert_eq!(parse(&json!(embeds), &[]).len(), MAX_EMBEDS);
     }
 
     #[test]
     fn embeds_past_the_characters_of_a_message_are_left_out() {
         let e = |n: usize| json!({"description": "d".repeat(n)});
-        assert_eq!(parse(&json!([e(3000), e(3000)]), 0).len(), 2);
+        assert_eq!(parse(&json!([e(3000), e(3000)]), &[]).len(), 2);
         // From the first that passes it, even if a later one would fit.
-        assert_eq!(parse(&json!([e(3000), e(3001), e(1)]), 0).len(), 1);
+        assert_eq!(parse(&json!([e(3000), e(3001), e(1)]), &[]).len(), 1);
         // One alone may be too long, all of its texts within their limits.
         let field = json!({"name": "n", "value": "v".repeat(1000)});
         let alone = json!([{"description": "d".repeat(4000), "fields": [field, field, field]}]);
-        assert!(parse(&alone, 0).is_empty());
+        assert!(parse(&alone, &[]).is_empty());
     }
 
     #[test]
@@ -507,12 +516,12 @@ mod tests {
             json!({"title": "  ", "color": 5, "url": "https://example.com"}),
             json!({"image": {"url": "file:///etc/passwd"}}),
         ] {
-            let all = parse(&json!([wrong, {"title": "kept"}]), 0);
+            let all = parse(&json!([wrong, {"title": "kept"}]), &[]);
             assert_eq!(all.len(), 1, "{wrong}");
             assert_eq!(all[0].title.as_deref(), Some("kept"));
         }
-        assert!(parse(&json!({"title": "not a list"}), 0).is_empty());
-        assert!(parse(&Value::Null, 0).is_empty());
+        assert!(parse(&json!({"title": "not a list"}), &[]).is_empty());
+        assert!(parse(&Value::Null, &[]).is_empty());
         // Absent and null are the same.
         assert_eq!(
             one(json!({"title": "t", "color": null, "fields": null, "author": null})),
@@ -546,11 +555,11 @@ mod tests {
     }
 
     #[test]
-    fn odd_colours_times_and_picture_numbers_are_left_out() {
+    fn odd_colours_times_and_picture_names_are_left_out() {
         let e = one(json!({
             "title": "t", "color": 0x100_0000, "timestamp": "yesterday",
-            "image": {"url": "https://example.com/a.png", "picture": 3},
-            "thumbnail": {"picture": -1},
+            "image": {"url": "https://example.com/a.png", "picture": "p3"},
+            "thumbnail": {"picture": 0},
         }));
         assert_eq!((e.colour, e.timestamp), (None, None));
         assert_eq!(e.image.unwrap().slot, None);
@@ -583,10 +592,10 @@ mod tests {
     fn a_webhook_puts_its_name_and_picture_on_its_message() {
         let mut m = message("");
         assert_eq!(m.kind, AuthorKind::Person);
-        let slots = vec![PictureSlot::default(); 2];
+        let slots = slots(2);
         m.set_webhook(
-            &json!({"name": " Deploy\nbot ", "avatar": 1}),
-            &json!([{"title": "Done", "thumbnail": {"picture": 0}}]),
+            &json!({"name": " Deploy\nbot ", "avatar": "p1"}),
+            &json!([{"title": "Done", "thumbnail": {"picture": "p0"}}]),
             slots.clone(),
         );
         assert_eq!(m.kind, AuthorKind::Webhook);
@@ -595,7 +604,11 @@ mod tests {
         assert_eq!(m.pictures, slots);
         assert_eq!(m.embeds[0].thumbnail.as_ref().unwrap().slot, Some(0));
         // Without a name of its own it has the webhook's.
-        m.set_webhook(&json!({"name": "", "avatar": 2}), &Value::Null, Vec::new());
+        m.set_webhook(
+            &json!({"name": "", "avatar": "p2"}),
+            &Value::Null,
+            Vec::new(),
+        );
         assert_eq!((m.shown_name, m.shown_picture), (None, None));
         assert!(m.embeds.is_empty() && m.pictures.is_empty());
     }

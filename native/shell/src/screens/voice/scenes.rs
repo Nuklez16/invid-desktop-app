@@ -519,7 +519,8 @@ fn webhook_view(state: &str) -> View {
         member(ANA, "ana", Some("lobby")),
         member(BEN, "ben", Some("lobby")),
     ]);
-    let picture = |w, h| PictureSlot {
+    let picture = |name: &str, w, h| PictureSlot {
+        name: name.into(),
         id: Some("att_picture".into()),
         mime: "image/png".into(),
         size: Some((w, h)),
@@ -530,15 +531,15 @@ fn webhook_view(state: &str) -> View {
     let messages = match state {
         "voice-webhook-embed" => {
             hooked.set_webhook(
-                &json!({"name": "GitHub", "avatar": 0}),
+                &json!({"name": "GitHub", "avatar": "p0"}),
                 &json!([{
                     "color": 0x2ea043,
-                    "author": {"name": "ana", "url": "https://github.com/ana", "icon_url": "https://avatars.example.com/ana.png", "icon": 1},
+                    "author": {"name": "ana", "url": "https://github.com/ana", "icon_url": "https://avatars.example.com/ana.png", "icon_picture": "p1"},
                     "title": "[example/overlay:main] 2 new commits",
                     "url": "https://github.com/example/overlay/compare/41c0b2a...9f3d1e7",
                     "description": "[`9f3d1e7`](https://github.com/example/overlay/commit/9f3d1e7) Keep the timer's place after a resize - ana\n[`c84aa02`](https://github.com/example/overlay/commit/c84aa02) Fix **flicker** on Windows 10 - ben",
                 }]),
-                vec![picture(64, 64), picture(64, 64)],
+                vec![picture("p0", 64, 64), picture("p1", 64, 64)],
             );
             vec![ana, hooked, after]
         }
@@ -558,17 +559,21 @@ fn webhook_view(state: &str) -> View {
                         {"name": "Region", "value": "Sydney", "inline": true},
                         {"name": "What to do", "value": "> Restart the relay, or read [the guide](https://docs.example.com/memory)."},
                     ],
-                    "thumbnail": {"url": "https://grafana.example.com/logo.png", "picture": 0},
-                    "image": {"url": "https://grafana.example.com/render/7.png", "picture": 1},
+                    "thumbnail": {"url": "https://grafana.example.com/logo.png", "picture": "p0"},
+                    "image": {"url": "https://grafana.example.com/render/7.png", "picture": "p1"},
                     "footer": {"text": "Grafana 11"},
                     "timestamp": "2026-12-14T07:46:00Z",
                 }, {
                     // Its picture couldn't be fetched.
                     "title": "Disk space is back to normal",
                     "description": "voice-1 has 212 GB free.",
-                    "image": {"url": "https://grafana.example.com/render/6.png", "picture": 2},
+                    "image": {"url": "https://grafana.example.com/render/6.png", "picture": "p2"},
                 }]),
-                vec![picture(160, 160), picture(800, 300), PictureSlot::default()],
+                vec![
+                    picture("p0", 160, 160),
+                    picture("p1", 800, 300),
+                    PictureSlot { name: "p2".into(), ..Default::default() },
+                ],
             );
             vec![hooked]
         }
