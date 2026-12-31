@@ -850,9 +850,9 @@ impl WebhookEditor {
                                 Button::new(key("address"), "New address")
                                     .small()
                                     .disabled(busy || !may)
-                                    .title(match may {
-                                        true => format!("New address for {name}"),
-                                        false => "You can't send messages in this channel".into(),
+                                    .title(format!("New address for {name}"))
+                                    .when(!may, |b| {
+                                        b.why("You can't send messages in this channel")
                                     })
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         cx.emit(WebhookEvent::Regenerate(id, fresh.clone()))
