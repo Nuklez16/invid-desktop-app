@@ -255,6 +255,12 @@ with `VoiceScreen::open_server_settings(address, section, …)`. Who gets which
 section is `server_settings::sections(view)`. A name colour is chosen with
 `voice::colour::ColourField`, for roles too.
 
+Webhooks in Server settings (`voice::webhooks`): `server-settings-webhooks`
+(several, one waiting for its key), `-off` (a server that takes no posts),
+`-channel` (opened from a channel's menu, which is `-menu`), `-edit`, `-made`,
+`-made-off` and `-made-local` (the address, shown once), `-empty` and
+`-regenerate`. Open it at a channel with `VoiceScreen::open_webhooks(channel, …)`.
+
 Server passwords: `voice-connect-password` (the connect dialog asked for one,
 with saving it ticked), `voice-bookmarks-password` (one saved) and
 `voice-bookmarks-password-refused`. In `rail`, Work has unread messages and

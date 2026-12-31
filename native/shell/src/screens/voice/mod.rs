@@ -51,6 +51,7 @@ pub mod together;
 pub mod video;
 pub mod viewers;
 pub mod voice_bar;
+pub mod webhooks;
 pub mod whisper;
 
 pub use screen::VoiceScreen;
