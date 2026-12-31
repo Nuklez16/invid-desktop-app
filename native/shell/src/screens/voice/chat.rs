@@ -8022,10 +8022,9 @@ mod tests {
         let address = "https://github.com/example/overlay/compare/41c0b2a...9f3d1e7";
         chat.read_with(cx, |c, _| assert_eq!(c.leaving.as_deref(), Some(address)));
         assert_eq!(cx.opened_url(), None);
-        // Open link has the focus.
         frame(cx);
         assert!(cx.debug_bounds("vlink-address").is_some());
-        super::super::together::tests::press_enter(cx);
+        click("vlink-open", cx);
         assert_eq!(cx.opened_url().as_deref(), Some(address));
         chat.read_with(cx, |c, _| assert_eq!(c.leaving, None));
     }

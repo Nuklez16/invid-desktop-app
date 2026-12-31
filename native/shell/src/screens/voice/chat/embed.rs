@@ -461,13 +461,15 @@ impl Chat {
                     .on_click(cx.listener(move |this, _, _, cx| close(this, cx))),
             )
             .footer(
-                Button::new("vlink-open", "Open link")
-                    .primary()
-                    .track_focus(&open)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.open_url(&url);
-                        close(this, cx);
-                    })),
+                div().debug_selector(|| "vlink-open".into()).child(
+                    Button::new("vlink-open", "Open link")
+                        .primary()
+                        .track_focus(&open)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.open_url(&url);
+                            close(this, cx);
+                        })),
+                ),
             )
             .into_any_element(),
         )
