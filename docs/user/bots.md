@@ -88,6 +88,7 @@ After that no other certificate is taken, with either flag. If the server's owne
 | `--port <port>` | The local port, 7087 unless given |
 | `--listen <ip>` | The local address, 127.0.0.1 unless given |
 | `--allow-remote` | Lets `--listen` be an address that other computers can reach |
+| `--allow-host <name>` | Lets programs use this name for the computer, beside `localhost` |
 | `--config <file>` | Read settings from a file |
 | `--verbose` | Also log each request and event by its ids, never what they say |
 
@@ -108,7 +109,7 @@ A flag counts before a variable, and a variable before the file.
 
 ### The state folder
 
-It holds the bot's encryption keys and the API key, in files only your user can read. Whoever can read them can read what the bot can.
+It holds the bot's encryption keys and the API key, in files that on Linux only your user can read. On Windows that depends on the folder: see [On Windows](#on-windows). Whoever can read them can read what the bot can.
 
 - Use a folder of its own for each bot. A second `invid-bot` on the same folder is refused, and so is Invid Desktop's folder.
 - Don't copy it to another computer to run the bot twice.
@@ -119,6 +120,8 @@ It holds the bot's encryption keys and the API key, in files only your user can 
 By default only programs on the same computer can reach it, and only with the key in `api-key`. Requests from web pages are refused.
 
 `--allow-remote` with `--listen` opens it to other computers. That connection isn't encrypted, so anyone on the way can read the messages and the key, and with the key act as the bot. If your code runs elsewhere, an SSH tunnel to the local port is better: `ssh -L 7087:127.0.0.1:7087 you@computer`.
+
+Programs have to call it by an IP address or `localhost`. For any other name, such as that of a container, the answer is 403 until you add it with `--allow-host bot`, without a port. That name takes no other access away: the key is still needed.
 
 To change the key, stop `invid-bot`, delete `api-key` and start it again.
 
@@ -150,7 +153,11 @@ ExecStart=/usr/local/bin/invid-bot --server voice.example.com --state /var/lib/i
 Restart=on-failure
 RestartSec=10
 RestartPreventExitStatus=2 3 4 5 6 7 9
+UMask=0077
+LimitCORE=0
 NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
@@ -159,17 +166,29 @@ PrivateTmp=yes
 WantedBy=multi-user.target
 ```
 
-Then `sudo systemctl enable --now invid-bot`, and `journalctl -u invid-bot` shows its log. Run the bot's own code as the same user, so that it can read `/var/lib/invid-bot/api-key`. `%d` needs systemd 250 or later, which Debian 12 has.
+Then `sudo systemctl enable --now invid-bot`, and `journalctl -u invid-bot` shows its log. Run the bot's own code as the same user, so that it can read `/var/lib/invid-bot/api-key`. `LimitCORE=0` keeps a crash from leaving a dump of the program's memory, which could hold the token and the bot's keys. If you run it in another way on Linux, `ulimit -c 0` does the same.
+
+`%d` needs systemd 250 or later, which Debian 12 has.
 
 ## On Windows
 
 It is a program for a console: run it in Terminal and stop it with Ctrl-C.
 
+Keep the token and the state folder where only your account can open them. A folder such as `C:\Bots` is not that: other accounts on the computer can read what you put there, and add files. Make one in your own profile and close it to everyone else. In PowerShell:
+
 ```powershell
-.\invid-bot.exe --server voice.example.com --state C:\Bots\dice --token-file C:\Bots\dice-token.txt
+$bots = "$env:LOCALAPPDATA\InvidBots"
+mkdir $bots
+icacls $bots /inheritance:r /grant:r "${env:USERDOMAIN}\${env:USERNAME}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F"
+notepad "$bots\dice-token.txt"      # paste the token and save
+.\invid-bot.exe --server voice.example.com --state "$bots\dice" --token-file "$bots\dice-token.txt"
 ```
 
-`invid-bot` doesn't check there who can read the token's file or the state folder. Keep both in a folder that only your account can open, such as one in your user profile. To run it when nobody is signed in, use Task Scheduler with your own account.
+`icacls` leaves access to your account and to Windows itself (`S-1-5-18`), for everything made in the folder from then on. An administrator can still get in.
+
+At each start `invid-bot` looks at who may open the token's file, the state folder and `api-key`, and writes a `WARNING` to its log if that is anyone but you, Windows and the administrators. It goes on all the same, so look for it the first time. The bot's encryption keys are also sealed for your Windows account. `api-key` isn't, because your own code has to read it.
+
+Crash dumps, if you have turned them on in Windows, can hold the token and the keys. To run it when nobody is signed in, use Task Scheduler with your own account.
 
 ## When it stops
 

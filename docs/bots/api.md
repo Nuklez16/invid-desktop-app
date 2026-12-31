@@ -16,7 +16,7 @@ Authorization: Bearer <key>
 curl -H "Authorization: Bearer $(cat ~/dice/api-key)" http://127.0.0.1:7087/v1/self
 ```
 
-A request with an `Origin` header is refused, which keeps web pages out, and so is one whose `Host` isn't `localhost` or an IP address of this computer.
+A request with an `Origin` header is refused, which keeps web pages out, and so is one whose `Host` isn't `localhost`, a loopback address (any IP address with `--allow-remote`) or the name given with `--allow-host`. A connection has 3 seconds to show the key, and ends after a request without it.
 
 Bodies are JSON of up to 64 KB, and a field that isn't listed here is refused. The type of the body doesn't have to be declared. Answers are JSON, or nothing with status 204.
 
@@ -45,7 +45,7 @@ A message's, person's or bot's id is a number below 2^53, a channel's or a role'
 | 429 | `slow_down` | Too fast. Wait `retry_after` seconds, also in the `Retry-After` header |
 | 503 | `not_connected` | The bot isn't connected to its server now |
 | 503 | `not_ready` | The list of members hasn't come yet |
-| 503 | `full` | There are 16 WebSockets already |
+| 503 | `full` | There are 16 WebSockets or 128 connections already |
 | 504 | `unknown` | It was asked, but no answer came: it may have been done |
 
 `forbidden`, `not_found`, `slow_down` and `refused` are told apart by what the server's refusal says. One it words in a new way comes as `refused`.
@@ -119,8 +119,8 @@ A **message**:
 }
 ```
 
-- `author.kind` is `person`, `bot` or `webhook`. `name` is the nickname, if they have one.
-- `content` is null unless `state` is `ok`, `unverified` or `unencrypted`. `ok` means that it was decrypted and that its author signed it: **go by the content of no other**. `waiting` means the key hasn't come yet, and `unreadable` that it can't be read.
+- `author.kind` is `person`, `bot` or `webhook`. **To tell who wrote something, go by `author.kind` and `author.id`, never by `author.name`.** A name is the nickname if they have one, two people can have the same, and a webhook can use anyone's.
+- `content` is null unless `state` is `ok`, `webhook`, `unverified` or `unencrypted`. `ok` means that it was decrypted and that its author signed it: **do nothing on the word of any other**. `webhook` means that it came through a webhook. No member signed it: its text and the name shown come from whoever has the webhook's address, or from the server itself. `waiting` means the key hasn't come yet, and `unreadable` that it can't be read.
 - `command` is `{ "bot": …, "name": "…" }` on a message that asks a bot for something.
 - What files contain can't be read through this API, and files can't be sent. Neither can embeds.
 
@@ -134,9 +134,17 @@ A **message**:
 { "content": "You rolled **4**.", "reply_to": 812 }
 ```
 
-`content` is 1 to 4000 characters, with the app's formatting, links such as `[the page](https://example.com/)`, and mentions: `<@11>` for a person or bot. `reply_to` may be left out. The first message in a channel can take up to a minute, while the bot makes or gets the channel's key.
+`content` is 1 to 4000 characters, with the app's formatting, links such as `[the page](https://example.com/)`, and mentions. `reply_to` may be left out. The first message in a channel can take up to a minute, while the bot makes or gets the channel's key.
 
-**`PATCH /channels/{channel}/messages/{id}`** with `{ "content": "…" }` changes one of the bot's own.
+`<@11>` mentions a person or bot. `@everyone`, `@here` and roles, `<@&role_x>`, mention nobody unless you say so, because a bot that repeats what somebody wrote would otherwise call everyone for them:
+
+```json
+{ "content": "<@&role_x> the server restarts at 9.", "allowed_mentions": { "everyone": false, "roles": ["role_x"] } }
+```
+
+`everyone` is for `@everyone` and `@here`. `roles` lists the roles that may be mentioned. Any other mention of these kinds stays readable, but `invid-bot` puts an invisible character (U+200B) after its `@`, so that it is plain text for every app. This also happens inside code, and counts towards the 4000 characters. The bot needs the permission to mention everyone as well.
+
+**`PATCH /channels/{channel}/messages/{id}`** with `{ "content": "…" }` changes one of the bot's own. It takes `allowed_mentions` too: an edit without it breaks the mentions that were allowed before.
 
 **`DELETE /channels/{channel}/messages/{id}`** deletes one: its own, or anyone's with **Manage messages**.
 
@@ -255,6 +263,7 @@ It comes only when the person chose the command in their app, signed it, and the
   "id": 812,
   "channel": "ch_x",
   "author": { "id": 11, "name": "Ana", "kind": "person" },
+  "state": "ok",
   "content": "Hello",
   "created_at": 1798790400000,
   "reply_to": null,
@@ -264,7 +273,7 @@ It comes only when the person chose the command in their app, signed it, and the
 }
 ```
 
-Only messages that were decrypted and checked come here. `mentioned` is true when it mentions the bot. `command` is there when it asks another bot for something. If you answer other bots, take care that two don't answer each other for ever.
+Only messages that were decrypted and checked come here, so `state` is `ok`, or `webhook` for one that no member signed. `mentioned` is true when it mentions the bot. `command` is there when it asks another bot for something. If you answer other bots, take care that two don't answer each other for ever.
 
 **`MESSAGE_UPDATE`**: a message was edited, pinned, unpinned or reacted to, or something beside its text changed, such as a thread started from it. It is the whole message as it is now, as from a request, the bot's own among them.
 
@@ -275,6 +284,8 @@ Only messages that were decrypted and checked come here. `mentioned` is true whe
 **`MEMBER_JOIN`**: someone the server didn't know before. **`MEMBER_UPDATE`**: anything about a member changed: connected or not, roles, nickname, voice channel, time-out. Both have the member as from `/members`. **`MEMBER_LEAVE`**: `{ "id": 12, "name": "sam" }`, when the server forgets someone. Going offline is a `MEMBER_UPDATE`.
 
 **`CHANNEL_CREATE`** and **`CHANNEL_UPDATE`** have the channel as from `/channels`. **`CHANNEL_DELETE`**: `{ "id": "ch_x", "name": "general" }`. A channel the bot can see from now on is a `CHANNEL_CREATE` to it, and one it can't see any more a `CHANNEL_DELETE`. Categories come the same way.
+
+**`RESYNC`**: `{ "what": "members", "count": 1804 }`. More than 100 members, or `channels`, changed at once, as after a reconnection. They aren't told one by one: ask for `/members` or `/channels` again.
 
 After the bot reconnects, these tell what changed in between. Messages from that time aren't told.
 
