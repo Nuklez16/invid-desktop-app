@@ -3621,7 +3621,7 @@ impl Chat {
                                 looks.push((start + at..start + r.start, look));
                             }
                             looks.push((start + r.start..start + r.end, linked(look)));
-                            let ask = invid_core::text::markup::hides_something(&url);
+                            let ask = invid_core::text::markup::hides_something(&url, m.kind);
                             links.push((start + r.start..start + r.end, url, ask));
                             at = r.end;
                         }

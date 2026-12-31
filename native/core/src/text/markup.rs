@@ -742,10 +742,15 @@ pub(crate) fn invisible(c: char) -> bool {
     )
 }
 
-/// `url` doesn't show all that is in it, or not in its order: ask before
-/// opening it, showing its [`real_address`].
-pub fn hides_something(url: &str) -> bool {
-    url.chars().any(|c| c.is_control() || invisible(c))
+/// `url`, in a message by an author of this kind, doesn't show all that is in
+/// it, or not in its order: ask before opening it, showing its
+/// [`real_address`]. People's links may have what emoji and some scripts are
+/// written with, which is left out of this for them.
+pub fn hides_something(url: &str, by: super::AuthorKind) -> bool {
+    let misleads = |c: char| {
+        crate::e2ee::hidden_char(c) || matches!(c, '\u{200B}' | '\u{E0000}'..='\u{E007F}')
+    };
+    (url.chars()).any(|c| misleads(c) || (by != super::AuthorKind::Person && invisible(c)))
 }
 
 /// The length of the run of `byte` at the start of `text`.
@@ -2068,6 +2073,41 @@ mod tests {
             parse_with(&body, MASKED);
         }
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn only_what_misleads_is_asked_about_in_peoples_links() {
+        use super::super::AuthorKind::{Bot, Person, Webhook};
+        let asks = |c: char, by| hides_something(&format!("https://example.com/a{c}b"), by);
+        for c in [
+            '\u{7}',
+            '\u{85}',
+            '\u{61c}',
+            '\u{200b}',
+            '\u{200e}',
+            '\u{200f}',
+            '\u{202a}',
+            '\u{202e}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{e0001}',
+            '\u{e0061}',
+            '\u{e007f}',
+        ] {
+            assert!(
+                [Person, Webhook, Bot].iter().all(|by| asks(c, *by)),
+                "{c:?}"
+            );
+        }
+        for c in ['\u{fe0f}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{ad}'] {
+            assert!(
+                !asks(c, Person) && asks(c, Webhook) && asks(c, Bot),
+                "{c:?}"
+            );
+        }
+        for by in [Person, Webhook, Bot] {
+            assert!(!asks('é', by) && !asks('👩', by));
+        }
     }
 
     #[test]
