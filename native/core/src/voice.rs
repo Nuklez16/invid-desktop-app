@@ -452,6 +452,7 @@ fn caps_record(server: &crate::community::ServerInfo, whispers: bool) -> Option<
         (RECORD, NOTICE),
         (WHISPER, CAPABILITY),
         (crate::watch::TWITCH, crate::watch::TWITCH),
+        (crate::text::webhook::FEATURE, crate::text::webhook::FEATURE),
     ];
     let caps: Vec<&str> = (every.into_iter())
         .filter(|(feature, _)| server.has(feature))
@@ -2472,6 +2473,43 @@ impl Session<'_> {
         self.approve()
     }
 
+    /// The server's webhook device and the channels with a webhook: the
+    /// device is pinned when first seen, before it is relied on.
+    fn webhooks(&mut self, event: &Value) -> Result<(), Error> {
+        let Some(pins) = self.pins.as_deref_mut() else {
+            return Ok(());
+        };
+        let (pin, writes) = pins.webhook(&self.server, &event["device"]);
+        if let Some(profile) = self.profile {
+            profile.save_pins(writes).map_err(|_| Error::Credential)?;
+        }
+        if pin.changed {
+            self.moderation.log_webhook_key(&mut self.view);
+        }
+        if let Some(text) = self.text.as_mut() {
+            text.webhooks(pin, &event["channels"]);
+        }
+        self.listed();
+        Ok(())
+    }
+
+    /// The channel list was read and is whole: only its channels can have a
+    /// webhook.
+    fn rooms(&mut self) {
+        if let Some(text) = self.text.as_mut() {
+            text.rooms(&self.view.channels);
+        }
+        self.listed();
+    }
+
+    /// Puts channels that got a webhook in the Server log.
+    fn listed(&mut self) {
+        let new = (self.text.as_ref()).map_or_else(Vec::new, |t| t.listed());
+        for channel in new {
+            self.moderation.log_webhook_listed(&mut self.view, &channel);
+        }
+    }
+
     /// Hand a roster to the engine once every member's key is pinned.
     fn approve(&mut self) -> Result<(), Error> {
         let Some((event, until)) = self.roster.take() else {
@@ -2546,6 +2584,9 @@ impl Session<'_> {
             if self.text.as_mut().is_some_and(|text| text.reply(&event)) {
                 return Ok(());
             }
+            if let Some(text) = self.text.as_mut() {
+                text.webhook_answered(&event);
+            }
             if self.moderation.reply(&mut self.view, &event) {
                 return self.publish();
             }
@@ -2586,6 +2627,10 @@ impl Session<'_> {
                 ))
         {
             text.event(event.clone());
+        }
+        if event["event"] == "webhooks" {
+            self.webhooks(&event)?;
+            self.publish()?;
         }
         let reason = || event["reason"].as_str().unwrap_or("").to_owned();
         let here = |voice: &Voice| {
@@ -2995,6 +3040,7 @@ impl Session<'_> {
                     Ok(rows) => {
                         self.settling = None;
                         self.view.channels = rows.into();
+                        self.rooms();
                     }
                     // Hide the previous view until the set is consistent.
                     Err(_) => {
@@ -3163,14 +3209,17 @@ impl Connected {
             (Some(device), Some(pins)) => {
                 let (text, view) = crate::text::Text::start(crate::text::Setup {
                     media: self.media.clone(),
-                    device: device.bundle.device_id.clone(),
+                    keys: std::sync::Arc::new(crate::e2ee::Protected {
+                        device: device.bundle.device_id.clone(),
+                        credential: zeroize::Zeroizing::new(device.credential.clone()),
+                    }),
                     credential: zeroize::Zeroizing::new(device.credential.clone()),
                     me,
                     server: server.clone(),
                     address: pins.server().to_owned(),
                     profile: self.profile.clone(),
                     trust: pins.trust(),
-                    secrets: std::mem::take(&mut self.epochs),
+                    kept: std::mem::take(&mut self.epochs),
                     control: control.clone(),
                     text: text_tx,
                 });
@@ -3321,6 +3370,11 @@ impl Connected {
         session
             .moderation
             .log_start(&mut session.view, session.hello, self.log.take());
+        // After the log starts, which may have something to say of it.
+        session.rooms();
+        if let Some(event) = session.hello.get("webhooks").cloned() {
+            session.webhooks(&event)?;
+        }
         session.view.voice.server_muted =
             (session.view.members.iter()).any(|m| m.id == me && m.server_muted);
         session.away.restore(&mut session.view.voice);
@@ -3673,6 +3727,18 @@ mod tests {
         let caps = |whispers| caps_record(&server, whispers).unwrap()["caps"].clone();
         assert_eq!(caps(true), json!(["voice.red", "whisper"]));
         assert_eq!(caps(false), json!(["voice.red"]));
+    }
+
+    #[test]
+    fn webhooks_are_declared_to_a_server_that_has_them() {
+        let server = crate::community::ServerInfo {
+            features: vec!["webhook".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            caps_record(&server, false),
+            Some(json!({"op":"client.caps","caps":["webhook"]}))
+        );
     }
 
     #[test]

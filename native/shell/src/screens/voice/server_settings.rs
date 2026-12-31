@@ -10,6 +10,7 @@ use super::{
     screen::{ConfirmRun, VoiceScreen, field_label},
     server_icon::{self, IconEditor, ServerFace},
     session::{Live, VoiceSession},
+    webhooks::{self, WebhookEditor, WebhookEvent},
 };
 use crate::screens::settings::{tab_row, tab_step};
 use crate::theme::{self, sp};
@@ -19,7 +20,7 @@ use crate::ui::{
 };
 use gpui::{
     AnyElement, Context, Entity, FocusHandle, Focusable, FontWeight, IntoElement, KeyDownEvent,
-    Render, ScrollHandle, Subscription, Window, div, prelude::*,
+    Render, ScrollHandle, Subscription, Task, Window, div, prelude::*,
 };
 use invid_core::{
     community::{Kind, RENAMES, Request, ServerChange, server_name},
@@ -34,15 +35,17 @@ pub enum Section {
     Overview,
     Roles,
     Invites,
+    Integrations,
     Bans,
     Key,
 }
 
 /// In the order shown.
-const SECTIONS: [Section; 5] = [
+const SECTIONS: [Section; 6] = [
     Section::Overview,
     Section::Roles,
     Section::Invites,
+    Section::Integrations,
     Section::Bans,
     Section::Key,
 ];
@@ -53,6 +56,7 @@ impl Section {
             Self::Overview => "Overview",
             Self::Roles => "Roles",
             Self::Invites => "Invites",
+            Self::Integrations => "Integrations",
             Self::Bans => "Bans",
             Self::Key => "Privilege key",
         }
@@ -63,6 +67,7 @@ impl Section {
             Self::Overview => "tune",
             Self::Roles => "shield_person",
             Self::Invites => "person_add",
+            Self::Integrations => "webhook",
             Self::Bans => "gavel",
             Self::Key => "verified_user",
         }
@@ -79,6 +84,7 @@ pub fn may_open(view: &View) -> bool {
     [MANAGE, "role.manage", "member.ban"]
         .iter()
         .any(|key| can(view, key))
+        || webhooks::may_manage(view)
 }
 
 /// The sections this person can use, none for whom the page isn't.
@@ -94,6 +100,7 @@ pub fn sections(view: &View) -> Vec<Section> {
                 invites::may_invite(view)
                     || (view.community.server.has("invite") && can(view, MANAGE))
             }
+            Section::Integrations => webhooks::may_manage(view),
             Section::Bans => can(view, "member.ban"),
             Section::Key => !view.board.standing.admin,
         })
@@ -113,6 +120,9 @@ pub struct ServerSettings {
     side_scroll: ScrollHandle,
     pub(super) overview: Option<Entity<Overview>>,
     pub(super) invites: Option<Entity<InviteEditor>>,
+    pub(super) webhooks: Option<Entity<WebhookEditor>>,
+    /// Asks for the webhooks again, while they are on screen.
+    webhooks_watch: Option<Task<()>>,
     key: Entity<TextField>,
     _key: Subscription,
     /// The bans were asked for.
@@ -161,6 +171,14 @@ impl VoiceScreen {
             }
             cx.notify();
         });
+        // One opened again at another section, as from a channel's menu.
+        if let Some(editor) = self
+            .server_settings
+            .as_ref()
+            .and_then(|p| p.webhooks.clone())
+        {
+            editor.update(cx, |e, cx| e.leave(cx));
+        }
         self.server_settings = Some(ServerSettings {
             address: address.to_owned(),
             section,
@@ -171,6 +189,8 @@ impl VoiceScreen {
             side_scroll: ScrollHandle::new(),
             overview: None,
             invites: None,
+            webhooks: None,
+            webhooks_watch: None,
             key,
             _key: submitted,
             bans_asked: false,
@@ -194,15 +214,22 @@ impl VoiceScreen {
 
     /// Closes the page, leaving the keyboard where it is.
     pub(super) fn leave_server_settings(&mut self, cx: &mut Context<Self>) {
-        if self.server_settings.take().is_none() {
+        let Some(page) = self.server_settings.take() else {
             return;
+        };
+        if let Some(editor) = page.webhooks {
+            editor.update(cx, |e, cx| e.leave(cx));
         }
         self.roles = None;
         // What it was asking about.
         self.confirm = self.confirm.take().filter(|(_, run)| {
             !matches!(
                 run,
-                ConfirmRun::DeleteRole(_) | ConfirmRun::Unban(_) | ConfirmRun::RevokeInvite(_)
+                ConfirmRun::DeleteRole(_)
+                    | ConfirmRun::Unban(_)
+                    | ConfirmRun::RevokeInvite(_)
+                    | ConfirmRun::DeleteWebhook(_)
+                    | ConfirmRun::RegenerateWebhook(_)
             )
         });
         cx.notify();
@@ -247,6 +274,14 @@ impl VoiceScreen {
         };
         page.section = section;
         page.scroll.set_offset(Default::default());
+        page.webhooks_watch = None;
+        if let Some(editor) = page
+            .webhooks
+            .as_ref()
+            .filter(|_| section != Section::Integrations)
+        {
+            editor.update(cx, |e, cx| e.leave(cx));
+        }
         let address = page.address.clone();
         match section {
             Section::Overview => {
@@ -265,6 +300,24 @@ impl VoiceScreen {
                 Some(editor) => editor.read(cx).refresh(cx),
                 None => page.invites = Some(cx.new(|cx| InviteEditor::new(session, None, cx))),
             },
+            Section::Integrations => {
+                let editor = match &page.webhooks {
+                    Some(editor) => {
+                        editor.update(cx, |e, cx| e.refresh(cx));
+                        editor.clone()
+                    }
+                    None => {
+                        let editor = cx.new(|cx| WebhookEditor::new(session, address, cx));
+                        cx.subscribe(&editor, |this: &mut Self, _, event: &WebhookEvent, cx| {
+                            this.webhook_event(event, cx)
+                        })
+                        .detach();
+                        page.webhooks = Some(editor.clone());
+                        editor
+                    }
+                };
+                page.webhooks_watch = Some(webhooks::watch(&editor, cx));
+            }
             Section::Bans => self.sync_server_settings(cx),
             Section::Key => {}
         }
@@ -503,6 +556,13 @@ impl VoiceScreen {
                 Section::Overview => self.overview_section(),
                 Section::Roles => super::roles::section(self, true, cx),
                 Section::Invites => self.invites_section(cx),
+                Section::Integrations => div()
+                    .children(
+                        self.server_settings
+                            .as_ref()
+                            .and_then(|p| p.webhooks.clone()),
+                    )
+                    .into_any_element(),
                 Section::Bans => self.bans_section(cx),
                 Section::Key => self.key_section(cx),
             };
@@ -1073,6 +1133,8 @@ mod tests {
             (&["server.manage"], false, false, &[Overview, Key]),
             (&["role.manage"], false, true, &[Roles, Key]),
             (&["member.ban"], false, true, &[Bans, Key]),
+            (&["webhook.manage"], false, true, &[Integrations, Key]),
+            (&["webhook.manage"], false, false, &[]),
             (
                 &["role.manage", "member.ban", "invite.create"],
                 false,
@@ -1080,14 +1142,19 @@ mod tests {
                 &[Roles, Invites, Bans, Key],
             ),
             (&["*"], false, true, &SECTIONS),
-            (&["*"], true, true, &[Overview, Roles, Invites, Bans]),
+            (
+                &["*"],
+                true,
+                true,
+                &[Overview, Roles, Invites, Integrations, Bans],
+            ),
         ] {
             view.board.standing.admin = admin;
             view.board.standing.permissions = permissions.iter().map(|p| p.to_string()).collect();
             let features = &mut view.community.server.features;
-            features.retain(|f| f != "invite");
+            features.retain(|f| f != "invite" && f != "webhook");
             if invites {
-                features.push("invite".into());
+                features.extend(["invite".into(), "webhook".into()]);
             }
             assert_eq!(sections(&view), expected, "{permissions:?} {admin}");
         }

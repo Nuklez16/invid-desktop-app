@@ -425,6 +425,7 @@ impl Chat {
             },
             poll: None,
             preview: None,
+            ..Message::default()
         };
         let custom: Vec<String> = view
             .community
@@ -523,12 +524,13 @@ impl Chat {
             });
         let replying = draft.reply.and_then(|rid| {
             let original = self.messages.iter().find(|m| m.id == rid)?;
-            let words = match &original.content {
-                Content::Text { body, .. } => markup::plain(body).chars().take(160).collect(),
+            let words: String = match &original.content {
+                Content::Text { .. } => original.plain().unwrap_or_default(),
                 _ => String::new(),
             };
-            let author = view.author_name(original.author_id, &original.author);
-            Some(format!("Replying to {author}: {words}"))
+            let words: String = words.chars().take(160).collect();
+            let author = original.kind.short_name(view.message_author(original));
+            Some((author, original.kind, words))
         });
         let picture = (!grouped)
             .then(|| self.avatar(avatar_url.as_deref(), cx))
@@ -558,16 +560,26 @@ impl Chat {
             .rounded(theme::RADIUS_CONTROL)
             .border_l_2()
             .border_color(gpui::transparent_black())
-            .children(replying.map(|words| {
+            .children(replying.map(|(author, kind, words)| {
+                let tag = crate::ui::tag::Tag::for_author(kind);
+                let tagged = tag.is_some();
                 div()
+                    .flex()
+                    .items_center()
+                    .gap(theme::sp(4.))
                     .ml(theme::sp(16.))
                     .mb(theme::sp(2.))
                     .pl(theme::sp(28.))
                     .h(theme::sp(20.))
                     .text_size(theme::TEXT_META)
                     .text_color(theme::TEXT_3)
-                    .truncate()
-                    .child(words)
+                    .child(div().flex_none().child(if tagged {
+                        format!("Replying to {author}")
+                    } else {
+                        format!("Replying to {author}:")
+                    }))
+                    .children(tag.map(|tag| div().flex_none().child(tag)))
+                    .child(div().min_w_0().truncate().child(words))
             }))
             .child(
                 div()

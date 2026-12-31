@@ -99,6 +99,44 @@ pub fn picture(data: &[u8]) -> Result<Avatar, Error> {
     bounded(data, 64 * 1024 * 1024, 8192, PICTURE)
 }
 
+/// The largest file the server fetches for a webhook's message, and the most
+/// pixels one may have.
+pub(crate) const FETCHED_BYTES: usize = 2 * 1024 * 1024;
+const FETCHED_PIXELS: u64 = 20_000_000;
+
+/// How many of these pictures are decoded at once, here and in the shell.
+static DECODES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// Leave to decode a picture the server fetched, held until that is done.
+pub struct DecodeTurn(#[allow(dead_code)] tokio::sync::SemaphorePermit<'static>);
+
+/// Waits for a turn to decode one: a message brings several, and a channel
+/// may show many such messages at once.
+pub async fn decode_turn() -> DecodeTurn {
+    DecodeTurn(DECODES.acquire().await.expect("never closed"))
+}
+
+/// Whether a picture the server fetched for a webhook's message decodes as
+/// `picture` has it. Anyone who may post chooses it and the server looks at
+/// its first bytes alone, so how much it unpacks to is held down as well: by
+/// its pixels, and to a byte for each of their colours. The caller has its
+/// [`decode_turn`].
+pub(crate) fn fetched(data: &[u8]) -> Result<(), Error> {
+    use image::ImageDecoder;
+    let decoder = reader(data, FETCHED_BYTES, 8192)?
+        .into_decoder()
+        .map_err(|_| Error::Invalid)?;
+    let (width, height) = decoder.dimensions();
+    let colour = decoder.color_type();
+    if !(1..=FETCHED_PIXELS).contains(&(u64::from(width) * u64::from(height)))
+        || colour.bytes_per_pixel() > colour.channel_count()
+    {
+        return Err(Error::Invalid);
+    }
+    let image = image::DynamicImage::from_decoder(decoder);
+    image.map(drop).map_err(|_| Error::Invalid)
+}
+
 /// Decode a link preview's picture (`crate::link_preview`): up to 5 MiB
 /// and 4096 pixels a side in, scaled to at most 960 a side.
 pub(crate) fn preview_source(data: &[u8]) -> Result<Avatar, Error> {
@@ -143,6 +181,20 @@ fn bounded(data: &[u8], max_bytes: usize, max_side: u32, out: u32) -> Result<Ava
 
 /// A picture of a type read here, decoded within bounds.
 fn open(data: &[u8], max_bytes: usize, max_side: u32) -> Result<image::DynamicImage, Error> {
+    let image = reader(data, max_bytes, max_side)?
+        .decode()
+        .map_err(|_| Error::Invalid)?;
+    if image.width() == 0 || image.height() == 0 {
+        return Err(Error::Invalid);
+    }
+    Ok(image)
+}
+
+fn reader(
+    data: &[u8],
+    max_bytes: usize,
+    max_side: u32,
+) -> Result<image::ImageReader<std::io::Cursor<&[u8]>>, Error> {
     use image::{ImageFormat, ImageReader, Limits};
     if data.len() > max_bytes {
         return Err(Error::Invalid);
@@ -164,11 +216,7 @@ fn open(data: &[u8], max_bytes: usize, max_side: u32) -> Result<image::DynamicIm
     limits.max_image_height = Some(max_side);
     limits.max_alloc = Some(320 * 1024 * 1024);
     reader.limits(limits);
-    let image = reader.decode().map_err(|_| Error::Invalid)?;
-    if image.width() == 0 || image.height() == 0 {
-        return Err(Error::Invalid);
-    }
-    Ok(image)
+    Ok(reader)
 }
 
 fn pixels(image: image::DynamicImage) -> Avatar {
@@ -322,6 +370,16 @@ mod tests {
             avatar_path(&format!("/uploads/avatars/{}", "a".repeat(600))),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn only_two_fetched_pictures_are_decoded_at_once() {
+        use futures_util::FutureExt;
+        let first = decode_turn().await;
+        let _second = decode_turn().await;
+        assert!(decode_turn().now_or_never().is_none());
+        drop(first);
+        decode_turn().await;
     }
 
     fn png(w: u32, h: u32) -> Vec<u8> {

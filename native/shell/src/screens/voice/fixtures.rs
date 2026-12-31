@@ -94,6 +94,7 @@ pub fn message(
         },
         poll: None,
         preview: None,
+        ..Message::default()
     }
 }
 
@@ -578,7 +579,7 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
 }
 
 /// The states of the server rail and All servers.
-const RAIL_STATES: [&str; 26] = [
+const RAIL_STATES: [&str; 40] = [
     "voice-look",
     "voice-look-channel",
     "rail",
@@ -605,6 +606,20 @@ const RAIL_STATES: [&str; 26] = [
     "server-settings-bans",
     "server-settings-key",
     "server-settings-moderator",
+    "server-settings-webhooks",
+    "server-settings-webhooks-off",
+    "server-settings-webhooks-channel",
+    "server-settings-webhooks-edit",
+    "server-settings-webhooks-made",
+    "server-settings-webhooks-made-off",
+    "server-settings-webhooks-made-local",
+    "server-settings-webhooks-made-owner",
+    "server-settings-webhooks-blocked",
+    "server-settings-webhooks-failed",
+    "server-settings-webhooks-empty",
+    "server-settings-webhooks-unset",
+    "server-settings-webhooks-regenerate",
+    "server-settings-webhooks-menu",
 ];
 
 /// A made-up server icon in RGBA: 0 is a ring, 1 a diamond, 2 has clear
@@ -1034,6 +1049,8 @@ pub fn pointer(state: &str) -> Option<(u32, u32)> {
         "voice-bar-muted-hover" => Some(MIC_POINTER),
         // Over the code of the second message.
         "voice-code-copy" => Some((700, 360)),
+        // Over the mark in the header that says the server can read on.
+        "voice-webhook-still" => Some((419, 110)),
         _ => None,
     }
 }
@@ -1110,7 +1127,7 @@ pub(super) fn watch_view(state: &str) -> invid_core::watch::View {
 }
 
 /// The voice states the preview can show.
-pub const STATES: [&str; 58] = [
+pub const STATES: [&str; 72] = [
     "voice-watch",
     "voice-watch-queue",
     "voice-watch-viewer",
@@ -1150,6 +1167,20 @@ pub const STATES: [&str; 58] = [
     "server-settings-bans",
     "server-settings-key",
     "server-settings-moderator",
+    "server-settings-webhooks",
+    "server-settings-webhooks-off",
+    "server-settings-webhooks-channel",
+    "server-settings-webhooks-edit",
+    "server-settings-webhooks-made",
+    "server-settings-webhooks-made-off",
+    "server-settings-webhooks-made-local",
+    "server-settings-webhooks-made-owner",
+    "server-settings-webhooks-blocked",
+    "server-settings-webhooks-failed",
+    "server-settings-webhooks-empty",
+    "server-settings-webhooks-unset",
+    "server-settings-webhooks-regenerate",
+    "server-settings-webhooks-menu",
     "voice-bookmarks-icons",
     "voice-saved",
     "voice-server",

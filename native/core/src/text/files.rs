@@ -158,6 +158,21 @@ impl File {
         }
     }
 
+    /// A picture the server fetched for a webhook's message, as the sealed
+    /// message describes it.
+    pub(super) fn picture(id: &str, key: &str, iv: &str, mime: &str, size: usize) -> Self {
+        Self {
+            id: id.into(),
+            key: key.into(),
+            iv: iv.into(),
+            name: String::new(),
+            mime: mime.into(),
+            kind: "image".into(),
+            size,
+            voice: None,
+        }
+    }
+
     /// How a link preview's card names this upload as its picture.
     pub(super) fn sealed_image(&self, w: u32, h: u32) -> e2ee::SealedImage {
         e2ee::SealedImage {
@@ -196,7 +211,7 @@ impl File {
 
 /// Decrypt an attachment's bytes and check them against its signed
 /// description: size, and a signature matching its type and kind.
-fn open(file: &File, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+pub(super) fn open(file: &File, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     let key = Zeroizing::new(e2ee::unb64(&file.key, Some(32))?);
     let iv = e2ee::unb64(&file.iv, Some(12))?;
     let plain = e2ee::decrypt(key.as_slice().try_into().unwrap(), &iv, bytes, b"")?;
@@ -484,7 +499,12 @@ pub(super) fn verified(opened: &e2ee::Opened, message: &Value) -> Result<Vec<Fil
 
 // Avoid feeding remote file names, device paths or shell extensions to a file dialog.
 pub(super) fn suggestion(file: &File) -> String {
-    let ext = match file.mime.as_str() {
+    format!("attachment.{}", extension(&file.mime))
+}
+
+/// The file extension of a type that `matches` knows.
+pub(super) fn extension(mime: &str) -> &'static str {
+    match mime {
         "image/png" => "png",
         "image/jpeg" => "jpg",
         "image/gif" => "gif",
@@ -496,8 +516,7 @@ pub(super) fn suggestion(file: &File) -> String {
         "video/mp4" => "mp4",
         "video/webm" => "webm",
         _ => "bin",
-    };
-    format!("attachment.{ext}")
+    }
 }
 
 #[cfg(test)]

@@ -11,6 +11,10 @@
 //! Matching follows CommonMark's delimiter runs, with one stack per marker:
 //! each character is looked at a bounded number of times, so a message of
 //! any length is read in linear time.
+//!
+//! Masked links, `[text](https://…)`, are read only where the caller asks
+//! ([`Options::masked_links`]): in what webhooks and bots post. In a
+//! person's message they stay as typed.
 use std::ops::Range;
 
 /// What a spoiler shows wherever its text can't be hidden and revealed.
@@ -35,6 +39,18 @@ pub struct Style {
 pub struct Span {
     pub text: String,
     pub style: Style,
+    /// The address of the masked link this is the text of, or part of it.
+    /// The text hides where it goes: show the address before opening it.
+    pub link: Option<String>,
+}
+
+/// What to read besides the formatting everyone has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    /// `[text](https://…)` is a link shown as its text, and `\` keeps a
+    /// bracket as typed. Never for a person's message: anyone could then
+    /// disguise an address.
+    pub masked_links: bool,
 }
 
 /// A paragraph, a quote or a code block, in the order written.
@@ -78,13 +94,13 @@ pub enum Mark {
 /// everything here but the symbols, in the same styles.
 pub fn marks(body: &str) -> Vec<(Range<usize>, Mark)> {
     let mut out = Vec::new();
-    for scanned in scan(body) {
+    for scanned in scan(body, Options::default()).0 {
         for (range, piece) in scanned.pieces {
             let mark = match (piece, &scanned.kind) {
                 (Piece::Symbol(style), _) => Mark::Symbol(style),
-                (Piece::Text(style), Scan::Text) => Mark::Text(style),
-                (Piece::Text(style), Scan::Quote) => Mark::Quote(style),
-                (Piece::Text(_), Scan::Code(lang)) => Mark::Code(lang.clone()),
+                (Piece::Text(style, _), Scan::Text) => Mark::Text(style),
+                (Piece::Text(style, _), Scan::Quote) => Mark::Quote(style),
+                (Piece::Text(..), Scan::Code(lang)) => Mark::Code(lang.clone()),
             };
             out.push((range, mark));
         }
@@ -103,19 +119,31 @@ pub fn in_open_fence(before: &str) -> bool {
 /// [`Block::Text`] holding one plain [`Span`] of the whole body. At most
 /// [`MAX_BLOCKS`].
 pub fn parse(body: &str) -> Vec<Block> {
+    parse_with(body, Options::default())
+}
+
+/// [`parse`], reading what `options` adds.
+pub fn parse_with(body: &str, options: Options) -> Vec<Block> {
     let mut out = Vec::new();
-    for Scanned { kind, pieces, .. } in scan(body) {
+    let (scanned, links) = scan(body, options);
+    for Scanned { kind, pieces, .. } in scanned {
         let mut spans: Vec<Span> = Vec::new();
+        let mut linked = None;
         for (range, piece) in pieces {
-            let Piece::Text(style) = piece else { continue };
+            let Piece::Text(style, link) = piece else {
+                continue;
+            };
             let text = &body[range];
+            // Two links side by side stay two, whatever their addresses.
             match spans.last_mut() {
-                Some(last) if last.style == style => last.text.push_str(text),
+                Some(last) if last.style == style && linked == link => last.text.push_str(text),
                 _ => spans.push(Span {
                     text: text.to_owned(),
                     style,
+                    link: link.and_then(|n| links.get(n).cloned()),
                 }),
             }
+            linked = link;
         }
         if spans.is_empty() {
             continue;
@@ -136,7 +164,8 @@ pub fn parse(body: &str) -> Vec<Block> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Piece {
     Symbol(Style),
-    Text(Style),
+    /// With the number of the masked link it is in.
+    Text(Style, Option<usize>),
 }
 
 #[derive(Debug)]
@@ -154,10 +183,12 @@ struct Scanned {
     pieces: Vec<(Range<usize>, Piece)>,
 }
 
-/// The one pass over a body that [`parse`] and [`marks`] both come from.
-fn scan(body: &str) -> Vec<Scanned> {
+/// The one pass over a body that [`parse`] and [`marks`] both come from,
+/// and the addresses of its masked links by their number.
+fn scan(body: &str, options: Options) -> (Vec<Scanned>, Vec<String>) {
     let mut out: Vec<Scanned> = Vec::new();
     let mut spoilers = 0;
+    let mut links = Vec::new();
     let plain = Style::default();
     for section in sections(body).0 {
         match section {
@@ -169,7 +200,7 @@ fn scan(body: &str) -> Vec<Scanned> {
                     from: open,
                     pieces: vec![
                         (open..text.start, Piece::Symbol(plain)),
-                        (text.clone(), Piece::Text(plain)),
+                        (text.clone(), Piece::Text(plain, None)),
                         (text.end..end, Piece::Symbol(plain)),
                     ],
                 });
@@ -179,7 +210,10 @@ fn scan(body: &str) -> Vec<Scanned> {
                     out.push(Scanned {
                         kind: if run.quote { Scan::Quote } else { Scan::Text },
                         from: prose.start + run.lines[0].1,
-                        pieces: run.place(inline(&run.text, &mut spoilers), prose.start),
+                        pieces: run.place(
+                            inline(&run.text, options, &mut spoilers, &mut links),
+                            prose.start,
+                        ),
                     });
                 }
             }
@@ -187,7 +221,7 @@ fn scan(body: &str) -> Vec<Scanned> {
     }
     // Past the most blocks, counting those that show something.
     let mut shown = (out.iter().enumerate())
-        .filter(|(_, s)| s.pieces.iter().any(|(_, p)| matches!(p, Piece::Text(_))))
+        .filter(|(_, s)| s.pieces.iter().any(|(_, p)| matches!(p, Piece::Text(..))))
         .map(|(i, _)| i);
     if let Some(last) = shown.nth(MAX_BLOCKS - 1)
         && shown.next().is_some()
@@ -195,18 +229,23 @@ fn scan(body: &str) -> Vec<Scanned> {
         out.truncate(last + 1);
         if let Some(rest) = out.last_mut() {
             rest.kind = Scan::Text;
-            rest.pieces = vec![(rest.from..body.len(), Piece::Text(plain))];
+            rest.pieces = vec![(rest.from..body.len(), Piece::Text(plain, None))];
         }
     }
-    out
+    (out, links)
 }
 
 /// The body as it reads, without markers, for places that show text plainly:
 /// each spoiler is [`SPOILER`], blocks are separate lines, and code is kept
 /// as typed. Mentions stay as `<@id>` tokens.
 pub fn plain(body: &str) -> String {
+    plain_with(body, Options::default())
+}
+
+/// [`plain`], reading what `options` adds: a masked link is its text.
+pub fn plain_with(body: &str, options: Options) -> String {
     let mut out = String::with_capacity(body.len());
-    for (i, block) in parse(body).iter().enumerate() {
+    for (i, block) in parse_with(body, options).iter().enumerate() {
         if i > 0 {
             out.push('\n');
         }
@@ -420,8 +459,9 @@ fn slot(marker: u8) -> usize {
 }
 
 /// What a backslash keeps as typed.
-fn escapable(c: char) -> bool {
+fn escapable(c: char, options: Options) -> bool {
     matches!(c, '\\' | '*' | '_' | '~' | '|' | '`' | '>')
+        || (options.masked_links && matches!(c, '[' | ']' | '(' | ')'))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -440,6 +480,10 @@ enum Atom {
     Text { range: Range<usize>, content: bool },
     /// A backslash that keeps the marker after it.
     Escape(usize),
+    /// The `[` before a masked link's text, and the link's number.
+    LinkStart(usize, usize),
+    /// The `](address)` after it.
+    LinkEnd(Range<usize>),
     /// Inline code, and all of it with its backticks and padding.
     Code {
         range: Range<usize>,
@@ -476,7 +520,7 @@ impl Atom {
         match self {
             Atom::Text { content, .. } => *content,
             Atom::Code { .. } => true,
-            Atom::Escape(_) | Atom::Run { .. } => false,
+            Atom::Escape(_) | Atom::LinkStart(..) | Atom::LinkEnd(_) | Atom::Run { .. } => false,
         }
     }
 }
@@ -557,14 +601,168 @@ fn mention(text: &str, at: usize) -> usize {
     if ok { 2 + end + 1 } else { 0 }
 }
 
+/// The longest text of a masked link, in bytes as typed. A longer one stays
+/// as typed.
+const MASKED_MAX: usize = 1024;
+
+/// A masked link: where its text is, its address and where it ends.
+struct Masked {
+    label: Range<usize>,
+    url: String,
+    end: usize,
+}
+
+/// The masked link (`[text](https://…)`) starting at `at`. Its text is on
+/// one line, isn't blank, may hold brackets in pairs, and has no address or
+/// other masked link in it: text that reads as one address must never lead
+/// to another.
+fn masked(text: &str, at: usize) -> Option<Masked> {
+    let bytes = text.as_bytes();
+    let from = at + 1;
+    let mut depth = 0;
+    let mut i = from;
+    let close = loop {
+        if i - from > MASKED_MAX {
+            return None;
+        }
+        match bytes.get(i)? {
+            b'\n' => return None,
+            // What it escapes is part of the text, but a line break ends it.
+            b'\\' => {
+                i += 1;
+                if bytes.get(i) == Some(&b'\n') {
+                    return None;
+                }
+            }
+            b'[' => depth += 1,
+            b']' if depth == 0 => break i,
+            b']' if bytes.get(i + 1) == Some(&b'(') => return None,
+            b']' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    };
+    let label = from..close;
+    let words = &text[label.clone()];
+    if bytes.get(close + 1) != Some(&b'(') || words.trim().is_empty() {
+        return None;
+    }
+    // Up to the bracket that closes it, past those opened in the address.
+    let start = close + 2;
+    let mut depth = 0;
+    let (length, _) = (text[start..].char_indices())
+        .take_while(|(i, c)| *i <= LINK_MAX && !ends_address(*c))
+        .find(|(_, c)| {
+            match c {
+                '(' => depth += 1,
+                ')' if depth == 0 => return true,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            false
+        })?;
+    let url = web_address(&text[start..start + length])?;
+    if reads_as_address(words, &url) {
+        return None;
+    }
+    Some(Masked {
+        label,
+        url,
+        end: start + length + 1,
+    })
+}
+
+/// A link's text that, as it shows, has a web address in it, or another
+/// site's name with a path (`invid.au/login`) than the one `url` leads to.
+fn reads_as_address(label: &str, url: &str) -> bool {
+    let shown = (label.chars())
+        .filter(|c| !invisible(*c) && !matches!(c, '*' | '_' | '~' | '|' | '`' | '\\'))
+        .collect::<String>()
+        .to_lowercase();
+    if shown.contains("http://") || shown.contains("https://") {
+        return true;
+    }
+    let host = |address: &str| {
+        let host = url::Url::parse(address).ok()?.host_str()?.replace('_', "");
+        Some(
+            host.strip_prefix("www.")
+                .map_or(host.clone(), str::to_owned),
+        )
+    };
+    let target = host(url);
+    let elsewhere = |name: &str| site(name) && host(&format!("https://{name}/")) != target;
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '.' | '-');
+    let with_path = shown.match_indices('/').any(|(slash, _)| {
+        let before = match shown[..slash].rsplit_once(':') {
+            Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+                name
+            }
+            _ => &shown[..slash],
+        };
+        let lead = before.trim_end_matches(part);
+        // Further along a path it is a folder's name.
+        let folder = lead.ends_with('/') && !lead.ends_with("//");
+        !folder && elsewhere(&before[lead.len()..])
+    });
+    with_path || (shown.split(|c| !part(c))).any(|name| name.starts_with("www.") && elsewhere(name))
+}
+
+/// Has the form of a site's name: `invid.au`, `10.0.0.1`.
+fn site(name: &str) -> bool {
+    let Some((rest, last)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let top = last.chars().count() >= 2 && last.chars().all(char::is_alphabetic);
+    (rest.split('.').all(|part| !part.is_empty()) && (top || last.starts_with("xn--")))
+        || name.parse::<std::net::Ipv4Addr>().is_ok()
+}
+
+/// A character that shows as nothing or as a blank, or that turns the
+/// direction of the text after it.
+pub(crate) fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{AD}'
+            | '\u{34F}'
+            | '\u{61C}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{17B4}'
+            | '\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
+}
+
+/// `url`, in a message by an author of this kind, doesn't show all that is in
+/// it, or not in its order: ask before opening it, showing its
+/// [`real_address`]. People's links may have what emoji and some scripts are
+/// written with, which is left out of this for them.
+pub fn hides_something(url: &str, by: super::AuthorKind) -> bool {
+    let misleads = |c: char| {
+        crate::e2ee::hidden_char(c) || matches!(c, '\u{200B}' | '\u{E0000}'..='\u{E007F}')
+    };
+    (url.chars()).any(|c| misleads(c) || (by != super::AuthorKind::Person && invisible(c)))
+}
+
 /// The length of the run of `byte` at the start of `text`.
 fn run(text: &str, byte: u8) -> usize {
     text.bytes().take_while(|b| *b == byte).count()
 }
 
-/// Reads `text` into text, code and marker runs.
-fn atoms(text: &str) -> Vec<Atom> {
+/// Reads `text` into text, code and marker runs. The addresses of its
+/// masked links go on the end of `links`.
+fn atoms(text: &str, options: Options, links: &mut Vec<String>) -> Vec<Atom> {
     let mut atoms = Vec::new();
+    let mut within: Option<Masked> = None;
     let bytes = text.as_bytes();
     // A backtick run of this length found no closing run after this offset,
     // so a later one won't either.
@@ -572,11 +770,30 @@ fn atoms(text: &str) -> Vec<Atom> {
     let mut plain_from = 0;
     let mut i = 0;
     while i < text.len() {
+        if let Some(link) = within.take_if(|l| l.label.end <= i) {
+            push_text(&mut atoms, text, plain_from..i);
+            atoms.push(Atom::LinkEnd(i..link.end.max(i)));
+            i = link.end.max(i);
+            plain_from = i;
+            continue;
+        }
+        // Nothing read as one runs out of a link's text.
+        let to = within.as_ref().map_or(text.len(), |l| l.label.end);
         let b = bytes[i];
         let taken = match b {
+            b'[' if options.masked_links && within.is_none() => match masked(text, i) {
+                Some(link) => {
+                    push_text(&mut atoms, text, plain_from..i);
+                    atoms.push(Atom::LinkStart(i, links.len()));
+                    links.push(link.url.clone());
+                    within = Some(link);
+                    Some(1)
+                }
+                None => None,
+            },
             b'\\' => {
-                let next = text[i + 1..].chars().next();
-                match next.filter(|c| escapable(*c)) {
+                let next = text[i + 1..to].chars().next();
+                match next.filter(|c| escapable(*c, options)) {
                     Some(c) => {
                         push_text(&mut atoms, text, plain_from..i);
                         atoms.push(Atom::Escape(i));
@@ -592,7 +809,7 @@ fn atoms(text: &str) -> Vec<Atom> {
                 let mut close = None;
                 if unclosed.get(&n).is_none_or(|from| inside < *from) {
                     let mut at = inside;
-                    while let Some(found) = text[at..].find('`').map(|k| at + k) {
+                    while let Some(found) = text[at..to].find('`').map(|k| at + k) {
                         let m = run(&text[found..], b'`');
                         if m == n {
                             close = Some(found);
@@ -600,7 +817,8 @@ fn atoms(text: &str) -> Vec<Atom> {
                         }
                         at = found + m;
                     }
-                    if close.is_none() {
+                    // Beyond a link's text there may still be one.
+                    if close.is_none() && within.is_none() {
                         unclosed.insert(n, inside);
                     }
                 }
@@ -625,7 +843,7 @@ fn atoms(text: &str) -> Vec<Atom> {
                     }
                 }
             }
-            b'<' => match mention(text, i) {
+            b'<' => match mention(&text[..to], i) {
                 0 => None,
                 n => {
                     push_text(&mut atoms, text, plain_from..i);
@@ -633,7 +851,7 @@ fn atoms(text: &str) -> Vec<Atom> {
                     Some(n)
                 }
             },
-            b'h' | b'H' => match address(text, i) {
+            b'h' | b'H' => match address(&text[..to], i) {
                 0 => None,
                 n => {
                     push_text(&mut atoms, text, plain_from..i);
@@ -684,8 +902,13 @@ fn atoms(text: &str) -> Vec<Atom> {
 
 /// Pairs the marker runs, and gives what each part of the text is, in order
 /// and with nothing left out.
-fn inline(text: &str, spoilers: &mut usize) -> Vec<(Range<usize>, Piece)> {
-    let mut atoms = atoms(text);
+fn inline(
+    text: &str,
+    options: Options,
+    spoilers: &mut usize,
+    links: &mut Vec<String>,
+) -> Vec<(Range<usize>, Piece)> {
+    let mut atoms = atoms(text, options, links);
     // Pairs opened at and closed at each atom.
     let mut opens: Vec<Vec<Kind>> = (0..atoms.len()).map(|_| Vec::new()).collect();
     let mut closes: Vec<Vec<Kind>> = (0..atoms.len()).map(|_| Vec::new()).collect();
@@ -758,6 +981,7 @@ fn inline(text: &str, spoilers: &mut usize) -> Vec<(Range<usize>, Piece)> {
     let mut pieces: Vec<(Range<usize>, Piece)> = Vec::with_capacity(atoms.len());
     let mut depth = [0usize; 5];
     let mut spoiler: Option<usize> = None;
+    let mut link: Option<usize> = None;
     let style = |depth: &[usize; 5], spoiler: Option<usize>| Style {
         bold: depth[0] > 0,
         italic: depth[1] > 0,
@@ -789,11 +1013,22 @@ fn inline(text: &str, spoilers: &mut usize) -> Vec<(Range<usize>, Piece)> {
         // Its symbols have the style outside the pairs they make.
         let now = style(&depth, spoiler);
         match atom {
-            Atom::Text { range, .. } => add(range.clone(), Piece::Text(now)),
+            Atom::Text { range, .. } => add(range.clone(), Piece::Text(now, link)),
             Atom::Escape(at) => add(*at..*at + 1, Piece::Symbol(now)),
+            Atom::LinkStart(at, n) => {
+                add(*at..*at + 1, Piece::Symbol(now));
+                link = Some(*n);
+            }
+            Atom::LinkEnd(range) => {
+                add(range.clone(), Piece::Symbol(now));
+                link = None;
+            }
             Atom::Code { range, whole } => {
                 add(whole.start..range.start, Piece::Symbol(now));
-                add(range.clone(), Piece::Text(Style { code: true, ..now }));
+                add(
+                    range.clone(),
+                    Piece::Text(Style { code: true, ..now }, link),
+                );
                 add(range.end..whole.end, Piece::Symbol(now));
             }
             Atom::Run {
@@ -805,7 +1040,7 @@ fn inline(text: &str, spoilers: &mut usize) -> Vec<(Range<usize>, Piece)> {
             } => {
                 let (from, to) = (at + closed, at + len - opened);
                 add(*at..from, Piece::Symbol(now));
-                add(from..to, Piece::Text(now));
+                add(from..to, Piece::Text(now, link));
                 add(to..at + len, Piece::Symbol(now));
             }
         }
@@ -853,7 +1088,31 @@ pub fn safe_url(candidate: &str) -> Option<String> {
     if host.is_empty() || host.starts_with('.') || host.chars().any(|c| c.is_control()) {
         return None;
     }
+    // Brackets are an IPv6 address's alone.
+    let v6 = |h: &str| {
+        (h.strip_prefix('[').and_then(|h| h.strip_suffix(']')))
+            .is_some_and(|h| h.parse::<std::net::Ipv6Addr>().is_ok())
+    };
+    if host.contains(['[', ']']) && !v6(host) {
+        return None;
+    }
     Some(candidate.to_owned())
+}
+
+/// [`safe_url`] for an address that isn't picked out of text, as a masked
+/// link's or an embed's: also nothing in it that would end one in text, or
+/// that is invisible or turns the direction of what is shown.
+pub fn web_address(candidate: &str) -> Option<String> {
+    let url = safe_url(candidate)?;
+    let shown = crate::inbox::display_text(&url, LINK_MAX);
+    (shown == url && !url.contains(ends_address) && url::Url::parse(&url).is_ok()).then_some(url)
+}
+
+/// An address as it is really opened, to show before opening one whose link
+/// says something else: letters of other scripts in its host, which can look
+/// like Latin ones, are written out (`xn--…`).
+pub fn real_address(url: &str) -> String {
+    url::Url::parse(url).map_or_else(|_| url.to_owned(), String::from)
 }
 
 fn trim_trailing(candidate: &str) -> &str {
@@ -927,6 +1186,7 @@ mod tests {
         Span {
             text: text.into(),
             style,
+            link: None,
         }
     }
 
@@ -1551,6 +1811,12 @@ mod tests {
             "<@1>",
             "http://x.y",
             "x",
+            "[",
+            "](",
+            ")",
+            "https://",
+            "[https://",
+            "](https://e.com)",
         ];
         let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut next = |below: usize| {
@@ -1562,6 +1828,7 @@ mod tests {
         for _ in 0..20_000 {
             let body: String = (0..next(24)).map(|_| parts[next(parts.len())]).collect();
             agree(&body);
+            let _ = plain_with(&body, MASKED);
             for (at, _) in body.char_indices() {
                 let _ = in_open_fence(&body[..at]);
             }
@@ -1599,5 +1866,259 @@ mod tests {
                 "{part:?}: {took:?}"
             );
         }
+    }
+
+    const MASKED: Options = Options { masked_links: true };
+
+    /// The one paragraph of a webhook's message.
+    fn masked_line(body: &str) -> Vec<Span> {
+        match parse_with(body, MASKED).as_slice() {
+            [Block::Text(spans)] => spans.clone(),
+            other => panic!("not one paragraph: {other:?}"),
+        }
+    }
+
+    fn l(text: &str, style: Style, url: &str) -> Span {
+        Span {
+            text: text.into(),
+            style,
+            link: Some(url.into()),
+        }
+    }
+
+    #[test]
+    fn masked_links_are_read_only_when_asked_for() {
+        let body = "see [the notes](https://example.com/a_b_c) now";
+        // A person's message: as typed, as it was before there were any.
+        assert_eq!(line(body), vec![plain_span(body)]);
+        assert_eq!(plain(body), body);
+        assert_eq!(
+            marks(body),
+            vec![(0..body.len(), Mark::Text(Style::default()))]
+        );
+        assert_eq!(line(r"\[a\]"), vec![plain_span(r"\[a\]")]);
+        assert_eq!(
+            masked_line(body),
+            vec![
+                plain_span("see "),
+                l("the notes", Style::default(), "https://example.com/a_b_c"),
+                plain_span(" now"),
+            ]
+        );
+        assert_eq!(plain_with(body, MASKED), "see the notes now");
+    }
+
+    #[test]
+    fn a_body_without_masked_links_reads_the_same_with_them_on() {
+        for body in [
+            "**b** *i* __u__ ~~s~~ `c` ||sp||",
+            "> quote\n```rust\nfn main() {}\n```\nhttps://example.com/x_(y)_z",
+            "[brackets] (and more) [ ]( ) a[0](1)",
+            "[a](ftp://example.com) [b](javascript:alert(1))",
+        ] {
+            assert_eq!(parse_with(body, MASKED), parse(body), "{body}");
+        }
+    }
+
+    #[test]
+    fn masked_links_hold_formatting_and_brackets() {
+        let url = "https://example.com";
+        assert_eq!(
+            masked_line(&format!("[**bold** and `code`]({url})")),
+            vec![
+                l("bold", B, url),
+                l(" and ", Style::default(), url),
+                l("code", C, url)
+            ]
+        );
+        assert_eq!(
+            masked_line(&format!("**[all]({url})**")),
+            vec![l("all", B, url)]
+        );
+        assert_eq!(
+            masked_line(&format!("[[repo] fix \\]]({url})")),
+            vec![l("[repo] fix ]", Style::default(), url)]
+        );
+        // Brackets in the address, in pairs.
+        assert_eq!(
+            masked_line("[w](https://example.com/a_(b)) x"),
+            vec![
+                l("w", Style::default(), "https://example.com/a_(b)"),
+                plain_span(" x")
+            ]
+        );
+        // Side by side, two links.
+        assert_eq!(
+            masked_line(&format!("[a]({url})[b]({url})")),
+            vec![l("a", Style::default(), url), l("b", Style::default(), url)]
+        );
+        // In quotes, and across a quote's lines.
+        assert_eq!(
+            parse_with(&format!("> x\n> [a]({url})"), MASKED),
+            vec![Block::Quote(vec![
+                plain_span("x\n"),
+                l("a", Style::default(), url)
+            ])]
+        );
+        // Code beginning in the text doesn't run out of it.
+        assert_eq!(
+            masked_line(&format!("[a`b]({url}) `c`")),
+            vec![l("a`b", Style::default(), url), plain_span(" "), s("c", C)]
+        );
+        // Not in code.
+        assert_eq!(
+            masked_line(&format!("`[a]({url})`")),
+            vec![s(&format!("[a]({url})"), C)]
+        );
+    }
+
+    #[test]
+    fn what_is_not_a_masked_link_stays_as_typed() {
+        let long = format!("[{}](https://example.com)", "a".repeat(MASKED_MAX + 1));
+        let far = format!("[a](https://example.com/{})", "a".repeat(LINK_MAX));
+        for body in [
+            "[a](example.com)",
+            "[a](mailto:me@example.com)",
+            "[a](https://me@example.com)",
+            "[a](https://)",
+            "[a](https://example.com/\u{202e}x)",
+            "[a] (https://example.com)",
+            "[ ](https://example.com)",
+            "[a\nb](https://example.com)",
+            "[a](https://example.com",
+            // Text that reads as an address: bare, styled, with something
+            // invisible in it, or without its scheme.
+            "[https://](https://e.com) x",
+            "[HTTP://a b](https://e.com)",
+            "[**https**://invid.au](https://evil.example)",
+            "[https:/\u{200b}/invid.au](https://evil.example)",
+            "[invid.au/login](https://evil.example)",
+            "[see **invid.au**/login now](https://evil.example)",
+            "[(www.invid.au)](https://evil.example)",
+            // A backslash doesn't hide a line break.
+            "[a\\\nb](https://example.com)",
+            "[https://invid.au](https://example.com)",
+            &long,
+            &far,
+        ] {
+            let spans = parse_with(body, MASKED);
+            assert!(
+                spans.iter().all(|b| match b {
+                    Block::Text(s) | Block::Quote(s) => s.iter().all(|s| s.link.is_none()),
+                    Block::Code { .. } => true,
+                }),
+                "{body}"
+            );
+            assert_eq!(plain_with(body, MASKED), body.replace("**", ""));
+        }
+        // A link in a link's text: only the inner one is a link.
+        assert_eq!(
+            plain_with("[a [b](https://b.example) c](https://c.example)", MASKED),
+            "[a b c](https://c.example)"
+        );
+        // The same place by its short name, and dots that aren't a host's.
+        for label in [
+            "example.com/a",
+            "www.example.com/a?b",
+            "v1.2/3 src/main.rs",
+            "a.b",
+        ] {
+            let body = format!("[{label}](https://example.com/a)");
+            assert_eq!(plain_with(&body, MASKED), label);
+        }
+        // An escaped bracket.
+        assert_eq!(
+            plain_with(r"\[a](https://example.com)", MASKED),
+            "[a](https://example.com)"
+        );
+    }
+
+    #[test]
+    fn an_address_in_a_links_text_never_runs_out_of_it() {
+        // Panicked: the backtick was looked for before where it was.
+        parse_with("[https://](https://e.com) `x`", MASKED);
+        // Took the rest of the line into the first link.
+        let good = "https://good.example";
+        let spans = masked_line(&format!(
+            "[https://](https://evil.example) see [docs]({good})"
+        ));
+        let linked: Vec<_> = spans.iter().filter(|s| s.link.is_some()).collect();
+        assert_eq!(linked, [&l("docs", Style::default(), good)]);
+    }
+
+    #[test]
+    fn a_host_has_no_brackets_but_an_ipv6_ones() {
+        for bad in ["https://](https://e.com", "http://a[b]", "https://[a]b/"] {
+            assert_eq!(safe_url(bad), None, "{bad}");
+        }
+        for good in [
+            "https://[::1]/",
+            "http://[2001:db8::1]:8080/a",
+            "https://a.com/b(c)[d]",
+        ] {
+            assert!(safe_url(good).is_some(), "{good}");
+        }
+    }
+
+    #[test]
+    fn masked_links_stay_quick_and_never_panic() {
+        let start = std::time::Instant::now();
+        for body in [
+            "[".repeat(6000),
+            "[a](".repeat(1500),
+            "[a](https://e.x/(".repeat(400),
+            "[é`*_](https://é.example)||".repeat(200),
+            format!("{}](https://e.example)", "[".repeat(900)),
+        ] {
+            parse_with(&body, MASKED);
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn only_what_misleads_is_asked_about_in_peoples_links() {
+        use super::super::AuthorKind::{Bot, Person, Webhook};
+        let asks = |c: char, by| hides_something(&format!("https://example.com/a{c}b"), by);
+        for c in [
+            '\u{7}',
+            '\u{85}',
+            '\u{61c}',
+            '\u{200b}',
+            '\u{200e}',
+            '\u{200f}',
+            '\u{202a}',
+            '\u{202e}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{e0001}',
+            '\u{e0061}',
+            '\u{e007f}',
+        ] {
+            assert!(
+                [Person, Webhook, Bot].iter().all(|by| asks(c, *by)),
+                "{c:?}"
+            );
+        }
+        for c in ['\u{fe0f}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{ad}'] {
+            assert!(
+                !asks(c, Person) && asks(c, Webhook) && asks(c, Bot),
+                "{c:?}"
+            );
+        }
+        for by in [Person, Webhook, Bot] {
+            assert!(!asks('é', by) && !asks('👩', by));
+        }
+    }
+
+    #[test]
+    fn the_real_address_writes_out_other_scripts() {
+        assert_eq!(
+            real_address("https://ex\u{0430}mple.com/a"),
+            "https://xn--exmple-4nf.com/a"
+        );
+        assert_eq!(
+            real_address("https://example.com/a?b=c"),
+            "https://example.com/a?b=c"
+        );
     }
 }

@@ -85,7 +85,16 @@ fn animated<'a>(
 /// A picture attachment for the chat. GIF and animated WebP keep their
 /// frames unless `still` (reduced motion). None for anything unreadable.
 pub fn decode(bytes: &[u8], mime: &str, still: bool) -> Option<Arc<RenderImage>> {
-    let side = VIEW_SIDE;
+    decode_within(bytes, mime, VIEW_SIDE, still)
+}
+
+/// One that is only drawn as small as a profile picture, and as still: each
+/// message of a webhook brings its own.
+pub fn decode_icon(bytes: &[u8], mime: &str) -> Option<Arc<RenderImage>> {
+    decode_within(bytes, mime, invid_core::avatars::SIZE, true)
+}
+
+fn decode_within(bytes: &[u8], mime: &str, side: u32, still: bool) -> Option<Arc<RenderImage>> {
     let cursor = Cursor::new(bytes);
     let format = match mime {
         "image/gif" => return animated(GifDecoder::new(cursor).ok()?, side, still),
@@ -152,6 +161,13 @@ mod tests {
         let still = decode(&bytes, "image/gif", true).unwrap();
         assert_eq!(still.frame_count(), 1);
         assert!(decode(b"not a picture", "image/png", false).is_none());
+        assert_eq!(decode_icon(&bytes, "image/gif").unwrap().frame_count(), 1);
+        let mut large = Cursor::new(Vec::new());
+        RgbaImage::new(1000, 500)
+            .write_to(&mut large, ImageFormat::Png)
+            .unwrap();
+        let icon = decode_icon(large.get_ref(), "image/png").unwrap();
+        assert_eq!((icon.size(0).width.0, icon.size(0).height.0), (256, 128));
     }
 
     #[test]

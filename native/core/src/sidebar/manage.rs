@@ -157,6 +157,7 @@ pub fn permission_feature(key: &str) -> Option<&'static str> {
         "poll.create" => "poll.create",
         "nickname.manage" => "member.nickname",
         "invite.create" => "invite",
+        crate::webhook::MANAGE => crate::webhook::FEATURE,
         "voice.record" => "voice.record",
         "voice.priority" => "voice.priority",
         "voice.whisper" => "voice.whisper",

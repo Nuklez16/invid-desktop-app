@@ -4,7 +4,7 @@
 //! As in 1.0.0 (the owner's decision), a notification carries the sender's
 //! name and the opened text (`Alert`), held in memory only and never
 //! logged; what the desktop shows is cut to 140 characters.
-use super::{NativeProfile, Sealed, Shared, State, e2ee};
+use super::{AuthorKind, Message, NativeProfile, Sealed, Shared, State, e2ee, webhook};
 use crate::mentions::Mentions;
 use serde::Deserialize;
 use serde_json::Value;
@@ -29,8 +29,11 @@ pub struct Alert {
     pub channel: String,
     pub message_id: u64,
     pub author_id: u64,
+    pub kind: AuthorKind,
     /// Cleaned for display.
     pub author: String,
+    /// What a webhook called itself ([`Message::shown_name`]).
+    pub shown_name: Option<String>,
     /// The opened text, on one line, without formatting markers and with
     /// spoilers hidden (`markup::plain`), mentions still as `<@id>` tokens
     /// (`session::View::notification` writes them as names).
@@ -56,8 +59,17 @@ const ALERT_TEXT: usize = 600;
 
 /// What an alert keeps of a message: one line, formatting markers out and
 /// spoilers hidden, so a notification never gives one away.
-fn alert_text(body: &str) -> String {
-    crate::inbox::display_text(super::markup::plain(body).trim(), ALERT_TEXT)
+fn alert_text(body: &str, kind: AuthorKind) -> String {
+    let plain = super::markup::plain_with(body, kind.markup());
+    crate::inbox::display_text(plain.trim(), ALERT_TEXT)
+}
+
+impl Alert {
+    /// Who a notification says it is from: "ana", or "ana (webhook)".
+    pub fn sender(&self, view: &crate::session::View) -> String {
+        let stored = self.shown_name.as_deref().unwrap_or(&self.author);
+        (self.kind).named(view.shown_author(self.kind, self.author_id, stored))
+    }
 }
 
 pub(super) struct Policy {
@@ -120,12 +132,16 @@ struct Signal {
     notify: bool,
 }
 struct Pending {
+    channel: String,
     message: Value,
     digest: Option<[u8; 48]>,
 }
 #[derive(Default)]
 pub(super) struct Activity {
     pending: BTreeMap<u64, Pending>,
+    /// The same for what webhooks posted, apart from it: programs post fast,
+    /// and would push out what people said.
+    hooked: BTreeMap<u64, Pending>,
     unseen: HashMap<String, BTreeMap<u64, Signal>>,
     markers: HashMap<String, usize>,
     pub(super) badges: Arc<HashMap<String, Badge>>,
@@ -133,6 +149,33 @@ pub(super) struct Activity {
 }
 
 impl Activity {
+    fn wait(&mut self, id: u64, channel: &str, message: &Value, digest: Option<[u8; 48]>) {
+        let pending = Pending {
+            channel: channel.to_owned(),
+            message: message.clone(),
+            digest,
+        };
+        let queue = match webhook::sealed(message) {
+            true => &mut self.hooked,
+            false => &mut self.pending,
+        };
+        queue.insert(id, pending);
+        while queue.len() > 32 {
+            queue.pop_first();
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn waits(&self, id: u64) -> bool {
+        self.pending.contains_key(&id) || self.hooked.contains_key(&id)
+    }
+    /// Counts a verified message, and raises `alert` if it may notify.
+    fn count(&mut self, channel: &str, signal: Signal, alert: Alert) {
+        self.add(channel, alert.message_id, signal);
+        if signal.notify {
+            let seq = self.alert.as_ref().map_or(0, |a| a.seq) + 1;
+            self.alert = Some(Arc::new(Alert { seq, ..alert }));
+        }
+    }
     fn refresh(&mut self, channel: &str) {
         let mut badge = Badge {
             mentions: self.markers.get(channel).copied().unwrap_or_default(),
@@ -181,6 +224,7 @@ impl Activity {
     }
     pub(super) fn deleted(&mut self, channel: &str, id: u64) {
         self.pending.remove(&id);
+        self.hooked.remove(&id);
         if let Some(rows) = self.unseen.get_mut(channel) {
             rows.remove(&id);
         }
@@ -208,20 +252,17 @@ impl Shared {
         {
             return;
         }
+        if webhook::sealed(message) {
+            return self.webhook_posted(state, channel, message, (id, author));
+        }
         let Ok(sealed) = Sealed::deserialize(&message["sealed"]) else {
             return;
         };
+        if webhook::claimed(message) || state.webhooks.is_id(&sealed.device) {
+            return;
+        }
         let Some(secret) = state.secrets.get(&(channel.into(), sealed.epoch)) else {
-            state.activity.pending.insert(
-                id,
-                Pending {
-                    message: message.clone(),
-                    digest,
-                },
-            );
-            while state.activity.pending.len() > 32 {
-                state.activity.pending.pop_first();
-            }
+            state.activity.wait(id, channel, message, digest);
             return;
         };
         let Some(sender) = state.trust.pinned.get(&sealed.device).filter(|b| {
@@ -258,30 +299,85 @@ impl Shared {
             self.policy
                 .classify(channel, self.me, roles, opened.mentions.as_ref())
         {
-            state.activity.add(channel, id, signal);
-            if signal.notify {
-                let seq = state.activity.alert.as_ref().map_or(0, |a| a.seq) + 1;
-                state.activity.alert = Some(Arc::new(Alert {
-                    seq,
-                    channel: channel.to_owned(),
-                    message_id: id,
-                    author_id: author,
-                    author: crate::community::display(&message["author"]["username"], 64),
-                    text: alert_text(&opened.body),
-                    attachments: opened.attachments,
-                    mentioned: signal.mention,
-                }));
-            }
+            let alert = Alert {
+                seq: 0,
+                channel: channel.to_owned(),
+                message_id: id,
+                author_id: author,
+                kind: AuthorKind::Person,
+                shown_name: None,
+                author: crate::community::display(&message["author"]["username"], 64),
+                text: alert_text(&opened.body, AuthorKind::Person),
+                attachments: opened.attachments,
+                mentioned: signal.mention,
+            };
+            state.activity.count(channel, signal, alert);
         }
     }
+
+    /// A webhook's message, which counts once it is verified and its channel
+    /// is listed as having a webhook. It notifies as a person's does that
+    /// mentions nobody, whatever its text says.
+    fn webhook_posted(
+        &self,
+        state: &mut State,
+        channel: &str,
+        message: &Value,
+        (id, author): (u64, u64),
+    ) {
+        if !state.webhooks.posts_in(channel) {
+            return state.activity.wait(id, channel, message, None);
+        }
+        let opened = match webhook::read(state, channel, message) {
+            webhook::Read::Opened(opened) => opened,
+            webhook::Read::NoKey(_) => return state.activity.wait(id, channel, message, None),
+            webhook::Read::Refused => return,
+        };
+        if *state.uids.entry(opened.uid().to_owned()).or_insert(id) != id {
+            return;
+        }
+        let Some(signal) = self.policy.classify(channel, self.me, &[], None) else {
+            return;
+        };
+        let mut line = Message {
+            author: message["author"]["username"].as_str().unwrap_or("").into(),
+            ..Default::default()
+        };
+        opened.show(&mut line, message);
+        let said = line.plain().unwrap_or_default();
+        let alert = Alert {
+            seq: 0,
+            channel: channel.to_owned(),
+            message_id: id,
+            author_id: author,
+            kind: line.kind,
+            shown_name: line.shown_name,
+            author: line.author,
+            text: crate::inbox::display_text(said.trim(), ALERT_TEXT),
+            attachments: 0,
+            mentioned: false,
+        };
+        state.activity.count(channel, signal, alert);
+    }
+
+    /// Webhook messages that came before their channel was listed.
+    pub(super) fn retry_webhooks(&self, state: &mut State) {
+        for record in std::mem::take(&mut state.activity.hooked).into_values() {
+            self.incoming(state, &record.channel, &record.message, record.digest);
+        }
+    }
+
     pub(super) fn retry_incoming(&self, state: &mut State, channel: &str, epoch: u64) {
-        let waiting = std::mem::take(&mut state.activity.pending);
+        let mut waiting = std::mem::take(&mut state.activity.pending);
+        waiting.append(&mut state.activity.hooked);
         for (id, record) in waiting {
             if record.message["channelId"] == channel && record.message["sealed"]["epoch"] == epoch
             {
                 self.incoming(state, channel, &record.message, record.digest);
             } else {
-                state.activity.pending.insert(id, record);
+                state
+                    .activity
+                    .wait(id, &record.channel, &record.message, record.digest);
             }
         }
     }
@@ -295,11 +391,22 @@ mod tests {
     #[test]
     fn alerts_never_show_markers_or_spoilers() {
         assert_eq!(
-            alert_text("**gg** <@5>, the boss is ||behind you||\n> `ok`"),
+            alert_text(
+                "**gg** <@5>, the boss is ||behind you||\n> `ok`",
+                AuthorKind::Person
+            ),
             "gg <@5>, the boss is [spoiler] ok"
         );
-        assert_eq!(alert_text("plain words"), "plain words");
-        assert!(alert_text(&"x".repeat(900)).chars().count() == ALERT_TEXT);
+        assert_eq!(alert_text("plain words", AuthorKind::Person), "plain words");
+        let link = "see [the log](https://ci.example.com/7)";
+        assert_eq!(alert_text(link, AuthorKind::Person), link);
+        assert_eq!(alert_text(link, AuthorKind::Webhook), "see the log");
+        assert!(
+            alert_text(&"x".repeat(900), AuthorKind::Person)
+                .chars()
+                .count()
+                == ALERT_TEXT
+        );
     }
 
     #[test]

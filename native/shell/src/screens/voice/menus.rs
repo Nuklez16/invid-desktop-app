@@ -69,6 +69,7 @@ pub fn channel_items(screen: &VoiceScreen, id: &str, cx: &mut Context<VoiceScree
         is_afk: c.details.afk.is_some(),
         has_password: c.details.has_password,
         invite: super::invites::may_invite(view),
+        webhooks: super::webhooks::may_manage(view),
         unread: view.text.badges.contains_key(id),
         muted: session
             .profile()
@@ -100,6 +101,7 @@ pub fn channel_items(screen: &VoiceScreen, id: &str, cx: &mut Context<VoiceScree
                 ChannelAction::Invite => screen.open_ask(Ask::Invite(Some(id)), window, cx),
                 ChannelAction::Edit => screen.open_ask(Ask::Channel(id), window, cx),
                 ChannelAction::Permissions => screen.open_ask(Ask::Permissions(id), window, cx),
+                ChannelAction::Webhooks => screen.open_webhooks(id, window, cx),
                 ChannelAction::MakeDefault => {
                     super::channels::make_default(screen.session.read(cx), id)
                 }
