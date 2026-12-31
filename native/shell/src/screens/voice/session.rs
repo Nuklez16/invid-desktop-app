@@ -163,6 +163,8 @@ struct Reports {
 
 pub struct VoiceSession {
     backend: Option<Backend>,
+    /// The number of the last numbered webhook request, on any server.
+    webhook_requests: u64,
     pub saved: Vec<Saved>,
     pub bookmarks: Bookmarks,
     /// The channels last recorded for the default-channel picker, by server.
@@ -366,6 +368,7 @@ impl VoiceSession {
             #[cfg(test)]
             kept_passwords: Default::default(),
             links: Default::default(),
+            webhook_requests: 0,
             drafts: HashMap::new(),
             pictures,
             icons: Default::default(),
@@ -1031,6 +1034,7 @@ impl VoiceSession {
                 let went =
                     view.voice.channel.is_some() && live.channel() != view.voice.channel.as_deref();
                 let old = live.view.replace(view);
+                live.forget_unwanted_address();
                 if went {
                     self.voice_on(address);
                 }
@@ -1066,6 +1070,11 @@ impl VoiceSession {
             Some(Update::Synchronising) => true,
             Some(Update::Reconnecting(attempt)) => {
                 self.links.unasked(address);
+                // The view stays on screen, without a webhook's address.
+                live.awaits_address = None;
+                if let Some(view) = &mut live.view {
+                    view.community.made_webhook = None;
+                }
                 let rejoin = live
                     .view
                     .as_ref()

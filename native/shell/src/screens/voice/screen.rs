@@ -133,6 +133,9 @@ pub enum ConfirmRun {
     ForgetIdentity(String),
     /// An invite, by its token.
     RevokeInvite(String),
+    /// A webhook, by its id, as is the next.
+    DeleteWebhook(u64),
+    RegenerateWebhook(u64),
 }
 
 pub struct VoiceScreen {
@@ -832,7 +835,7 @@ impl VoiceScreen {
         );
     }
 
-    fn run_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn run_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((_, run)) = self.confirm.take() else {
             return;
         };
@@ -890,6 +893,10 @@ impl VoiceScreen {
             ConfirmRun::RevokeInvite(token) => {
                 session.update(cx, |s, _| s.request(Request::RevokeInvite(token.into())))
             }
+            ConfirmRun::DeleteWebhook(id) => {
+                session.update(cx, |s, _| s.request(Request::DeleteWebhook(id)))
+            }
+            ConfirmRun::RegenerateWebhook(id) => self.regenerate_webhook(id, cx),
             ConfirmRun::DeleteFile(channel, file) => {
                 let change = invid_core::sidebar::Change::DeleteFile { channel, file };
                 let _ = super::channels::manage(session.read(cx), change);

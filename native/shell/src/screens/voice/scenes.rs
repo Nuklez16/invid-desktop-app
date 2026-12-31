@@ -337,6 +337,9 @@ pub(super) fn settings_view(state: &str, view: &mut View) {
         view.community.server.name_colour = Some("#46a758".into());
     }
     make_admin(view, BEN);
+    if state.starts_with("server-settings-webhooks") {
+        webhooks_made(state, view);
+    }
     let standing = &mut view.board.standing;
     match state {
         "server-settings-moderator" => {
@@ -347,6 +350,112 @@ pub(super) fn settings_view(state: &str, view: &mut View) {
         // An Admin has no use for a key.
         "server-settings-key" => standing.admin = false,
         _ => {}
+    }
+}
+
+/// What Integrations shows: webhooks in a text channel, one that waits for
+/// its key and one in a voice channel's chat, on a server that takes posts.
+fn webhooks_made(state: &str, view: &mut View) {
+    use invid_core::webhook::{FEATURE, Webhook};
+    let text = |id: &str| Row::Text {
+        id: id.into(),
+        name: id.into(),
+        details: Details {
+            can_send_text: true,
+            ..Default::default()
+        },
+        can_send: true,
+    };
+    let mut rows = vec![text("alerts"), text("deploys")];
+    for c in view.channels.iter().filter_map(super::model::channel) {
+        let mut row = super::fixtures::voice_row(c.id, c.name, c.details.is_default);
+        if let Row::Voice { details, .. } = &mut row {
+            // The first one's chat is not for this person to write in.
+            details.can_send_text = !details.is_default;
+        }
+        rows.push(row);
+    }
+    let voice = |default: bool| {
+        (rows.iter().filter_map(super::model::channel))
+            .find(|c| c.voice && c.details.is_default == default)
+            .map_or_else(String::new, |c| c.id.to_owned())
+    };
+    let now = super::session::now_ms();
+    let minute = 60_000;
+    let hook = |n: u64, name: &str, channel: String, creator: (u64, &str), used, ready| Webhook {
+        id: (1 << 52) + n,
+        name: name.into(),
+        channel,
+        creator: creator.0,
+        creator_name: creator.1.into(),
+        created_at: now - 9 * 24 * 60 * minute,
+        last_used: used,
+        ready,
+    };
+    let list = match state {
+        "server-settings-webhooks-empty" => Vec::new(),
+        _ => vec![
+            hook(
+                0,
+                "GitHub",
+                "deploys".into(),
+                (BEN, "ben"),
+                Some(now - 4 * minute),
+                true,
+            ),
+            hook(
+                1,
+                "Grafana",
+                "alerts".into(),
+                (ANA, "ana"),
+                Some(now - 26 * 60 * minute),
+                true,
+            ),
+            hook(
+                2,
+                "Nightly backup of the match server and its replays, east",
+                "alerts".into(),
+                (ANA, "ana"),
+                None,
+                true,
+            ),
+            hook(
+                3,
+                "Tournament results",
+                voice(false),
+                (BEN, "ben"),
+                None,
+                false,
+            ),
+            hook(
+                4,
+                "Server status",
+                voice(true),
+                (ANA, "ana"),
+                Some(now - minute),
+                true,
+            ),
+        ],
+    };
+    view.channels = Arc::new(rows);
+    let c = &mut *view.community;
+    c.server.features.push(FEATURE.into());
+    c.webhooks = Some(list);
+    c.integrations_port = (!state.ends_with("-off")).then_some(9988);
+    if state == "server-settings-webhooks-made-local"
+        && let Some(reached) = &mut c.reached
+    {
+        reached.host = "192.168.1.20".into();
+    }
+    if state == "server-settings-webhooks-made-owner" {
+        c.server.address = Some(invid_core::invite::PublicAddress {
+            host: "voice.lan".into(),
+            port: 9987,
+        });
+    }
+    if state == "server-settings-webhooks-failed" {
+        c.webhooks = None;
+        c.webhooks_refused = Some("The server is busy. Try again in a moment.".into());
     }
 }
 
@@ -3335,6 +3444,46 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
                 _ => None,
             };
             s.open_server_settings(super::fixtures::COMMS, section, window, cx);
+        }
+        "server-settings-webhooks-menu" => {
+            let items = super::menus::channel_items(s, "alerts", cx);
+            crate::ui::context_menu::open(point(px(120.), px(200.)), items, window, cx);
+        }
+        name if name.starts_with("server-settings-webhooks") => {
+            // The voice channel this person is in isn't theirs to write in.
+            let lobby = (s.session.read(cx).connected_view())
+                .and_then(|v| v.voice.channel.clone())
+                .filter(|_| state == "server-settings-webhooks-blocked");
+            let channel = lobby.unwrap_or_else(|| "alerts".into());
+            s.open_webhooks(channel, window, cx);
+            let Some(editor) = s.server_settings.as_ref().and_then(|p| p.webhooks.clone()) else {
+                return;
+            };
+            let list = (s.session.read(cx).connected_view())
+                .and_then(|v| v.community.webhooks.clone())
+                .unwrap_or_default();
+            editor.update(cx, |e, cx| {
+                if state != "server-settings-webhooks-channel" {
+                    e.show_all(cx);
+                }
+                let Some(webhook) = list.get(1) else {
+                    return;
+                };
+                if state == "server-settings-webhooks-edit" {
+                    e.start_edit(webhook, cx);
+                } else if state.contains("-made") {
+                    let token = "Vq3xJ0aWm-7tYbLr_2KdNgVq3xJ0aWm-7tYbLr_2Kd9";
+                    if let Some(made) = invid_core::webhook::Made::new(webhook.clone(), token) {
+                        e.show_made(made, cx);
+                    }
+                }
+            });
+            if state == "server-settings-webhooks-regenerate"
+                && let Some(w) = list.first()
+            {
+                let event = super::webhooks::WebhookEvent::Regenerate(w.id, w.name.clone());
+                s.webhook_event(&event, cx);
+            }
         }
         "invite-new" | "invite-list" => s.open_ask(Ask::Invite(None), window, cx),
         "invite-made" | "invite-made-local" | "invite-made-direct" => {

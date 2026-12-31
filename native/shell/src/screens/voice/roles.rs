@@ -55,6 +55,11 @@ pub const GROUPS: [(&str, &[Permission]); 5] = [
                 "Make links that let people join the server, and take back their own.",
             ),
             (
+                "webhook.manage",
+                "Manage webhooks",
+                "Make, change and delete the webhooks that let other programs post in channels.",
+            ),
+            (
                 "member.poke",
                 "Poke people",
                 "Send someone a pop-up with a sound and an optional short note. Everyone can by default.",

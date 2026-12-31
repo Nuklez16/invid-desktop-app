@@ -1161,6 +1161,13 @@ pub(crate) fn apply_event(
             return Ok(true);
         }
         Some("webhooks") => {
+            // One that doesn't say the port leaves it as it was; the device
+            // and channels it carries are always taken.
+            if event.get("integrationsPort").is_none()
+                && let Some(port) = hello["webhooks"].get("integrationsPort").cloned()
+            {
+                event["integrationsPort"] = port;
+            }
             hello["webhooks"] = event;
             return Ok(false);
         }

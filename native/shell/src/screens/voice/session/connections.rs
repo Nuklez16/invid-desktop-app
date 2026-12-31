@@ -55,9 +55,17 @@ pub struct Live {
     pub(super) pending_removal: Option<String>,
     /// What decides the sounds for its changes.
     pub(in crate::screens::voice) sequence: super::super::sounds::Sequence,
+    /// The number of the webhook request whose address a page waits for.
+    pub(super) awaits_address: Option<u64>,
     /// What was sent to it, for tests.
     #[cfg(test)]
     pub sent: std::cell::RefCell<Vec<&'static str>>,
+    /// The requests among it, whole.
+    #[cfg(test)]
+    pub requests: std::cell::RefCell<Vec<Request>>,
+    /// Refuses what is sent, as a connection with a full queue does.
+    #[cfg(test)]
+    pub full: std::cell::Cell<bool>,
 }
 
 impl Live {
@@ -100,11 +108,32 @@ impl Live {
         }
     }
 
-    pub(super) fn send(&self, command: Command) {
+    /// Whether the connection will see it: not when its queue is full.
+    pub(super) fn send(&self, command: Command) -> bool {
         #[cfg(test)]
-        self.sent.borrow_mut().push(kind(&command));
-        if let Some(remote) = &self.remote {
-            remote.voice(command);
+        {
+            if self.full.get() {
+                return false;
+            }
+            self.sent.borrow_mut().push(kind(&command));
+            if let Command::Community(request) = &command {
+                self.requests.borrow_mut().push(request.clone());
+            }
+        }
+        (self.remote.as_ref()).is_none_or(|remote| remote.try_voice(command))
+    }
+
+    /// Drops a webhook's address nobody waits for from the view, and has the
+    /// connection drop it too.
+    pub(super) fn forget_unwanted_address(&mut self) {
+        let wanted = self.awaits_address;
+        let Some(view) = &mut self.view else {
+            return;
+        };
+        if let Some((number, _)) =
+            (view.community.made_webhook).take_if(|(number, _)| Some(*number) != wanted)
+        {
+            self.send(Command::Community(Request::ForgetWebhook(number)));
         }
     }
 
@@ -262,6 +291,12 @@ fn kind(command: &Command) -> &'static str {
         Command::Community(Request::UpdateServer(_)) => "server update",
         Command::Community(Request::ListBans) => "list bans",
         Command::Community(Request::ListInvites) => "list invites",
+        Command::Community(Request::ListWebhooks) => "list webhooks",
+        Command::Community(Request::CreateWebhook { .. }) => "create webhook",
+        Command::Community(Request::UpdateWebhook { .. }) => "update webhook",
+        Command::Community(Request::RegenerateWebhook { .. }) => "regenerate webhook",
+        Command::Community(Request::DeleteWebhook(_)) => "delete webhook",
+        Command::Community(Request::ForgetWebhook(_)) => "forget webhook",
         Command::Join(..) => "join",
         Command::Leave => "leave",
         Command::Post(_) => "post",
@@ -556,6 +591,55 @@ impl VoiceSession {
 
     pub fn request(&self, request: Request) {
         self.send(Command::Community(request));
+    }
+
+    /// Sends a numbered webhook request to the server at `address`, and gives
+    /// its number; None when it couldn't be sent. `makes_address`: its answer
+    /// has an address, to be fetched with `take_webhook`.
+    pub(in crate::screens::voice) fn ask_webhook(
+        &mut self,
+        address: &str,
+        makes_address: bool,
+        request: impl FnOnce(u64) -> Request,
+    ) -> Option<u64> {
+        self.webhook_requests += 1;
+        let number = self.webhook_requests;
+        let live = self.connections.get_mut(address)?;
+        if live.phase.is_some() || !live.send(Command::Community(request(number))) {
+            return None;
+        }
+        if makes_address {
+            live.awaits_address = Some(number);
+        }
+        Some(number)
+    }
+
+    /// The webhook the request of this number made, with its address, which
+    /// is then kept nowhere else.
+    pub(in crate::screens::voice) fn take_webhook(
+        &mut self,
+        address: &str,
+        number: u64,
+    ) -> Option<invid_core::webhook::Made> {
+        let live = self.connections.get_mut(address)?;
+        live.awaits_address = live.awaits_address.filter(|n| *n != number);
+        let (_, made) =
+            (live.view.as_mut()?.community.made_webhook).take_if(|(n, _)| *n == number)?;
+        live.send(Command::Community(Request::ForgetWebhook(number)));
+        Some(made)
+    }
+
+    /// Nobody waits for a webhook's address from this server any more.
+    pub(in crate::screens::voice) fn forget_webhook(&mut self, address: &str) {
+        let Some(live) = self.connections.get_mut(address) else {
+            return;
+        };
+        if let Some(number) = live.awaits_address.take() {
+            live.send(Command::Community(Request::ForgetWebhook(number)));
+        }
+        if let Some(view) = &mut live.view {
+            view.community.made_webhook = None;
+        }
     }
 
     /// Whether the priority speaker key is held. A release reaches every

@@ -1165,6 +1165,7 @@ pub enum ChannelAction {
     Notifications,
     Edit,
     Permissions,
+    Webhooks,
     MakeDefault,
     MakeAfk,
     StopAfk,
@@ -1185,6 +1186,8 @@ pub struct ChannelMenu {
     pub has_password: bool,
     /// This person may make invites to it (`invite.create`).
     pub invite: bool,
+    /// This person may manage webhooks (`webhook.manage`).
+    pub webhooks: bool,
     /// It has unread messages or mentions.
     pub unread: bool,
     /// Muted on this computer: no notifications and no unread count.
@@ -1240,6 +1243,11 @@ pub fn channel_menu(c: &ChannelMenu) -> Vec<MenuEntry<ChannelAction>> {
     if c.manage {
         out.push(item(ChannelAction::Edit, "edit", "Edit channel"));
         out.push(item(ChannelAction::Permissions, "lock", "Permissions"));
+    }
+    if c.webhooks {
+        out.push(item(ChannelAction::Webhooks, "webhook", "Webhooks"));
+    }
+    if c.manage {
         if c.voice && !c.is_default {
             out.push(MenuEntry::Item {
                 action: ChannelAction::MakeDefault,
@@ -1753,30 +1761,35 @@ pub fn group_users(
 
 /// "Last seen 5 minutes ago" (`lastSeenLabel`); times in ms.
 pub fn last_seen_label(at: u64, now: u64) -> String {
+    format!("Last seen {}", ago(at, now))
+}
+
+/// "5 minutes ago"; times in ms.
+pub fn ago(at: u64, now: u64) -> String {
     let minutes = now.saturating_sub(at) / 60_000;
     let plural = |n: u64, unit: &str| format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" });
     if minutes < 1 {
-        return "Last seen just now".into();
+        return "just now".into();
     }
     if minutes < 60 {
-        return format!("Last seen {}", plural(minutes, "minute"));
+        return plural(minutes, "minute");
     }
     let hours = minutes / 60;
     if hours < 24 {
-        return format!("Last seen {}", plural(hours, "hour"));
+        return plural(hours, "hour");
     }
     let days = hours / 24;
     if days == 1 {
-        return "Last seen yesterday".into();
+        return "yesterday".into();
     }
     if days < 30 {
-        return format!("Last seen {}", plural(days, "day"));
+        return plural(days, "day");
     }
     let months = days / 30;
     if months < 12 {
-        return format!("Last seen {}", plural(months, "month"));
+        return plural(months, "month");
     }
-    "Last seen over a year ago".into()
+    "over a year ago".into()
 }
 
 /// "3 online · 12 members", or only who is online until the list loads.
@@ -2972,6 +2985,7 @@ mod tests {
             is_afk: false,
             has_password: false,
             invite: false,
+            webhooks: false,
             unread: false,
             muted: false,
         };
@@ -2987,6 +3001,13 @@ mod tests {
                 ..c
             });
             assert!(actions(&m).contains(&Invite));
+            // Webhooks don't need the permission to manage channels.
+            let m = channel_menu(&ChannelMenu {
+                webhooks: true,
+                voice,
+                ..c
+            });
+            assert_eq!(actions(&m).last(), Some(&Webhooks));
         }
         let m = channel_menu(&ChannelMenu { manage: true, ..c });
         assert_eq!(
