@@ -32,6 +32,34 @@ class Provenance(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 p.validate(root, 'linux', '2.0.0', 'head', 'tree')
 
+    def test_each_platform_needs_exactly_its_bot_helper(self):
+        for platform, name in (('linux', 'packages/invid-bot_2.0.0_linux-x64'),
+                               ('windows', 'packages/invid-bot_2.0.0_windows-x64.exe')):
+            expected = p.expected_files(platform, '2.0.0')
+            self.assertEqual({f for f in expected if 'bot' in f}, {name, name + '.sha256'})
+            for fault in ('present', 'missing', 'changed', 'extra', 'signed'):
+                with self.subTest(platform=platform, fault=fault), tempfile.TemporaryDirectory() as temp:
+                    root = Path(temp)
+                    for file in expected:
+                        (root / file).parent.mkdir(exist_ok=True)
+                        (root / file).write_bytes(b'package')
+                    if fault == 'missing':
+                        (root / name).unlink()
+                    elif fault == 'extra':
+                        (root / 'packages/invid-bot_1.0.0_linux-x64').write_bytes(b'package')
+                    manifest = {'version': '2.0.0', 'head_sha': 'head', 'tree_sha': 'tree',
+                                'sha256': p.inventory(root)}
+                    (root / 'candidate.json').write_text(json.dumps(manifest))
+                    if fault == 'changed':
+                        (root / name).write_bytes(b'changed')
+                    elif fault == 'signed':
+                        (root / (name + '.sig')).write_bytes(b'signature')
+                    if fault == 'present':
+                        p.validate(root, platform, '2.0.0', 'head', 'tree')
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            p.validate(root, platform, '2.0.0', 'head', 'tree')
+
     @patch.object(p, 'api', return_value={'jobs': [{'name': n, 'conclusion': 'success'}
                                                  for n in ('linux-x64', 'provenance', 'ubuntu', 'fedora')]})
     def test_run_rejections(self, api):

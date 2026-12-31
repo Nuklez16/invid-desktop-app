@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import tempfile
 
+from bot import BOTS
+
 OWNER = "Nuklez16"
 REPO = OWNER + "/invid-desktop-app"
 CI = {"release-tooling", "native", "native-linux", "session-policy"}
@@ -68,6 +70,7 @@ def inventory(root):
 
 
 def expected_files(platform, version):
+    # The bot helper travels with the packages, but is never one of them.
     if platform == "windows":
         packages = [f"Invid.Desktop_{version}_x64-setup.exe"]
         extras = {"fixture/seed_profile.exe", f"zip/Invid.Desktop_{version}_x64.zip",
@@ -76,6 +79,7 @@ def expected_files(platform, version):
         packages = [f"Invid.Desktop_{version}_amd64.deb", f"Invid.Desktop-{version}-1.x86_64.rpm",
                     f"Invid.Desktop_{version}_amd64.AppImage"]
         extras = {"fixture/seed_profile"}
+    packages.append(BOTS[platform].format(version))
     return extras | {"packages/" + name + suffix for name in packages for suffix in ("", ".sha256")}
 
 

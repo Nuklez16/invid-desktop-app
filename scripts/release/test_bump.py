@@ -17,7 +17,7 @@ class Bump(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         for name in ('package.json', 'package-lock.json', 'native/shell/Cargo.toml',
-                     'native/setup/Cargo.toml', 'native/Cargo.lock', 'scripts/release/fixture.py'):
+                     'native/setup/Cargo.toml', 'native/bot/Cargo.toml', 'native/Cargo.lock', 'scripts/release/fixture.py'):
             target = self.root / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(bump.ROOT / name, target)
@@ -90,13 +90,24 @@ class Bump(unittest.TestCase):
         self.assertEqual(notes.read_text(), 'Reviewed notes\n')
 
     def test_each_version_mismatch(self):
-        for name in ('package.json', 'native/shell/Cargo.toml', 'native/setup/Cargo.toml'):
+        for name in ('package.json', 'native/shell/Cargo.toml', 'native/setup/Cargo.toml', 'native/bot/Cargo.toml'):
             path = self.root / name
             original = path.read_text()
             path.write_text(original.replace(self.current, '0.0.1', 1))
             with self.assertRaises(ValueError):
                 bump.check(self.root, self.current)
             path.write_text(original)
+
+    def test_each_lock_entry_must_match(self):
+        path = self.root / 'native/Cargo.lock'
+        original = path.read_text()
+        for crate in ('invid-shell', 'invid-setup', 'invid-bot'):
+            entry = f'name = "{crate}"\nversion = "{self.current}"'
+            self.assertIn(entry, original)
+            for wrong in (entry.replace(self.current, '0.0.1'), entry.replace(crate, 'other')):
+                path.write_text(original.replace(entry, wrong))
+                with self.assertRaises(ValueError):
+                    bump.check(self.root, self.current)
 
     @patch.object(bump.subprocess, 'check_output')
     def test_default_feed_fetch_uses_release_http_client(self, command):

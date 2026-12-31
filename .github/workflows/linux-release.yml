@@ -66,6 +66,10 @@ jobs:
           cargo build --locked --release --target x86_64-unknown-linux-gnu -p invid-shell --bin invid-shell
           cargo build --locked --release --target x86_64-unknown-linux-gnu -p invid-watch-player --bin invid-watch
           cargo build --locked --target x86_64-unknown-linux-gnu -p invid-core --example seed_profile
+      # Alone, so no other package's features reach it.
+      - name: Build the bot helper
+        working-directory: native
+        run: cargo build --locked --release --target x86_64-unknown-linux-gnu -p invid-bot --bin invid-bot
       - name: Package the DEB, RPM and AppImage
         run: native/packaging/linux/build-release.sh native/target/x86_64-unknown-linux-gnu/release/invid-shell linux-artifact
       - name: Check the extracted native payloads and upgrade guards
@@ -77,6 +81,15 @@ jobs:
             https://github.com/Nuklez16/invid-desktop-app/releases/download/v1.0.0/Invid.Desktop_1.0.0_amd64.deb --output "$bridge"
           printf '69b38983dc243b7938805ffb9ff3f2ffdebbfaa3bf26537ee78b070a53b3d0c6  %s\n' "$bridge" | sha256sum --strict --check
           sudo native/packaging/linux/test-upgrade.sh "$bridge" linux-artifact/*.deb "$(node -p "require('./package.json').version")"
+      - name: Check the bot helper and add it to the release files
+        run: python3 scripts/release/bot.py linux native/target/x86_64-unknown-linux-gnu/release/invid-bot linux-artifact
+      - name: Run the bot helper on a bare Debian 12
+        run: |
+          version=$(node -p "require('./package.json').version")
+          found=$(docker run --rm --network none -v "$PWD/linux-artifact:/release:ro" \
+            debian:12-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c \
+            "/release/invid-bot_${version}_linux-x64" --version)
+          test "$found" = "invid-bot $version"
       - name: Record unsigned candidate provenance
         run: python scripts/release/provenance.py create linux
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -130,6 +143,13 @@ jobs:
         with:
           name: invid-desktop-linux-x64-profile-fixture
           path: profile-fixture
+      - name: Run the bot helper as downloaded
+        run: |
+          (cd linux-artifact && sha256sum --strict --check ./invid-bot_*.sha256)
+          version=$(node -p "require('./package.json').version")
+          bot="linux-artifact/invid-bot_${version}_linux-x64"
+          chmod +x "$bot"
+          test "$("$bot" --version)" = "invid-bot $version"
       - name: Install the DEB over 1.0.0 and launch it and the AppImage
         run: |
           (cd linux-artifact && sha256sum --strict --check ./*.deb.sha256 ./*.AppImage.sha256)
@@ -212,7 +232,7 @@ jobs:
         with:
           name: invid-desktop-linux-x64-unsigned
           path: linux-artifact
-      - name: Sign and verify the tested packages
+      - name: Sign and verify the tested packages and bot helper
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: native/packaging/sign-release.sh linux linux-artifact

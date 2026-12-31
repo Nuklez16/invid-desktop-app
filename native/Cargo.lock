@@ -3981,6 +3981,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "invid-bot"
+version = "1.19.0"
+
+[[package]]
 name = "invid-capture"
 version = "0.0.0"
 dependencies = [
