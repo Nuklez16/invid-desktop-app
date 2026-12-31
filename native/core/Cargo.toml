@@ -58,9 +58,6 @@ test-source = ["invid-capture/test-source"]
 # Tones instead of a microphone, and the engine's queue for a probe
 # (examples/whisper_probe.rs). Never enabled by the app.
 test-audio = ["invid-engine/testing"]
-# Control records as a probe writes them (examples/webhook_probe.rs). Never
-# enabled by the app.
-test-request = []
 
 [[example]]
 name = "share_probe"
@@ -69,10 +66,6 @@ required-features = ["test-source"]
 [[example]]
 name = "whisper_probe"
 required-features = ["test-audio"]
-
-[[example]]
-name = "webhook_probe"
-required-features = ["test-request"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

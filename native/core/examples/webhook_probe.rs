@@ -1,16 +1,18 @@
 //! Integration fixture for webhook messages against the sibling server: the
 //! server's webhook device is given the text keys of the channels with a
-//! webhook, what it seals is opened and verified by another member, a
+//! webhook, what is posted to the address Integrations shows and it seals is opened and verified by another member, a
 //! channel nobody wrote in gets its first key by itself, and messages
 //! changed in the server's database are refused.
 mod kit;
 use invid_core::{
+    community::Request,
     session::{Error, Update, View},
     text::{AuthorKind, Content, Message},
     voice::Command,
+    webhook::{Made, Webhook},
 };
 use kit::{Fixture, Peer, connect, please};
-use serde_json::json;
+use std::time::{Duration, Instant};
 
 fn webhooks<'a>(view: &'a View, channel: &str) -> Vec<&'a Message> {
     let here = view.text.channel.as_deref() == Some(channel);
@@ -31,9 +33,47 @@ async fn open(peer: &mut Peer, channel: &str) -> Result<(), Error> {
     .await
 }
 
-fn create(peer: &Peer, channel: &str) {
-    let record = json!({"op":"webhook.create","name":"Builds","channelId":channel});
-    peer.feed.voice(Command::Request(record));
+fn listed(view: &View, id: u64) -> Option<&Webhook> {
+    view.community
+        .webhooks
+        .iter()
+        .flatten()
+        .find(|w| w.id == id)
+}
+
+/// Makes a webhook as Integrations does, and waits until it can post: that
+/// takes a key this app gives the server by itself, as soon as it is made.
+async fn create(peer: &mut Peer, number: u64, channel: &str) -> Result<Made, Error> {
+    peer.feed.voice(Command::Community(Request::CreateWebhook {
+        number,
+        name: "Builds".into(),
+        channel: channel.into(),
+    }));
+    let mine = |v: &View| v.community.webhook_answer == Some((number, true));
+    peer.until("a webhook", 20, mine).await?;
+    let (of, made) = peer.view.community.made_webhook.clone().expect("a webhook");
+    assert_eq!(of, number);
+    let (id, began) = (made.webhook.id, Instant::now());
+    while !listed(&peer.view, id).is_some_and(|w| w.ready) {
+        // Everyone else's app waits at least 3 s before it helps.
+        assert!(began.elapsed() < Duration::from_millis(2900), "not ready");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        peer.feed.voice(Command::Community(Request::ListWebhooks));
+        let _ = tokio::time::timeout(Duration::from_millis(200), async {
+            while let Some(Update::Ready(view)) = peer.feed.next().await {
+                peer.view = view;
+            }
+        })
+        .await;
+    }
+    eprintln!("ready after {} ms", began.elapsed().as_millis());
+    Ok(made)
+}
+
+/// The address as Integrations shows it.
+fn address(peer: &Peer, made: &Made) -> String {
+    let address = made.address(&peer.view.community).expect("an address");
+    address.to_string()
 }
 
 async fn run(fixture: Fixture) -> Result<(), Error> {
@@ -60,18 +100,27 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     open(&mut reader, news).await?;
     assert!(!reader.view.text.webhook_reads);
 
-    create(&maker, news);
+    // The port is off: the webhook is made all the same.
+    let made = create(&mut maker, 1, news).await?;
+    assert_eq!(maker.view.community.integrations_port, None);
+    assert_eq!(made.address(&maker.view.community), None);
+    println!("Unreachable");
     for peer in [&mut maker, &mut reader] {
         peer.until("the notice", 20, |v| v.text.webhook_reads)
             .await?;
     }
-    please("Post to News").await;
+    please("Turn the port on").await;
+    maker
+        .until("the port", 20, |v| v.community.integrations_port.is_some())
+        .await?;
+    please(&format!("Post to News {}", address(&maker, &made))).await;
     reader
         .until("the post", 30, |v| {
             webhooks(v, news).iter().any(|m| says(m, "**Deployed**"))
         })
         .await?;
     let post = webhooks(&reader.view, news)[0].clone();
+    assert_eq!(post.kind, AuthorKind::Webhook);
     assert_eq!(post.author, "Builds");
     assert_eq!(post.shown_name.as_deref(), Some("GitHub"));
     assert_eq!(post.embeds[0].title.as_deref(), Some("Build passed"));
@@ -81,14 +130,23 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
 
     // Nobody ever wrote here, so nobody made a key until now.
     open(&mut reader, fresh).await?;
-    create(&maker, fresh);
-    please("Post to Fresh").await;
+    let gone = create(&mut maker, 2, fresh).await?;
+    let old = address(&maker, &gone);
+    please(&format!("Post to Fresh {old}")).await;
     reader
         .until("the first post", 30, |v| {
             webhooks(v, fresh).iter().any(|m| says(m, "first"))
         })
         .await?;
     println!("Started");
+
+    let outcome = maker.ask(Request::DeleteWebhook(gone.webhook.id)).await?;
+    assert!(outcome.ok);
+    please(&format!("Post after deletion {old}")).await;
+    reader
+        .until("no notice", 20, |v| !v.text.webhook_reads)
+        .await?;
+    println!("Deleted");
 
     please("Change what is stored").await;
     // The server was started again: its key is the one pinned before.
@@ -126,6 +184,12 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     })
     .await?;
     println!("Changed");
+
+    please("Turn the port off").await;
+    maker
+        .until("no port", 20, |v| v.community.integrations_port.is_none())
+        .await?;
+    assert_eq!(made.address(&maker.view.community), None);
     Ok(())
 }
 

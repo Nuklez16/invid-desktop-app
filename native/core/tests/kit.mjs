@@ -2,12 +2,14 @@
 // sibling checkout with two native clients, where the second has one extra
 // permission through a role. Not a check itself.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { X509Certificate, sign } from "node:crypto";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
+import { createServer as serveHttp } from "node:http";
+import { createServer } from "node:net";
 import { request } from "node:https";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join, dirname, resolve } from "node:path";
@@ -23,6 +25,15 @@ const { makeIssuer, makeDevice } = await from("test/helpers.ts");
 
 /** The keys of a webhook device, as the server stores its own. */
 export const makeWebhookDevice = () => makeDevice(2 ** 53 - 1);
+
+async function freePort() {
+  const probe = createServer().listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  const { port } = probe.address();
+  probe.close();
+  await once(probe, "close");
+  return port;
+}
 
 const over = child => child.exitCode !== null || child.signalCode !== null;
 async function end(child) {
@@ -81,13 +92,17 @@ export async function oldApp({ peer, id, channel, port, cert, issuer, serverId, 
  *
  * Runs `probe` against `program` (invid-control). Its lines have to be those
  * in `steps`: `[line, note]`, or `[line, async server => {}]` for what the
- * probe asks to be done, answered when that is.
+ * probe asks to be done, answered when that is. A line may say more after
+ * the step's own words, which the step is given.
+ *
+ * With `whole`, `program` is the server as people run it (invid-voice), with
+ * its settings and its webhook port, in place of the staged one.
  */
-export async function run({ program, probe, permission, steps, clients = [11, 12], texts = [] }) {
+export async function run({ program, probe, permission, steps, clients = [11, 12], texts = [], whole = false }) {
   const dir = mkdtempSync(join(tmpdir(), "invid-kit-"));
   const issuer = makeIssuer();
   const children = [];
-  let child;
+  let child, website;
   try {
     const db = join(dir, "voice.db");
     const store = new Store(db);
@@ -98,20 +113,44 @@ export async function run({ program, probe, permission, steps, clients = [11, 12
     store.grantRole(12, role.id, "fixture");
     const channels = ["Lounge", "Studio"].map(name => store.createChannel({ name, kind: "voice" }).id);
     const written = texts.map(name => store.createChannel({ name, kind: "text" }).id);
+    const own = whole && { client: await freePort(), panel: await freePort() };
+    if (whole) {
+      store.setSetting("clientPort", String(own.client));
+      store.setSetting("panelPort", String(own.panel));
+    }
     store.close();
     const pair = await makeSelfSigned(["127.0.0.1"]);
     mkdirSync(join(dir, "tls"));
-    writeFileSync(join(dir, "tls/cert"), pair.cert);
-    writeFileSync(join(dir, "tls/key"), pair.key, { mode: 0o600 });
-    let output;
+    // The names the whole server gives its own certificate.
+    const [cert, key] = ["crt", "key"].map(end => join(dir, `tls/self-signed.${end}`));
+    writeFileSync(cert, pair.cert);
+    writeFileSync(key, pair.key, { mode: 0o600 });
+    let output, keys;
+    if (whole) {
+      // Fetched, as from invid.au, the server keeps them for its next start.
+      // From a file it wouldn't, and refuses all but the first of several who
+      // come back at the same moment.
+      const jwks = readFileSync(issuer.keysFile);
+      website = serveHttp((_, res) => res.setHeader("Content-Type", "application/json").end(jwks)).listen(0, "127.0.0.1");
+      await once(website, "listening");
+      keys = `http://127.0.0.1:${website.address().port}/keys.json`;
+    }
     const line = async () => {
       const result = await Promise.race([output.next(), sleep(10000, null, { ref: false })]);
       assert(result && !result.done, "the server said nothing");
       return result.value;
     };
     const serve = async env => {
-      child = spawn(program, ["serve-staged-admission", db, join(dir, "tls/cert"), join(dir, "tls/key"), issuer.keysFile],
-        { stdio: ["pipe", "pipe", "inherit"], env: { ...process.env, INVID_STAGED_POSTS: "1", ...env } });
+      if (whole) {
+        child = spawn(program, ["--data", dir, "--keys", keys], { stdio: ["ignore", "pipe", "inherit"] });
+        output = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+        while (!(await line()).includes("Web panel: "));
+        // Its log is read on, so that it never waits for a reader.
+        (async lines => { for await (const _ of lines); })(output);
+        return own.client;
+      }
+      child = spawn(program, ["serve-staged-admission", db, cert, key, issuer.keysFile],
+        { stdio: ["pipe", "pipe", "inherit"], env: { ...process.env, ...env } });
       output = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
       return Number((await line()).split(":")[1]);
     };
@@ -120,14 +159,13 @@ export async function run({ program, probe, permission, steps, clients = [11, 12
       channels,
       texts: written,
       db,
-      /** Posts to a webhook, as a debug build of a server that has them takes it: what became of it. */
-      async post(record) {
-        child.stdin.write(JSON.stringify(record) + "\n");
-        // Its log comes the same way.
-        for (;;) {
-          const text = await line();
-          if (text.startsWith("{")) return JSON.parse(text);
-        }
+      /** The file with the server's self-signed certificate. */
+      cert,
+      freePort,
+      /** Changes a setting of the whole server while it runs, as its command line does. */
+      set(name, value) {
+        const done = spawnSync(program, ["--data", dir, "set", name, String(value)], { encoding: "utf8" });
+        assert.equal(done.status, 0, done.stderr);
       },
       stop: () => end(child),
       /** Stops the server, does `work` with its database and starts it again where it was. */
@@ -156,14 +194,22 @@ export async function run({ program, probe, permission, steps, clients = [11, 12
     };
     asked.stdin.write(JSON.stringify(fixture) + "\n");
     for (const [step, then] of steps) {
-      assert.equal(await word(), step);
-      if (typeof then === "string") console.log(then);
-      else { await then(server); asked.stdin.write("done\n"); }
+      const text = await word();
+      if (typeof then === "string") {
+        assert.equal(text, step);
+        console.log(then);
+        continue;
+      }
+      assert(text === step || text.startsWith(`${step} `), `${step} was expected`);
+      await then(server, text.slice(step.length + 1));
+      asked.stdin.write("done\n");
     }
     assert.equal(await word(), "Done");
   } finally {
     for (const process of children) if (!over(process)) process.kill();
     await end(child);
+    website?.close();
+    website?.closeAllConnections();
     for (const path of [dir, dirname(issuer.keysFile)]) rmSync(path, { recursive: true, force: true });
   }
 }
