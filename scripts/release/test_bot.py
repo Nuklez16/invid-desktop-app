@@ -73,18 +73,26 @@ def checksum(path):
     Path(str(path) + ".sha256").write_text(f"{provenance.digest(path)}  {path.name}\n")
 
 
-def windows_program(library, machine=0x8664, subsystem=3):
-    data = bytearray(0x400)
+def windows_program(*libraries, delayed=(), machine=0x8664, subsystem=3):
+    data = bytearray(0x600)
     data[:2] = b"MZ"
     struct.pack_into("<I", data, 0x3c, 0x40)
     data[0x40:0x44] = b"PE\0\0"
     struct.pack_into("<HH", data, 0x44, machine, 1)
     struct.pack_into("<H", data, 0x54, 240)
-    struct.pack_into("<H", data, 0x58 + 68, subsystem)
-    struct.pack_into("<I", data, 0x58 + 120, 0x1000)
-    struct.pack_into("<IIII", data, 0x58 + 240 + 8, 0x200, 0x1000, 0x200, 0x200)
-    struct.pack_into("<I", data, 0x200 + 12, 0x1080)
-    data[0x280:0x280 + len(library)] = library
+    optional = 0x58
+    struct.pack_into("<H", data, optional + 68, subsystem)
+    struct.pack_into("<I", data, optional + 108, 16)
+    # One section: address 0x1000 is file offset 0x200.
+    struct.pack_into("<IIII", data, optional + 240 + 8, 0x400, 0x1000, 0x400, 0x200)
+    text = 0x400
+    for index, table, size, field, names in ((1, 0x200, 20, 12, libraries), (13, 0x300, 32, 4, delayed)):
+        if names:
+            struct.pack_into("<I", data, optional + 112 + 8 * index, table + 0xe00)
+        for i, name in enumerate(names):
+            struct.pack_into("<I", data, table + size * i + field, text + 0xe00)
+            data[text:text + len(name)] = name
+            text += len(name) + 1
     return bytes(data)
 
 
@@ -95,42 +103,92 @@ class Scratch(unittest.TestCase):
         self.root = Path(temporary.name)
 
 
+def said(version="9.1.0", helper=True):
+    """Stands in for running a program that can't run here."""
+    answers = {"--version": f"invid-bot {version}"}
+    if helper:
+        answers["--about"] = f"invid-bot {version} helper\nConnects a bot."
+    return patch.object(bot, "answer", side_effect=lambda binary, flag: answers.get(flag, ""))
+
+
 class Binary(Scratch):
+    def setUp(self):
+        super().setUp()
+        self.binary, self.out = self.root / "invid-bot", self.root / "out"
+        self.out.mkdir()
+
+    def refused(self, platform, message):
+        with self.assertRaisesRegex(RuntimeError, message):
+            bot.add(platform, self.binary, self.out, "9.1.0")
+        self.assertEqual(list(self.out.iterdir()), [])
+
     def test_linux_needs_only_a_bare_debian(self):
-        bot.check_elf(ELF)
-        for wrong in (ELF.replace("GLIBC_2.34", "GLIBC_2.38"), ELF.replace("libgcc_s.so.1", "libpulse.so.0"),
-                      ELF.replace("x86-64", "littleaarch64")):
-            with self.assertRaises(RuntimeError):
-                bot.check_elf(wrong)
+        self.binary.write_bytes(b"program")
+        faults = {"glibc 2.37": ELF.replace("GLIBC_2.34", "GLIBC_2.37"),
+                  "private symbols": ELF.replace("GLIBC_2.34", "GLIBC_PRIVATE"),
+                  "libpulse": ELF.replace("libgcc_s.so.1", "libpulse.so.0"),
+                  "Linux x64": ELF.replace("x86-64", "littleaarch64")}
+        with said():
+            for message, wrong in faults.items():
+                with self.subTest(message), patch.object(bot, "headers", return_value=wrong):
+                    self.refused("linux", message)
+            with patch.object(bot, "headers", return_value=ELF.replace("GLIBC_2.34", "GLIBC_2.36")):
+                bot.add("linux", self.binary, self.out, "9.1.0")
+
+    @unittest.skipUnless(shutil.which("objdump"), "objdump unavailable")
+    def test_linux_refuses_what_is_no_program(self):
+        self.binary.write_bytes(b"not a program")
+        with said():
+            self.refused("linux", "Linux x64")
 
     def test_windows_is_a_console_program_with_its_runtime(self):
-        self.assertEqual(bot.pe_imports(windows_program(b"KERNEL32.dll")), ["kernel32.dll"])
-        bot.check_pe(windows_program(b"KERNEL32.dll"))
-        for wrong in (windows_program(b"VCRUNTIME140.dll"), windows_program(b"api-ms-win-crt-heap-l1-1-0.dll"),
-                      windows_program(b"KERNEL32.dll", machine=0x14c),
-                      windows_program(b"KERNEL32.dll", subsystem=2)):
-            with self.assertRaises(RuntimeError):
-                bot.check_pe(wrong)
+        self.assertEqual(bot.pe_imports(windows_program(b"KERNEL32.dll", b"ws2_32.dll", delayed=[b"USER32.dll"])),
+                         ["kernel32.dll", "ws2_32.dll", "user32.dll"])
+        faults = [(windows_program(b"KERNEL32.dll", library), "C runtime") for library in (
+            b"VCRUNTIME140.dll", b"VCRUNTIME140_1.dll", b"MSVCP140.dll", b"CONCRT140.dll", b"VCOMP140.DLL",
+            b"ucrtbase.dll", b"api-ms-win-crt-heap-l1-1-0.dll")]
+        faults += [(windows_program(b"KERNEL32.dll", delayed=[b"USER32.dll", b"VCRUNTIME140.dll"]), "C runtime"),
+                   (windows_program(delayed=[b"VCRUNTIME140.dll"]), "C runtime"),
+                   (windows_program(b"KERNEL32.dll", machine=0x14c), "Windows x64"),
+                   (windows_program(b"KERNEL32.dll", subsystem=2), "console"),
+                   (b"MZ", "readable"), (ELF.encode(), "Windows")]
+        with said():
+            for number, (data, message) in enumerate(faults):
+                with self.subTest(number=number, message=message):
+                    self.binary.write_bytes(data)
+                    self.refused("windows", message)
+            self.binary.write_bytes(windows_program(b"KERNEL32.dll", b"ws2_32.dll"))
+            bot.add("windows", self.binary, self.out, "9.1.0")
+        name = "invid-bot_9.1.0_windows-x64.exe"
+        self.assertEqual({p.name for p in self.out.iterdir()}, {name, name + ".sha256"})
+
+    def test_placeholder_or_wrong_version_is_refused_on_both(self):
+        self.binary.write_bytes(windows_program(b"KERNEL32.dll"))
+        with patch.object(bot, "headers", return_value=ELF):
+            for platform in bot.BOTS:
+                with said(helper=False):
+                    self.refused(platform, "placeholder")
+                with said(version="9.2.0"):
+                    self.refused(platform, "not version")
 
     @unittest.skipIf(os.name == "nt", "runs a shell script")
     def test_added_once_under_its_release_name(self):
-        binary, out = self.root / "invid-bot", self.root / "out"
-        program(binary, "#!/bin/sh\necho invid-bot 9.1.0\n")
-        with patch.object(bot, "check_elf"), patch.object(bot.subprocess, "check_output",
-                          side_effect=lambda args, **kw: "" if args[0] == "objdump" else "invid-bot 9.1.0\n"):
-            with self.assertRaises(RuntimeError):
-                bot.add("linux", binary, out, "9.1.0")
-            out.mkdir()
-            with self.assertRaisesRegex(RuntimeError, "not version"):
-                bot.add("linux", binary, out, "9.2.0")
-            self.assertEqual(list(out.iterdir()), [])
-            bot.add("linux", binary, out, "9.1.0")
-            with self.assertRaises(RuntimeError):
-                bot.add("linux", binary, out, "9.1.0")
+        """Runs the program itself; only its headers are stood in for."""
+        placeholder = '#!/bin/sh\n[ "$1" = --version ] || exit 2\necho invid-bot 9.1.0\n'
+        helper = '#!/bin/sh\ncase $1 in --version) echo invid-bot 9.1.0 ;; --about) echo invid-bot 9.1.0 helper ;; esac\n'
+        with patch.object(bot, "headers", return_value=ELF):
+            program(self.binary, placeholder)
+            self.refused("linux", "placeholder")
+            program(self.binary, helper)
+            with self.assertRaisesRegex(RuntimeError, "Expected the built packages"):
+                bot.add("linux", self.binary, self.root / "absent", "9.1.0")
+            bot.add("linux", self.binary, self.out, "9.1.0")
+            with self.assertRaisesRegex(RuntimeError, "Expected the built packages"):
+                bot.add("linux", self.binary, self.out, "9.1.0")
         name = "invid-bot_9.1.0_linux-x64"
-        self.assertEqual({p.name for p in out.iterdir()}, {name, name + ".sha256"})
-        self.assertEqual((out / (name + ".sha256")).read_bytes(),
-                         f"{provenance.digest(binary)}  {name}\n".encode())
+        self.assertEqual({p.name for p in self.out.iterdir()}, {name, name + ".sha256"})
+        self.assertEqual((self.out / (name + ".sha256")).read_bytes(),
+                         f"{provenance.digest(self.binary)}  {name}\n".encode())
 
 
 @unittest.skipUnless(TOOLS, "bash, Node or sha256sum unavailable")

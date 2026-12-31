@@ -18,6 +18,8 @@ BOTS = {"linux": "invid-bot_{}_linux-x64", "windows": "invid-bot_{}_windows-x64.
 GLIBC = (2, 36)
 LIBRARIES = {"libc.so.6", "libm.so.6", "libgcc_s.so.1", "libdl.so.2", "libpthread.so.0",
              "librt.so.1", "ld-linux-x86-64.so.2"}
+# The Visual C++ runtime, which a bare Windows may lack.
+RUNTIME = ("vcruntime", "msvcp", "concrt", "vcomp", "ucrtbase", "api-ms-win-crt-")
 
 
 def require(ok, message):
@@ -30,13 +32,14 @@ def check_elf(headers):
     require("file format elf64-x86-64" in headers, "The bot helper must be a Linux x64 program")
     needed = set(re.findall(r"^\s*NEEDED\s+(\S+)", headers, re.M))
     require(needed <= LIBRARIES, "Not on a bare Debian 12: " + ", ".join(sorted(needed - LIBRARIES)))
+    require("GLIBC_PRIVATE" not in headers, "Needs glibc's private symbols, which change between releases")
     versions = [tuple(map(int, v.split("."))) for v in re.findall(r"\bGLIBC_([0-9.]+)", headers)]
     newest = max(versions, default=(0,))
     require(newest <= GLIBC, "Needs glibc " + ".".join(map(str, newest)) + ", newer than Debian 12's")
 
 
 def pe_imports(data):
-    """The DLLs a Windows x64 console program loads at start."""
+    """The DLLs a Windows x64 console program names, at start or loaded on first use."""
     header = struct.unpack_from("<I", data, 0x3c)[0]
     require(data[:2] == b"MZ" and data[header:header + 4] == b"PE\0\0" and
             struct.unpack_from("<H", data, header + 4)[0] == 0x8664, "The bot helper must be a Windows x64 program")
@@ -52,32 +55,53 @@ def pe_imports(data):
                 return address - start + raw
         raise RuntimeError("Unreadable import table")
 
+    # Data directory, its entries' size and where each keeps its DLL's name:
+    # imports, then delay-loaded imports.
     names = []
-    table = struct.unpack_from("<I", data, optional + 120)[0]
-    entry = offset(table) if table else None
-    while entry is not None:
-        name = struct.unpack_from("<I", data, entry + 12)[0]
-        if not name:
-            break
-        start = offset(name)
-        names.append(data[start:data.index(b"\0", start)].decode("ascii").lower())
-        entry += 20
+    directories = struct.unpack_from("<I", data, optional + 108)[0]
+    for index, size, field in ((1, 20, 12), (13, 32, 4)):
+        table = struct.unpack_from("<I", data, optional + 112 + 8 * index)[0] if index < directories else 0
+        if not table:
+            continue
+        entry = offset(table)
+        while name := struct.unpack_from("<I", data, entry + field)[0]:
+            start = offset(name)
+            names.append(data[start:data.index(b"\0", start)].decode("ascii").lower())
+            entry += size
     return names
 
 
 def check_pe(data):
-    runtime = [name for name in pe_imports(data)
-               if name.startswith(("vcruntime", "msvcp", "ucrtbase", "api-ms-win-crt-"))]
+    try:
+        names = pe_imports(data)
+    except (struct.error, ValueError) as error:
+        raise RuntimeError("The bot helper is not a readable Windows program") from error
+    runtime = [name for name in names if name.startswith(RUNTIME)]
     require(not runtime, "The C runtime must be linked in: " + ", ".join(runtime))
+
+
+def headers(binary):
+    result = subprocess.run(["objdump", "-p", str(binary)], capture_output=True, text=True)
+    require(result.returncode == 0, "The bot helper must be a Linux x64 program")
+    return result.stdout
+
+
+def answer(binary, flag):
+    """What the program prints, or nothing if it refuses the flag."""
+    result = subprocess.run([str(binary.resolve()), flag], stdout=subprocess.PIPE, text=True, timeout=60)
+    return result.stdout.strip() if result.returncode == 0 else ""
 
 
 def add(platform, binary, directory, version):
     if platform == "windows":
         check_pe(binary.read_bytes())
     else:
-        check_elf(subprocess.check_output(["objdump", "-p", str(binary)], text=True))
-    said = subprocess.check_output([str(binary.resolve()), "--version"], text=True, timeout=60).strip()
+        check_elf(headers(binary))
+    said = answer(binary, "--version")
     require(said == "invid-bot " + version, f"The bot helper calls itself {said!r}, not version {version}")
+    # Only the real helper answers --about (native/bot/src/main.rs).
+    require(answer(binary, "--about").split("\n")[0].rstrip() == f"invid-bot {version} helper",
+            "This invid-bot is a placeholder, not the working helper: it must not be released")
     target = directory / BOTS[platform].format(version)
     checksum = Path(str(target) + ".sha256")
     require(directory.is_dir() and not target.exists() and not checksum.exists(),
