@@ -42,6 +42,35 @@ impl Bot {
     }
 }
 
+/// What the `invid-update` command can be asked to check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Package(Package),
+    Bot(Bot),
+}
+
+impl Kind {
+    /// The names the release scripts use.
+    pub fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "windows" => Self::Package(Package::Windows),
+            "deb" => Self::Package(Package::Deb),
+            "rpm" => Self::Package(Package::Rpm),
+            "appimage" => Self::Package(Package::AppImage),
+            "bot-linux" => Self::Bot(Bot::Linux),
+            "bot-windows" => Self::Bot(Bot::Windows),
+            _ => return None,
+        })
+    }
+
+    pub fn verify(self, data: &[u8], signature: &str, version: &str) -> bool {
+        match self {
+            Self::Package(package) => verify(data, signature, version, package),
+            Self::Bot(bot) => verify_bot(data, signature, version, bot),
+        }
+    }
+}
+
 /// The release signing key (minisign), pinned in the app: never taken from the
 /// manifest. Windows and Linux packages are signed with the same key, the one
 /// every earlier release (1.0.0's Tauri updater included) was checked against.
@@ -105,6 +134,23 @@ mod tests {
         assert!(!authenticated(data, sig, "1.1.0", ".deb", key));
         assert!(!authenticated(data, sig, "1.0.0", ".rpm", key));
         assert!(!verify(data, sig, "1.0.0", Package::Deb));
+    }
+
+    #[test]
+    fn command_line_names() {
+        for (name, kind) in [
+            ("windows", Kind::Package(Package::Windows)),
+            ("deb", Kind::Package(Package::Deb)),
+            ("rpm", Kind::Package(Package::Rpm)),
+            ("appimage", Kind::Package(Package::AppImage)),
+            ("bot-linux", Kind::Bot(Bot::Linux)),
+            ("bot-windows", Kind::Bot(Bot::Windows)),
+        ] {
+            assert_eq!(Kind::named(name), Some(kind), "{name}");
+        }
+        for name in ["", "bot", "linux", "Windows", "bot-macos"] {
+            assert_eq!(Kind::named(name), None, "{name}");
+        }
     }
 
     #[test]
