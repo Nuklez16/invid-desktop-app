@@ -5,6 +5,7 @@
 //! trust, and opens and seals messages. Nothing is ever sent in plain text.
 mod activity;
 mod channel_files;
+pub mod embed;
 pub(crate) mod files;
 pub mod highlight;
 pub mod markup;
@@ -17,6 +18,7 @@ use crate::{
 };
 pub use activity::{Alert, Badge};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+pub use embed::{Embed, PictureSlot};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -107,7 +109,8 @@ pub struct TextView {
 pub struct Quote {
     /// The original's author: 0 and no name when it can't be shown.
     pub author_id: u64,
-    /// Their account name.
+    pub kind: AuthorKind,
+    /// Their account name, or what a webhook called itself.
     pub author: String,
     /// Its first words, or why there are none.
     pub words: String,
@@ -121,21 +124,65 @@ impl Quote {
         }
     }
 
-    /// "ana · in 5", with the name `view` shows for the author.
+    /// "ana · in 5", with the name `view` shows for the author; for one that
+    /// isn't a person, "Deploys (webhook) · all green".
     pub fn line(&self, view: &crate::session::View) -> String {
         if self.author.is_empty() {
             return self.words.clone();
         }
-        let author = view.author_name(self.author_id, &self.author);
-        format!("{author} · {}", self.words)
+        let author = match self.kind {
+            AuthorKind::Webhook => self.author.as_str(),
+            _ => view.author_name(self.author_id, &self.author),
+        };
+        match self.kind.word() {
+            Some(kind) => format!("{author} ({kind}) · {}", self.words),
+            None => format!("{author} · {}", self.words),
+        }
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// What wrote a message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AuthorKind {
+    #[default]
+    Person,
+    /// An outside service posting to a webhook's address.
+    Webhook,
+    /// A program that is a member of the server.
+    Bot,
+}
+
+impl AuthorKind {
+    /// What to call one that isn't a person, beside its name.
+    pub fn word(self) -> Option<&'static str> {
+        match self {
+            Self::Person => None,
+            Self::Webhook => Some("webhook"),
+            Self::Bot => Some("bot"),
+        }
+    }
+
+    /// What is read in its messages besides everyone's formatting.
+    pub fn markup(self) -> markup::Options {
+        markup::Options {
+            masked_links: self != Self::Person,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Message {
     pub id: u64,
     pub author: String,
     pub author_id: u64,
+    pub kind: AuthorKind,
+    /// The name a webhook gave itself for this message, to show in place of
+    /// `author` (`View::message_author`). Several may post under one
+    /// `author_id`.
+    pub shown_name: Option<String>,
+    /// The picture it gave itself, in `pictures`, in place of
+    /// `author_avatar`.
+    pub shown_picture: Option<usize>,
     /// The author's picture as the server knew it (an `/uploads/avatars/`
     /// path; fetch with `Discovery::avatars`). Their name colour comes
     /// from `Community::author_colour`.
@@ -163,6 +210,10 @@ pub struct Message {
     /// picture, if any, is fetched with `voice::Command::media` at index
     /// [`PREVIEW`].
     pub preview: Option<LinkPreview>,
+    /// The cards a webhook's or bot's message carries. Never a person's.
+    pub embeds: Vec<Embed>,
+    /// The pictures that came with it, for `embeds` and `shown_picture`.
+    pub pictures: Vec<PictureSlot>,
 }
 
 /// The `voice::Command::media` index of a message's link preview picture.
@@ -418,7 +469,7 @@ impl MediaCache {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum Content {
     /// Decrypted. `verified` is false when the sending device's key is not
     /// pinned here, so the author cannot be confirmed.
@@ -430,6 +481,7 @@ pub enum Content {
     /// Sealed with a key not shared with this device yet.
     Waiting,
     /// Forged, damaged, replayed, or its key was never shared here.
+    #[default]
     Unreadable,
     /// From before encryption; labelled as such.
     Unencrypted(String),
@@ -1953,15 +2005,14 @@ impl Shared {
                 let original = raw.get(&id).unwrap_or(&message["replyTo"]);
                 let (quoted, waiting) = self.render(&channel, original, true);
                 refetch |= waiting;
+                let words = quoted.plain();
                 line.quote = Some(match quoted.content {
-                    Content::Text {
-                        body,
-                        verified: true,
-                        ..
-                    } => Quote {
+                    Content::Text { verified: true, .. } => Quote {
                         author_id: quoted.author_id,
-                        author: quoted.author,
-                        words: markup::plain(&body)
+                        kind: quoted.kind,
+                        author: quoted.shown_name.unwrap_or(quoted.author),
+                        words: words
+                            .unwrap_or_default()
                             .chars()
                             .take(44)
                             .collect::<String>()
@@ -2053,6 +2104,10 @@ impl Shared {
                 .unwrap_or("")
                 .to_owned(),
             author_id,
+            // The sealed record says what else wrote one: `set_webhook`.
+            kind: AuthorKind::Person,
+            shown_name: None,
+            shown_picture: None,
             author_avatar: message["author"]["avatar"]
                 .as_str()
                 .and_then(crate::avatars::avatar_path),
@@ -2069,6 +2124,8 @@ impl Shared {
             content: Content::Unreadable,
             poll: None,
             preview: None,
+            embeds: Vec::new(),
+            pictures: Vec::new(),
         };
         for r in message["reactions"].as_array().into_iter().flatten() {
             let (Some(ids), Some(emoji)) = (r["userIds"].as_array(), r["emoji"].as_str()) else {

@@ -1650,10 +1650,17 @@ mod picture_tests {
         assert_eq!(view.notification(&alert).1, "Wren: hi @Captain");
         let quote = crate::text::Quote {
             author_id: 5,
+            kind: Default::default(),
             author: "Sam".into(),
             words: "in 5".into(),
         };
         assert_eq!(quote.line(&view), "Captain · in 5");
+        // A webhook goes by the name it gave itself, whoever has its number.
+        let quote = crate::text::Quote {
+            kind: crate::text::AuthorKind::Webhook,
+            ..quote
+        };
+        assert_eq!(quote.line(&view), "Sam (webhook) · in 5");
     }
 
     #[test]

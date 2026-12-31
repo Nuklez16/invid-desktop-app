@@ -416,6 +416,13 @@ impl View {
         self.name_of(user).unwrap_or(stored)
     }
 
+    /// The name to show for a message's author: what a webhook called itself,
+    /// else as [`Self::author_name`].
+    pub fn message_author<'a>(&'a self, message: &'a crate::text::Message) -> &'a str {
+        (message.shown_name.as_deref())
+            .unwrap_or_else(|| self.author_name(message.author_id, &message.author))
+    }
+
     /// The name to show for someone the server names by account name alone,
     /// such as who kicked a person. Account names are unique.
     pub fn name_for_account<'a>(&'a self, account: &'a str) -> &'a str {
