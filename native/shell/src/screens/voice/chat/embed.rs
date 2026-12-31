@@ -19,6 +19,8 @@ const WIDTH: f32 = 520.;
 /// The largest picture under the text, and the one beside it.
 const IMAGE: (f32, f32) = (400., 300.);
 const THUMBNAIL: f32 = 80.;
+/// The least either side of a picture is drawn.
+const LEAST: f32 = 16.;
 /// The most fields side by side.
 const COLUMNS: usize = 3;
 /// How far from now a time still reads as a message's does, without a year.
@@ -357,6 +359,8 @@ impl Chat {
             Some((w, h)) => media::fit(w, h, most.0, most.1),
             None => (most.0.min(320.), most.1.min(180.)),
         };
+        // However thin it is, there is a box to see and click.
+        let (w, h) = (w.max(LEAST), h.max(LEAST));
         let key = delivered.key;
         Ok(div()
             .id((name, element))

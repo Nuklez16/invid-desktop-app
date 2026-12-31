@@ -666,6 +666,8 @@ impl Shared {
                     Content::Unencrypted(body) => (body.clone(), true),
                     _ => (String::new(), false),
                 };
+                // Of a message with embeds alone, the first one's headline is
+                // all that is searched for now.
                 let plain = line.plain().unwrap_or_default();
                 let item = Item {
                     // What the chat shows: no markers, spoilers hidden,

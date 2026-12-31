@@ -627,7 +627,13 @@ fn masked(text: &str, at: usize) -> Option<Masked> {
         }
         match bytes.get(i)? {
             b'\n' => return None,
-            b'\\' => i += 1,
+            // What it escapes is part of the text, but a line break ends it.
+            b'\\' => {
+                i += 1;
+                if bytes.get(i) == Some(&b'\n') {
+                    return None;
+                }
+            }
             b'[' => depth += 1,
             b']' if depth == 0 => break i,
             b']' if bytes.get(i + 1) == Some(&b'(') => return None,
@@ -638,7 +644,7 @@ fn masked(text: &str, at: usize) -> Option<Masked> {
     };
     let label = from..close;
     let words = &text[label.clone()];
-    if bytes.get(close + 1) != Some(&b'(') || words.trim().is_empty() || !links(words).is_empty() {
+    if bytes.get(close + 1) != Some(&b'(') || words.trim().is_empty() {
         return None;
     }
     // Up to the bracket that closes it, past those opened in the address.
@@ -656,11 +662,90 @@ fn masked(text: &str, at: usize) -> Option<Masked> {
             false
         })?;
     let url = web_address(&text[start..start + length])?;
+    if reads_as_address(words, &url) {
+        return None;
+    }
     Some(Masked {
         label,
         url,
         end: start + length + 1,
     })
+}
+
+/// A link's text that, as it shows, has a web address in it, or another
+/// site's name with a path (`invid.au/login`) than the one `url` leads to.
+fn reads_as_address(label: &str, url: &str) -> bool {
+    let shown = (label.chars())
+        .filter(|c| !invisible(*c) && !matches!(c, '*' | '_' | '~' | '|' | '`' | '\\'))
+        .collect::<String>()
+        .to_lowercase();
+    if shown.contains("http://") || shown.contains("https://") {
+        return true;
+    }
+    let host = |address: &str| {
+        let host = url::Url::parse(address).ok()?.host_str()?.replace('_', "");
+        Some(
+            host.strip_prefix("www.")
+                .map_or(host.clone(), str::to_owned),
+        )
+    };
+    let target = host(url);
+    let elsewhere = |name: &str| site(name) && host(&format!("https://{name}/")) != target;
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '.' | '-');
+    let with_path = shown.match_indices('/').any(|(slash, _)| {
+        let before = match shown[..slash].rsplit_once(':') {
+            Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+                name
+            }
+            _ => &shown[..slash],
+        };
+        let lead = before.trim_end_matches(part);
+        // Further along a path it is a folder's name.
+        let folder = lead.ends_with('/') && !lead.ends_with("//");
+        !folder && elsewhere(&before[lead.len()..])
+    });
+    with_path || (shown.split(|c| !part(c))).any(|name| name.starts_with("www.") && elsewhere(name))
+}
+
+/// Has the form of a site's name: `invid.au`, `10.0.0.1`.
+fn site(name: &str) -> bool {
+    let Some((rest, last)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let top = last.chars().count() >= 2 && last.chars().all(char::is_alphabetic);
+    (rest.split('.').all(|part| !part.is_empty()) && (top || last.starts_with("xn--")))
+        || name.parse::<std::net::Ipv4Addr>().is_ok()
+}
+
+/// A character that shows as nothing or as a blank, or that turns the
+/// direction of the text after it.
+pub(crate) fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{AD}'
+            | '\u{34F}'
+            | '\u{61C}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{17B4}'
+            | '\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
+}
+
+/// `url` doesn't show all that is in it, or not in its order: ask before
+/// opening it, showing its [`real_address`].
+pub fn hides_something(url: &str) -> bool {
+    url.chars().any(|c| c.is_control() || invisible(c))
 }
 
 /// The length of the run of `byte` at the start of `text`.
@@ -672,7 +757,6 @@ fn run(text: &str, byte: u8) -> usize {
 /// masked links go on the end of `links`.
 fn atoms(text: &str, options: Options, links: &mut Vec<String>) -> Vec<Atom> {
     let mut atoms = Vec::new();
-    // Bounds what is read as one: code never runs out of a link's text.
     let mut within: Option<Masked> = None;
     let bytes = text.as_bytes();
     // A backtick run of this length found no closing run after this offset,
@@ -681,13 +765,15 @@ fn atoms(text: &str, options: Options, links: &mut Vec<String>) -> Vec<Atom> {
     let mut plain_from = 0;
     let mut i = 0;
     while i < text.len() {
-        if let Some(link) = within.take_if(|l| l.label.end == i) {
+        if let Some(link) = within.take_if(|l| l.label.end <= i) {
             push_text(&mut atoms, text, plain_from..i);
-            atoms.push(Atom::LinkEnd(i..link.end));
-            i = link.end;
+            atoms.push(Atom::LinkEnd(i..link.end.max(i)));
+            i = link.end.max(i);
             plain_from = i;
             continue;
         }
+        // Nothing read as one runs out of a link's text.
+        let to = within.as_ref().map_or(text.len(), |l| l.label.end);
         let b = bytes[i];
         let taken = match b {
             b'[' if options.masked_links && within.is_none() => match masked(text, i) {
@@ -701,7 +787,7 @@ fn atoms(text: &str, options: Options, links: &mut Vec<String>) -> Vec<Atom> {
                 None => None,
             },
             b'\\' => {
-                let next = text[i + 1..].chars().next();
+                let next = text[i + 1..to].chars().next();
                 match next.filter(|c| escapable(*c, options)) {
                     Some(c) => {
                         push_text(&mut atoms, text, plain_from..i);
@@ -716,7 +802,6 @@ fn atoms(text: &str, options: Options, links: &mut Vec<String>) -> Vec<Atom> {
                 let n = run(&text[i..], b'`');
                 let inside = i + n;
                 let mut close = None;
-                let to = within.as_ref().map_or(text.len(), |l| l.label.end);
                 if unclosed.get(&n).is_none_or(|from| inside < *from) {
                     let mut at = inside;
                     while let Some(found) = text[at..to].find('`').map(|k| at + k) {
@@ -753,7 +838,7 @@ fn atoms(text: &str, options: Options, links: &mut Vec<String>) -> Vec<Atom> {
                     }
                 }
             }
-            b'<' => match mention(text, i) {
+            b'<' => match mention(&text[..to], i) {
                 0 => None,
                 n => {
                     push_text(&mut atoms, text, plain_from..i);
@@ -761,7 +846,7 @@ fn atoms(text: &str, options: Options, links: &mut Vec<String>) -> Vec<Atom> {
                     Some(n)
                 }
             },
-            b'h' | b'H' => match address(text, i) {
+            b'h' | b'H' => match address(&text[..to], i) {
                 0 => None,
                 n => {
                     push_text(&mut atoms, text, plain_from..i);
@@ -996,6 +1081,14 @@ pub fn safe_url(candidate: &str) -> Option<String> {
         .filter(|(_, port)| port.chars().all(|c| c.is_ascii_digit()))
         .map_or(authority, |(h, _)| h);
     if host.is_empty() || host.starts_with('.') || host.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    // Brackets are an IPv6 address's alone.
+    let v6 = |h: &str| {
+        (h.strip_prefix('[').and_then(|h| h.strip_suffix(']')))
+            .is_some_and(|h| h.parse::<std::net::Ipv6Addr>().is_ok())
+    };
+    if host.contains(['[', ']']) && !v6(host) {
         return None;
     }
     Some(candidate.to_owned())
@@ -1713,6 +1806,12 @@ mod tests {
             "<@1>",
             "http://x.y",
             "x",
+            "[",
+            "](",
+            ")",
+            "https://",
+            "[https://",
+            "](https://e.com)",
         ];
         let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut next = |below: usize| {
@@ -1724,6 +1823,7 @@ mod tests {
         for _ in 0..20_000 {
             let body: String = (0..next(24)).map(|_| parts[next(parts.len())]).collect();
             agree(&body);
+            let _ = plain_with(&body, MASKED);
             for (at, _) in body.char_indices() {
                 let _ = in_open_fence(&body[..at]);
             }
@@ -1881,7 +1981,17 @@ mod tests {
             "[ ](https://example.com)",
             "[a\nb](https://example.com)",
             "[a](https://example.com",
-            // Text that reads as an address.
+            // Text that reads as an address: bare, styled, with something
+            // invisible in it, or without its scheme.
+            "[https://](https://e.com) x",
+            "[HTTP://a b](https://e.com)",
+            "[**https**://invid.au](https://evil.example)",
+            "[https:/\u{200b}/invid.au](https://evil.example)",
+            "[invid.au/login](https://evil.example)",
+            "[see **invid.au**/login now](https://evil.example)",
+            "[(www.invid.au)](https://evil.example)",
+            // A backslash doesn't hide a line break.
+            "[a\\\nb](https://example.com)",
             "[https://invid.au](https://example.com)",
             &long,
             &far,
@@ -1894,18 +2004,55 @@ mod tests {
                 }),
                 "{body}"
             );
-            assert_eq!(plain_with(body, MASKED), body);
+            assert_eq!(plain_with(body, MASKED), body.replace("**", ""));
         }
         // A link in a link's text: only the inner one is a link.
         assert_eq!(
             plain_with("[a [b](https://b.example) c](https://c.example)", MASKED),
             "[a b c](https://c.example)"
         );
+        // The same place by its short name, and dots that aren't a host's.
+        for label in [
+            "example.com/a",
+            "www.example.com/a?b",
+            "v1.2/3 src/main.rs",
+            "a.b",
+        ] {
+            let body = format!("[{label}](https://example.com/a)");
+            assert_eq!(plain_with(&body, MASKED), label);
+        }
         // An escaped bracket.
         assert_eq!(
             plain_with(r"\[a](https://example.com)", MASKED),
             "[a](https://example.com)"
         );
+    }
+
+    #[test]
+    fn an_address_in_a_links_text_never_runs_out_of_it() {
+        // Panicked: the backtick was looked for before where it was.
+        parse_with("[https://](https://e.com) `x`", MASKED);
+        // Took the rest of the line into the first link.
+        let good = "https://good.example";
+        let spans = masked_line(&format!(
+            "[https://](https://evil.example) see [docs]({good})"
+        ));
+        let linked: Vec<_> = spans.iter().filter(|s| s.link.is_some()).collect();
+        assert_eq!(linked, [&l("docs", Style::default(), good)]);
+    }
+
+    #[test]
+    fn a_host_has_no_brackets_but_an_ipv6_ones() {
+        for bad in ["https://](https://e.com", "http://a[b]", "https://[a]b/"] {
+            assert_eq!(safe_url(bad), None, "{bad}");
+        }
+        for good in [
+            "https://[::1]/",
+            "http://[2001:db8::1]:8080/a",
+            "https://a.com/b(c)[d]",
+        ] {
+            assert!(safe_url(good).is_some(), "{good}");
+        }
     }
 
     #[test]

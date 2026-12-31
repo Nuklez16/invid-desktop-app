@@ -130,14 +130,8 @@ impl Quote {
         if self.author.is_empty() {
             return self.words.clone();
         }
-        let author = match self.kind {
-            AuthorKind::Webhook => self.author.as_str(),
-            _ => view.author_name(self.author_id, &self.author),
-        };
-        match self.kind.word() {
-            Some(kind) => format!("{author} ({kind}) · {}", self.words),
-            None => format!("{author} · {}", self.words),
-        }
+        let author = view.shown_author(self.kind, self.author_id, &self.author);
+        format!("{} · {}", self.kind.named(author), self.words)
     }
 }
 
@@ -159,6 +153,27 @@ impl AuthorKind {
             Self::Person => None,
             Self::Webhook => Some("webhook"),
             Self::Bot => Some("bot"),
+        }
+    }
+
+    /// Its name where there is one line for it and more: one that isn't a
+    /// person may call itself anything, so it is cut to leave room.
+    pub fn short_name(self, name: &str) -> String {
+        const MAX: usize = 32;
+        if self == Self::Person || name.chars().count() <= MAX {
+            return name.to_owned();
+        }
+        let cut: String = name.chars().take(MAX - 1).collect();
+        format!("{}…", cut.trim_end())
+    }
+
+    /// [`Self::short_name`] with what it is, where there is no tag to say
+    /// it: "Deploys (webhook)".
+    pub fn named(self, name: &str) -> String {
+        let name = self.short_name(name);
+        match self.word() {
+            Some(word) => format!("{name} ({word})"),
+            None => name,
         }
     }
 

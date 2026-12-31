@@ -18,7 +18,7 @@ use gpui::{
 use invid_core::{
     moderation::{LogEntry, LogKind},
     session::View,
-    text::{AuthorKind, Content, Message},
+    text::{Content, Message},
     voice::Command,
 };
 
@@ -286,7 +286,7 @@ fn card(
                         .truncate()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(theme::TEXT_CONTROL)
-                        .child(author),
+                        .child(m.kind.short_name(&author)),
                 )
                 .children(Tag::for_author(m.kind))
                 .child(
@@ -460,10 +460,11 @@ fn search(view: &View, cx: &mut Context<Chat>) -> AnyElement {
                                 .truncate()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::TEXT_2)
-                                .child(match hit.kind {
-                                    AuthorKind::Webhook => hit.author.clone(),
-                                    _ => view.author_name(hit.author_id, &hit.author).to_owned(),
-                                }),
+                                .child(hit.kind.short_name(view.shown_author(
+                                    hit.kind,
+                                    hit.author_id,
+                                    &hit.author,
+                                ))),
                         )
                         .children(Tag::for_author(hit.kind))
                         .child(where_)

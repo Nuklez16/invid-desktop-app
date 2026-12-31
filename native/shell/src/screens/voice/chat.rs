@@ -2701,8 +2701,7 @@ impl Chat {
         });
         let me = view.board.standing.me;
         let colour = view
-            .community
-            .author_colour(m.author_id, &view.members)
+            .author_colour(m.kind, m.author_id)
             .as_deref()
             .and_then(style::hex_colour);
         let custom: Vec<String> = view
@@ -2818,7 +2817,7 @@ impl Chat {
                 Some(Content::Deleted) => lines::DELETED_REPLY_TEXT.into(),
                 Some(Content::Waiting) => lines::WAITING_TEXT.into(),
                 Some(Content::Unreadable) => lines::FAILED_TEXT.into(),
-                None => (m.quote.as_ref()).map_or_else(String::new, |q| q.line(&view)),
+                None => (m.quote.as_ref()).map_or_else(String::new, |q| q.words.clone()),
             };
             let words = if !deleted && body.trim().is_empty() && count > 0 {
                 if count == 1 {
@@ -2870,20 +2869,27 @@ impl Chat {
                             .color(theme::TEXT_3),
                         ),
                 });
+            let coloured =
+                |kind, id| (view.author_colour(kind, id).as_deref()).and_then(style::hex_colour);
             let who = original.as_ref().filter(|_| !deleted).map(|o| {
-                let colour = view
-                    .community
-                    .author_colour(o.author_id, &view.members)
-                    .as_deref()
-                    .and_then(style::hex_colour);
+                let colour = coloured(o.kind, o.author_id);
                 let picture = self.author_picture(o, cx);
                 let name = view.message_author(o).to_owned();
                 let mut small = Avatar::new(name.clone()).size(theme::sp(16.)).round(true);
                 if let Some(p) = picture {
                     small = small.picture(p);
                 }
-                (name, colour, small, o.kind)
+                (name, colour, Some(small), o.kind)
             });
+            // One that isn't loaded, from what came with the reply.
+            let quote = (m.quote.as_ref())
+                .filter(|q| original.is_none() && !q.author.is_empty())
+                .map(|q| {
+                    let name = view.shown_author(q.kind, q.author_id, &q.author);
+                    let colour = coloured(q.kind, q.author_id);
+                    (name.to_owned(), colour, None, q.kind)
+                });
+            let who = who.or(quote);
             let label = match &who {
                 Some((name, .., kind)) => {
                     format!("Replying to {}: {words}", tag::spoken(name, *kind))
@@ -2934,22 +2940,29 @@ impl Chat {
                         .rounded_tl(theme::sp(6.)),
                 )
                 .when_some(who, |d, (name, colour, small, kind)| {
-                    d.child(div().flex_none().child(small))
+                    d.children(small.map(|small| div().flex_none().child(small)))
                         .child(
                             div()
+                                .debug_selector(move || format!("vreply-name-{id}"))
                                 .flex_none()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .when(kind != AuthorKind::Person, |d| {
                                     d.max_w(theme::sp(240.)).truncate()
                                 })
                                 .when_some(colour, |d, c| d.text_color(c))
-                                .child(name),
+                                .child(kind.short_name(&name)),
                         )
-                        .children(Tag::for_author(kind))
+                        .children(Tag::for_author(kind).map(|tag| {
+                            div()
+                                .debug_selector(move || format!("vreply-tag-{id}"))
+                                .flex_none()
+                                .child(tag)
+                        }))
                 })
                 .children(thumb)
                 .child(
                     div()
+                        .debug_selector(move || format!("vreply-words-{id}"))
                         .min_w_0()
                         .truncate()
                         .pr(theme::sp(3.))
@@ -3109,7 +3122,7 @@ impl Chat {
                                                             );
                                                         })
                                                 })
-                                                .child(shown_author.clone()),
+                                                .child(kind.short_name(&shown_author)),
                                         )
                                         // Not on the baseline, as text is.
                                         .children(
@@ -3535,7 +3548,8 @@ impl Chat {
                                 looks.push((start + at..start + r.start, look));
                             }
                             looks.push((start + r.start..start + r.end, linked(look)));
-                            links.push((start + r.start..start + r.end, url, false));
+                            let ask = invid_core::text::markup::hides_something(&url);
+                            links.push((start + r.start..start + r.end, url, ask));
                             at = r.end;
                         }
                         if at < t.len() {
@@ -4425,10 +4439,10 @@ impl Chat {
                 "reply",
                 format!(
                     "Replying to {}",
-                    self.messages
-                        .iter()
-                        .find(|m| m.id == id)
-                        .map_or("a message", |m| view.message_author(m))
+                    self.messages.iter().find(|m| m.id == id).map_or_else(
+                        || "a message".to_owned(),
+                        |m| tag::spoken(&m.kind.short_name(view.message_author(m)), m.kind),
+                    )
                 ),
             )),
             Write::Edit(_) => Some(("edit", "Editing message".to_string())),
@@ -8071,6 +8085,134 @@ mod tests {
             cx.opened_url().as_deref(),
             Some("https://ci.example.com/runs/412")
         );
+    }
+
+    /// A webhook's message with these embeds and one picture of `size`.
+    fn hooked(
+        body: &str,
+        embeds: serde_json::Value,
+        size: (u32, u32),
+    ) -> invid_core::text::Message {
+        let mut m = super::super::fixtures::message(81, (1 << 52, "Builds"), body, 0, false);
+        let picture = invid_core::text::PictureSlot {
+            id: Some("att_picture".into()),
+            mime: "image/png".into(),
+            size: Some(size),
+        };
+        m.set_webhook(
+            &serde_json::json!({"name": "Builds"}),
+            &embeds,
+            vec![picture],
+        );
+        m
+    }
+
+    #[gpui::test]
+    fn an_address_that_hides_something_asks_first(cx: &mut TestAppContext) {
+        let (chat, cx) = open_in("voice-webhook", cx);
+        let body = "https://evil.example/\u{200b}moc.knab//:sptth";
+        change(&chat, cx, |v| {
+            v.text.messages = Arc::new(vec![hooked(body, serde_json::json!([]), (1, 1))]);
+        });
+        frame(cx);
+        click_a_link(&chat, 81, cx);
+        assert_eq!(cx.opened_url(), None);
+        chat.read_with(cx, |c, _| {
+            assert_eq!(
+                c.leaving.as_deref(),
+                Some("https://evil.example/%E2%80%8Bmoc.knab//:sptth")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn the_thinnest_picture_still_has_a_box_to_click(cx: &mut TestAppContext) {
+        let (chat, cx) = open_in("voice-webhook", cx);
+        let dot = gpui::RenderImage::new([image::Frame::new(image::RgbaImage::new(1, 1))]);
+        chat.update(cx, |c, _| {
+            let slot = invid_core::text::embed::picture_index(0);
+            c.fixture_picture(81, slot, Arc::new(dot));
+        });
+        let at: &'static str = Box::leak(format!("vembed-image-{}", 81 * 16).into_boxed_str());
+        for size in [
+            (100_000, 1),
+            (1, 100_000),
+            (1, 1),
+            (0, 7),
+            (u32::MAX, u32::MAX),
+        ] {
+            change(&chat, cx, |v| {
+                let embeds = serde_json::json!([{"image": {"url": "https://a.example/p.png", "picture": 0}}]);
+                v.text.messages = Arc::new(vec![hooked("", embeds, size)]);
+            });
+            frame(cx);
+            let drawn = cx.debug_bounds(at).expect("the picture's box").size;
+            let least = gpui::px(16.);
+            assert!(
+                drawn.width >= least && drawn.height >= least,
+                "{size:?}: {drawn:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn a_long_webhook_name_never_hides_its_tag_or_the_words(cx: &mut TestAppContext) {
+        use super::super::fixtures::{BEN, message};
+        let (chat, cx) = open_in("voice-webhook", cx);
+        let name = format!("ana \u{b7} yes, go ahead and send it {}", "w".repeat(45));
+        for loaded in [false, true] {
+            change(&chat, cx, |v| {
+                let mut original = hooked("all green", serde_json::json!([]), (1, 1));
+                original.shown_name = Some(name.clone());
+                let mut reply = message(90, (BEN, "ben"), "ok", 0, false);
+                reply.reply_to = Some(81);
+                reply.quote = Some(invid_core::text::Quote {
+                    author_id: original.author_id,
+                    kind: original.kind,
+                    author: name.clone(),
+                    words: "all green".into(),
+                });
+                let first = loaded.then_some(original);
+                v.text.messages = Arc::new(first.into_iter().chain([reply]).collect());
+            });
+            frame(cx);
+            let of = |at, cx: &mut VisualTestContext| {
+                cx.debug_bounds(at)
+                    .unwrap_or_else(|| panic!("no {at}, loaded: {loaded}"))
+            };
+            let row = of("vreply-90", cx);
+            let (name, tag, words) = (
+                of("vreply-name-90", cx),
+                of("vreply-tag-90", cx),
+                of("vreply-words-90", cx),
+            );
+            assert!(name.right() <= tag.left() && tag.right() <= words.left());
+            assert!(words.right() <= row.right() && words.size.width > gpui::px(30.));
+        }
+    }
+
+    #[gpui::test]
+    fn the_link_question_answers_the_keyboard(cx: &mut TestAppContext) {
+        let (chat, cx) = open_in("voice-webhook", cx);
+        let ask = |cx: &mut VisualTestContext| {
+            chat.update(cx, |c, cx| c.ask_link("https://a.example/x", cx));
+            frame(cx);
+        };
+        ask(cx);
+        assert!(cx.update(crate::ui::layers::escape));
+        frame(cx);
+        chat.read_with(cx, |c, _| assert_eq!(c.leaving, None));
+        assert_eq!(cx.opened_url(), None);
+        ask(cx);
+        // It takes the keyboard on the next frame, which this window has
+        // none of: Shift+Tab gets to its last button.
+        cx.update(|window, cx| {
+            window.blur(cx);
+            window.focus_prev(cx);
+        });
+        super::super::together::tests::press_enter(cx);
+        assert_eq!(cx.opened_url().as_deref(), Some("https://a.example/x"));
+        chat.read_with(cx, |c, _| assert_eq!(c.leaving, None));
     }
 
     #[gpui::test]

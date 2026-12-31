@@ -416,11 +416,33 @@ impl View {
         self.name_of(user).unwrap_or(stored)
     }
 
+    /// [`Self::author_name`] for any kind of author. A webhook's number is
+    /// never looked up among people: it goes by the name it came with.
+    pub fn shown_author<'a>(
+        &'a self,
+        kind: crate::text::AuthorKind,
+        id: u64,
+        stored: &'a str,
+    ) -> &'a str {
+        match kind {
+            crate::text::AuthorKind::Webhook => stored,
+            _ => self.author_name(id, stored),
+        }
+    }
+
+    /// The colour of an author's name, from their roles: a webhook has none.
+    pub fn author_colour(&self, kind: crate::text::AuthorKind, id: u64) -> Option<String> {
+        match kind {
+            crate::text::AuthorKind::Webhook => None,
+            _ => self.community.author_colour(id, &self.members),
+        }
+    }
+
     /// The name to show for a message's author: what a webhook called itself,
-    /// else as [`Self::author_name`].
+    /// else as [`Self::shown_author`].
     pub fn message_author<'a>(&'a self, message: &'a crate::text::Message) -> &'a str {
         (message.shown_name.as_deref())
-            .unwrap_or_else(|| self.author_name(message.author_id, &message.author))
+            .unwrap_or_else(|| self.shown_author(message.kind, message.author_id, &message.author))
     }
 
     /// The name to show for someone the server names by account name alone,
@@ -1158,6 +1180,31 @@ mod tests {
         let event = json!({"event":"emojis","emojis":[{"id":"e1","name":"topkek"}]});
         assert_eq!(apply_event(&mut hello, event), Ok(true));
         assert_eq!(hello["emojis"], json!([{"id":"e1","name":"topkek"}]));
+    }
+
+    #[test]
+    fn a_webhook_without_a_name_isnt_the_member_with_its_number() {
+        let view = View {
+            channels: Default::default(),
+            members: std::sync::Arc::new(vec![Member {
+                id: 7,
+                username: "ana".into(),
+                ..Default::default()
+            }]),
+            voice: Default::default(),
+            text: Default::default(),
+            board: Default::default(),
+            community: Default::default(),
+        };
+        let mut message = crate::text::Message {
+            author: "Builds".into(),
+            author_id: 7,
+            ..Default::default()
+        };
+        assert_eq!(view.message_author(&message), "ana");
+        message.kind = crate::text::AuthorKind::Webhook;
+        assert_eq!(view.message_author(&message), "Builds");
+        assert_eq!(view.author_colour(message.kind, 7), None);
     }
 
     fn run(connections: &Connections, address: &str, retry: Retry) -> Run {

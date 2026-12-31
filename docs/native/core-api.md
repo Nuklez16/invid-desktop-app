@@ -82,10 +82,10 @@ them ([ADR 0011](../adr/0011-several-connections-voice-on-one.md)).
 | Who reacted | `Message::reactors` (aligned with `reactions`) |
 | Author avatar, role colour | `Message::author_avatar`; `Community::author_colour(id, &members)` |
 | Inline images, audio, video | `Message::attachments`; `Command::media(channel, id, index)` → `text::Media` (bytes, decoded `picture`) |
-| Who wrote it | `Message::kind` (`AuthorKind::{Person, Webhook, Bot}`); the name to show is `View::message_author(&message)`, as a webhook may name itself (`shown_name`) and give itself a picture (`shown_picture`, in `pictures`) |
+| Who wrote it | `Message::kind` (`AuthorKind::{Person, Webhook, Bot}`); the name to show is `View::message_author(&message)`, as a webhook may name itself (`shown_name`) and give itself a picture (`shown_picture`, in `pictures`). In a line shared with other text, `kind.short_name(name)`; without a tag, `kind.named(name)`. Never look a webhook's `author_id` up among people |
 | Embeds (new) | `Message::embeds` (`text::Embed`), at most 10 and 6000 characters; `text/embed.rs` has the limits. Filled with `Message::set_webhook(webhook, embeds, pictures)` or, for a bot, `set_embeds`. Pictures: `Message::pictures` (`PictureSlot`), to be fetched with `Command::media` at `embed::picture_index(n)`, which the core does not answer yet |
 | Search | `Command::Search(text)`, `StopSearch`, `ClearSearch` → `TextView::search` (`search::Status`, `Hit`) |
-| Notification with sender and text | `TextView::alert`; `View::notification(&alert)` → (title, body) |
+| Notification with sender and text | `TextView::alert`; `View::notification(&alert)` → (title, body). `Alert::kind` and `shown_name` say who wrote it: "Deploys (webhook): …". Only people's messages raise one yet |
 
 ## Security
 
