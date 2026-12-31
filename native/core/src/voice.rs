@@ -2509,8 +2509,8 @@ impl Session<'_> {
             text.trust(trust);
         }
         self.whispers.trusted(Instant::now());
-        // Changed keys are trusted as they come (see `Pins::apply`), so
-        // nothing here asks anyone to check them.
+        // A person's app trusts changed keys as they come (see `Pins::apply`),
+        // so nothing here asks anyone to check them.
         self.approve()
     }
 
@@ -2960,15 +2960,7 @@ impl Session<'_> {
             "replaced" => return Err(Error::Replaced),
             "closing" => {
                 self.publish()?;
-                match event["kind"].as_str() {
-                    Some("bot_deleted") => return Err(Error::BotDeleted),
-                    Some("bot_token") => return Err(Error::BotTokenOver),
-                    _ => {}
-                }
-                return Err(Error::Closing(crate::community::display(
-                    &event["reason"],
-                    300,
-                )));
+                return Err(crate::session::closing(&event));
             }
             "files" => {
                 if let Some(watch) = &mut self.files
