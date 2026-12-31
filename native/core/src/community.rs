@@ -909,19 +909,18 @@ fn done(kind: Kind) -> &'static str {
     }
 }
 
-/// As the server cleans names: no control or invisible characters.
+/// A name someone types, as the server cleans it: no control characters, and
+/// none of those that show as nothing or turn the text's direction, except
+/// what emoji are made of. A webhook's name in a message is cleaned of more
+/// (`text::embed::name`).
 pub(crate) fn clean_name(name: &str) -> String {
     let mut kept = String::with_capacity(name.len());
-    let mut rest = name.chars().peekable();
-    while let Some(c) = rest.next() {
-        let hidden = c.is_control() || crate::text::markup::invisible(c);
-        // What is part of an emoji ("👩‍💻", "❤️", "1️⃣", a flag's tags) stays.
-        let joins = matches!(
-            c,
-            '\u{200D}' | '\u{FE0E}' | '\u{FE0F}' | '\u{E0020}'..='\u{E007F}'
-        ) && ((kept.chars().next_back())
-            .is_some_and(|p| !p.is_ascii() && !p.is_alphabetic())
-            || (c == '\u{FE0F}' && rest.peek() == Some(&'\u{20E3}')));
+    for c in name.chars() {
+        let hidden = c.is_control()
+            || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}');
+        // A joiner inside an emoji ("👩‍💻") stays.
+        let joins = c == '\u{200D}'
+            && (kept.chars().next_back()).is_some_and(|p| !p.is_ascii() && !p.is_alphabetic());
         if !hidden || joins {
             kept.push(c);
         }
@@ -1723,6 +1722,29 @@ mod picture_tests {
                 Err("You're opening invites too quickly. Try again in 2 s.".into())
             )
         );
+    }
+
+    #[test]
+    fn names_people_type_keep_their_emoji() {
+        for name in [
+            "\u{1f170}\u{fe0f} Team",
+            "❤\u{fe0f}",
+            "1\u{fe0f}\u{20e3}",
+            "👩\u{200d}💻",
+        ] {
+            assert_eq!(clean_name(name), name);
+            assert_eq!(role_name(name).as_deref(), Ok(name));
+            assert_eq!(server_name(name).as_deref(), Ok(name));
+            assert_eq!(nickname(name), Ok(Some(name.to_owned())));
+        }
+        for name in [
+            "a\u{200b}na",
+            "ana\u{200d}",
+            "\u{202e}ana",
+            "\u{2066}ana\u{feff}\n",
+        ] {
+            assert_eq!(clean_name(name), "ana", "{name:?}");
+        }
     }
 
     #[test]

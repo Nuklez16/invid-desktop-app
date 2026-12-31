@@ -315,10 +315,31 @@ fn shown_lines(raw: &str) -> String {
     lines.join("\n")
 }
 
+/// `name` without anything that shows as nothing: a webhook may call itself
+/// anything, and no two names should look the same.
+fn visible(name: &str) -> String {
+    let mut kept = String::with_capacity(name.len());
+    let mut rest = name.chars().peekable();
+    while let Some(c) = rest.next() {
+        let hidden = c.is_control() || markup::invisible(c);
+        // What is part of an emoji ("👩‍💻", "❤️", "1️⃣", a flag's tags) stays.
+        let joins = matches!(
+            c,
+            '\u{200D}' | '\u{FE0E}' | '\u{FE0F}' | '\u{E0020}'..='\u{E007F}'
+        ) && ((kept.chars().next_back())
+            .is_some_and(|p| !p.is_ascii() && !p.is_alphabetic())
+            || (c == '\u{FE0F}' && rest.peek() == Some(&'\u{20E3}')));
+        if !hidden || joins {
+            kept.push(c);
+        }
+    }
+    kept.trim().to_owned()
+}
+
 /// A webhook's name on one line, with nothing invisible in it; None when
 /// that leaves nothing.
 pub(super) fn name(raw: &str) -> Option<String> {
-    let clean = crate::community::clean_name(&crate::inbox::display_text(raw, usize::MAX));
+    let clean = visible(&crate::inbox::display_text(raw, usize::MAX));
     let name: String = clean.chars().take(MAX_NAME).collect();
     let name = name.trim();
     (!name.is_empty()).then(|| name.to_owned())
