@@ -387,11 +387,21 @@ impl super::Text {
         }
     }
 
+    /// An answer about a webhook this person just made, or moved to another
+    /// channel. Its request is still the tracker's to settle.
+    pub(crate) fn webhook_answered(&mut self, reply: &Value) {
+        if reply["ok"] == true
+            && let Some(channel) = reply["webhook"]["channelId"].as_str()
+        {
+            self.webhook_made(channel);
+        }
+    }
+
     /// This person made a webhook in `channel` or moved one there. Where
     /// nobody has written yet there is no text key for the server to seal
     /// posts with, so this device makes the first, once the server has said
     /// that the webhook is there.
-    pub(crate) fn webhook_made(&mut self, channel: &str) {
+    fn webhook_made(&mut self, channel: &str) {
         let (shared, channel) = (self.shared.clone(), channel.to_owned());
         self.spawn(async move {
             let told = |s: &State| s.webhooks.recipient(&channel).is_some();
@@ -995,6 +1005,45 @@ mod tests {
         // Made here, in a channel the server doesn't list.
         b.text.webhook_made("other");
         tokio::time::sleep(Duration::from_secs(30)).await;
+        assert!(b.sent.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_answer_to_making_a_webhook_starts_its_channels_key() {
+        use crate::community::{Community, Request, Tracker};
+        let mut b = bench();
+        let (mut view, mut asks) = (Community::default(), Tracker::default());
+        let request = Request::CreateWebhook {
+            number: 4,
+            name: "CI".into(),
+            channel: "fresh".into(),
+        };
+        let (_, pending) = asks.prepare(&mut view, request).unwrap();
+        asks.sent(40, pending);
+        let reply = json!({"re":40,"ok":true,"token":"a".repeat(43),
+            "webhook":{"id":HOOK,"name":"CI","channelId":"fresh"}});
+        // In the order the connection has them: text's own requests, the
+        // channel's key, and the page that asked.
+        assert!(!b.text.reply(&reply));
+        b.text.webhook_answered(&reply);
+        asks.reply(&mut view, &reply);
+        assert_eq!(view.webhook_answer, Some((4, true)));
+        assert!(b.sent.try_recv().is_err());
+        // It starts once the server lists the channel, sooner than anyone
+        // else's app would.
+        b.list(&["fresh"]);
+        let asked = tokio::time::timeout(Duration::from_secs(1), b.sent.recv()).await;
+        let asked: Value = serde_json::from_str(&asked.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            (asked["op"].as_str(), asked["channelId"].as_str()),
+            (Some("e2ee.keys"), Some("fresh"))
+        );
+        // A refusal, or an answer about something else, starts nothing.
+        let mut b = bench();
+        b.text
+            .webhook_answered(&json!({"re":1,"ok":false,"webhook":{"channelId":"fresh"}}));
+        b.text.webhook_answered(&json!({"re":2,"ok":true}));
+        tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(b.sent.try_recv().is_err());
     }
 }

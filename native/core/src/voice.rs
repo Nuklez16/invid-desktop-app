@@ -24,9 +24,6 @@ const ELSEWHERE_LOCKED: &str =
     "Voice is on your other device. Move it here to change mute or deafen here.";
 
 pub enum Command {
-    /// A control record as it is, for a probe.
-    #[cfg(feature = "test-request")]
-    Request(Value),
     ManageChannels {
         snapshot: std::sync::Arc<Vec<Row>>,
         ticket: u64,
@@ -1601,11 +1598,6 @@ impl Session<'_> {
                     self.watch_requests.insert(id);
                 }
             }
-            #[cfg(feature = "test-request")]
-            Command::Request(record) => {
-                self.request(record)?;
-                return Ok(());
-            }
             #[cfg(feature = "test-audio")]
             Command::Engine(to) => {
                 let _ = to.send(self.local.clone());
@@ -2574,12 +2566,8 @@ impl Session<'_> {
             if self.text.as_mut().is_some_and(|text| text.reply(&event)) {
                 return Ok(());
             }
-            // A webhook this person just made, or moved to a channel.
-            if event["ok"] == true
-                && let Some(channel) = event["webhook"]["channelId"].as_str()
-                && let Some(text) = self.text.as_mut()
-            {
-                text.webhook_made(channel);
+            if let Some(text) = self.text.as_mut() {
+                text.webhook_answered(&event);
             }
             if self.moderation.reply(&mut self.view, &event) {
                 return self.publish();
