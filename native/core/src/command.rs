@@ -216,7 +216,7 @@ impl Invocation {
     }
 
     /// Checked against what the bot said the command takes.
-    pub(crate) fn fits(&self, command: &SlashCommand) -> Result<(), &'static str> {
+    pub fn fits(&self, command: &SlashCommand) -> Result<(), &'static str> {
         self.check()?;
         let known = |a: &Argument| {
             (command.options.iter()).any(|o| o.name == a.name && o.kind == a.value.kind())
@@ -234,29 +234,50 @@ impl Invocation {
     /// The message's words, which every app shows: `/roll sides:20`. People,
     /// channels and roles go by the names `view` has for them. Those mention
     /// nobody: naming someone for an option isn't talking to them.
-    pub(crate) fn words(&self, view: &crate::session::View) -> String {
+    pub fn words(&self, view: &crate::session::View) -> String {
         use crate::sidebar::Row;
+        self.spelt(|value| match value {
+            ArgumentValue::String(s) => s.clone(),
+            ArgumentValue::Integer(n) => n.to_string(),
+            ArgumentValue::Boolean(b) => b.to_string(),
+            ArgumentValue::User(id) => view
+                .name_of(*id)
+                .map_or_else(|| id.to_string(), |name| unmentioned(name, '@', *id)),
+            ArgumentValue::Channel(id) => (view.channels.iter())
+                .find_map(|row| match row {
+                    Row::Text { id: i, name, .. } | Row::Voice { id: i, name, .. } => {
+                        (i == id).then(|| unmentioned(name, '#', id))
+                    }
+                    Row::Category { .. } => None,
+                })
+                .unwrap_or_else(|| id.clone()),
+            ArgumentValue::Role(id) => (view.community.role(id))
+                .map_or_else(|| id.clone(), |role| unmentioned(&role.name, '@', id)),
+        })
+    }
+
+    /// The words to show where a message's text goes as plain words: a quote,
+    /// a notification, a search result. Whoever signed the message may have
+    /// written something else in its text. People and roles are `<@...>`
+    /// tokens as in any text, for who shows it to name; `channel` names one.
+    pub(crate) fn plain(&self, channel: impl Fn(&str) -> Option<String>) -> String {
+        self.spelt(|value| match value {
+            ArgumentValue::String(s) => crate::text::markup::plain_with(s, Default::default()),
+            ArgumentValue::Integer(n) => n.to_string(),
+            ArgumentValue::Boolean(b) => b.to_string(),
+            ArgumentValue::User(id) => format!("<@{id}>"),
+            ArgumentValue::Role(id) => format!("<@&{id}>"),
+            ArgumentValue::Channel(id) => channel(id).map_or_else(
+                || "unknown channel".into(),
+                |name| unmentioned(&name, '#', id),
+            ),
+        })
+    }
+
+    fn spelt(&self, shown: impl Fn(&ArgumentValue) -> String) -> String {
         let mut out = format!("/{}", self.name);
         for Argument { name, value } in &self.args {
-            let shown = match value {
-                ArgumentValue::String(s) => s.clone(),
-                ArgumentValue::Integer(n) => n.to_string(),
-                ArgumentValue::Boolean(b) => b.to_string(),
-                ArgumentValue::User(id) => view
-                    .name_of(*id)
-                    .map_or_else(|| id.to_string(), |name| unmentioned(name, '@', *id)),
-                ArgumentValue::Channel(id) => (view.channels.iter())
-                    .find_map(|row| match row {
-                        Row::Text { id: i, name, .. } | Row::Voice { id: i, name, .. } => {
-                            (i == id).then(|| unmentioned(name, '#', id))
-                        }
-                        Row::Category { .. } => None,
-                    })
-                    .unwrap_or_else(|| id.clone()),
-                ArgumentValue::Role(id) => (view.community.role(id))
-                    .map_or_else(|| id.clone(), |role| unmentioned(&role.name, '@', id)),
-            };
-            out.push_str(&format!(" {name}:{shown}"));
+            out.push_str(&format!(" {name}:{}", shown(value)));
         }
         out
     }

@@ -62,7 +62,10 @@ const ALERT_TEXT: usize = 600;
 /// What an alert keeps of a message: one line, formatting markers out and
 /// spoilers hidden, so a notification never gives one away.
 fn alert_text(body: &str, kind: AuthorKind) -> String {
-    let plain = super::markup::plain_with(body, kind.markup());
+    cut(&super::markup::plain_with(body, kind.markup()))
+}
+
+fn cut(plain: &str) -> String {
     crate::inbox::display_text(plain.trim(), ALERT_TEXT)
 }
 
@@ -387,6 +390,13 @@ impl Shared {
             self.policy
                 .classify(channel, self.me, roles, opened.mentions.as_ref())
         {
+            // A command's words come from its record, not from its text.
+            let asked = (opened.command.as_ref()).filter(|c| c.flagged(message));
+            let channels = &state.access.names.channels;
+            let text = match asked {
+                Some(command) => cut(&command.plain(|id| channels.get(id).cloned())),
+                None => alert_text(&opened.body, kind),
+            };
             let alert = Alert {
                 seq: 0,
                 channel: channel.to_owned(),
@@ -395,7 +405,7 @@ impl Shared {
                 kind,
                 shown_name: None,
                 author: crate::community::display(&message["author"]["username"], 64),
-                text: alert_text(&opened.body, kind),
+                text,
                 attachments: opened.attachments,
                 mentioned: signal.mention,
             };

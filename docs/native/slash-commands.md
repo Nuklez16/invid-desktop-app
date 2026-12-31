@@ -94,6 +94,8 @@ A bot acts on a new message only (`message`), once for each `uid`:
 
 The app writes the body from what was chosen: `/roll sides:20 why:for luck who:@ana where:#general`. Names of people, channels and roles in it mention nobody. The text of a `string` option goes in as it was typed, so it can mention: `/say text:@everyone` is a real mention, under the sender's usual permission to make one, and a bot that repeats it makes another under its own. The words are for reading only and are never parsed: a message with the same words and no record is just those words.
 
+Its sender may also have signed one command over words that say another: nothing makes the two agree. So an app that knows commands shows what the record says, never the text, and the same goes for whatever is made from it: a reply's quote, a notification, a search result, a pin. Only the words of a message that isn't a verified command come from its text. `Incoming::body` is that text as it was signed: a bot goes by `command`, and does not repeat `body` as what was asked.
+
 ## Checking an implementation
 
 `native/core/tests/fixtures/command-v1.json` has one message with an argument of each type, made by a separate program, with every step between: the text key, the associated data, what is hashed and what is signed.

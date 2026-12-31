@@ -234,7 +234,7 @@ mod tests {
         device::Bundle,
         e2ee::{self, Opened, Secret, Source, tests::Raw},
         pins::Trust,
-        text::{Content, Setup, Text, files, now_ms},
+        text::{Content, Setup, Text, files, now_ms, search},
     };
     use serde_json::json;
     use zeroize::Zeroizing;
@@ -356,6 +356,68 @@ mod tests {
     fn message(id: u64, sealed: &Value, flag: Value) -> Value {
         json!({"id":id,"channelId":"c","author":{"id":SAM,"username":"sam"},"body":"",
             "sealed":sealed,"createdAt":1,"editedAt":null,"mentions":null,"command":flag})
+    }
+
+    #[tokio::test]
+    async fn what_a_command_says_elsewhere_comes_from_its_record() {
+        // Its sender signed this one over a text that says "/roll sides:20".
+        let ban: Invocation = serde_json::from_value(json!({"bot":BOT,"name":"ban","args":[
+            {"name":"who","type":"user","value":SAM},
+            {"name":"from","type":"channel","value":"c"},
+            {"name":"as","type":"role","value":"r"},
+            {"name":"why","type":"string","value":"**spam** ||x|| <@7>"}]}))
+        .unwrap();
+        let mut b = bench();
+        b.hold().await;
+        for event in [
+            json!({"event":"channels","channels":[{"id":"c","name":"general"}]}),
+            json!({"event":"roles","roles":[{"id":"r","name":"Staff","permissions":[]}]}),
+            json!({"event":"presence","members":[
+                {"id":SAM,"username":"sam","nickname":"Sammy","roles":[]},
+                {"id":7,"username":"ana","roles":[]}]}),
+        ] {
+            b.text.event(event);
+        }
+        let sealed = b.seal(Source::Fresh("[]"), now_ms(), Some(&ban));
+        let flagged = message(1, &sealed, json!({"bot":BOT,"name":"ban"}));
+        let plain = message(1, &sealed, Value::Null);
+        let shared = b.text.shared.clone();
+        let said = format!("/ban who:<@{SAM}> from:#general as:<@&r> why:spam [spoiler] <@7>");
+        let named = "/ban who:@Sammy from:#general as:@Staff why:spam [spoiler] @ana";
+        let scope = search::Scope {
+            channels: vec![("c".into(), "general".into())],
+            users: [(SAM, "Sammy".into()), (7, "ana".into())].into(),
+            accounts: Default::default(),
+            roles: [("r".into(), "Staff".into())].into(),
+        };
+        let typed = "/roll sides:20";
+
+        // The quote of an original that isn't loaded, and what is searched.
+        for (message, quote, raw) in [
+            (&flagged, named, "**spam** ||x|| <@7>"),
+            (&plain, typed, typed),
+        ] {
+            let (line, _) = shared.render("c", message, true);
+            assert_eq!(shared.quoted(&line), quote);
+            assert_eq!(
+                search::said(&line, &scope),
+                (Some(raw.to_owned()), quote.to_owned())
+            );
+        }
+        // Nobody's name is known, but it is still the record that is read.
+        let (line, _) = shared.render("c", &flagged, false);
+        let unknown = said.replace("#general", "unknown channel");
+        assert_eq!(line.plain(), Some(unknown));
+
+        // The notification.
+        let all = crate::voice_settings::ServerNotify::from_json(&json!({"level":"all"}));
+        b.text.notify(all);
+        for (message, words) in [(&flagged, said.as_str()), (&plain, typed)] {
+            shared.lock().uids.clear();
+            b.live("message", message).await;
+            let alert = shared.lock().activity.alert.clone();
+            assert_eq!(alert.expect("an alert").text, words);
+        }
     }
 
     #[tokio::test]

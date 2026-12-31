@@ -2674,6 +2674,7 @@ impl Session<'_> {
                         | "roles"
                         | "overrides"
                         | "presence"
+                        | "channels"
                 ))
         {
             text.event(event.clone());
@@ -3367,7 +3368,15 @@ impl Connected {
             if let Some(text) = session.text.as_mut()
                 && matches!(
                     event["event"].as_str(),
-                    Some("roles" | "presence" | "overrides" | "history" | "read" | "reads")
+                    Some(
+                        "roles"
+                            | "presence"
+                            | "channels"
+                            | "overrides"
+                            | "history"
+                            | "read"
+                            | "reads"
+                    )
                 )
             {
                 text.event(event.clone());

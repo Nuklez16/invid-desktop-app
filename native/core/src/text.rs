@@ -758,6 +758,24 @@ struct Access {
     roles: HashMap<String, Vec<String>>,
     overrides: HashMap<String, Vec<Override>>,
     members: HashMap<u64, Vec<String>>,
+    names: Names,
+}
+
+/// What a command's words call those in it, as far as is known here.
+#[derive(Default)]
+struct Names {
+    channels: HashMap<String, String>,
+    /// Those seen online.
+    people: HashMap<u64, String>,
+    roles: HashMap<String, String>,
+}
+
+/// The names in a list of the server's, by id.
+fn listed(list: &Value) -> impl Iterator<Item = (String, String)> + '_ {
+    (list.as_array().into_iter().flatten()).filter_map(|one| {
+        let id = one["id"].as_str()?.to_owned();
+        Some((id, crate::community::display(&one["name"], 100)))
+    })
 }
 
 #[derive(Deserialize)]
@@ -786,9 +804,26 @@ impl Access {
     fn roles(&mut self, list: &Value) {
         if let Ok(roles) = Vec::<Role>::deserialize(list) {
             self.roles = roles.into_iter().map(|r| (r.id, r.permissions)).collect();
+            self.names.roles = listed(list).collect();
+        }
+    }
+    fn channels(&mut self, list: &Value) {
+        if list.is_array() {
+            self.names.channels = listed(list).collect();
         }
     }
     fn members(&mut self, list: &Value) {
+        for one in list.as_array().into_iter().flatten() {
+            let nickname = one["nickname"].as_str().filter(|n| !n.is_empty());
+            let account = one["username"].as_str().unwrap_or_default();
+            let name = crate::session::shown_name(nickname, account);
+            if let Some(id) = crate::community::user_id(&one["id"])
+                && !name.is_empty()
+            {
+                let name = crate::community::display(&json!(name), 64);
+                self.names.people.insert(id, name);
+            }
+        }
         if let Ok(online) = Vec::<Online>::deserialize(list) {
             self.members = online.into_iter().map(|m| (m.id, m.roles)).collect();
         }
@@ -1307,6 +1342,7 @@ impl Text {
         state.access.roles(&hello["roles"]);
         state.access.overrides(&hello["overrides"], None);
         state.access.members(&hello["members"]);
+        state.access.channels(&hello["channels"]);
         state.link_previews =
             (hello["features"].as_array()).is_some_and(|f| f.iter().any(|f| f == "link.preview"));
         drop(state);
@@ -1436,6 +1472,7 @@ impl Text {
             }
             "history" => self.history(&event["history"]),
             "roles" => self.shared.lock().access.roles(&event["roles"]),
+            "channels" => self.shared.lock().access.channels(&event["channels"]),
             "presence" => self.shared.lock().access.members(&event["members"]),
             "overrides" => {
                 let channel = event["channelId"].as_str();
@@ -2186,14 +2223,13 @@ impl Shared {
                 let original = raw.get(&id).unwrap_or(&message["replyTo"]);
                 let (quoted, waiting) = self.render(&channel, original, true);
                 refetch |= waiting;
-                let words = quoted.plain();
+                let words = self.quoted(&quoted);
                 line.quote = Some(match quoted.content {
                     Content::Text { verified: true, .. } => Quote {
                         author_id: quoted.author_id,
                         kind: quoted.kind,
                         author: quoted.shown_name.unwrap_or(quoted.author),
                         words: words
-                            .unwrap_or_default()
                             .chars()
                             .take(44)
                             .collect::<String>()
@@ -2279,6 +2315,18 @@ impl Shared {
     }
 
     /// One message as the person sees it, and whether its key is missing.
+    /// The words of a message for a quote. A command's have its names: a
+    /// quote is cut short, and nobody names those in it later.
+    fn quoted(&self, line: &Message) -> String {
+        let state = self.lock();
+        let names = &state.access.names;
+        let words = (line.plain_naming(|id| names.channels.get(id).cloned())).unwrap_or_default();
+        match line.command {
+            Some(_) => search::names(&words, &names.people, &names.roles),
+            None => words,
+        }
+    }
+
     fn render(&self, channel: &str, message: &Value, quote: bool) -> (Message, bool) {
         let id = message["id"].as_u64().unwrap_or(0);
         let author_id = message["author"]["id"].as_u64().unwrap_or(0);
