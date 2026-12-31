@@ -2497,6 +2497,11 @@ impl Session<'_> {
             return Ok(());
         };
         let change = pins.set(list)?;
+        for (user, device) in &change.refused {
+            eprintln!(
+                "The server listed other keys for a device this bot knows, {device} of {user}. They are refused."
+            );
+        }
         let trust = pins.trust();
         self.security(None);
         if let Some(profile) = self.profile {

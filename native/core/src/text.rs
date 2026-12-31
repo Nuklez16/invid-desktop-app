@@ -22,7 +22,7 @@ use crate::{
 pub use activity::{Alert, Badge};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 pub use embed::{Embed, PictureSlot};
-pub use listen::{Incoming, Listener};
+pub use listen::{Incoming, Listener, Missed, MissedCounts};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -168,10 +168,12 @@ pub enum AuthorKind {
 }
 
 impl AuthorKind {
-    /// What the server says an author or a member is. A webhook's is settled
-    /// with its message, which only the server's own device can have sealed.
+    /// What the server says an author or a member is, by its `kind` or its
+    /// number, which no person has. A webhook's is settled with its message,
+    /// which only the server's own device can have sealed.
     pub(crate) fn of(who: &Value) -> Self {
-        match who["kind"] == "bot" {
+        let id = who["id"].as_u64().or_else(|| who["userId"].as_u64());
+        match who["kind"] == "bot" || id.is_some_and(crate::bot::is_id) {
             true => Self::Bot,
             false => Self::Person,
         }
@@ -1004,7 +1006,22 @@ struct State {
     fetching: HashSet<String>,
 }
 
+/// Signed numbers of messages remembered for one session.
+const UIDS_MAX: usize = 50_000;
+
 impl State {
+    /// The first message seen with this signed number, `id` if none was. A
+    /// long session forgets those of its oldest messages.
+    fn first(&mut self, uid: &str, id: u64) -> u64 {
+        if self.uids.len() >= UIDS_MAX && !self.uids.contains_key(uid) {
+            let mut ids: Vec<_> = self.uids.values().copied().collect();
+            let (_, middle, _) = ids.select_nth_unstable(UIDS_MAX / 2);
+            let middle = *middle;
+            self.uids.retain(|_, id| *id > middle);
+        }
+        *self.uids.entry(uid.to_owned()).or_insert(id)
+    }
+
     /// Makes `channel` the open one, empty, unless a thread is already
     /// known to belong to another channel.
     fn start(
@@ -1227,6 +1244,7 @@ pub(crate) fn load(profile: &NativeProfile, address: &str, me: u64) -> std::io::
 impl Text {
     pub(crate) fn start(setup: Setup) -> (Self, watch::Receiver<TextView>) {
         let (view, view_rx) = watch::channel(TextView::default());
+        let activity = activity::Activity::heard_by(setup.listener.as_ref());
         let shared = Arc::new(Shared {
             policy: activity::Policy::for_server(setup.profile.as_deref(), &setup.server),
             media: setup.media,
@@ -1244,6 +1262,7 @@ impl Text {
             next: AtomicU64::new(IDS),
             replies: Default::default(),
             state: Mutex::new(State {
+                activity,
                 trust: Arc::new(setup.trust),
                 webhooks: webhook::Webhooks::new(setup.kept.webhooks, &setup.kept.secrets),
                 secrets: setup.kept.secrets,
@@ -2375,7 +2394,7 @@ impl Shared {
         let first = if quote {
             state.uids.get(&opened.uid).copied().unwrap_or(id)
         } else {
-            *state.uids.entry(opened.uid.clone()).or_insert(id)
+            state.first(&opened.uid, id)
         };
         if first != id {
             return (line, false);
@@ -2445,7 +2464,7 @@ impl Shared {
         let first = if quote {
             state.uids.get(opened.uid()).copied().unwrap_or(line.id)
         } else {
-            *(state.uids.entry(opened.uid().to_owned())).or_insert(line.id)
+            state.first(opened.uid(), line.id)
         };
         if first == line.id {
             opened.show(&mut line, message);

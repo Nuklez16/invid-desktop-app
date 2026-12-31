@@ -279,6 +279,15 @@ impl Opened {
 /// How long a change to one server waits for its session to close.
 const CLOSING: Duration = Duration::from_secs(3);
 
+/// A bot signed in (`Discovery::open_bot_session`).
+pub struct BotSession {
+    pub feed: crate::session::Feed,
+    /// Each new message in a channel it can see, once.
+    pub messages: tokio::sync::mpsc::Receiver<crate::text::Incoming>,
+    /// Counts those it wasn't told of, over every reconnection.
+    pub missed: crate::text::Missed,
+}
+
 /// A single background runtime for user-initiated checks. Dropping the caller's
 /// future cancels both the request and its connection driver.
 pub struct Discovery {
@@ -396,8 +405,15 @@ impl Discovery {
         crate::session::Feed,
         tokio::sync::mpsc::Receiver<crate::text::Incoming>,
     ) {
+        let BotSession { feed, messages, .. } = self.open_bot_session(address, token);
+        (feed, messages)
+    }
+
+    /// The same, with a count of the messages the bot wasn't told of.
+    pub fn open_bot_session(&self, address: String, token: crate::bot::Token) -> BotSession {
         use crate::session::{Error, Retry, Run};
         let (listener, messages) = crate::text::Listener::new();
+        let missed = listener.missed();
         let run = Run {
             place: self.connections.place(Some(&address)),
             retry: Retry::BACKGROUND,
@@ -416,7 +432,11 @@ impl Discovery {
                 Ok(peer.with_profile(profile.clone()))
             }
         });
-        (feed, messages)
+        BotSession {
+            feed,
+            messages,
+            missed,
+        }
     }
 
     /// The servers with a feed now: connected, connecting or reconnecting.

@@ -6,7 +6,7 @@
 //! says only that the sender may use commands there.
 use crate::community::{clean_name, display, plain_id, user_id};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 
 /// The server feature for slash commands.
 pub const FEATURE: &str = "command";
@@ -134,6 +134,60 @@ pub struct Invocation {
 impl Invocation {
     pub fn arg(&self, name: &str) -> Option<&ArgumentValue> {
         (self.args.iter()).find_map(|a| (a.name == name).then_some(&a.value))
+    }
+
+    /// The record as it stands in a signed plaintext, taken only if it is
+    /// written as the format says (docs/native/slash-commands.md): objects
+    /// with each field once and no others, and whole numbers in plain digits.
+    /// Two programs that read one record differently would do different
+    /// things on one order.
+    pub(crate) fn read(raw: &str) -> Option<Self> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Record<'a> {
+            bot: u64,
+            name: String,
+            #[serde(borrow)]
+            args: Vec<&'a RawValue>,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Given<'a> {
+            name: String,
+            #[serde(borrow, rename = "type")]
+            kind: &'a RawValue,
+            #[serde(borrow)]
+            value: &'a RawValue,
+        }
+        // Serde would take an array for a struct too.
+        fn object<'a, T: Deserialize<'a>>(raw: &'a str) -> Option<T> {
+            raw.trim_start().starts_with('{').then_some(())?;
+            serde_json::from_str(raw).ok()
+        }
+        fn value<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Option<T> {
+            serde_json::from_str(raw.get()).ok()
+        }
+        let given = |raw: &&RawValue| {
+            let Given {
+                name,
+                kind,
+                value: v,
+            } = object(raw.get())?;
+            let kind: String = value(kind)?;
+            let value = match kind.as_str() {
+                "string" => ArgumentValue::String(value(v)?),
+                "integer" => ArgumentValue::Integer(value(v)?),
+                "boolean" => ArgumentValue::Boolean(value(v)?),
+                "user" => ArgumentValue::User(value(v)?),
+                "channel" => ArgumentValue::Channel(value(v)?),
+                "role" => ArgumentValue::Role(value(v)?),
+                _ => return None,
+            };
+            Some(Argument { name, value })
+        };
+        let Record { bot, name, args } = object(raw)?;
+        let args = args.iter().map(given).collect::<Option<_>>()?;
+        Some(Self { bot, name, args }).filter(|c| c.check().is_ok())
     }
 
     /// Whether it is one this app would make.

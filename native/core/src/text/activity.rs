@@ -140,8 +140,16 @@ struct Pending {
     /// When it came, by this computer's clock.
     at: u64,
 }
+/// The most messages that wait for a key, in all, for a person.
+const WAITING: usize = 32;
+/// The same for a listener: in one channel, and in all.
+const HEARD: usize = 256;
+const HEARD_ALL: usize = 4096;
+
 #[derive(Default)]
 pub(super) struct Activity {
+    /// Where a listener reads what it wasn't told.
+    missed: Option<listen::Missed>,
     pending: BTreeMap<u64, Pending>,
     /// The same for what webhooks posted, apart from it: programs post fast,
     /// and would push out what people said.
@@ -152,7 +160,21 @@ pub(super) struct Activity {
     pub(super) alert: Option<Arc<Alert>>,
 }
 
+/// What still waits when a session ends is never told.
+impl Drop for Activity {
+    fn drop(&mut self) {
+        if let Some(missed) = &self.missed {
+            missed.keys(self.pending.len() + self.hooked.len());
+        }
+    }
+}
+
 impl Activity {
+    pub(super) fn heard_by(listener: Option<&listen::Listener>) -> Self {
+        let mut activity = Self::default();
+        activity.missed = listener.map(|l| l.missed());
+        activity
+    }
     fn wait(&mut self, id: u64, channel: &str, message: &Value, digest: Option<[u8; 48]>, at: u64) {
         let pending = Pending {
             channel: channel.to_owned(),
@@ -165,8 +187,22 @@ impl Activity {
             false => &mut self.pending,
         };
         queue.insert(id, pending);
-        while queue.len() > 32 {
-            queue.pop_first();
+        let Some(missed) = &self.missed else {
+            while queue.len() > WAITING {
+                queue.pop_first();
+            }
+            return;
+        };
+        let mut here = (queue.iter()).filter(|(_, p)| p.channel == channel);
+        let oldest = here.next().map(|(id, _)| *id);
+        let crowded = here.count() >= HEARD;
+        let dropped = match crowded {
+            true => oldest.and_then(|id| queue.remove(&id)),
+            false if queue.len() > HEARD_ALL => queue.pop_first().map(|(_, p)| p),
+            false => None,
+        };
+        if dropped.is_some() {
+            missed.keys(1);
         }
     }
     /// Whether a message waits for a key.
@@ -298,7 +334,7 @@ impl Shared {
         {
             return;
         }
-        state.uids.insert(opened.uid.clone(), id);
+        state.first(&opened.uid, id);
         let kind = AuthorKind::of(&message["author"]);
         let roles = state
             .access
@@ -307,23 +343,40 @@ impl Shared {
             .map_or(&[][..], Vec::as_slice);
         if let Some(listener) = &self.listener {
             // An old message under a new number passes every check above once
-            // this program was started again. Only the live group rules it
-            // out; without it, one signed long ago isn't new.
-            let recent = digest.is_some() || opened.sent_at.abs_diff(at) <= listen::RECENT_MS;
-            if recent && message["editedAt"].is_null() {
-                listener.tell(&opened.uid, || Incoming {
+            // this program was started again. The live group rules that out,
+            // and otherwise the time it was signed. A command has to be recent
+            // now, however it came: the server can hold back a live record,
+            // or the key to one.
+            let asks = opened.command.is_some();
+            let recent = |now: u64| opened.sent_at.abs_diff(now) <= listen::RECENT_MS;
+            let new = match asks {
+                true => recent(super::now_ms()),
+                false => digest.is_some() || recent(at),
+            };
+            if !new && message["editedAt"].is_null() {
+                listener.missed().late();
+            }
+            if new && message["editedAt"].is_null() {
+                let seen = state.trust.seen.get(&sealed.device);
+                listener.tell((author, &opened.uid), || Incoming {
                     id,
                     channel: channel.to_owned(),
                     author_id: author,
                     kind,
                     author: crate::community::display(&message["author"]["username"], 64),
                     created_at: message["createdAt"].as_u64().unwrap_or(0),
+                    sent_at: opened.sent_at,
+                    live: digest.is_some(),
+                    device: sealed.device.clone(),
+                    device_first_seen: seen.map(|s| s.at),
+                    device_added: seen.is_some_and(|s| s.added),
                     reply_to: message["replyTo"]["id"].as_u64(),
                     body: opened.body.clone(),
                     attachments: opened.attachments,
                     mentioned: (opened.mentions.as_ref())
                         .is_some_and(|m| m.includes(self.me, roles, false, false)),
-                    command: (opened.command.clone()).filter(|c| c.flagged(message)),
+                    command: (opened.command.clone())
+                        .filter(|c| c.flagged(message) && kind == AuthorKind::Person),
                 });
             }
         }
@@ -372,7 +425,7 @@ impl Shared {
             }
             webhook::Read::Refused => return,
         };
-        if *state.uids.entry(opened.uid().to_owned()).or_insert(id) != id {
+        if state.first(opened.uid(), id) != id {
             return;
         }
         let mut line = Message {
@@ -383,15 +436,24 @@ impl Shared {
         opened.show(&mut line, message);
         if let Some(listener) = &self.listener
             && let super::Content::Text { body, .. } = &line.content
-            && sent_at.abs_diff(at) <= listen::RECENT_MS
         {
-            listener.tell(&uid, || Incoming {
+            if sent_at.abs_diff(at) > listen::RECENT_MS {
+                listener.missed().late();
+                return;
+            }
+            let device = message["sealed"]["device"].as_str().unwrap_or_default();
+            listener.tell((author, &uid), || Incoming {
                 id,
                 channel: channel.to_owned(),
                 author_id: author,
                 kind: line.kind,
                 author: line.shown_name.clone().unwrap_or(line.author.clone()),
                 created_at: message["createdAt"].as_u64().unwrap_or(0),
+                sent_at,
+                live: false,
+                device: device.to_owned(),
+                device_first_seen: None,
+                device_added: false,
                 reply_to: None,
                 body: body.clone(),
                 attachments: 0,
