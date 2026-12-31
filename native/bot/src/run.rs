@@ -171,11 +171,14 @@ async fn follow(hub: &Hub, feed: &mut Feed, told: Told) -> End {
         lost,
     } = told;
     loop {
+        // What comes before the view of its connection waits for it: only
+        // that says who the bot is, and nothing can be answered sooner.
+        let on = hub.now.borrow().connected;
         tokio::select! {
             // A message before what changed it.
             biased;
-            Some(message) = messages.recv() => hub.message(&message),
-            Some(change) = changes.recv() => hub.changed(&change),
+            Some(message) = messages.recv(), if on => hub.message(&message),
+            Some(change) = changes.recv(), if on => hub.changed(&change),
             update = feed.next() => match update {
                 Some(Update::Ready(view)) => hub.view(view),
                 Some(Update::Synchronising) => {}
@@ -270,6 +273,9 @@ fn distrusted(failure: &Failure) -> End {
     }
 }
 
+/// Is there once the server had a certificate from a public authority.
+const PUBLIC: &str = "public-certificate";
+
 /// Has the server saved, and its certificate trusted if the settings say so.
 /// One that isn't public is trusted by its fingerprint or, when asked for, as
 /// it is first seen. One that changed never is, except by a new fingerprint.
@@ -298,13 +304,40 @@ async fn trust(
         if kept.as_deref() == Some(&hex(&wanted)) {
             return Ok(());
         }
-        patiently(|| discovery.trust(&settings.server, wanted)).await?;
+        match patiently(|| discovery.trust(&settings.server, wanted)).await {
+            Ok(_) => {}
+            Err(Refused::Other(Failure::Changed(shown))) => {
+                return Err(End(
+                    Exit::Untrusted,
+                    format!(
+                        "The server's certificate isn't the one given with --fingerprint. It \
+                         shows {}. Compare that with the one the server's owner sees.",
+                        hex(&shown)
+                    ),
+                ));
+            }
+            Err(refused) => return Err(refused.into()),
+        }
         say!("trusted the certificate with the fingerprint given");
         return Ok(());
     }
+    // A public certificate leaves no fingerprint behind, so that it was seen
+    // is noted: a private one after it isn't the first use.
+    let public = settings.state.join(PUBLIC);
+    let first = kept.is_none() && !public.exists();
     let shown = match patiently(|| discovery.check(0)).await {
-        Ok(_) => return Ok(()),
-        Err(Refused::Untrusted(shown)) if settings.trust_first_use && kept.is_none() => shown,
+        Ok(_) => {
+            return match first {
+                true => std::fs::write(&public, "").map_err(|e| {
+                    End(
+                        Exit::State,
+                        format!("Can't write {}: {e}.", public.display()),
+                    )
+                }),
+                false => Ok(()),
+            };
+        }
+        Err(Refused::Untrusted(shown)) if settings.trust_first_use && first => shown,
         Err(refused) => return Err(refused.into()),
     };
     patiently(|| discovery.trust(&settings.server, shown)).await?;

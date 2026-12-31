@@ -162,6 +162,8 @@ export async function run({ program, probe, permission, steps, clients = [11, 12
       db,
       /** The file with the server's self-signed certificate. */
       cert,
+      /** Where it is, on 127.0.0.1. */
+      port,
       freePort,
       /** Changes a setting of the whole server while it runs, as its command line does. */
       set(name, value) {
