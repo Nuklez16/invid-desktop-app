@@ -353,6 +353,18 @@ pub struct Chat {
     _subscriptions: Vec<Subscription>,
 }
 
+/// Whether there is text to copy: a webhook's message may be embeds alone.
+fn has_text(m: &Message) -> bool {
+    matches!(&m.content, Content::Text { body, .. }
+        if m.embeds.is_empty() || !body.trim().is_empty())
+}
+
+/// What the header of a channel with a webhook says of it.
+const WEBHOOK_NOTICE: &str =
+    "Webhooks can post here, so this server can read this channel's messages.";
+/// What it says when the server's webhook device isn't the one first seen.
+const WEBHOOK_KEY_NOTICE: &str = "This server's webhook key changed. Webhook messages it signs with the new key can't be verified here.";
+
 impl Chat {
     /// Ctrl+F: the keyboard to the channel's search box, its text selected.
     /// False when no channel is on screen.
@@ -1903,7 +1915,9 @@ impl Chat {
                 .icon("content_copy")
                 .hint("Ctrl+C"),
             );
-        } else if let Content::Text { body, .. } = &m.content {
+        } else if let Content::Text { body, .. } = &m.content
+            && has_text(m)
+        {
             let body = body.clone();
             items.push(
                 Item::action("Copy text", move |_, cx| {
@@ -2255,6 +2269,9 @@ impl Chat {
         let offline = view.community.service != invid_core::community::Service::Running;
         let slow = channel.details.slowmode;
         let history = view.text.operator_reads;
+        let here = view.text.channel.as_deref() == Some(channel.id);
+        let hooked = here && view.text.webhook_reads;
+        let hook_changed = here && view.text.webhook_key_changed;
         let id = channel.id.to_owned();
         let members_list = view.community.server.has("members.list");
         // A double-click in the channel list joins too; this is the way
@@ -2508,6 +2525,28 @@ impl Chat {
                                         .child(Icon::new("visibility").size(theme::sp(13.)).color(theme::WARN)),
                                 )
                             })
+                            .when(hooked, |d| {
+                                d.child(
+                                    div()
+                                        .id("vseal-webhooks")
+                                        .debug_selector(|| "vseal-webhooks".into())
+                                        .role(gpui::Role::Image)
+                                        .aria_label(WEBHOOK_NOTICE)
+                                        .tooltip(crate::ui::tooltip(WEBHOOK_NOTICE))
+                                        .child(Icon::new("webhook").size(theme::sp(13.)).color(theme::WARN)),
+                                )
+                            })
+                            .when(hook_changed, |d| {
+                                d.child(
+                                    div()
+                                        .id("vseal-webhook-key")
+                                        .debug_selector(|| "vseal-webhook-key".into())
+                                        .role(gpui::Role::Image)
+                                        .aria_label(WEBHOOK_KEY_NOTICE)
+                                        .tooltip(crate::ui::tooltip(WEBHOOK_KEY_NOTICE))
+                                        .child(Icon::new("gpp_maybe").size(theme::sp(13.)).color(theme::WARN)),
+                                )
+                            })
                             .when(slow > 0, |d| {
                                 d.child(
                                     div()
@@ -2727,7 +2766,9 @@ impl Chat {
             lines::formatted_with(&body, m.kind.markup(), &is_custom)
         };
         let pieces: Vec<Piece> = lines::read_pieces(&parts).cloned().collect();
+        // A webhook mentions nobody, whatever its text says.
         let mentioned = !m.mine
+            && m.kind != AuthorKind::Webhook
             && pieces.iter().any(|p| match p {
                 Piece::User(id) => *id == me,
                 Piece::Everyone | Piece::Here => true,
@@ -8106,6 +8147,32 @@ mod tests {
             vec![picture],
         );
         m
+    }
+
+    #[gpui::test]
+    fn the_header_says_who_reads_a_channel_with_a_webhook(cx: &mut TestAppContext) {
+        let (chat, cx) = open_in("voice-webhook", cx);
+        frame(cx);
+        assert!(cx.debug_bounds("vseal-webhooks").is_some());
+        assert!(cx.debug_bounds("vseal-webhook-key").is_none());
+        change(&chat, cx, |v| v.text.webhook_key_changed = true);
+        frame(cx);
+        assert!(cx.debug_bounds("vseal-webhook-key").is_some());
+        change(&chat, cx, |v| {
+            v.text.webhook_reads = false;
+            v.text.webhook_key_changed = false;
+        });
+        frame(cx);
+        assert!(cx.debug_bounds("vseal-webhooks").is_none());
+        assert!(cx.debug_bounds("vseal-webhook-key").is_none());
+    }
+
+    #[test]
+    fn a_message_of_embeds_alone_has_no_text_to_copy() {
+        let card = serde_json::json!([{"title": "Done"}]);
+        assert!(!has_text(&hooked("", card.clone(), (1, 1))));
+        assert!(has_text(&hooked("hi", card, (1, 1))));
+        assert!(has_text(&hooked("hi", serde_json::json!([]), (1, 1))));
     }
 
     #[gpui::test]
