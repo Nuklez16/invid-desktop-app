@@ -4,7 +4,7 @@
 //! As in 1.0.0 (the owner's decision), a notification carries the sender's
 //! name and the opened text (`Alert`), held in memory only and never
 //! logged; what the desktop shows is cut to 140 characters.
-use super::{AuthorKind, NativeProfile, Sealed, Shared, State, e2ee};
+use super::{AuthorKind, Message, NativeProfile, Sealed, Shared, State, e2ee, webhook};
 use crate::mentions::Mentions;
 use serde::Deserialize;
 use serde_json::Value;
@@ -132,6 +132,7 @@ struct Signal {
     notify: bool,
 }
 struct Pending {
+    channel: String,
     message: Value,
     digest: Option<[u8; 48]>,
 }
@@ -145,6 +146,25 @@ pub(super) struct Activity {
 }
 
 impl Activity {
+    fn wait(&mut self, id: u64, channel: &str, message: &Value, digest: Option<[u8; 48]>) {
+        let pending = Pending {
+            channel: channel.to_owned(),
+            message: message.clone(),
+            digest,
+        };
+        self.pending.insert(id, pending);
+        while self.pending.len() > 32 {
+            self.pending.pop_first();
+        }
+    }
+    /// Counts a verified message, and raises `alert` if it may notify.
+    fn count(&mut self, channel: &str, signal: Signal, alert: Alert) {
+        self.add(channel, alert.message_id, signal);
+        if signal.notify {
+            let seq = self.alert.as_ref().map_or(0, |a| a.seq) + 1;
+            self.alert = Some(Arc::new(Alert { seq, ..alert }));
+        }
+    }
     fn refresh(&mut self, channel: &str) {
         let mut badge = Badge {
             mentions: self.markers.get(channel).copied().unwrap_or_default(),
@@ -220,20 +240,17 @@ impl Shared {
         {
             return;
         }
+        if webhook::sealed(message) {
+            return self.webhook_posted(state, channel, message, (id, author));
+        }
         let Ok(sealed) = Sealed::deserialize(&message["sealed"]) else {
             return;
         };
+        if webhook::claimed(message) || state.webhooks.is_id(&sealed.device) {
+            return;
+        }
         let Some(secret) = state.secrets.get(&(channel.into(), sealed.epoch)) else {
-            state.activity.pending.insert(
-                id,
-                Pending {
-                    message: message.clone(),
-                    digest,
-                },
-            );
-            while state.activity.pending.len() > 32 {
-                state.activity.pending.pop_first();
-            }
+            state.activity.wait(id, channel, message, digest);
             return;
         };
         let Some(sender) = state.trust.pinned.get(&sealed.device).filter(|b| {
@@ -270,24 +287,79 @@ impl Shared {
             self.policy
                 .classify(channel, self.me, roles, opened.mentions.as_ref())
         {
-            state.activity.add(channel, id, signal);
-            if signal.notify {
-                let seq = state.activity.alert.as_ref().map_or(0, |a| a.seq) + 1;
-                state.activity.alert = Some(Arc::new(Alert {
-                    seq,
-                    channel: channel.to_owned(),
-                    message_id: id,
-                    author_id: author,
-                    kind: AuthorKind::Person,
-                    shown_name: None,
-                    author: crate::community::display(&message["author"]["username"], 64),
-                    text: alert_text(&opened.body, AuthorKind::Person),
-                    attachments: opened.attachments,
-                    mentioned: signal.mention,
-                }));
+            let alert = Alert {
+                seq: 0,
+                channel: channel.to_owned(),
+                message_id: id,
+                author_id: author,
+                kind: AuthorKind::Person,
+                shown_name: None,
+                author: crate::community::display(&message["author"]["username"], 64),
+                text: alert_text(&opened.body, AuthorKind::Person),
+                attachments: opened.attachments,
+                mentioned: signal.mention,
+            };
+            state.activity.count(channel, signal, alert);
+        }
+    }
+
+    /// A webhook's message, which counts once it is verified and its channel
+    /// is listed as having a webhook. It notifies as a person's does that
+    /// mentions nobody, whatever its text says.
+    fn webhook_posted(
+        &self,
+        state: &mut State,
+        channel: &str,
+        message: &Value,
+        (id, author): (u64, u64),
+    ) {
+        if !state.webhooks.posts_in(channel) {
+            return state.activity.wait(id, channel, message, None);
+        }
+        let opened = match webhook::read(state, channel, message) {
+            webhook::Read::Opened(opened) => opened,
+            webhook::Read::NoKey(_) => return state.activity.wait(id, channel, message, None),
+            webhook::Read::Refused => return,
+        };
+        if *state.uids.entry(opened.uid().to_owned()).or_insert(id) != id {
+            return;
+        }
+        let Some(signal) = self.policy.classify(channel, self.me, &[], None) else {
+            return;
+        };
+        let mut line = Message {
+            author: message["author"]["username"].as_str().unwrap_or("").into(),
+            ..Default::default()
+        };
+        opened.show(&mut line);
+        let said = line.plain().unwrap_or_default();
+        let alert = Alert {
+            seq: 0,
+            channel: channel.to_owned(),
+            message_id: id,
+            author_id: author,
+            kind: line.kind,
+            shown_name: line.shown_name,
+            author: line.author,
+            text: crate::inbox::display_text(said.trim(), ALERT_TEXT),
+            attachments: 0,
+            mentioned: false,
+        };
+        state.activity.count(channel, signal, alert);
+    }
+
+    /// Webhook messages that came before their channel was listed.
+    pub(super) fn retry_webhooks(&self, state: &mut State) {
+        let waiting = std::mem::take(&mut state.activity.pending);
+        for (id, record) in waiting {
+            if webhook::sealed(&record.message) {
+                self.incoming(state, &record.channel, &record.message, record.digest);
+            } else {
+                state.activity.pending.insert(id, record);
             }
         }
     }
+
     pub(super) fn retry_incoming(&self, state: &mut State, channel: &str, epoch: u64) {
         let waiting = std::mem::take(&mut state.activity.pending);
         for (id, record) in waiting {

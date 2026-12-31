@@ -1052,6 +1052,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn nothing_here_seals_as_a_webhook_does() {
+        let key = [1; 32];
+        for live in [None, Some(("g".to_owned(), "m".to_owned()))] {
+            let sealed = seal(&key, "c", 1, 5, "device", live, b"{}").unwrap();
+            assert_ne!(sealed.v, Some(3));
+            // Nor does the way people's messages are opened take one.
+            let hooked = Sealed {
+                v: Some(3),
+                device: B64.encode([1; 16]),
+                ..sealed
+            };
+            assert_eq!(archive_aad("c", 5, &hooked), Err(Invalid));
+            assert_eq!(open(&key, "c", 5, &hooked, None), Err(Invalid));
+        }
+    }
+
+    #[test]
     fn hkdf_matches_rfc5869_with_an_empty_salt() {
         // RFC 5869 has no SHA-384 vector; compare with the two-step
         // definition through aws-lc's own HKDF.

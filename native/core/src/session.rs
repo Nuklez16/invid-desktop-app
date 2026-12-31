@@ -1160,6 +1160,10 @@ pub(crate) fn apply_event(
             hello["overrides"] = merged.into();
             return Ok(true);
         }
+        Some("webhooks") => {
+            hello["webhooks"] = event;
+            return Ok(false);
+        }
         Some("hello" | "kick" | "disconnect") => return Err(Error::Identity),
         Some(name) if !name.is_empty() && !name.starts_with("native.") => return Ok(false),
         _ => return Err(Error::Invalid),
@@ -1180,6 +1184,14 @@ mod tests {
         let event = json!({"event":"emojis","emojis":[{"id":"e1","name":"topkek"}]});
         assert_eq!(apply_event(&mut hello, event), Ok(true));
         assert_eq!(hello["emojis"], json!([{"id":"e1","name":"topkek"}]));
+    }
+
+    #[test]
+    fn the_webhook_device_sent_before_registration_joins_hello() {
+        let mut hello = json!({});
+        let event = json!({"event":"webhooks","device":null,"channels":["c"]});
+        assert_eq!(apply_event(&mut hello, event), Ok(false));
+        assert_eq!(hello["webhooks"]["channels"], json!(["c"]));
     }
 
     #[test]

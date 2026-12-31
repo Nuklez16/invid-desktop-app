@@ -10,6 +10,7 @@ pub(crate) mod files;
 pub mod highlight;
 pub mod markup;
 pub mod search;
+pub(crate) mod webhook;
 use crate::{
     device::Bundle,
     e2ee::{self, Commit, Protected, Sealed, Secret},
@@ -95,6 +96,12 @@ pub struct TextView {
     pub notice: Option<String>,
     /// The server keeps a history device: its operator can read text history.
     pub operator_reads: bool,
+    /// The open channel has a webhook, so the server holds its newest keys
+    /// and can read it. Never so of a thread.
+    pub webhook_reads: bool,
+    /// The server's webhook device isn't the one pinned here: what it posts
+    /// is refused and it is given no key.
+    pub webhook_key_changed: bool,
     /// The latest message that may raise a desktop notification.
     pub alert: Option<Arc<Alert>>,
     /// The server-wide search (`voice::Command::Search`).
@@ -776,6 +783,10 @@ impl Access {
     /// then every held role's overrides together. `strict` refuses a guess
     /// for someone offline, whose roles are not known here.
     fn may_read(&self, channel: &str, user: u64, strict: bool) -> bool {
+        self.may(channel, user, "channel.view", strict)
+    }
+
+    fn may(&self, channel: &str, user: u64, permission: &str, strict: bool) -> bool {
         let channel = self.parents.get(channel).map_or(channel, String::as_str);
         if self.roles.is_empty() {
             return !strict;
@@ -816,7 +827,7 @@ impl Access {
         for o in &mine {
             granted.extend(o.allow.iter().map(String::as_str));
         }
-        granted.contains("channel.view")
+        granted.contains(permission)
     }
 }
 
@@ -840,6 +851,9 @@ struct Open {
     raw: BTreeMap<u64, Value>,
     /// SHA-384 of each live record's authenticated MLS plaintext.
     live: HashMap<u64, [u8; 48]>,
+    /// Webhook messages that arrived live while the server listed no webhook
+    /// here. The list comes on another stream, so they wait for the next.
+    unlisted: HashSet<u64>,
     notice: Option<String>,
     loading: bool,
     sending: bool,
@@ -865,6 +879,7 @@ impl Open {
             channel,
             raw: BTreeMap::new(),
             live: HashMap::new(),
+            unlisted: HashSet::new(),
             notice: None,
             loading: true,
             sending: false,
@@ -885,7 +900,7 @@ impl Open {
 
 /// Only unpin may use the separately loaded pins list: other actions must
 /// target a message in the current channel's loaded history.
-fn action_record(open: &Open, id: u64, action: Action, me: u64) -> Option<Value> {
+fn action_record(open: &Open, id: u64, action: Action) -> Option<Value> {
     let message = open.raw.get(&id).or_else(|| {
         matches!(action, Action::Pin(false))
             .then(|| {
@@ -900,10 +915,8 @@ fn action_record(open: &Open, id: u64, action: Action, me: u64) -> Option<Value>
         return None;
     }
     match action {
-        Action::Delete if message["author"]["id"] == me => {
-            Some(json!({"op":"text.delete","messageId":id}))
-        }
-        Action::Delete => None,
+        // Someone else's needs `text.manage`, which the server checks.
+        Action::Delete => Some(json!({"op":"text.delete","messageId":id})),
         Action::Pin(on) => {
             Some(json!({"op":if on {"message.pin"} else {"message.unpin"},"messageId":id}))
         }
@@ -924,6 +937,7 @@ struct State {
     reads: HashMap<String, u64>,
     trust: Arc<Trust>,
     history: Option<Bundle>,
+    webhooks: webhook::Webhooks,
     access: Access,
     secrets: HashMap<(String, u64), Secret>,
     born: HashMap<(String, u64), u64>,
@@ -967,6 +981,7 @@ impl State {
     ) -> Option<Arc<()>> {
         // Keep this binding for in-flight writes even after navigation.
         if let Some(id) = &parent {
+            self.webhooks.thread(channel);
             let bound = (self.access.parents)
                 .entry(channel.to_owned())
                 .or_insert_with(|| id.clone());
@@ -1032,12 +1047,36 @@ impl State {
         }
     }
 
-    /// A device a commit may be signed by: a listed one, or the history device.
+    /// A device a commit may be signed by: a listed one, or the history
+    /// device. Never the webhook device, which only receives keys.
     fn signer(&self, device: &str) -> Option<Bundle> {
         match &self.history {
             Some(history) if history.device_id == device => Some(history.clone()),
             _ => self.trust.devices.get(device).cloned(),
         }
+        .filter(|b| !self.webhooks.is(b))
+    }
+
+    /// Whom `e2ee.need` asks a key of `channel` for, if they may have it.
+    fn lacking(&self, channel: &str, device: &str, epoch: u64) -> Option<Bundle> {
+        match self.webhooks.is_id(device) {
+            true => self.webhook_need(channel, epoch),
+            false => self.signer(device),
+        }
+    }
+
+    /// Whom `e2ee.rekey` asks a new key of `channel` for, but anyone it may
+    /// not go to.
+    fn rekeyed(&self, channel: &str, devices: &Value) -> Vec<Bundle> {
+        (devices.as_array().into_iter().flatten())
+            .filter_map(|device| {
+                let device = device.as_str()?;
+                match self.webhooks.is_id(device) {
+                    true => self.webhook_recipient(channel),
+                    false => self.signer(device),
+                }
+            })
+            .collect()
     }
 
     fn note(&mut self, channel: &str, epoch: u64, created_at: Option<u64>) {
@@ -1046,6 +1085,16 @@ impl State {
         if let Some(at) = created_at {
             let born = self.born.entry((channel.to_owned(), epoch)).or_insert(at);
             *born = (*born).min(at);
+        }
+    }
+
+    /// How a message is shown while its key is missing: as one that waits,
+    /// until nobody shared the key for long enough.
+    fn awaited(&mut self, slot: (String, u64)) -> Content {
+        let since = *self.wanted.entry(slot).or_insert_with(Instant::now);
+        match since.elapsed() < UNSHARED {
+            true => Content::Waiting,
+            false => Content::Unreadable,
         }
     }
 
@@ -1184,6 +1233,7 @@ impl Text {
         state.access.roles(&hello["roles"]);
         state.access.overrides(&hello["overrides"], None);
         state.access.members(&hello["members"]);
+        state.webhooks.rooms(&hello["channels"]);
         state.link_previews =
             (hello["features"].as_array()).is_some_and(|f| f.iter().any(|f| f == "link.preview"));
         drop(state);
@@ -1210,7 +1260,11 @@ impl Text {
     }
 
     pub(crate) fn trust(&mut self, trust: Trust) {
-        self.shared.lock().trust = Arc::new(trust);
+        {
+            let mut state = self.shared.lock();
+            state.trust = Arc::new(trust);
+            state.part_devices();
+        }
         self.shared.changed();
     }
 
@@ -1218,7 +1272,11 @@ impl Text {
         let history = Bundle::deserialize(bundle)
             .ok()
             .filter(|b| b.valid() && b.user_id == 0);
-        self.shared.lock().history = history;
+        {
+            let mut state = self.shared.lock();
+            state.history = history;
+            state.part_devices();
+        }
         self.shared.changed();
         self.shared.publish();
     }
@@ -1236,6 +1294,15 @@ impl Text {
             "e2ee.need" => self.spawn(async move { shared.need(&event).await }),
             "e2ee.rekey" => self.spawn(async move { shared.rekey(&event).await }),
             "reads" => shared.lock().markers(&event["reads"]),
+            "channels" => {
+                {
+                    let mut state = shared.lock();
+                    state.webhooks.rooms(&event["channels"]);
+                    shared.relisted(&mut state);
+                }
+                shared.changed();
+                shared.publish();
+            }
             "read" => {
                 if let (Some(id), Some(last)) =
                     (event["channelId"].as_str(), event["lastReadId"].as_u64())
@@ -1262,6 +1329,9 @@ impl Text {
                     return;
                 };
                 let mut state = shared.lock();
+                if let Some(id) = event["thread"]["id"].as_str() {
+                    state.webhooks.thread(id);
+                }
                 let Some(o) = state.open.as_mut() else {
                     return;
                 };
@@ -1562,7 +1632,7 @@ impl Text {
                     let Some(open) = state.open.as_ref().filter(|o| o.channel == channel) else {
                         return;
                     };
-                    let Some(record) = action_record(open, id, action, shared.me) else {
+                    let Some(record) = action_record(open, id, action) else {
                         return;
                     };
                     record
@@ -1981,6 +2051,8 @@ impl Shared {
             && let Ok(list) = Vec::<Thread>::deserialize(&response["threads"])
             && list.iter().all(|t| t.valid(channel, archived))
         {
+            let mut state = self.lock();
+            list.iter().for_each(|t| state.webhooks.thread(&t.id));
             return Ok(list);
         }
         fail("Could not load threads.")
@@ -2090,6 +2162,8 @@ impl Shared {
             can_poll: false,
             notice: open.notice.clone(),
             operator_reads: state.history.is_some(),
+            webhook_reads: state.webhooks.posts_in(&channel),
+            webhook_key_changed: state.webhooks.changed(),
             search: state.search.clone(),
             alert: state.activity.alert.clone(),
         };
@@ -2119,7 +2193,6 @@ impl Shared {
                 .unwrap_or("")
                 .to_owned(),
             author_id,
-            // The sealed record says what else wrote one: `set_webhook`.
             kind: AuthorKind::Person,
             shown_name: None,
             shown_picture: None,
@@ -2158,8 +2231,19 @@ impl Shared {
                     .collect(),
             );
         }
+        let claimed = webhook::claimed(message);
+        if claimed {
+            webhook::claim(&mut line);
+        }
         if message["deleted"] == true {
             line.content = Content::Deleted;
+            return (line, false);
+        }
+        if webhook::sealed(message) {
+            return self.render_webhook(channel, message, line, quote);
+        }
+        // A webhook's are always sealed by the server's own device.
+        if claimed {
             return (line, false);
         }
         if let Some(poll) = Poll::parse(&message["poll"]) {
@@ -2176,12 +2260,12 @@ impl Shared {
             return (line, false);
         };
         let mut state = self.lock();
+        if state.webhooks.is_id(&sealed.device) {
+            return (line, false);
+        }
         let slot = (channel.to_owned(), sealed.epoch);
         let Some(secret) = state.secrets.get(&slot) else {
-            let since = *state.wanted.entry(slot).or_insert_with(Instant::now);
-            if since.elapsed() < UNSHARED {
-                line.content = Content::Waiting;
-            }
+            line.content = state.awaited(slot);
             return (line, true);
         };
         let key = e2ee::derive_key(secret, "text", channel, sealed.epoch);
@@ -2253,6 +2337,39 @@ impl Shared {
             verified: opened.signed,
             attachments: opened.attachments,
         };
+        (line, false)
+    }
+
+    /// The same for a message sealed as a webhook's. Whatever fails a check
+    /// is unreadable; none of its text is shown.
+    fn render_webhook(
+        &self,
+        channel: &str,
+        message: &Value,
+        mut line: Message,
+        quote: bool,
+    ) -> (Message, bool) {
+        let mut state = self.lock();
+        let unlisted = (state.open.as_ref()).is_some_and(|o| o.unlisted.contains(&line.id));
+        if unlisted {
+            return (line, false);
+        }
+        let opened = match webhook::read(&state, channel, message) {
+            webhook::Read::Opened(opened) => opened,
+            webhook::Read::NoKey(epoch) => {
+                line.content = state.awaited((channel.to_owned(), epoch));
+                return (line, true);
+            }
+            webhook::Read::Refused => return (line, false),
+        };
+        let first = if quote {
+            state.uids.get(opened.uid()).copied().unwrap_or(line.id)
+        } else {
+            *(state.uids.entry(opened.uid().to_owned())).or_insert(line.id)
+        };
+        if first == line.id {
+            opened.show(&mut line);
+        }
         (line, false)
     }
 }
@@ -2503,7 +2620,8 @@ impl Shared {
         }
     }
 
-    /// Everyone's devices who may read the channel, and the history device.
+    /// Everyone's devices who may read the channel, the history device and,
+    /// where a webhook posts, the webhook device.
     fn recipients(&self, channel: &str, strict: bool) -> Vec<Bundle> {
         let state = self.lock();
         let mut list: Vec<Bundle> = (state.trust.devices.values())
@@ -2511,6 +2629,8 @@ impl Shared {
             .cloned()
             .collect();
         list.extend(state.history.clone());
+        list.retain(|b| !state.webhooks.is(b));
+        list.extend(state.webhook_recipient(channel));
         list
     }
 
@@ -2543,6 +2663,7 @@ impl Shared {
         let secret: Secret = Zeroizing::new(e2ee::random::<32>()?);
         let mut strict = !fallback;
         let reply = loop {
+            let sent: Vec<Bundle> = recipients.clone();
             let (keys, owned, at) = (self.keys.clone(), channel.to_owned(), now_ms());
             let copy = secret.clone();
             let commit = blocking(move || {
@@ -2558,6 +2679,15 @@ impl Shared {
                 strict = true;
                 recipients = self.recipients(channel, true);
                 continue;
+            }
+            // The channel's last webhook may be gone before this device is
+            // told: the key goes on without the server's.
+            if reply["error"] == "invalid" && sent.iter().any(|b| b.user_id == webhook::USER) {
+                recipients = sent;
+                recipients.retain(|b| b.user_id != webhook::USER);
+                if !recipients.is_empty() {
+                    continue;
+                }
             }
             break (reply, at);
         };
@@ -2627,11 +2757,15 @@ impl Shared {
         else {
             return;
         };
-        let Some(recipient) = self.lock().signer(device) else {
-            return;
-        };
         for epoch in event["epochs"].as_array().into_iter().flatten() {
             let Some(epoch) = epoch.as_u64() else {
+                continue;
+            };
+            let recipient = {
+                let state = self.lock();
+                state.lacking(channel, device, epoch)
+            };
+            let Some(recipient) = recipient else {
                 continue;
             };
             let Some(secret) = self
@@ -2642,7 +2776,7 @@ impl Shared {
             else {
                 continue;
             };
-            let (keys, owned, bundle) = (self.keys.clone(), channel.to_owned(), recipient.clone());
+            let (keys, owned, bundle) = (self.keys.clone(), channel.to_owned(), recipient);
             let Ok(Ok(commit)) = blocking(move || {
                 Commit::create(
                     &*keys,
@@ -2675,9 +2809,7 @@ impl Shared {
         }
         let recipients: Vec<Bundle> = {
             let state = self.lock();
-            (event["devices"].as_array().into_iter().flatten())
-                .filter_map(|d| state.signer(d.as_str()?))
-                .collect()
+            state.rekeyed(channel, &event["devices"])
         };
         if !recipients.is_empty() {
             let _ = self.new_epoch(channel, epoch, recipients, false).await;
@@ -3174,6 +3306,20 @@ impl Shared {
         }
         {
             let mut state = self.lock();
+            // A webhook's message is never edited: other text under its
+            // number isn't what it posted.
+            let hooked = webhook::sealed(&record) && record["deleted"] != true;
+            if let Some(open) = state.open.as_ref().filter(|o| o.channel == channel)
+                && let Some(old) = open.raw.get(&id)
+                && (hooked || webhook::sealed(old))
+                && record["deleted"] != true
+                && old["sealed"] != record["sealed"]
+            {
+                forged = true;
+                record["sealed"] = json!({"forged":true});
+            }
+            let unlisted =
+                hooked && event["event"] == "message" && !state.webhooks.posts_in(channel);
             if record["deleted"] == true {
                 state.activity.deleted(channel, id);
             } else if !forged && event["event"] == "message" {
@@ -3212,6 +3358,9 @@ impl Shared {
             {
                 *pin = record.clone();
                 pins.retain(|m| m["deleted"] != true && !m["pinnedAt"].is_null());
+            }
+            if unlisted {
+                open.unlisted.insert(id);
             }
             open.raw.insert(id, record);
         }
@@ -3381,6 +3530,7 @@ mod tests {
             channel: "channel".into(),
             raw: BTreeMap::new(),
             live: HashMap::new(),
+            unlisted: HashSet::new(),
             notice: None,
             loading: false,
             sending: false,
@@ -3389,14 +3539,23 @@ mod tests {
             sent: 0,
         };
         assert_eq!(
-            action_record(&open, 42, Action::Pin(false), 7),
+            action_record(&open, 42, Action::Pin(false)),
             Some(json!({"op":"message.unpin", "messageId":42}))
         );
-        assert!(action_record(&open, 42, Action::Pin(true), 7).is_none());
-        assert!(action_record(&open, 42, Action::Delete, 7).is_none());
-        assert!(action_record(&open, 43, Action::Pin(false), 7).is_none());
+        assert!(action_record(&open, 42, Action::Pin(true)).is_none());
+        assert!(action_record(&open, 42, Action::Delete).is_none());
+        // Another's message: the server says who may.
+        open.raw.insert(
+            44,
+            json!({"id":44,"author":{"id":1u64 << 52,"kind":"webhook"}}),
+        );
+        assert_eq!(
+            action_record(&open, 44, Action::Delete),
+            Some(json!({"op":"text.delete","messageId":44}))
+        );
+        assert!(action_record(&open, 43, Action::Pin(false)).is_none());
         open.pins.as_mut().unwrap()[0]["deleted"] = json!(true);
-        assert!(action_record(&open, 42, Action::Pin(false), 7).is_none());
+        assert!(action_record(&open, 42, Action::Pin(false)).is_none());
     }
 
     #[test]
@@ -3450,6 +3609,7 @@ mod tests {
             channel: "c1".into(),
             raw: BTreeMap::new(),
             live: HashMap::new(),
+            unlisted: HashSet::new(),
             notice: None,
             loading: false,
             sending: false,
@@ -3461,20 +3621,20 @@ mod tests {
             .insert(5, json!({"id": 5, "author": {"id": 7}, "poll": raw}));
         open.raw.insert(6, json!({"id": 6, "author": {"id": 7}}));
         assert_eq!(
-            action_record(&open, 5, Action::Vote(vec![1]), 9),
+            action_record(&open, 5, Action::Vote(vec![1])),
             Some(json!({"op":"poll.vote","messageId":5,"answers":[1]}))
         );
         assert_eq!(
-            action_record(&open, 5, Action::Vote(Vec::new()), 9),
+            action_record(&open, 5, Action::Vote(Vec::new())),
             Some(json!({"op":"poll.vote","messageId":5,"answers":[]}))
         );
         assert_eq!(
-            action_record(&open, 5, Action::EndPoll, 7),
+            action_record(&open, 5, Action::EndPoll),
             Some(json!({"op":"poll.end","messageId":5}))
         );
         // Not a poll: nothing to vote in.
-        assert!(action_record(&open, 6, Action::Vote(vec![0]), 9).is_none());
-        assert!(action_record(&open, 6, Action::EndPoll, 7).is_none());
+        assert!(action_record(&open, 6, Action::Vote(vec![0])).is_none());
+        assert!(action_record(&open, 6, Action::EndPoll).is_none());
     }
 
     #[test]

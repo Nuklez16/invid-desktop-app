@@ -209,11 +209,12 @@ impl ServerLog {
 pub(super) const RECONNECTING: &str = "sync";
 
 /// Every icon a line has, for reading saved ones back.
-const ICONS: [&str; 19] = [
+const ICONS: [&str; 20] = [
     "block",
     "devices",
     "folder",
     "gavel",
+    "gpp_maybe",
     "link",
     "link_off",
     "logout",
@@ -595,6 +596,16 @@ impl Moderation {
         };
         view.board.log.push(kind, icon, change);
         true
+    }
+
+    /// The server presents another webhook device than the one pinned here:
+    /// said once in a log, however often the app reconnects.
+    pub(crate) fn log_webhook_key(&mut self, view: &mut View) {
+        const CHANGED: &str = "This server's webhook key changed. Webhook messages it signs with the new key can't be verified here.";
+        let log = &mut view.board.log;
+        if log.entries.iter().all(|e| e.text != CHANGED) {
+            log.push(LogKind::Server, "gpp_maybe", CHANGED.into());
+        }
     }
 
     /// `member.gone`: someone's last session ended, and how.

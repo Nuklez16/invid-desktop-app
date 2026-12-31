@@ -1,0 +1,1000 @@
+//! Messages a webhook posted (the voice server's docs/e2ee.md, "Webhook
+//! messages") and the server's webhook device, which seals them.
+//!
+//! What a program outside posts reaches the server in plain text, so the
+//! server seals it with the channel's own text key, and signs it with a
+//! device of its own. That device is given the text keys of the channels
+//! that have a webhook, and nothing else: it is never in the device list,
+//! never signs a commit that is taken, and gets no thread's, voice group's,
+//! whisper's or poke's key. [`Webhooks`] is the one place that says when it
+//! gets one; [`open`] the one that reads what it sealed.
+use super::{AuthorKind, Content, Message, PictureSlot, Shared, State, embed};
+use crate::{
+    device::Bundle,
+    e2ee::{self, Invalid, Sealed},
+    pins::WebhookPin,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{collections::HashSet, sync::Arc, time::Duration};
+use zeroize::Zeroize;
+
+/// The server feature, and the capability this app declares for it: it wraps
+/// text keys for the webhook device, so the server asks it for them first.
+pub(crate) const FEATURE: &str = "webhook";
+/// The `userId` in the webhook device's bundle, which is nobody's.
+pub(crate) const USER: u64 = (1 << 53) - 1;
+/// Webhooks are numbered from here up to [`USER`].
+const FIRST: u64 = 1 << 52;
+/// The version of a webhook message's `sealed` and plaintext.
+const VERSION: u64 = 3;
+/// The most ciphertext in one, tag included.
+const SEALED_MAX: usize = 12_288;
+/// How long the app that made a webhook waits to hear of it.
+const TOLD: Duration = Duration::from_secs(10);
+
+/// The server's webhook device and the channels it is for.
+#[derive(Default)]
+pub(super) struct Webhooks {
+    pin: WebhookPin,
+    /// Listed as having a webhook, among those this person can view.
+    channels: HashSet<String>,
+    /// The server's own channel list, which has no threads: only one of these
+    /// can have a webhook here, also when its thread wasn't met yet.
+    rooms: HashSet<String>,
+    /// Threads met so far. They have keys of their own, which the device
+    /// never gets, whatever the server lists.
+    threads: HashSet<String>,
+    /// The device is also a person's or the history device: used for nothing.
+    shared: bool,
+}
+
+fn twin(a: &Bundle, b: &Bundle) -> bool {
+    a.device_id == b.device_id || a.ed25519 == b.ed25519
+}
+
+impl Webhooks {
+    /// The device messages are checked against: the one pinned here.
+    fn signer(&self) -> Option<&Bundle> {
+        self.pin.device.as_ref().filter(|_| !self.shared)
+    }
+
+    /// Whether the server says `channel` has a webhook.
+    pub(super) fn posts_in(&self, channel: &str) -> bool {
+        self.channels.contains(channel)
+            && self.rooms.contains(channel)
+            && !self.threads.contains(channel)
+    }
+
+    /// The device, where it may be given `channel`'s text key now.
+    fn recipient(&self, channel: &str) -> Option<&Bundle> {
+        (self.signer()).filter(|_| self.pin.current && self.posts_in(channel))
+    }
+
+    /// Whether `device` is the webhook device, by its number or its key.
+    pub(super) fn is(&self, device: &Bundle) -> bool {
+        (self.pin.device.as_ref()).is_some_and(|own| twin(own, device))
+    }
+
+    pub(super) fn is_id(&self, device: &str) -> bool {
+        (self.pin.device.as_ref()).is_some_and(|own| own.device_id == device)
+    }
+
+    pub(super) fn changed(&self) -> bool {
+        self.pin.changed
+    }
+
+    pub(super) fn rooms(&mut self, channels: &Value) {
+        self.rooms = (channels.as_array().into_iter().flatten())
+            .filter_map(|c| c["id"].as_str().map(str::to_owned))
+            .collect();
+    }
+
+    pub(super) fn thread(&mut self, id: &str) {
+        self.threads.insert(id.to_owned());
+    }
+}
+
+impl State {
+    /// Called when the webhook device, the device list or the history device
+    /// changes.
+    pub(super) fn part_devices(&mut self) {
+        let shared = (self.webhooks.pin.device.as_ref()).is_some_and(|own| {
+            (self.trust.devices.values())
+                .chain(self.trust.pinned.values())
+                .chain(&self.history)
+                .any(|b| twin(own, b))
+        });
+        self.webhooks.shared = shared;
+    }
+
+    /// The webhook device, for a new text key of `channel`.
+    pub(super) fn webhook_recipient(&self, channel: &str) -> Option<Bundle> {
+        self.webhooks.recipient(channel).cloned()
+    }
+
+    /// The webhook device, for text key `epoch` of `channel`: the newest one
+    /// only. It has no business with what was said before the webhook came,
+    /// so an older one is refused, whoever asks.
+    pub(super) fn webhook_need(&self, channel: &str, epoch: u64) -> Option<Bundle> {
+        let newest = (self.secrets.keys())
+            .filter(|(c, _)| c == channel)
+            .map(|(_, e)| *e)
+            .chain(self.latest.get(channel).copied())
+            .max();
+        self.webhook_recipient(channel)
+            .filter(|_| newest == Some(epoch))
+    }
+
+    /// Any text key of `channel` is known here: it isn't without one.
+    fn has_epoch(&self, channel: &str) -> bool {
+        self.latest.get(channel).is_some_and(|n| *n > 0)
+            || self.secrets.keys().any(|(c, _)| c == channel)
+    }
+}
+
+/// Whether a message's envelope is a webhook's.
+pub(super) fn sealed(message: &Value) -> bool {
+    message["sealed"]["v"] == VERSION
+}
+
+/// Whether the server says a webhook posted `message`. That alone proves
+/// nothing.
+pub(super) fn claimed(message: &Value) -> bool {
+    message["author"]["kind"] == "webhook"
+}
+
+/// A picture the server fetched for a message, stored encrypted under its
+/// own key.
+#[derive(Deserialize)]
+struct Picture {
+    id: String,
+    key: String,
+    iv: String,
+    #[serde(rename = "type")]
+    mime: String,
+    size: u64,
+}
+
+impl Drop for Picture {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+#[derive(Deserialize)]
+struct Shown {
+    name: Option<String>,
+    avatar: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Plain {
+    v: u64,
+    uid: String,
+    body: String,
+    #[serde(rename = "sentAt")]
+    sent_at: u64,
+    webhook: Shown,
+    embeds: Value,
+    pictures: Vec<Picture>,
+    sig: String,
+}
+
+/// A webhook message that passed every check of its own.
+pub(super) struct Opened {
+    plain: Plain,
+}
+
+/// `value` as compact JSON with the members of every object sorted by name,
+/// whatever order the parser keeps.
+fn canonical(value: &Value, out: &mut String) {
+    match value {
+        Value::Array(list) => {
+            out.push('[');
+            for (n, item) in list.iter().enumerate() {
+                if n > 0 {
+                    out.push(',');
+                }
+                canonical(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(fields) => {
+            let mut fields: Vec<_> = fields.iter().collect();
+            fields.sort_by_key(|(name, _)| *name);
+            out.push('{');
+            for (n, (name, item)) in fields.into_iter().enumerate() {
+                if n > 0 {
+                    out.push(',');
+                }
+                out.push_str(&json!(name).to_string());
+                out.push(':');
+                canonical(item, out);
+            }
+            out.push('}');
+        }
+        plain => out.push_str(&plain.to_string()),
+    }
+}
+
+fn signed((channel, epoch, author): (&str, u64, u64), m: &Plain) -> Vec<u8> {
+    let mut embeds = String::new();
+    canonical(&m.embeds, &mut embeds);
+    let pictures: Vec<_> = (m.pictures.iter())
+        .map(|p| (&p.id, &p.key, &p.iv, &p.mime, p.size))
+        .collect();
+    let fields = format!(
+        "[{VERSION},{},{},{},{embeds},{}]",
+        json!(m.body),
+        m.sent_at,
+        json!([m.webhook.name, m.webhook.avatar]),
+        json!(pictures),
+    );
+    let uid = &m.uid;
+    let mut input =
+        format!("invid-webhook-sig-v1\0{channel}\0{epoch}\0{author}\0{uid}\0").into_bytes();
+    input.extend(e2ee::sha256(fields.as_bytes()));
+    input
+}
+
+/// Opens a webhook message with the text key of its epoch, checked in full
+/// against `device`. What else it takes, the caller knows: that its `uid` is
+/// new and, live, that its channel has a webhook.
+fn open(
+    text_key: &[u8; 32],
+    channel: &str,
+    message: &Value,
+    device: &Bundle,
+) -> Result<Opened, Invalid> {
+    let author = (message["author"]["id"].as_u64())
+        .filter(|id| claimed(message) && (FIRST..USER).contains(id))
+        .ok_or(Invalid)?;
+    let sealed = Sealed::deserialize(&message["sealed"]).map_err(|_| Invalid)?;
+    // Nobody edits one, so one that was edited isn't what was posted.
+    if sealed.v != Some(VERSION)
+        || sealed.generation.is_some()
+        || sealed.mls.is_some()
+        || !(1..=USER).contains(&sealed.epoch)
+        || sealed.device != device.device_id
+        || device.user_id != USER
+        || !message["editedAt"].is_null()
+    {
+        return Err(Invalid);
+    }
+    let ct = e2ee::unb64(&sealed.ct, None)?;
+    if ct.len() > SEALED_MAX {
+        return Err(Invalid);
+    }
+    let aad = json!([
+        "invid-webhook-v1",
+        channel,
+        sealed.epoch,
+        author,
+        sealed.device
+    ]);
+    let iv = e2ee::unb64(&sealed.iv, Some(12))?;
+    let plain = e2ee::decrypt(text_key, &iv, &ct, aad.to_string().as_bytes())?;
+    let plain: Plain = serde_json::from_slice(&plain).map_err(|_| Invalid)?;
+    e2ee::unb64(&plain.uid, Some(16))?;
+    let input = signed((channel, sealed.epoch, author), &plain);
+    if plain.v != VERSION
+        || plain.sent_at > USER
+        || !plain.embeds.is_array()
+        || !e2ee::verify(device, &input, &plain.sig)
+    {
+        return Err(Invalid);
+    }
+    Ok(Opened { plain })
+}
+
+impl Opened {
+    pub(super) fn uid(&self) -> &str {
+        &self.plain.uid
+    }
+
+    /// Puts what it says on `line`, whose author the server named.
+    pub(super) fn show(self, line: &mut Message) {
+        let mut plain = self.plain;
+        line.content = Content::Text {
+            body: std::mem::take(&mut plain.body),
+            verified: true,
+            attachments: 0,
+        };
+        // Named, so that embeds find their places, but none is fetched yet.
+        let pictures = (plain.pictures.iter())
+            .map(|p| PictureSlot {
+                name: p.id.clone(),
+                id: None,
+                mime: p.mime.clone(),
+                size: None,
+            })
+            .collect();
+        let shown = json!({"name": plain.webhook.name, "avatar": plain.webhook.avatar});
+        line.set_webhook(&shown, &plain.embeds, pictures);
+    }
+}
+
+/// What there is to say of a webhook message now.
+pub(super) enum Read {
+    Opened(Box<Opened>),
+    /// Its key isn't here.
+    NoKey(u64),
+    Refused,
+}
+
+/// Opens a webhook message as far as `state` allows.
+pub(super) fn read(state: &State, channel: &str, message: &Value) -> Read {
+    let Some(device) = state.webhooks.signer() else {
+        return Read::Refused;
+    };
+    // Settled without the key, so nobody is asked for one that won't help.
+    if !claimed(message) || message["sealed"]["device"] != device.device_id.as_str() {
+        return Read::Refused;
+    }
+    let Some(epoch) = message["sealed"]["epoch"].as_u64() else {
+        return Read::Refused;
+    };
+    let Some(secret) = state.secrets.get(&(channel.to_owned(), epoch)) else {
+        return Read::NoKey(epoch);
+    };
+    let key = e2ee::derive_key(secret, "text", channel, epoch);
+    match open(&key, channel, message, device) {
+        Ok(opened) => Read::Opened(Box::new(opened)),
+        Err(Invalid) => Read::Refused,
+    }
+}
+
+/// How a message the server says a webhook posted is shown until it proves
+/// to be one: with that tag, so its name is never taken for a person's.
+pub(super) fn claim(line: &mut Message) {
+    line.kind = AuthorKind::Webhook;
+    line.author = embed::name(&line.author).unwrap_or_else(|| "Webhook".into());
+}
+
+impl super::Text {
+    /// The server's webhook device, as it stands against the one pinned
+    /// here, and the channels with a webhook (the `webhooks` event).
+    pub(crate) fn webhooks(&mut self, pin: WebhookPin, channels: &Value) {
+        let listed: HashSet<String> = (channels.as_array().into_iter().flatten())
+            .filter_map(|id| id.as_str().map(str::to_owned))
+            .collect();
+        let fresh: Vec<String> = {
+            let mut state = self.shared.lock();
+            let old = std::mem::replace(&mut state.webhooks.channels, listed);
+            state.webhooks.pin = pin;
+            state.part_devices();
+            self.shared.relisted(&mut state);
+            (state.webhooks.channels.iter())
+                .filter(|id| !old.contains(*id))
+                .cloned()
+                .collect()
+        };
+        self.shared.changed();
+        self.shared.publish();
+        if !fresh.is_empty() {
+            // Whoever made the webhook makes the key. This is for when that
+            // app can't, so everyone else waits, each a while of their own.
+            let shared = self.shared.clone();
+            self.spawn(async move {
+                let spread = e2ee::random::<2>().map_or(0, u16::from_ne_bytes);
+                let wait = 3000 + u64::from(spread) % 5000;
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                for channel in fresh {
+                    shared.first_key(&channel).await;
+                }
+            });
+        }
+    }
+
+    /// This person made a webhook in `channel` or moved one there. Where
+    /// nobody has written yet there is no text key for the server to seal
+    /// posts with, so this device makes the first, once the server has said
+    /// that the webhook is there.
+    pub(crate) fn webhook_made(&mut self, channel: &str) {
+        let (shared, channel) = (self.shared.clone(), channel.to_owned());
+        self.spawn(async move {
+            let told = |s: &State| s.webhooks.recipient(&channel).is_some();
+            if shared.until(TOLD, told).await {
+                shared.first_key(&channel).await;
+            }
+        });
+    }
+}
+
+impl Shared {
+    /// Looks again at the live messages that came before their channel was
+    /// listed.
+    pub(super) fn relisted(&self, state: &mut State) {
+        if let State {
+            open: Some(open),
+            webhooks,
+            ..
+        } = &mut *state
+            && webhooks.posts_in(&open.channel)
+        {
+            open.unlisted.clear();
+        }
+        self.retry_webhooks(state);
+    }
+
+    /// Makes text epoch 1 of a channel with a webhook, unless it has a key
+    /// already or this person may not write there.
+    async fn first_key(self: &Arc<Self>, channel: &str) {
+        let wanted = |s: &State| {
+            s.webhooks.recipient(channel).is_some()
+                && !s.has_epoch(channel)
+                && s.access.may(channel, self.me, "text.send", true)
+        };
+        if !wanted(&self.lock()) || self.sync(channel, true).await.is_err() || !wanted(&self.lock())
+        {
+            return;
+        }
+        let recipients = self.recipients(channel, false);
+        let _ = self.new_epoch(channel, 1, recipients, true).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Setup, Text, TextView, files, page};
+    use super::*;
+    use crate::{
+        e2ee::{Commit, DeviceKeys, Secret, tests::Raw},
+        pins::Trust,
+    };
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+    use tokio::sync::{mpsc, watch};
+    use zeroize::Zeroizing;
+
+    const ME: u64 = 5;
+    const HOOK: u64 = FIRST + 3;
+    const SECRET: [u8; 32] = [9; 32];
+
+    fn vector() -> Value {
+        serde_json::from_str(include_str!("../../tests/fixtures/webhook-v3.json")).unwrap()
+    }
+
+    /// Seals `plain` as it is, whatever it says.
+    fn seal(plain: &str, at: (&str, u64, u64), device: &str, secret: &[u8; 32]) -> Value {
+        let (channel, epoch, author) = at;
+        let key = e2ee::derive_key(secret, "text", channel, epoch);
+        let aad = json!(["invid-webhook-v1", channel, epoch, author, device]).to_string();
+        let iv = e2ee::random::<12>().unwrap();
+        let ct = e2ee::encrypt(&key, iv, plain.as_bytes(), aad.as_bytes()).unwrap();
+        json!({"v":3,"epoch":epoch,"device":device,"iv":B64.encode(iv),"ct":B64.encode(ct)})
+    }
+
+    /// A message as the server posts it: `more` replaces or adds fields of
+    /// the plaintext before it is signed.
+    fn post(hook: &Raw, id: u64, (channel, epoch): (&str, u64), more: Value) -> Value {
+        let mut plain = json!({"v":3,"uid":B64.encode([id as u8; 16]),"body":"hi","sentAt":1000,
+            "webhook":{"name":null,"avatar":null},"embeds":[],"pictures":[],"sig":""});
+        for (name, value) in more.as_object().into_iter().flatten() {
+            plain[name] = value.clone();
+        }
+        let m: Plain = serde_json::from_value(plain.clone()).unwrap();
+        let sig = hook.sign(&signed((channel, epoch, HOOK), &m)).unwrap();
+        plain["sig"] = sig.into();
+        json!({"id":id,"channelId":channel,"createdAt":1000,"editedAt":null,"deleted":false,"body":"",
+            "author":{"id":HOOK,"username":"Builds","avatar":null,"kind":"webhook"},"mentions":null,
+            "sealed":seal(&plain.to_string(), (channel, epoch, HOOK), hook.device(), &SECRET)})
+    }
+
+    struct Bench {
+        text: Text,
+        view: watch::Receiver<TextView>,
+        hook: Raw,
+        bundle: Bundle,
+        sent: mpsc::Receiver<String>,
+        _text: mpsc::Receiver<String>,
+    }
+
+    /// Someone with a colleague (6) who holds epochs 1 and 2 of channels
+    /// "news" and "plain", where only the first has a webhook.
+    fn bench() -> Bench {
+        let device = |user, n| Raw::generate(user, n);
+        let (me, own) = device(ME, 1);
+        let (hook, bundle) = device(USER, 3);
+        let devices: HashMap = [own.clone(), device(6, 2).1]
+            .into_iter()
+            .map(|b| (b.device_id.clone(), b))
+            .collect();
+        let trust = Trust {
+            own: own.device_id.clone(),
+            listed: devices.keys().cloned().collect(),
+            pinned: devices.clone(),
+            devices,
+        };
+        let secrets = ["news", "plain", "thread"]
+            .iter()
+            .flat_map(|c| [1, 2].map(|e| ((c.to_string(), e), Secret::new(SECRET))))
+            .collect();
+        let (control, sent) = mpsc::channel(64);
+        let (stream, _text) = mpsc::channel(64);
+        let token = Zeroizing::new(String::new());
+        let (mut text, view) = Text::start(Setup {
+            media: files::Endpoint::new("127.0.0.1".into(), 1, [0; 32], token),
+            device: me.device.clone(),
+            credential: Default::default(),
+            me: ME,
+            server: "s".into(),
+            address: "127.0.0.1:1".into(),
+            profile: None,
+            trust,
+            secrets,
+            control,
+            text: stream,
+        });
+        text.hello(
+            &json!({"roles":[{"id":"everyone","permissions":["channel.view","text.send"]}],
+            "members":[{"id":ME},{"id":6}],
+                "channels":[{"id":"news"},{"id":"plain"},{"id":"closed"},{"id":"fresh"}]}),
+        );
+        let mut bench = Bench {
+            text,
+            view,
+            hook,
+            bundle,
+            sent,
+            _text,
+        };
+        bench.list(&["news"]);
+        bench
+    }
+
+    type HashMap = std::collections::HashMap<String, Bundle>;
+
+    impl Bench {
+        fn pin(&self) -> WebhookPin {
+            WebhookPin {
+                device: Some(self.bundle.clone()),
+                current: true,
+                changed: false,
+            }
+        }
+        fn list(&mut self, channels: &[&str]) {
+            self.text.webhooks(self.pin(), &json!(channels));
+        }
+        fn open(&self, channel: &str) {
+            let mut state = self.text.shared.lock();
+            state.start(channel, None, None).unwrap();
+        }
+        async fn live(&self, message: &Value) {
+            let event = json!({"event":"message","message":message});
+            self.text.shared.live(&event).await;
+        }
+        /// Loaded with a page of history.
+        fn history(&self, messages: &[Value]) {
+            let reply = json!({"hasBefore":false,"messages":messages});
+            let mut state = self.text.shared.lock();
+            let open = state.open.as_mut().unwrap();
+            for (id, m) in page(&reply, &open.channel, None).unwrap().0 {
+                open.raw.entry(id).or_insert_with(|| m.clone());
+            }
+            drop(state);
+            self.text.shared.publish();
+        }
+        fn shown(&self, id: u64) -> Message {
+            let view = self.view.borrow();
+            let found = view.messages.iter().find(|m| m.id == id);
+            found.expect("the message is listed").clone()
+        }
+        fn receivers(&self, channel: &str) -> bool {
+            let to = self.text.shared.recipients(channel, true);
+            assert!(to.iter().any(|b| b.user_id == ME));
+            to.iter().any(|b| b.user_id == USER)
+        }
+    }
+
+    fn says(message: &Message, text: &str) -> bool {
+        matches!(&message.content, Content::Text { body, verified: true, .. } if body == text)
+    }
+
+    #[test]
+    fn the_servers_vector_opens_and_no_signed_field_can_change() {
+        let v = vector();
+        let device = Bundle::deserialize(&v["device"]["bundle"]).unwrap();
+        assert!(device.valid() && device.user_id == USER);
+        let text = |name: &str| v[name].as_str().unwrap();
+        let (channel, epoch) = (text("channelId"), v["epoch"].as_u64().unwrap());
+        let author = v["authorId"].as_u64().unwrap();
+        let bytes = |name: &str| e2ee::unb64(text(name), None).unwrap();
+        let secret: [u8; 32] = bytes("epochSecret").try_into().unwrap();
+        let key = e2ee::derive_key(&secret, "text", channel, epoch);
+        assert_eq!(key[..], bytes("textKey"));
+        let message =
+            |sealed: Value| json!({"id":1,"author":{"id":author,"kind":"webhook"},"sealed":sealed});
+        let opened = open(&key, channel, &message(v["sealed"].clone()), &device).unwrap();
+        assert_eq!(opened.uid(), v["content"]["uid"].as_str().unwrap());
+        assert_eq!(
+            signed((channel, epoch, author), &opened.plain),
+            bytes("signed")
+        );
+        // Sorted here, in whatever order they come.
+        let mut fields = String::new();
+        canonical(&v["content"]["embeds"], &mut fields);
+        assert!(text("signedFields").contains(&fields));
+        let mut line = Message::default();
+        opened.show(&mut line);
+        assert!(line.kind == AuthorKind::Webhook);
+        assert_eq!(line.shown_name.as_deref(), Some("CI – café"));
+        assert_eq!(line.shown_picture, Some(0));
+        assert_eq!(line.pictures[0].id, None);
+        let thumbnail = line.embeds[0].thumbnail.as_ref().unwrap();
+        assert_eq!(thumbnail.slot, Some(0));
+
+        // Sealed again with one thing changed and the old signature.
+        let plain: Value = serde_json::from_str(text("plaintext")).unwrap();
+        let resealed = |plain: &Value| {
+            let at = (channel, epoch, author);
+            message(seal(&plain.to_string(), at, &device.device_id, &secret))
+        };
+        assert!(open(&key, channel, &resealed(&plain), &device).is_ok());
+        let changes = [
+            ("/v", json!(2)),
+            ("/uid", json!(B64.encode([1; 16]))),
+            ("/body", json!("other")),
+            ("/sentAt", json!(1)),
+            ("/webhook/name", json!("ana")),
+            ("/webhook/name", json!(null)),
+            ("/webhook/avatar", json!(null)),
+            ("/embeds", json!([])),
+            ("/embeds/0/color", json!(1)),
+            ("/embeds/0/fields/0/value", json!("main")),
+            ("/embeds/0/footer/icon_picture", json!("att_Picture_01")),
+            ("/pictures", json!([])),
+            ("/pictures/0/id", json!("att_other")),
+            ("/pictures/0/key", json!(B64.encode([1; 32]))),
+            ("/pictures/0/iv", json!(B64.encode([1; 12]))),
+            ("/pictures/0/type", json!("image/gif")),
+            ("/pictures/0/size", json!(5121)),
+            ("/sig", json!(B64.encode([1; 64]))),
+        ];
+        for (at, value) in changes {
+            let mut changed = plain.clone();
+            *changed.pointer_mut(at).unwrap() = value;
+            let read = open(&key, channel, &resealed(&changed), &device);
+            assert!(read.is_err(), "{at}");
+        }
+        for at in ["v", "uid", "body", "webhook", "embeds", "pictures", "sig"] {
+            let mut short = plain.clone();
+            short.as_object_mut().unwrap().remove(at);
+            assert!(open(&key, channel, &resealed(&short), &device).is_err());
+        }
+        // Moved to another channel, epoch or webhook.
+        let whole = message(v["sealed"].clone());
+        assert!(open(&key, "ch_other", &whole, &device).is_err());
+        for (at, value) in [
+            ("/sealed/epoch", json!(8)),
+            ("/author/id", json!(author + 1)),
+        ] {
+            let mut moved = whole.clone();
+            *moved.pointer_mut(at).unwrap() = value;
+            assert!(open(&key, channel, &moved, &device).is_err(), "{at}");
+        }
+    }
+
+    #[test]
+    fn only_a_webhooks_envelope_from_its_device_opens() {
+        let (hook, device) = Raw::generate(USER, 3);
+        let key = e2ee::derive_key(&SECRET, "text", "news", 1);
+        let good = post(&hook, 1, ("news", 1), json!({}));
+        assert!(open(&key, "news", &good, &device).is_ok());
+        for (at, value) in [
+            ("/author/kind", json!(null)),
+            ("/author/kind", json!("bot")),
+            ("/author/id", json!(6)),
+            ("/author/id", json!(USER)),
+            ("/editedAt", json!(2000)),
+            ("/sealed", json!(null)),
+            ("/sealed", json!("sealed")),
+            ("/sealed/v", json!(2)),
+            ("/sealed/v", json!(null)),
+            ("/sealed/epoch", json!(0)),
+            ("/sealed/iv", json!("AAAA")),
+            ("/sealed/ct", json!("")),
+            ("/sealed/ct", json!(B64.encode(vec![0; SEALED_MAX + 1]))),
+            ("/sealed/device", json!(B64.encode([4; 16]))),
+        ] {
+            let mut bad = good.clone();
+            *bad.pointer_mut(at).unwrap() = value.clone();
+            assert!(
+                open(&key, "news", &bad, &device).is_err(),
+                "{at} as {value}"
+            );
+        }
+        for extra in ["generation", "mls"] {
+            let mut bad = good.clone();
+            bad["sealed"][extra] = json!("x");
+            assert!(open(&key, "news", &bad, &device).is_err());
+        }
+        // Signed by another device that says it is this one.
+        let (posing, _) = Raw::generate(USER, 3);
+        let forged = post(&posing, 1, ("news", 1), json!({}));
+        assert!(open(&key, "news", &forged, &device).is_err());
+        // A person's device, whatever it signs.
+        let (person, bundle) = Raw::generate(6, 3);
+        let theirs = post(&person, 1, ("news", 1), json!({}));
+        assert!(open(&key, "news", &theirs, &bundle).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_live_message_waits_for_its_channel_to_be_listed() {
+        let mut b = bench();
+        b.list(&[]);
+        b.open("news");
+        let first = post(&b.hook, 10, ("news", 2), json!({"body":"early"}));
+        b.live(&first).await;
+        assert_eq!(b.shown(10).content, Content::Unreadable);
+        assert!(b.shown(10).kind == AuthorKind::Webhook);
+        // A reaction to it changes nothing of that.
+        let updated = json!({"event":"message.updated","message":first});
+        b.text.shared.live(&updated).await;
+        assert_eq!(b.shown(10).content, Content::Unreadable);
+        b.list(&["plain"]);
+        assert_eq!(b.shown(10).content, Content::Unreadable);
+        b.list(&["plain", "news"]);
+        assert!(says(&b.shown(10), "early"));
+        // Its webhook is gone since: what was read stays, and so does
+        // history that was never live here.
+        b.list(&[]);
+        assert!(says(&b.shown(10), "early"));
+        b.history(&[post(&b.hook, 9, ("news", 1), json!({"body":"old"}))]);
+        assert!(says(&b.shown(9), "old"));
+    }
+
+    #[tokio::test]
+    async fn what_fails_a_check_shows_nothing_of_its_text() {
+        let b = bench();
+        b.open("news");
+        let good = post(
+            &b.hook,
+            10,
+            ("news", 1),
+            json!({"webhook":{"name":"CI","avatar":null},
+            "embeds":[{"title":"Done"}]}),
+        );
+        b.live(&good).await;
+        let line = b.shown(10);
+        assert!(says(&line, "hi"));
+        assert_eq!(
+            (line.shown_name.as_deref(), line.author.as_str()),
+            (Some("CI"), "Builds")
+        );
+        assert_eq!(line.embeds[0].title.as_deref(), Some("Done"));
+
+        let refused = |line: Message| {
+            assert_eq!(line.content, Content::Unreadable, "{}", line.id);
+            assert!(line.embeds.is_empty() && line.shown_name.is_none());
+        };
+        // The same text again under another number.
+        let mut again = good.clone();
+        again["id"] = json!(11);
+        b.live(&again).await;
+        refused(b.shown(11));
+        // Other text under the same number, as an edit or not.
+        let other = post(&b.hook, 10, ("news", 1), json!({"body":"other"}));
+        let edit = json!({"event":"message.updated","message":other});
+        b.text.shared.live(&edit).await;
+        refused(b.shown(10));
+
+        // Plain text in a webhook's name, and one sealed as a person's.
+        let mut bare = good.clone();
+        (bare["id"], bare["sealed"]) = (json!(12), json!(null));
+        bare["body"] = json!("plain words");
+        let mut posing = post(&b.hook, 13, ("news", 1), json!({}));
+        posing["sealed"]["v"] = json!(null);
+        let mut person = post(&b.hook, 14, ("news", 1), json!({}));
+        person["author"] = json!({"id":6,"username":"sam"});
+        let mut nameless = person.clone();
+        (nameless["id"], nameless["sealed"]["v"]) = (json!(15), json!(null));
+        for message in [&bare, &posing, &person, &nameless] {
+            b.live(message).await;
+            refused(b.shown(message["id"].as_u64().unwrap()));
+        }
+        assert!(b.shown(14).kind == AuthorKind::Person);
+
+        // Signed with a key that isn't the one pinned here.
+        let (posing, _) = Raw::generate(USER, 3);
+        b.live(&post(&posing, 16, ("news", 1), json!({}))).await;
+        refused(b.shown(16));
+        // Without the key it waits, as any message does.
+        b.live(&post(&b.hook, 17, ("news", 7), json!({}))).await;
+        assert_eq!(b.shown(17).content, Content::Waiting);
+
+        // A reply names the webhook as it called itself.
+        let mut reply = post(&b.hook, 18, ("news", 1), json!({}));
+        reply["replyTo"] = post(
+            &b.hook,
+            3,
+            ("news", 1),
+            json!({"webhook":{"name":"CI","avatar":null}}),
+        );
+        b.live(&reply).await;
+        let quote = b.shown(18).quote.unwrap();
+        assert_eq!((quote.author.as_str(), quote.words.as_str()), ("CI", "hi"));
+        assert!(quote.kind == AuthorKind::Webhook);
+    }
+
+    #[tokio::test]
+    async fn the_device_gets_the_newest_key_of_its_channels_and_nothing_else() {
+        let mut b = bench();
+        assert!(b.receivers("news"));
+        assert!(!b.receivers("plain"));
+        let id = b.bundle.device_id.clone();
+        let need = |b: &Bench, channel: &str, epoch| {
+            let state = b.text.shared.lock();
+            state.lacking(channel, &id, epoch).is_some()
+        };
+        assert!(need(&b, "news", 2));
+        // Older, unknown or elsewhere.
+        assert!(!need(&b, "news", 1) && !need(&b, "news", 3) && !need(&b, "plain", 2));
+        // A newer one exists that this device lacks.
+        b.text.shared.lock().note("news", 3, None);
+        assert!(!need(&b, "news", 2));
+
+        // A thread, whatever the server lists.
+        b.list(&["news", "thread"]);
+        assert!(!b.receivers("thread") && !need(&b, "thread", 2));
+        let rooms = json!([{"id":"news"},{"id":"plain"},{"id":"thread"}]);
+        b.text.event(json!({"event":"channels","channels":rooms}));
+        // One the server passes off as a channel, but met as a thread.
+        (b.text.shared.lock().webhooks).thread("thread");
+        assert!(b.receivers("news"));
+        assert!(!b.receivers("thread") && !need(&b, "thread", 2));
+        assert!(!b.text.shared.lock().webhooks.posts_in("thread"));
+
+        // The server presents another device: neither gets any.
+        let changed = WebhookPin {
+            current: false,
+            changed: true,
+            ..b.pin()
+        };
+        b.text.webhooks(changed, &json!(["news"]));
+        assert!(!b.receivers("news"));
+        assert!(b.text.shared.lock().webhooks.changed());
+        b.list(&["news"]);
+        assert!(b.receivers("news"));
+        // No webhook there any more.
+        b.list(&[]);
+        assert!(!b.receivers("news"));
+    }
+
+    #[tokio::test]
+    async fn a_rekey_names_the_device_for_its_channels_only() {
+        let b = bench();
+        let own = b.text.shared.lock().trust.own.clone();
+        let named = json!([own, b.bundle.device_id, "nobody"]);
+        let for_whom = |channel: &str| {
+            let to = b.text.shared.lock().rekeyed(channel, &named);
+            to.into_iter().map(|b| b.user_id).collect::<Vec<_>>()
+        };
+        assert_eq!(for_whom("news"), [ME, USER]);
+        assert_eq!(for_whom("plain"), [ME]);
+        (b.text.shared.lock().webhooks).thread("news");
+        assert_eq!(for_whom("news"), [ME]);
+    }
+
+    #[tokio::test]
+    async fn no_commit_or_share_of_the_device_is_taken() {
+        let b = bench();
+        let own = b.text.shared.lock().trust.own.clone();
+        let own = b.text.shared.lock().trust.devices[&own].clone();
+        let accept = async |b: &Bench| {
+            let secret = [1; 32];
+            let commit =
+                Commit::create(&b.hook, e2ee::TEXT, "news", 3, &secret, &[&own], 1).unwrap();
+            assert!(commit.verify(e2ee::TEXT, &b.bundle));
+            let mut share = json!(commit);
+            share["share"] = json!(true);
+            for commit in [json!(commit), share] {
+                let taken = b.text.shared.accept(commit).await;
+                assert_eq!(
+                    taken.unwrap_err().0,
+                    "A key from an unknown device was ignored."
+                );
+            }
+            // Not even to say that there is such an epoch.
+            assert_eq!(b.text.shared.lock().latest.get("news"), None);
+        };
+        accept(&b).await;
+        // Nor where the server says it is a person's or the history device.
+        let id = b.bundle.device_id.clone();
+        {
+            let mut state = b.text.shared.lock();
+            let mut trust = (*state.trust).clone();
+            let person = Bundle {
+                user_id: 6,
+                ..b.bundle.clone()
+            };
+            trust.devices.insert(id.clone(), person);
+            state.trust = Arc::new(trust);
+            state.part_devices();
+        }
+        accept(&b).await;
+        // Then it is used for nothing: no keys, and its messages are refused.
+        assert!(!b.receivers("news"));
+        b.open("news");
+        b.live(&post(&b.hook, 10, ("news", 1), json!({}))).await;
+        assert_eq!(b.shown(10).content, Content::Unreadable);
+        {
+            let mut state = b.text.shared.lock();
+            let mut trust = (*state.trust).clone();
+            trust.devices.remove(&id);
+            state.trust = Arc::new(trust);
+            state.history = Some(b.bundle.clone());
+            state.part_devices();
+        }
+        accept(&b).await;
+        assert!(!b.receivers("news"));
+    }
+
+    #[tokio::test]
+    async fn a_webhook_counts_as_unread_and_never_as_a_mention() {
+        let mut b = bench();
+        let mention =
+            json!({"body":format!("<@{ME}> @everyone"),"webhook":{"name":"CI","avatar":null}});
+        b.live(&post(&b.hook, 10, ("news", 1), mention.clone()))
+            .await;
+        let badge = |b: &Bench| b.view.borrow().badges.get("news").copied();
+        let counted = badge(&b).unwrap();
+        // Only mentions notify, unless the person asked for all messages.
+        assert_eq!(
+            (counted.unread, counted.mentions, counted.alert),
+            (1, 0, None)
+        );
+        assert_eq!(b.view.borrow().alert, None);
+
+        let all = json!({"channels":{"news":{"level":"all"}}});
+        (b.text).notify(crate::voice_settings::ServerNotify::from_json(&all));
+        b.live(&post(&b.hook, 11, ("news", 1), mention)).await;
+        let alert = b.view.borrow().alert.clone().unwrap();
+        assert_eq!((alert.message_id, alert.mentioned), (11, false));
+        assert!(alert.kind == AuthorKind::Webhook);
+        assert_eq!(
+            (alert.shown_name.as_deref(), alert.author.as_str()),
+            (Some("CI"), "Builds")
+        );
+        assert_eq!(badge(&b).unwrap().mentions, 0);
+        let card = json!({"body":"","embeds":[{"title":"Build passed"}]});
+        b.live(&post(&b.hook, 12, ("news", 1), card)).await;
+        assert_eq!(b.view.borrow().alert.as_ref().unwrap().text, "Build passed");
+
+        // Not counted until it is verified: forged, or not listed yet.
+        let (posing, _) = Raw::generate(USER, 3);
+        b.live(&post(&posing, 13, ("news", 1), json!({}))).await;
+        assert_eq!(badge(&b).unwrap().unread, 3);
+        b.live(&post(&b.hook, 14, ("plain", 1), json!({}))).await;
+        assert!(!b.view.borrow().badges.contains_key("plain"));
+        b.list(&["news", "plain"]);
+        assert_eq!(b.view.borrow().badges["plain"].unread, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_key_is_only_made_where_there_is_none_and_one_may_write() {
+        let mut b = bench();
+        b.text.event(
+            json!({"event":"overrides","channelId":"closed","overrides":[
+            {"channelId":"closed","target":"everyone","allow":[],"deny":["text.send"]}]}),
+        );
+        b.list(&["news", "closed", "fresh"]);
+        // It asks what keys there are before it makes one: only of the
+        // channel that has none and where this person may write.
+        let asked = b.sent.recv().await.unwrap();
+        let asked: Value = serde_json::from_str(&asked).unwrap();
+        assert_eq!(
+            (asked["op"].as_str(), asked["channelId"].as_str()),
+            (Some("e2ee.keys"), Some("fresh"))
+        );
+        // Someone made it meanwhile.
+        let reply = json!({"re":asked["id"],"ok":true,"latest":1,"epochs":[]});
+        assert!(b.text.reply(&reply));
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert!(b.sent.try_recv().is_err());
+        // Made here, in a channel the server doesn't list.
+        b.text.webhook_made("other");
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert!(b.sent.try_recv().is_err());
+    }
+}
