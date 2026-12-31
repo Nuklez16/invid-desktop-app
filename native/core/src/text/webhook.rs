@@ -46,6 +46,11 @@ const SEALED_MAX: usize = 12_288;
 /// How long the app that made a webhook waits to hear of it.
 const TOLD: Duration = Duration::from_secs(10);
 
+/// The most threads remembered that aren't numbered as such, and the longest
+/// id of a thread or a channel here.
+const THREADS: usize = 1000;
+const ID_MAX: usize = 128;
+
 /// What is kept about webhooks lies here, after an account's slot and beside
 /// its epochs: `given\0channel` with the epoch or nothing, `listed\0channel` with "1" or
 /// nothing, and `thread\0id`.
@@ -79,7 +84,7 @@ impl<'a> FromIterator<(&'a str, &'a str)> for Kept {
                 Some(("listed", id)) if !value.is_empty() => {
                     kept.listed.insert(id.to_owned());
                 }
-                Some(("thread", id)) => {
+                Some(("thread", id)) if kept.threads.len() < THREADS => {
                     kept.threads.insert(id.to_owned());
                 }
                 _ => {}
@@ -156,12 +161,19 @@ impl Webhooks {
         self.pin.device.as_ref().filter(|_| !self.shared)
     }
 
+    /// A thread, or an id that may be of one: too long to have been
+    /// remembered, or not numbered as a channel when there was no room for
+    /// more.
+    fn is_thread(&self, id: &str) -> bool {
+        is_thread(id)
+            || self.threads.contains(id)
+            || id.len() > ID_MAX
+            || (self.threads.len() >= THREADS && !id.starts_with("ch_"))
+    }
+
     /// Whether the server says `channel` has a webhook.
     pub(super) fn posts_in(&self, channel: &str) -> bool {
-        self.channels.contains(channel)
-            && self.rooms.contains(channel)
-            && !self.threads.contains(channel)
-            && !is_thread(channel)
+        self.channels.contains(channel) && self.rooms.contains(channel) && !self.is_thread(channel)
     }
 
     /// The device, where it may be given `channel`'s text key now.
@@ -206,7 +218,7 @@ impl Webhooks {
 
     /// A thread was met. One the server numbers as such needs no note.
     pub(super) fn thread(&mut self, id: &str) {
-        if !is_thread(id) && self.threads.insert(id.to_owned()) {
+        if !self.is_thread(id) && self.threads.len() < THREADS && self.threads.insert(id.into()) {
             self.unsaved.push((format!("thread\0{id}"), String::new()));
             self.settle();
         }
@@ -1485,6 +1497,26 @@ mod tests {
         assert!(b.lingers("plain") && !b.lingers("nowhere"));
         b.text.shared.lock().note("plain", 3, Some(now_ms()));
         assert!(!b.lingers("plain"));
+    }
+
+    #[tokio::test]
+    async fn only_so_many_threads_are_remembered() {
+        let mut b = bench();
+        let long = "x".repeat(1000);
+        b.rooms(&["news", "ch_news", &long]);
+        b.list(&["news", "ch_news", &long]);
+        assert!(b.receivers("news") && !b.receivers(&long));
+        for n in 0..3000 {
+            b.text.shared.lock().webhooks.thread(&format!("talk{n}"));
+        }
+        b.text.shared.lock().webhooks.thread(&long);
+        let kept = b.kept().threads;
+        assert_eq!(kept.len(), 1000);
+        assert!(!kept.contains(&long));
+        // One that is forgotten is still never taken for a channel.
+        b.rooms(&["news", "ch_news", "talk2999"]);
+        b.list(&["news", "ch_news", "talk2999"]);
+        assert!(b.receivers("ch_news") && !b.receivers("talk2999"));
     }
 
     #[tokio::test]
