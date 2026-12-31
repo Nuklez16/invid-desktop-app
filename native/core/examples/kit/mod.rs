@@ -8,6 +8,7 @@ use invid_core::{
     community::{Outcome, Request},
     migration::NativeProfile,
     session::{Error, Feed, Member, Update, View},
+    vault::KeyStore,
     voice::Command,
 };
 use invid_engine::{handoff, identity};
@@ -140,7 +141,53 @@ pub async fn connect(fixture: &Fixture, index: usize) -> Result<Peer, Error> {
     let sealed = handoff::seal(&mut bytes).map_err(|_| Error::Credential)?;
     std::fs::write(root.path().join(handoff::FILE), sealed.as_slice()).unwrap();
     let profile = Arc::new(NativeProfile::open(root.path()).map_err(|_| Error::Credential)?);
-    let passes = Arc::new(Mutex::new(client.passes.clone().into_iter()));
+    open(fixture, index, 0, profile, root).await
+}
+
+/// As `connect`, for a program without a desktop: the profile in `root` is
+/// sealed with a key file, made there the first time, with a device of its
+/// own making. `used` passes were used before.
+pub async fn connect_headless(
+    fixture: &Fixture,
+    index: usize,
+    used: usize,
+    root: tempfile::TempDir,
+) -> Result<Peer, Error> {
+    let profile = NativeProfile::open_with(root.path(), KeyStore::File);
+    let profile = Arc::new(profile.expect("a profile with a key file"));
+    if profile.server_names().is_empty() {
+        profile
+            .add_server(&format!("127.0.0.1:{}", fixture.port), "Test")
+            .expect("a saved server");
+        let digits = fixture.pin.replace(':', "");
+        let pin = std::array::from_fn(|i| {
+            u8::from_str_radix(&digits[2 * i..2 * i + 2], 16).expect("a fingerprint")
+        });
+        // Discovery has a runtime of its own, which can't end within another.
+        let (saved, address) = (profile.clone(), format!("127.0.0.1:{}", fixture.port));
+        tokio::task::spawn_blocking(move || {
+            let discovery = saved.discovery().expect("discovery");
+            tokio::runtime::Handle::current().block_on(discovery.trust(&address, pin))
+        })
+        .await
+        .unwrap()
+        .map_err(Error::Discovery)?;
+    }
+    open(fixture, index, used, profile, root).await
+}
+
+/// Opens the feed of a client whose profile has the server saved first,
+/// signing in with the passes after the `used` ones.
+async fn open(
+    fixture: &Fixture,
+    index: usize,
+    used: usize,
+    profile: Arc<NativeProfile>,
+    root: tempfile::TempDir,
+) -> Result<Peer, Error> {
+    let client = &fixture.clients[index];
+    let passes: Vec<_> = client.passes[used..].to_vec();
+    let passes = Arc::new(Mutex::new(passes.into_iter()));
     let server = fixture.server.clone();
     let (source, tickets) = (profile.clone(), passes.clone());
     // As the application does: every connection signs in with a fresh pass.
