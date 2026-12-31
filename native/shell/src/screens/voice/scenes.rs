@@ -9,6 +9,7 @@ use super::{
 };
 use crate::theme;
 use gpui::{App, AppContext, Entity, Window, point, px};
+use invid_core::text::AuthorKind;
 use invid_core::{
     community::{MediaStats, MemberInfo, Role, Service},
     session::View,
@@ -173,6 +174,20 @@ pub const SCENES: &[&str] = &[
     "voice-webhook-key",
     // The webhook gone, and its key not replaced yet: what the header says.
     "voice-webhook-still",
+    // Bots (desktop 1.20): what they post and are asked for beside the
+    // member list, a bot's card and menu, and the notice that some need new
+    // tokens; the commands after a `/`, all and narrowed; and one being
+    // filled in, wrongly, and with someone to find.
+    "voice-bots",
+    "voice-bot-card",
+    "voice-bot-menu",
+    "voice-bots-need-token",
+    "voice-slash",
+    "voice-slash-filter",
+    "voice-slash-form",
+    "voice-slash-form-wrong",
+    "voice-slash-form-find",
+    "voice-slash-form-offline",
     // After desktop 1.10: Play on links in the chat, on a card and in the
     // slim row; and the player in its message, for each service, for one
     // that can't play, half scrolled out, and out of sight with its bar.
@@ -346,6 +361,9 @@ pub(super) fn settings_view(state: &str, view: &mut View) {
     if state.starts_with("server-settings-webhooks") {
         webhooks_made(state, view);
     }
+    if state.starts_with("server-settings-bots") || state == "server-settings-webhooks-bots" {
+        bots_made(state, view);
+    }
     let standing = &mut view.board.standing;
     match state {
         "server-settings-moderator" => {
@@ -463,6 +481,250 @@ fn webhooks_made(state: &str, view: &mut View) {
         c.webhooks = None;
         c.webhooks_refused = Some("The server is busy. Try again in a moment.".into());
     }
+}
+
+/// The bots of the scenes: Dice is connected, Music isn't.
+const DICE: u64 = (1 << 52) + 20;
+const MUSIC: u64 = (1 << 52) + 21;
+
+/// What Integrations shows of bots: one running, one that needs a new token
+/// and one never started, made by two people.
+fn bots_made(state: &str, view: &mut View) {
+    use invid_core::bot::{Bot, BotDevice, FEATURE, Person};
+    let now = super::session::now_ms();
+    let hour = 3_600_000;
+    let person = |id, name: &str| Person {
+        id,
+        name: name.into(),
+    };
+    let device = |id: &str, added: u64, seen: Option<u64>, connected| BotDevice {
+        id: id.into(),
+        created_at: now - added * hour,
+        last_seen: seen.map(|h| now - h * hour),
+        connected,
+    };
+    let bot = |id, name: &str, by, token_by, needs_token, devices| Bot {
+        id,
+        name: name.into(),
+        creator: by,
+        created_at: now - 300 * hour,
+        token_by,
+        needs_token,
+        devices,
+    };
+    let (ana, ben) = (person(ANA, "ana"), person(BEN, "ben"));
+    let list = vec![
+        bot(
+            DICE,
+            "Dice",
+            ben.clone(),
+            ben.clone(),
+            false,
+            vec![
+                device("d1", 72, Some(0), true),
+                device("d2", 290, Some(80), false),
+            ],
+        ),
+        bot(
+            MUSIC,
+            "Music",
+            ana.clone(),
+            ana.clone(),
+            true,
+            vec![device("d3", 200, Some(27), false)],
+        ),
+        bot(
+            MUSIC + 1,
+            "Scoreboard of the eastern winter tournament and its friends",
+            ana,
+            ben,
+            false,
+            Vec::new(),
+        ),
+    ];
+    let mut dice = member(DICE, "Dice", None);
+    dice.kind = AuthorKind::Bot;
+    let mut members = (*view.members).clone();
+    members.push(dice);
+    view.members = Arc::new(members);
+    let c = &mut *view.community;
+    c.server.features.push(FEATURE.into());
+    c.bots = Some(match state {
+        "server-settings-bots-empty" => Vec::new(),
+        _ => list,
+    });
+    if state == "server-settings-bots-failed" {
+        c.bots = None;
+        c.bots_refused = Some("The server is busy. Try again in a moment.".into());
+    }
+}
+
+/// What the bots of the scenes can be asked for.
+fn bot_commands() -> Vec<invid_core::command::BotCommands> {
+    use invid_core::command::{BotCommands, CommandOption, OptionKind, SlashCommand};
+    let option = |name: &str, description: &str, kind, required| CommandOption {
+        name: name.into(),
+        description: description.into(),
+        kind,
+        required,
+    };
+    let command = |name: &str, description: &str, options| SlashCommand {
+        name: name.into(),
+        description: description.into(),
+        options,
+    };
+    vec![
+        BotCommands {
+            id: MUSIC,
+            name: "Music".into(),
+            commands: vec![
+                command("play", "Play a song in your channel", Vec::new()),
+                command("repeat", "Play the last song again", Vec::new()),
+            ],
+        },
+        BotCommands {
+            id: DICE,
+            name: "Dice".into(),
+            commands: vec![
+                command(
+                    "roll",
+                    "Roll some dice",
+                    vec![
+                        option("for", "Who the roll is for", OptionKind::User, false),
+                        option(
+                            "sides",
+                            "How many sides each has",
+                            OptionKind::Integer,
+                            true,
+                        ),
+                    ],
+                ),
+                command(
+                    "remind",
+                    "Say something later",
+                    vec![
+                        option("text", "What to say", OptionKind::String, true),
+                        option("minutes", "How long from now", OptionKind::Integer, true),
+                        option("aloud", "Mention everyone too", OptionKind::Boolean, true),
+                        option("who", "Whom to remind", OptionKind::User, false),
+                        option(
+                            "where",
+                            "The channel to say it in",
+                            OptionKind::Channel,
+                            false,
+                        ),
+                        option("role", "A role to mention", OptionKind::Role, false),
+                    ],
+                ),
+                command("coin", "Heads or tails", Vec::new()),
+            ],
+        },
+    ]
+}
+
+/// Lobby's chat with a bot that answers a command, one that is away, and a
+/// person's words that only look like a command.
+fn bots_view(state: &str) -> View {
+    use invid_core::command::{Argument, ArgumentValue, Invocation};
+    let mut view = server_view();
+    let mut dice = member(DICE, "Dice", None);
+    dice.kind = AuthorKind::Bot;
+    dice.roles = vec!["games".into()];
+    view.members = Arc::new(vec![
+        member(ANA, "ana", Some("lobby")),
+        member(BEN, "ben", Some("lobby")),
+        dice,
+    ]);
+    let known = |user_id, name: &str, kind| invid_core::community::KnownMember {
+        user_id,
+        name: name.into(),
+        nickname: None,
+        role_ids: Vec::new(),
+        last_seen: Some(super::session::now_ms() - 7_200_000),
+        timeout_until: None,
+        kind,
+    };
+    view.community.known = Some(vec![
+        known(ANA, "ana", AuthorKind::Person),
+        known(BEN, "ben", AuthorKind::Person),
+        known(EVE, "eve", AuthorKind::Person),
+        known(DICE, "Dice", AuthorKind::Bot),
+        known(MUSIC, "Music", AuthorKind::Bot),
+    ]);
+    view.community.roles.push(invid_core::community::Role {
+        id: "games".into(),
+        name: "Games".into(),
+        colour: Some("#46a758".into()),
+        position: 3,
+        permissions: Vec::new(),
+        mentionable: true,
+        hoist: false,
+    });
+    let features = &mut view.community.server.features;
+    features.push(invid_core::bot::FEATURE.into());
+    features.push(invid_core::command::FEATURE.into());
+    view.community.commands = Arc::new(bot_commands());
+    view.text.can_command = true;
+    let mut asked = message(91, (ANA, "ana"), "/roll sides:20 for:@ben", 9, false);
+    asked.command = Some(Invocation {
+        bot: DICE,
+        name: "roll".into(),
+        args: vec![
+            Argument {
+                name: "for".into(),
+                value: ArgumentValue::User(BEN),
+            },
+            Argument {
+                name: "sides".into(),
+                value: ArgumentValue::Integer(20),
+            },
+        ],
+    });
+    let mut answer = message(
+        92,
+        (DICE, "Dice"),
+        "ben rolled **17**. [How it works](https://dice.example.com/fair)",
+        9,
+        false,
+    );
+    answer.kind = AuthorKind::Bot;
+    answer.reply_to = Some(91);
+    let mut again = message(93, (DICE, "Dice"), "That beats ana's 12.", 8, false);
+    again.kind = AuthorKind::Bot;
+    let mut coin = message(96, (BEN, "ben"), "/coin", 3, false);
+    coin.command = Some(Invocation {
+        bot: DICE,
+        name: "coin".into(),
+        args: Vec::new(),
+    });
+    let mut thanks = message(94, (BEN, "ben"), "thanks!", 7, false);
+    thanks.reply_to = Some(92);
+    let typed = message(95, (ANA, "ana"), "/roll sides:6", 5, false);
+    view.text.messages = Arc::new(vec![asked, answer, again, thanks, typed, coin]);
+    as_me(&mut view, BEN);
+    if state == "voice-bots-need-token" {
+        make_admin(&mut view, BEN);
+        view.community.bots_need_token = Some(invid_core::bot::NeedToken {
+            seq: 1,
+            bots: vec![
+                invid_core::bot::Person {
+                    id: DICE,
+                    name: "Dice".into(),
+                },
+                invid_core::bot::Person {
+                    id: MUSIC,
+                    name: "Music".into(),
+                },
+            ],
+        });
+    }
+    if state == "voice-bot-card" || state == "voice-bot-menu" {
+        make_admin(&mut view, BEN);
+        let mut made = server_view();
+        bots_made("", &mut made);
+        view.community.bots = made.community.bots.clone();
+    }
+    view
 }
 
 /// Live, used-up, paused, expired and revoked invites, as the server orders them.
@@ -673,7 +935,7 @@ fn delivered(
 
 /// Lobby's chat with what webhooks post there.
 fn webhook_view(state: &str) -> View {
-    use invid_core::text::{AuthorKind, PictureSlot};
+    use invid_core::text::PictureSlot;
     use serde_json::json;
     let mut view = server_view();
     view.members = Arc::new(vec![
@@ -2617,6 +2879,9 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         "voice-link-preview" | "voice-link-preview-composer" => {
             (fns(), Some(live(link_preview_view(state), None)), None)
         }
+        s if s.starts_with("voice-bot") || s.starts_with("voice-slash") => {
+            (fns(), Some(live(bots_view(state), None)), None)
+        }
         s if s.starts_with("voice-webhook") => (fns(), Some(live(webhook_view(state), None)), None),
         s if s.starts_with("voice-play-") => {
             (fns(), Some(live(play_links_view(state), None)), None)
@@ -3139,6 +3404,10 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             }
         });
     }
+    if state.starts_with("voice-slash") {
+        let chat = screen.read(cx).chat().clone();
+        chat.update(cx, |c, cx| c.fixture_slash(state, window, cx));
+    }
     if state.starts_with("voice-webhook") {
         use invid_core::text::embed::picture_index;
         let chat = screen.read(cx).chat().clone();
@@ -3529,6 +3798,50 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             // From Server settings: no channel is picked yet.
             let section = Some(super::server_settings::Section::Integrations);
             s.open_server_settings(super::fixtures::COMMS, section, window, cx);
+        }
+        "voice-bots" => s.chat().clone().update(cx, |c, cx| {
+            c.panel = Some(Panel::Users);
+            cx.notify();
+        }),
+        "voice-bot-menu" => s.member_menu(DICE, false, point(px(700.), px(300.)), window, cx),
+        "voice-bot-card" => {
+            let card = s.chat().clone().update(cx, |c, cx| c.mentioned(DICE, cx));
+            if let Some(items) = card.and_then(|c| c.bot_items()) {
+                crate::ui::context_menu::open_card(point(px(420.), px(300.)), items, window, cx);
+            }
+        }
+        // As the notice opens them, under the webhooks.
+        "server-settings-webhooks-bots" => s.open_bots(window, cx),
+        name if name.starts_with("server-settings-bots") => {
+            let section = Some(super::server_settings::Section::Integrations);
+            s.open_server_settings(super::fixtures::COMMS, section, window, cx);
+            let Some(editor) = s.server_settings.as_ref().and_then(|p| p.bots.clone()) else {
+                return;
+            };
+            let bot = (s.session.read(cx).connected_view())
+                .and_then(|v| v.community.bots.as_ref()?.first().cloned());
+            let Some(bot) = bot else {
+                return;
+            };
+            editor.update(cx, |e, cx| match state {
+                "server-settings-bots-renew" => {
+                    let asking = super::bots::Asking::NewToken {
+                        id: bot.id,
+                        name: bot.name.clone(),
+                        remove_devices: true,
+                    };
+                    e.put(asking, cx)
+                }
+                "server-settings-bots-rename" => e.start_edit(&bot, cx),
+                "server-settings-bots-token" | "server-settings-bots-token-shown" => {
+                    let text = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdE";
+                    if let Some(token) = invid_core::bot::Token::new(text) {
+                        e.show_made(invid_core::bot::Made { bot, token }, cx);
+                        e.reveal(state.ends_with("-shown"), cx);
+                    }
+                }
+                _ => {}
+            });
         }
         name if name.starts_with("server-settings-webhooks") => {
             // The voice channel this person is in isn't theirs to write in.

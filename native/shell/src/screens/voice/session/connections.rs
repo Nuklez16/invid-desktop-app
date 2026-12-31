@@ -67,6 +67,9 @@ pub struct Live {
     /// The requests among it, whole.
     #[cfg(test)]
     pub requests: std::cell::RefCell<Vec<Request>>,
+    /// The commands asked of bots among it, whole.
+    #[cfg(test)]
+    pub invoked: std::cell::RefCell<Vec<(invid_core::text::Post, invid_core::command::Invocation)>>,
     /// Refuses what is sent, as a connection with a full queue does.
     #[cfg(test)]
     pub full: std::cell::Cell<bool>,
@@ -123,6 +126,9 @@ impl Live {
             if let Command::Community(request) = &command {
                 self.requests.borrow_mut().push(request.clone());
             }
+            if let Command::Invoke(post, command) = &command {
+                (self.invoked.borrow_mut()).push((post.clone(), command.clone()));
+            }
         }
         (self.remote.as_ref()).is_none_or(|remote| remote.try_voice(command))
     }
@@ -136,7 +142,7 @@ impl Live {
         let bot = |kind| kind == invid_core::text::AuthorKind::Bot;
         let any = view.members.iter().any(|m| bot(m.kind))
             || (view.community.known.iter().flatten()).any(|k| bot(k.kind));
-        if any && super::super::bots::may_manage(view) {
+        if any && view.community.bots.is_none() && super::super::bots::may_manage(view) {
             self.listed_bots = true;
             self.send(Command::Community(Request::ListBots));
         }

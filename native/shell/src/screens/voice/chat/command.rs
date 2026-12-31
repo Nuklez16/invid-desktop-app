@@ -477,6 +477,54 @@ fn slash_row(i: usize, f: &Found, active: bool, cx: &mut Context<Chat>) -> AnyEl
         .into_any_element()
 }
 
+#[cfg(any(test, feature = "preview"))]
+impl Chat {
+    /// The preview's states of the picker and the form.
+    pub(in crate::screens::voice) fn fixture_slash(
+        &mut self,
+        state: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let typed = match state {
+            "voice-slash" => "/",
+            "voice-slash-filter" => "/re",
+            "voice-slash-form-offline" => "/play",
+            _ => "/remind",
+        };
+        window.focus(&self.composer.focus_handle(cx), cx);
+        self.composer.update(cx, |f, cx| f.set_value(typed, cx));
+        self.update_slash(cx);
+        if !state.starts_with("voice-slash-form") {
+            return;
+        }
+        self.choose_command(0, window, cx);
+        let Some(form) = self.form() else {
+            return;
+        };
+        form.update(cx, |form, cx| {
+            let fill = |at: usize, text: &str, cx: &mut Context<CommandForm>| {
+                if let Input::Text(field) | Input::Pick { field, .. } = &form.fields[at].input {
+                    field.update(cx, |f, cx| f.set_value(text, cx));
+                }
+            };
+            match state {
+                "voice-slash-form-wrong" => {
+                    fill(1, "soon", cx);
+                    form.submit(cx);
+                }
+                "voice-slash-form-find" => {
+                    fill(0, "Stretch", cx);
+                    fill(1, "30", cx);
+                    form.fields[2].input = Input::Truth(Some(false));
+                    form.focus(3, window, cx);
+                }
+                _ => {}
+            }
+        });
+    }
+}
+
 // ---- The form ------------------------------------------------------------------------
 
 pub(super) enum CommandEvent {
@@ -1065,7 +1113,10 @@ impl CommandForm {
                     .text_size(theme::TEXT_CONTROL)
                     .text_color(if on { theme::TEXT } else { theme::TEXT_2 })
                     .when(on, |d| d.bg(theme::CONTROL_HOVER))
-                    .children(c.icon.map(|i| Icon::new(i).size(sp(16.)).color(theme::TEXT_3)))
+                    .children(
+                        c.icon
+                            .map(|i| Icon::new(i).size(sp(16.)).color(theme::TEXT_3)),
+                    )
                     .child(div().min_w_0().truncate().child(c.name.clone()))
                     .children(Tag::for_author(c.kind))
                     .on_hover(cx.listener(move |form, over: &bool, _, cx| {
@@ -1217,7 +1268,10 @@ impl Render for CommandForm {
             .id("vcommand")
             .debug_selector(|| "vcommand".into())
             .role(gpui::Role::Form)
-            .aria_label(format!("Command /{} of {}", self.command.name, self.bot_name))
+            .aria_label(format!(
+                "Command /{} of {}",
+                self.command.name, self.bot_name
+            ))
             .on_key_down(cx.listener(|_, e: &KeyDownEvent, _, cx| {
                 if e.keystroke.key == "escape" {
                     cx.stop_propagation();
@@ -1273,5 +1327,227 @@ impl Render for CommandForm {
                             })),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::screens::voice::fixtures::{self, press};
+    use gpui::{TestAppContext, VisualTestContext};
+    use invid_core::text::Post;
+
+    fn open(cx: &mut TestAppContext) -> (Entity<Chat>, &mut VisualTestContext) {
+        let (screen, cx) = fixtures::window("voice-bots", cx);
+        let chat = screen.read_with(cx, |s, _| s.chat().clone());
+        chat.update_in(cx, |c, window, cx| c.focus_composer(window, cx));
+        cx.run_until_parked();
+        (chat, cx)
+    }
+
+    fn view(chat: &Entity<Chat>, cx: &mut VisualTestContext, change: impl FnOnce(&mut View)) {
+        chat.update(cx, |c, cx| {
+            c.session.clone().update(cx, |s, cx| {
+                let address = s.viewed_address();
+                change(s.fixture_view(&address).unwrap());
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+    }
+
+    fn invoked(chat: &Entity<Chat>, cx: &mut VisualTestContext) -> Vec<(Post, Invocation)> {
+        chat.read_with(cx, |c, cx| {
+            let session = c.session.read(cx);
+            let live = session.connection(&session.viewed_address()).unwrap();
+            live.invoked.borrow().clone()
+        })
+    }
+
+    fn sent(chat: &Entity<Chat>, what: &str, cx: &mut VisualTestContext) -> usize {
+        chat.read_with(cx, |c, cx| {
+            let session = c.session.read(cx);
+            let live = session.connection(&session.viewed_address()).unwrap();
+            live.sent.borrow().iter().filter(|k| **k == what).count()
+        })
+    }
+
+    fn listed(chat: &Entity<Chat>, cx: &mut VisualTestContext) -> Vec<String> {
+        chat.read_with(cx, |c, _| {
+            (c.slash.iter().flat_map(|s| &s.found))
+                .map(|f| f.command.name.clone())
+                .collect()
+        })
+    }
+
+    #[test]
+    fn numbers_and_texts_say_why_not() {
+        let number = |text| text_value(OptionKind::Integer, text);
+        assert_eq!(number(" -20 "), Ok(ArgumentValue::Integer(-20)));
+        for wrong in ["soon", "-", "2.5", "+3", "1e3"] {
+            assert_eq!(number(wrong), Err("Enter a whole number, such as 20."));
+        }
+        assert_eq!(number("9007199254740992"), Err("That number is too large."));
+        let long = "x".repeat(1001);
+        assert!(text_value(OptionKind::String, &long).is_err());
+        assert!(text_value(OptionKind::String, &long[1..]).is_ok());
+    }
+
+    #[gpui::test]
+    fn a_slash_lists_narrows_and_sends(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        cx.simulate_input("/");
+        // Those of the bot that is there first.
+        assert_eq!(
+            listed(&chat, cx),
+            ["roll", "remind", "coin", "play", "repeat"]
+        );
+        assert!(cx.debug_bounds("vslash").is_some());
+        cx.simulate_input("ro");
+        assert_eq!(listed(&chat, cx), ["roll"]);
+        press("tab", cx);
+        assert!(cx.debug_bounds("vcommand").is_some());
+        // The one it needs comes first, and Enter without it sends nothing.
+        press("enter", cx);
+        assert!(cx.debug_bounds("vcommand-error-0").is_some());
+        cx.simulate_input("20");
+        assert!(cx.debug_bounds("vcommand-error-0").is_none());
+        press("tab", cx);
+        cx.simulate_input("ev");
+        assert!(cx.debug_bounds("vcommand-choices").is_some());
+        press("enter", cx);
+        assert!(invoked(&chat, cx).is_empty());
+        // On to Send.
+        press("enter", cx);
+        let went = invoked(&chat, cx);
+        assert_eq!(went.len(), 1);
+        let (post, command) = &went[0];
+        assert_eq!(post.body, "/roll for:@eve sides:20");
+        let names: Vec<_> = command.args.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["for", "sides"]);
+        assert_eq!(command.arg("for"), Some(&ArgumentValue::User(5)));
+        assert_eq!(sent(&chat, "post", cx), 0);
+        chat.read_with(cx, |c, _| assert!(c.forms.is_empty() && c.slash.is_none()));
+        // The keyboard is back in the box.
+        cx.simulate_input("hi");
+        chat.read_with(cx, |c, cx| assert_eq!(c.composer.read(cx).value(), "hi"));
+    }
+
+    #[gpui::test]
+    fn a_slash_is_text_where_it_should_be(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        // Not at the start, or with more after the name.
+        cx.simulate_input("a /ro");
+        assert!(listed(&chat, cx).is_empty());
+        chat.update(cx, |c, cx| {
+            c.composer.update(cx, |f, cx| f.set_value("/roll 20", cx))
+        });
+        cx.run_until_parked();
+        assert!(listed(&chat, cx).is_empty());
+        press("enter", cx);
+        assert_eq!(sent(&chat, "post", cx), 1);
+        assert!(invoked(&chat, cx).is_empty());
+        // Escape closes the list until the box is about something else.
+        cx.simulate_input("/r");
+        assert!(!listed(&chat, cx).is_empty());
+        press("escape", cx);
+        cx.simulate_input("o");
+        assert!(listed(&chat, cx).is_empty());
+        chat.update(cx, |c, cx| c.composer.update(cx, |f, cx| f.clear(cx)));
+        cx.run_until_parked();
+        cx.simulate_input("/r");
+        assert!(!listed(&chat, cx).is_empty());
+        // The permission goes.
+        view(&chat, cx, |v| v.text.can_command = false);
+        assert!(listed(&chat, cx).is_empty());
+        view(&chat, cx, |v| v.text.can_command = true);
+        assert!(!listed(&chat, cx).is_empty());
+        // Editing a message.
+        chat.update_in(cx, |c, window, cx| {
+            c.composer.update(cx, |f, cx| f.clear(cx));
+            let mine = c.messages.iter().find(|m| m.mine).cloned().unwrap();
+            c.edit(&mine, window, cx);
+            c.composer.update(cx, |f, cx| f.set_value("/r", cx));
+        });
+        cx.run_until_parked();
+        assert!(listed(&chat, cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_form_gives_up_what_no_longer_holds(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        cx.simulate_input("/coin");
+        press("enter", cx);
+        assert!(cx.debug_bounds("vcommand").is_some());
+        // Its bot leaves: said, and it can still be sent.
+        view(&chat, cx, |v| {
+            let mut members = (*v.members).clone();
+            members.retain(|m| m.kind != AuthorKind::Bot);
+            v.members = members.into();
+        });
+        assert!(cx.debug_bounds("vcommand-offline").is_some());
+        // The command goes: nothing is sent.
+        let commands = chat.read_with(cx, |c, cx| {
+            let view = c.session.read(cx).connected_view().unwrap();
+            view.community.commands.clone()
+        });
+        view(&chat, cx, |v| v.community.commands = Default::default());
+        assert!(cx.debug_bounds("vcommand-wrong").is_some());
+        chat.update(cx, |c, cx| {
+            c.form().unwrap().update(cx, |f, cx| f.submit(cx))
+        });
+        cx.run_until_parked();
+        assert!(invoked(&chat, cx).is_empty());
+        view(&chat, cx, |v| v.community.commands = commands);
+        press("enter", cx);
+        assert_eq!(invoked(&chat, cx).len(), 1);
+        // Escape gives one up.
+        cx.simulate_input("/coin");
+        press("enter", cx);
+        press("escape", cx);
+        assert!(cx.debug_bounds("vcommand").is_none());
+        chat.read_with(cx, |c, _| assert!(c.forms.is_empty()));
+    }
+
+    #[gpui::test]
+    fn a_command_is_drawn_from_its_record_and_not_edited(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        chat.read_with(cx, |c, cx| {
+            let view = c.session.read(cx).connected_view().unwrap();
+            let mut m = c.messages[0].clone();
+            // A changed app may say anything beside it.
+            if let Content::Text { body, .. } = &mut m.content {
+                *body = "/roll for:@eve sides:2".into();
+            }
+            m.mine = true;
+            assert_eq!(plain(view, &m), "/roll for: @ben sides: 20");
+            assert!(!editable(&m));
+            m.command = None;
+            assert_eq!(plain(view, &m), "/roll for:@eve sides:2");
+            assert!(editable(&m));
+            // Only a text option can mention anyone.
+            let say = |value| {
+                let command = Invocation {
+                    bot: 1 << 52,
+                    name: "say".into(),
+                    args: vec![Argument {
+                        name: "text".into(),
+                        value,
+                    }],
+                };
+                let parts = parts(view, &command, &|_| false);
+                lines::read_pieces(&parts).any(Piece::mentions)
+            };
+            assert!(say(ArgumentValue::String("@everyone up".into())));
+            assert!(!say(ArgumentValue::User(2)));
+        });
+        // Up in the empty box passes the command by: the message before it.
+        let expect = chat.read_with(cx, |c, _| {
+            let last = c.messages.iter().rev().find(|m| m.mine).unwrap();
+            assert!(last.command.is_some());
+            c.messages.iter().rev().find(|m| editable(m)).unwrap().id
+        });
+        press("up", cx);
+        chat.read_with(cx, |c, _| assert_eq!(c.write, Write::Edit(expect)));
     }
 }

@@ -247,7 +247,16 @@ impl Chat {
         cx: &mut Context<Self>,
     ) {
         let (files, preview) = (Vec::new(), Default::default());
-        self.post(channel, body, reply, files, None, preview, Some(command), cx);
+        self.post(
+            channel,
+            body,
+            reply,
+            files,
+            None,
+            preview,
+            Some(command),
+            cx,
+        );
     }
 
     /// Retry on a pending message that couldn't be sent.

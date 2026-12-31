@@ -4752,7 +4752,11 @@ impl Chat {
         self.composer
             .update(cx, |f, cx| f.set_max_height(theme::sp(text), cx));
         if let Some(form) = &form {
-            form.update(cx, |f, _| f.set_room(theme::sp(text)));
+            // Its options have more room than text would: the chat gives way
+            // while it is filled in, down to a few lines.
+            let strip = if mode.is_some() { 30. } else { 0. };
+            let options = room.map_or(320., |r| (r - strip - 230.).clamp(60., 320.));
+            form.update(cx, |f, _| f.set_room(theme::sp(options)));
         }
         // The message box itself keeps its height; the rest gives way.
         let live = match above {
@@ -4862,10 +4866,10 @@ impl Chat {
                     .children(form.clone())
                     .child(
                         div()
+                            .flex()
                             // The recording bar or a command stands in for
                             // the box.
                             .when(self.taking.is_some() || form.is_some(), |d| d.hidden())
-                            .flex()
                             .items_center()
                             .gap(theme::sp(4.))
                             .min_h(theme::sp(44.))

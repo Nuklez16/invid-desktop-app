@@ -893,7 +893,6 @@ impl BotEditor {
             remove_devices,
             "Also remove this bot's devices",
         )
-        .hint(Some(HINT.into()))
         .on_change(move |on, _, cx| {
             let _ = this.update(cx, |this, cx| {
                 if let Some(Asking::NewToken { remove_devices, .. }) = &mut this.asking {
@@ -912,7 +911,20 @@ impl BotEditor {
                     .child(dialog_text(
                         "The token it has stops working at once and the bot is disconnected. It can sign in again once the program that runs it has the new one.",
                     ))
-                    .child(devices),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(sp(6.))
+                            .child(devices)
+                            .child(
+                                div()
+                                    .pl(sp(28.))
+                                    .text_size(theme::TEXT_META)
+                                    .text_color(theme::TEXT_2)
+                                    .child(HINT),
+                            ),
+                    ),
             )
             .footer(
                 Button::new("vbot-renew-cancel", "Cancel")
@@ -1055,5 +1067,298 @@ impl VoiceScreen {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::screens::voice::fixtures::{self, COMMS};
+    use gpui::{TestAppContext, VisualTestContext};
+    use invid_core::{bot::Token, session::Update};
+
+    const TOKEN: &str = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdE";
+
+    fn open<'a>(
+        state: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (
+        Entity<VoiceScreen>,
+        Entity<BotEditor>,
+        &'a mut VisualTestContext,
+    ) {
+        let (screen, cx) = fixtures::window(state, cx);
+        let editor = screen.update_in(cx, |s, window, cx| {
+            s.open_bots(window, cx);
+            let page = s.server_settings.as_ref().expect("the page");
+            assert_eq!(page.section, Section::Integrations);
+            page.bots.clone().expect("the section")
+        });
+        cx.run_until_parked();
+        (screen, editor, cx)
+    }
+
+    /// The server's view changes, as the connection tells it.
+    fn update(
+        screen: &Entity<VoiceScreen>,
+        cx: &mut VisualTestContext,
+        change: impl FnOnce(&mut View),
+    ) {
+        screen.update(cx, |s, cx| {
+            s.session.update(cx, |s, cx| {
+                let mut view = s.connection(COMMS).unwrap().view.clone().unwrap();
+                change(&mut view);
+                s.apply(COMMS, Some(Update::Ready(view)), cx);
+            })
+        });
+        cx.run_until_parked();
+    }
+
+    fn requests(screen: &Entity<VoiceScreen>, cx: &mut VisualTestContext) -> Vec<Request> {
+        screen.read_with(cx, |s, cx| {
+            let live = s.session.read(cx).connection(COMMS).unwrap();
+            live.requests.borrow().clone()
+        })
+    }
+
+    fn sent(screen: &Entity<VoiceScreen>, what: &str, cx: &mut VisualTestContext) -> usize {
+        screen.read_with(cx, |s, cx| {
+            let live = s.session.read(cx).connection(COMMS).unwrap();
+            live.sent.borrow().iter().filter(|k| **k == what).count()
+        })
+    }
+
+    /// The number of the last request that is answered with one.
+    fn last(screen: &Entity<VoiceScreen>, cx: &mut VisualTestContext) -> u64 {
+        let number = requests(screen, cx).iter().rev().find_map(|r| match r {
+            Request::CreateBot { number, .. }
+            | Request::UpdateBot { number, .. }
+            | Request::RegenerateBot { number, .. } => Some(*number),
+            _ => None,
+        });
+        number.expect("a request")
+    }
+
+    /// The server's yes to this request, with a token.
+    fn made(screen: &Entity<VoiceScreen>, number: u64, cx: &mut VisualTestContext) {
+        update(screen, cx, |v| {
+            let bot = v.community.bots.as_ref().unwrap()[0].clone();
+            let token = Token::new(TOKEN).unwrap();
+            v.community.bot_answer = Some((number, true));
+            v.community.made_bot = Some((number, Made { bot, token }));
+        });
+    }
+
+    /// Whether the session still has a token in its view.
+    fn held(screen: &Entity<VoiceScreen>, cx: &mut VisualTestContext) -> bool {
+        screen.read_with(cx, |s, cx| {
+            let live = s.session.read(cx).connection(COMMS);
+            live.and_then(|l| l.view.as_ref())
+                .is_some_and(|v| v.community.made_bot.is_some())
+        })
+    }
+
+    fn create(editor: &Entity<BotEditor>, cx: &mut VisualTestContext) {
+        editor.update(cx, |e, cx| {
+            e.name.update(cx, |f, cx| f.set_value(" Quiz ", cx));
+            e.create(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    #[test]
+    fn bots_are_for_who_manages_the_server() {
+        let mut view = fixtures::server_view();
+        view.board.standing.admin = true;
+        assert!(!may_manage(&view));
+        view.community.server.features.push(FEATURE.into());
+        assert!(may_manage(&view));
+        view.board.standing.admin = false;
+        view.board.standing.permissions = vec!["webhook.manage".into()];
+        assert!(!may_manage(&view));
+        view.board.standing.permissions = vec![MANAGE.into()];
+        assert!(may_manage(&view));
+
+        let person = |id, name: &str| bot::Person {
+            id,
+            name: name.into(),
+        };
+        let list = [person(7, "Dice"), person(8, "Music"), person(9, "Quiz")];
+        assert_eq!(names(&list[..1]), "Dice");
+        assert_eq!(names(&list[..2]), "Dice and Music");
+        assert_eq!(names(&list), "Dice, Music and Quiz");
+    }
+
+    #[gpui::test]
+    fn a_token_is_hidden_shown_once_and_forgotten(cx: &mut TestAppContext) {
+        let (screen, editor, cx) = open("server-settings-bots", cx);
+        // Enter without a name makes nothing.
+        editor.update(cx, |e, cx| e.create(cx));
+        assert_eq!(sent(&screen, "create bot", cx), 0);
+        create(&editor, cx);
+        editor.update(cx, |e, cx| e.create(cx));
+        assert_eq!(sent(&screen, "create bot", cx), 1);
+        let number = last(&screen, cx);
+        made(&screen, number, cx);
+        assert!(!held(&screen, cx));
+        assert_eq!(sent(&screen, "forget bot token", cx), 1);
+        editor.read_with(cx, |e, cx| {
+            assert!(e.made.is_some() && !e.revealed);
+            assert_eq!(e.name.read(cx).value(), "");
+            let field = e.token.read(cx);
+            assert_eq!(field.value(), TOKEN);
+            // What is drawn and read out.
+            assert!(!field.buffer().display().contains("AbCd"));
+        });
+        editor.update(cx, |e, cx| e.reveal(true, cx));
+        editor.read_with(cx, |e, cx| {
+            assert_eq!(e.token.read(cx).buffer().display(), TOKEN);
+        });
+        // Escape closes the dialog, and the token goes.
+        fixtures::press("escape", cx);
+        editor.read_with(cx, |e, cx| {
+            assert!(e.made.is_none() && !e.revealed);
+            assert_eq!(e.token.read(cx).value(), "");
+        });
+    }
+
+    #[gpui::test]
+    fn leaving_forgets_a_token_shown_or_still_to_come(cx: &mut TestAppContext) {
+        let (screen, editor, cx) = open("server-settings-bots", cx);
+        create(&editor, cx);
+        let number = last(&screen, cx);
+        screen.update(cx, |s, cx| s.show_section(Section::Overview, cx));
+        assert_eq!(sent(&screen, "forget bot token", cx), 1);
+        // It comes after all: dropped at once.
+        made(&screen, number, cx);
+        assert!(!held(&screen, cx));
+        editor.read_with(cx, |e, _| assert!(e.made.is_none() && e.waiting.is_none()));
+        // And one on show goes with the page.
+        screen.update(cx, |s, cx| s.show_section(Section::Integrations, cx));
+        create(&editor, cx);
+        let number = last(&screen, cx);
+        made(&screen, number, cx);
+        editor.read_with(cx, |e, _| assert!(e.made.is_some()));
+        screen.update_in(cx, |s, window, cx| s.close_server_settings(window, cx));
+        editor.read_with(cx, |e, cx| {
+            assert!(e.made.is_none() && e.token.read(cx).value().is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn a_new_token_is_asked_about_and_can_take_the_devices(cx: &mut TestAppContext) {
+        let (screen, editor, cx) = open("server-settings-bots", cx);
+        let bot = editor.read_with(cx, |e, cx| {
+            e.view(cx).unwrap().community.bots.as_ref().unwrap()[0].clone()
+        });
+        let ask = |remove_devices| Asking::NewToken {
+            id: bot.id,
+            name: bot.name.clone(),
+            remove_devices,
+        };
+        // Asking alone ends nothing, and Escape leaves it at that.
+        editor.update(cx, |e, cx| e.put(ask(false), cx));
+        cx.run_until_parked();
+        fixtures::press("escape", cx);
+        editor.read_with(cx, |e, _| assert_eq!(e.asking, None));
+        assert_eq!(sent(&screen, "regenerate bot", cx), 0);
+        editor.update(cx, |e, cx| {
+            e.put(ask(true), cx);
+            e.confirm(cx);
+        });
+        let asked = requests(&screen, cx);
+        assert!(matches!(
+            asked.last(),
+            Some(Request::RegenerateBot { id, remove_devices: true, .. }) if *id == bot.id
+        ));
+    }
+
+    #[gpui::test]
+    fn a_device_removed_or_a_bot_come_lists_them_again(cx: &mut TestAppContext) {
+        let (screen, editor, cx) = open("server-settings-bots", cx);
+        let lists = sent(&screen, "list bots", cx);
+        editor.update(cx, |e, cx| {
+            e.put(Asking::RemoveDevice("d2".into(), "Dice".into()), cx);
+            e.confirm(cx);
+        });
+        assert_eq!(sent(&screen, "remove device", cx), 1);
+        assert_eq!(sent(&screen, "list bots", cx), lists);
+        update(&screen, cx, |v| {
+            v.community.result = Some((
+                1,
+                invid_core::community::Outcome {
+                    kind: Kind::RemoveDevice,
+                    ok: true,
+                    message: "Device removed.".into(),
+                    role: None,
+                },
+            ));
+        });
+        assert_eq!(sent(&screen, "list bots", cx), lists + 1);
+        update(&screen, cx, |v| {
+            let mut members = (*v.members).clone();
+            members.retain(|m| m.kind != invid_core::text::AuthorKind::Bot);
+            v.members = members.into();
+        });
+        assert_eq!(sent(&screen, "list bots", cx), lists + 2);
+    }
+
+    #[gpui::test]
+    fn the_notice_names_the_bots_until_it_is_dismissed(cx: &mut TestAppContext) {
+        let (screen, _, cx) = open("server-settings-bots", cx);
+        let need = |seq| {
+            Some(NeedToken {
+                seq,
+                bots: vec![bot::Person {
+                    id: 1 << 52,
+                    name: "Dice".into(),
+                }],
+            })
+        };
+        let shows = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.debug_bounds("vbots-need-token").is_some()
+        };
+        assert!(!shows(cx));
+        update(&screen, cx, |v| v.community.bots_need_token = need(1));
+        assert!(shows(cx));
+        let connection = screen.update(cx, |s, cx| {
+            let on = s
+                .session
+                .read(cx)
+                .connected_view()
+                .unwrap()
+                .voice
+                .connection;
+            (s.bots_dismissed.0).insert(COMMS.into(), (on, 1));
+            cx.notify();
+            on
+        });
+        assert!(!shows(cx));
+        update(&screen, cx, |v| v.community.bots_need_token = need(2));
+        assert!(shows(cx));
+        // Another connection counts from 1 again.
+        screen.update(cx, |s, _| {
+            (s.bots_dismissed.0).insert(COMMS.into(), (connection, 2));
+        });
+        update(&screen, cx, |v| {
+            v.voice.connection = connection + 1;
+            v.community.bots_need_token = need(1);
+        });
+        assert!(shows(cx));
+    }
+
+    #[gpui::test]
+    fn opened_from_the_notice_the_bots_are_in_sight(cx: &mut TestAppContext) {
+        let (screen, _, cx) = open("server-settings-webhooks-bots", cx);
+        for _ in 0..3 {
+            screen.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        }
+        let top = cx.debug_bounds("server-settings-bots").unwrap().top();
+        assert!(top > gpui::px(60.) && top < gpui::px(300.), "{top:?}");
+        screen.read_with(cx, |s, _| {
+            assert!(!s.server_settings.as_ref().unwrap().to_bots.get());
+        });
     }
 }

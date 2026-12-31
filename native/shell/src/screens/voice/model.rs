@@ -2986,6 +2986,7 @@ mod tests {
             timed_out_until: None,
             nicknames: true,
             status: Some(false),
+            bot: None,
         };
         // One's own: always, with the features. Others': with the permission.
         assert!(has_nick(&base(&plain, 1)) && has_status(&base(&plain, 1)));
