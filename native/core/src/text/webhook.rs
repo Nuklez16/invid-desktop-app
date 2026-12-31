@@ -13,7 +13,7 @@
 //! is the one place that says when it gets one; [`open`] the one that reads
 //! what it sealed.
 use super::{
-    AuthorKind, Content, Message, PictureSlot, ROTATE_MS, Shared, State, blocking, embed,
+    AuthorKind, Content, Message, PictureSlot, ROTATE_MS, Secret, Shared, State, blocking, embed,
     files::{self, File},
     now_ms,
 };
@@ -47,7 +47,7 @@ const SEALED_MAX: usize = 12_288;
 const TOLD: Duration = Duration::from_secs(10);
 
 /// What is kept about webhooks lies here, after an account's slot and beside
-/// its epochs: `given\0channel` with the epoch, `listed\0channel` with "1" or
+/// its epochs: `given\0channel` with the epoch or nothing, `listed\0channel` with "1" or
 /// nothing, and `thread\0id`.
 pub(super) const KEPT: &str = "webhook\0";
 
@@ -55,6 +55,8 @@ pub(super) const KEPT: &str = "webhook\0";
 #[derive(Debug, Default)]
 pub(crate) struct Kept {
     given: HashMap<String, u64>,
+    /// Channels with a note of a given key that can't be read.
+    unread: HashSet<String>,
     listed: HashSet<String>,
     threads: HashSet<String>,
 }
@@ -64,10 +66,15 @@ impl<'a> FromIterator<(&'a str, &'a str)> for Kept {
         let mut kept = Self::default();
         for (slot, value) in slots {
             match slot.split_once('\0') {
+                // Nothing: taken back, as it was never sent or used.
+                Some(("given", id)) if value.is_empty() => {
+                    kept.given.remove(id);
+                }
                 Some(("given", id)) => {
-                    // One that can't be read was given all the same.
-                    let epoch = value.parse().unwrap_or(USER);
-                    kept.given.insert(id.to_owned(), epoch);
+                    match value.parse() {
+                        Ok(epoch) => drop(kept.given.insert(id.to_owned(), epoch)),
+                        Err(_) => drop(kept.unread.insert(id.to_owned())),
+                    };
                 }
                 Some(("listed", id)) if !value.is_empty() => {
                     kept.listed.insert(id.to_owned());
@@ -104,10 +111,16 @@ pub(super) struct Webhooks {
     /// The newest epoch of each channel the device was given, by this app or
     /// by another whose commit says so.
     given: HashMap<String, u64>,
+    /// Channels whose `given` was noted for a key that is on its way, and what
+    /// it was before, to go back to should that key never be used.
+    sending: HashMap<String, Option<u64>>,
     /// To be kept: slots after [`KEPT`], and their values.
     unsaved: Vec<(String, String)>,
     /// The device is also a person's or the history device: used for nothing.
     shared: bool,
+    /// This computer can't keep anything.
+    #[cfg(test)]
+    unkept: bool,
 }
 
 /// The server numbers its threads `th_…` and its channels `ch_…`: `random_id`
@@ -121,9 +134,17 @@ fn twin(a: &Bundle, b: &Bundle) -> bool {
 }
 
 impl Webhooks {
-    pub(super) fn new(kept: Kept) -> Self {
+    /// `secrets` are the text keys this computer has kept.
+    pub(super) fn new(kept: Kept, secrets: &HashMap<(String, u64), Secret>) -> Self {
+        let mut given = kept.given;
+        // Some key was given: the newest there was, for all that is known.
+        for id in kept.unread {
+            let epochs = secrets.keys().filter(|(c, _)| *c == id);
+            let newest = epochs.map(|(_, e)| *e).max().unwrap_or(1);
+            given.insert(id, newest);
+        }
         Self {
-            given: kept.given,
+            given,
             listed: kept.listed,
             threads: kept.threads,
             ..Default::default()
@@ -198,9 +219,37 @@ impl Webhooks {
         }
     }
 
+    /// This device is about to send a new key to the device, which counts as
+    /// given from now on, until [`Self::sent`] says otherwise.
+    pub(super) fn sending(&mut self, channel: &str, epoch: u64) {
+        let before = self.given.get(channel).copied();
+        let on_its_way = self.sending.remove(channel);
+        self.give(channel, epoch);
+        let before = on_its_way.unwrap_or(before);
+        self.sending.insert(channel.to_owned(), before);
+    }
+
+    /// What came of it. A key that isn't the channel's was given for nothing,
+    /// so the note goes, unless another member's says the same.
+    pub(super) fn sent(&mut self, channel: &str, epoch: u64, used: bool) {
+        let Some(before) = self.sending.remove(channel) else {
+            return;
+        };
+        if used || self.given.get(channel) != Some(&epoch) {
+            return;
+        }
+        let value = before.map_or_else(String::new, |e| e.to_string());
+        match before {
+            Some(before) => self.given.insert(channel.to_owned(), before),
+            None => self.given.remove(channel),
+        };
+        self.unsaved.push((format!("given\0{channel}"), value));
+    }
+
     /// The device was, or is about to be, given this key.
     /// Says whether that is news.
     pub(super) fn give(&mut self, channel: &str, epoch: u64) -> bool {
+        self.sending.remove(channel);
         let newest = self.given.entry(channel.to_owned()).or_default();
         let news = epoch > *newest;
         if news {
@@ -649,6 +698,10 @@ impl Shared {
     /// Keeps what was noted about webhooks on this computer. False if it
     /// couldn't be, which the next call tries again.
     pub(super) async fn keep(&self) -> bool {
+        #[cfg(test)]
+        if self.lock().webhooks.unkept {
+            return false;
+        }
         let Some(profile) = self.profile.clone() else {
             return true;
         };
@@ -1371,6 +1424,67 @@ mod tests {
         let kept = *state.secrets[&("news".to_owned(), 3)];
         assert!(seen[0] != seen[1] && !seen.contains(&kept));
         assert!(!state.webhooks.given.contains_key("news"));
+    }
+
+    #[tokio::test]
+    async fn a_key_is_noted_as_given_before_it_is_sent() {
+        let new = |b: &Bench| {
+            let shared = b.text.shared.clone();
+            let to = shared.recipients("news", false);
+            tokio::spawn(async move { shared.new_epoch("news", 3, to, true).await })
+        };
+        let mut b = bench();
+        let made = new(&b);
+        let asked = b.asked("e2ee.commit").await;
+        assert!(b.stolen(&asked["commit"]).is_some());
+        assert_eq!(b.kept().given.get("news"), Some(&3));
+        // Refused, so no such key is in use and nothing was given.
+        b.answer(&asked, json!({"ok":false,"error":"forbidden"}));
+        assert!(made.await.unwrap().is_err());
+        assert_eq!(b.kept().given.get("news"), None);
+        assert!(b.text.shared.lock().webhooks.given.is_empty());
+        // Someone else's was first, and that one names the device.
+        let made = new(&b);
+        let asked = b.asked("e2ee.commit").await;
+        let own = b.text.shared.lock().trust.own.clone();
+        let own = b.text.shared.lock().trust.devices[&own].clone();
+        let to = [&own, &b.bundle];
+        let first = Commit::create(&b.sam, e2ee::TEXT, "news", 3, &[4; 32], &to, now_ms()).unwrap();
+        b.text
+            .shared
+            .accept(json!(first))
+            .await
+            .map_err(|e| e.0)
+            .unwrap();
+        b.answer(&asked, json!({"ok":true,"created":false}));
+        assert!(made.await.unwrap().is_ok());
+        assert_eq!(b.kept().given.get("news"), Some(&3));
+    }
+
+    #[tokio::test]
+    async fn a_key_that_cant_be_noted_isnt_given() {
+        let mut b = bench();
+        b.text.shared.lock().webhooks.unkept = true;
+        let shared = b.text.shared.clone();
+        let to = shared.recipients("news", false);
+        let made = tokio::spawn(async move { shared.new_epoch("news", 3, to, true).await });
+        let asked = b.asked("e2ee.commit").await;
+        assert!(b.stolen(&asked["commit"]).is_none());
+        b.answer(&asked, json!({"ok":true,"created":true}));
+        assert!(made.await.unwrap().is_ok());
+        assert!(b.text.shared.lock().webhooks.given.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_note_that_cant_be_read_counts_until_the_next_key() {
+        let b = started(
+            [("given\0plain", "?"), ("given\0nowhere", "")]
+                .into_iter()
+                .collect(),
+        );
+        assert!(b.lingers("plain") && !b.lingers("nowhere"));
+        b.text.shared.lock().note("plain", 3, Some(now_ms()));
+        assert!(!b.lingers("plain"));
     }
 
     #[tokio::test]

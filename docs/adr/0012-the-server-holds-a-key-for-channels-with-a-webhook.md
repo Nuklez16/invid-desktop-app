@@ -12,7 +12,7 @@ A webhook lets a program outside, such as a build server, post to a text channel
 
 - of a thread. The server numbers threads `th_…`, which is never taken for a channel, and any other thread the app has met is remembered on this computer. Nor of an id that isn't a text or voice channel in a whole channel list, of a voice call, a whisper or a poke;
 - of a channel the server doesn't list as having a webhook;
-- silently. The newest epoch given is saved on this computer before the key is sent. An epoch another member gave it counts too, if the signed list of a commit's receivers names the device. After the channel is no longer listed, the notice stays until there is a key the device wasn't given;
+- silently. The newest epoch given is saved on this computer before the key is sent, and if it can't be saved the key isn't sent to the device. The note is taken back if the server says that key was never used. An epoch another member gave it counts too, if the signed list of a commit's receivers names the device. After the channel is no longer listed, the notice stays until there is a key the device wasn't given;
 - more than a day old, or older than the newest this app knows or has kept. Asked for an old one, the app makes a new one for the channel instead.
 
 And the device never

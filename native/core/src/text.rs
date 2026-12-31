@@ -1210,8 +1210,8 @@ impl Text {
             replies: Default::default(),
             state: Mutex::new(State {
                 trust: Arc::new(setup.trust),
+                webhooks: webhook::Webhooks::new(setup.kept.webhooks, &setup.kept.secrets),
                 secrets: setup.kept.secrets,
-                webhooks: webhook::Webhooks::new(setup.kept.webhooks),
                 ..Default::default()
             }),
             groups: Default::default(),
@@ -2695,6 +2695,20 @@ impl Shared {
             // A new one for each try: the server has seen the wraps of the
             // last, and may have kept one for a device this leaves out.
             let secret: Secret = Zeroizing::new(e2ee::random::<32>()?);
+            // Never given to the webhook device without a lasting note of it.
+            let hooked = {
+                let mut state = self.lock();
+                let hooked = recipients.iter().any(|b| state.webhooks.is(b));
+                if hooked {
+                    state.webhooks.sending(channel, epoch);
+                }
+                hooked
+            };
+            if hooked && !self.keep().await {
+                let mut state = self.lock();
+                state.webhooks.sent(channel, epoch, false);
+                recipients.retain(|b| !state.webhooks.is(b));
+            }
             let sent: Vec<Bundle> = recipients.clone();
             let (keys, owned, at) = (self.keys.clone(), channel.to_owned(), now_ms());
             let copy = secret.clone();
@@ -2723,6 +2737,19 @@ impl Shared {
             }
             break (reply, at, secret, sent);
         };
+        // Before the key in use is looked for, whose own list may name the
+        // device.
+        let used = {
+            let mut state = self.lock();
+            let hooked = sent.iter().any(|b| state.webhooks.is(b));
+            let used = reply["ok"] == true && reply["created"] == true && hooked;
+            state.webhooks.sent(channel, epoch, used);
+            used
+        };
+        if !used {
+            self.keep().await;
+            self.publish();
+        }
         if reply["ok"] != true {
             if reply["error"] == "stale" {
                 return self.sync(channel, true).await;
@@ -2730,14 +2757,7 @@ impl Shared {
             return fail("The channel's new key was refused.");
         }
         if reply["created"] == true {
-            {
-                let mut state = self.lock();
-                state.note(channel, epoch, Some(at));
-                if sent.iter().any(|b| state.webhooks.is(b)) {
-                    state.webhooks.give(channel, epoch);
-                }
-            }
-            self.keep().await;
+            self.lock().note(channel, epoch, Some(at));
             self.hold(channel, epoch, secret).await;
         } else {
             self.lock().note(channel, epoch, None);
