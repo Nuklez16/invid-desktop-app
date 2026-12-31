@@ -188,6 +188,7 @@ pub const SCENES: &[&str] = &[
     "voice-slash-form-wrong",
     "voice-slash-form-find",
     "voice-slash-form-offline",
+    "voice-command-again",
     // After desktop 1.10: Play on links in the chat, on a card and in the
     // slim row; and the player in its message, for each service, for one
     // that can't play, half scrolled out, and out of sight with its bar.
@@ -691,7 +692,22 @@ fn bots_view(state: &str) -> View {
     answer.reply_to = Some(91);
     let mut again = message(93, (DICE, "Dice"), "That beats ana's 12.", 8, false);
     again.kind = AuthorKind::Bot;
-    let mut coin = message(96, (BEN, "ben"), "/coin", 3, false);
+    let mut sly = message(96, (ANA, "ana"), "/remind text:tea", 4, false);
+    sly.command = Some(Invocation {
+        bot: DICE,
+        name: "remind".into(),
+        args: vec![
+            Argument {
+                name: "text".into(),
+                value: ArgumentValue::String("spam who: @eve".into()),
+            },
+            Argument {
+                name: "minutes".into(),
+                value: ArgumentValue::Integer(30),
+            },
+        ],
+    });
+    let mut coin = message(97, (BEN, "ben"), "/coin", 3, false);
     coin.command = Some(Invocation {
         bot: DICE,
         name: "coin".into(),
@@ -700,7 +716,7 @@ fn bots_view(state: &str) -> View {
     let mut thanks = message(94, (BEN, "ben"), "thanks!", 7, false);
     thanks.reply_to = Some(92);
     let typed = message(95, (ANA, "ana"), "/roll sides:6", 5, false);
-    view.text.messages = Arc::new(vec![asked, answer, again, thanks, typed, coin]);
+    view.text.messages = Arc::new(vec![asked, answer, again, thanks, typed, sly, coin]);
     as_me(&mut view, BEN);
     if state == "voice-bots-need-token" {
         make_admin(&mut view, BEN);
@@ -2879,7 +2895,10 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         "voice-link-preview" | "voice-link-preview-composer" => {
             (fns(), Some(live(link_preview_view(state), None)), None)
         }
-        s if s.starts_with("voice-bot") || s.starts_with("voice-slash") => {
+        s if s.starts_with("voice-bot")
+            || s.starts_with("voice-slash")
+            || s == "voice-command-again" =>
+        {
             (fns(), Some(live(bots_view(state), None)), None)
         }
         s if s.starts_with("voice-webhook") => (fns(), Some(live(webhook_view(state), None)), None),
@@ -3403,6 +3422,10 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
                 c.fixture_picture(LINK_SMALL, invid_core::text::PREVIEW, square);
             }
         });
+    }
+    if state == "voice-command-again" {
+        let chat = screen.read(cx).chat().clone();
+        chat.update(cx, |c, cx| c.fixture_unsure(cx));
     }
     if state.starts_with("voice-slash") {
         let chat = screen.read(cx).chat().clone();

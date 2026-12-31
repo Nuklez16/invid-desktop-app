@@ -563,7 +563,7 @@ impl BotEditor {
         let (gone, fresh) = (name.clone(), name.clone());
         let titled = |button: IconButton| match over {
             true => button,
-            false => button.title(RANK),
+            false => button.why(RANK),
         };
         let dot = match online {
             true => theme::ONLINE,
@@ -983,7 +983,7 @@ impl VoiceScreen {
         let address = self.session.read(cx).viewed_address();
         self.open_server_settings(&address, Some(Section::Integrations), window, cx);
         if let Some(page) = &self.server_settings {
-            page.to_bots.set(true);
+            page.to_bots.set(Some(std::time::Instant::now()));
         }
     }
 
@@ -1290,6 +1290,26 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_bots_are_asked_for_again_when_the_connection_was_full(cx: &mut TestAppContext) {
+        let (screen, cx) = fixtures::window("server-settings-bots", cx);
+        let full = |on: bool, cx: &mut VisualTestContext| {
+            screen.read_with(cx, |s, cx| {
+                let live = s.session.read(cx).connection(COMMS).unwrap();
+                live.full.set(on);
+            })
+        };
+        let before = sent(&screen, "list bots", cx);
+        full(true, cx);
+        update(&screen, cx, |v| v.community.bots = None);
+        full(false, cx);
+        assert_eq!(sent(&screen, "list bots", cx), before);
+        update(&screen, cx, |v| v.community.bots = None);
+        assert_eq!(sent(&screen, "list bots", cx), before + 1);
+        update(&screen, cx, |v| v.community.bots = None);
+        assert_eq!(sent(&screen, "list bots", cx), before + 1);
+    }
+
+    #[gpui::test]
     fn a_new_token_is_asked_about_and_can_take_the_devices(cx: &mut TestAppContext) {
         let (screen, editor, cx) = open("server-settings-bots", cx);
         let bot = editor.read_with(cx, |e, cx| {
@@ -1402,7 +1422,7 @@ mod tests {
         let top = cx.debug_bounds("server-settings-bots").unwrap().top();
         assert!(top > gpui::px(60.) && top < gpui::px(300.), "{top:?}");
         screen.read_with(cx, |s, _| {
-            assert!(!s.server_settings.as_ref().unwrap().to_bots.get());
+            assert!(s.server_settings.as_ref().unwrap().to_bots.get().is_none());
         });
     }
 }

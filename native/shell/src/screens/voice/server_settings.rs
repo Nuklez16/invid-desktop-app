@@ -31,6 +31,10 @@ use invid_core::{
 };
 use zeroize::Zeroizing;
 
+/// How long the page keeps the bots in place while the webhooks above them
+/// are on their way.
+const TO_BOTS: std::time::Duration = std::time::Duration::from_secs(2);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     Overview,
@@ -126,7 +130,8 @@ pub struct ServerSettings {
     webhooks_watch: Option<Task<()>>,
     pub(super) bots: Option<Entity<BotEditor>>,
     /// To be scrolled to the bots, once the webhooks above them are listed.
-    pub(super) to_bots: std::rc::Rc<std::cell::Cell<bool>>,
+    /// Until then, and no longer than [`TO_BOTS`], or the person scrolls.
+    pub(super) to_bots: std::rc::Rc<std::cell::Cell<Option<std::time::Instant>>>,
     key: Entity<TextField>,
     _key: Subscription,
     /// The bans were asked for.
@@ -260,6 +265,12 @@ impl VoiceScreen {
         let session = self.session.read(cx);
         let view = (session.connected_view()).filter(|_| session.viewed_address() == page.address);
         let shown = view.map_or_else(Vec::new, sections);
+        // A part this person may manage since the page opened.
+        let more = page.section == Section::Integrations
+            && view.is_some_and(|v| {
+                (page.webhooks.is_none() && webhooks::may_manage(v))
+                    || (page.bots.is_none() && bots::may_manage(v))
+            });
         let asks = page.section == Section::Bans
             && !page.bans_asked
             && view.is_some_and(|v| v.community.bans.is_none());
@@ -268,6 +279,9 @@ impl VoiceScreen {
                 Some(first) => self.show_section(*first, cx),
                 None => self.leave_server_settings(cx),
             }
+        } else if more {
+            self.show_integrations(cx);
+            cx.notify();
         } else if asks {
             session.request(Request::ListBans);
             if let Some(page) = &mut self.server_settings {
@@ -285,7 +299,7 @@ impl VoiceScreen {
         page.section = section;
         page.scroll.set_offset(Default::default());
         page.webhooks_watch = None;
-        page.to_bots.set(false);
+        page.to_bots.set(None);
         if section != Section::Integrations {
             page.leave_integrations(cx);
         }
@@ -363,14 +377,15 @@ impl VoiceScreen {
         let (scroll, wanted) = (page.scroll.clone(), page.to_bots.clone());
         let place = gpui::canvas(
             move |bounds, window, _| {
-                if !wanted.get() {
+                let Some(since) = wanted.get() else {
                     return;
-                }
+                };
                 let (view, mut to) = (scroll.bounds(), scroll.offset());
                 // Before the page was first drawn there is nothing to scroll.
                 let drawn = view.size.height > gpui::Pixels::ZERO;
                 if drawn {
-                    wanted.set(!settled);
+                    let done = settled || since.elapsed() >= TO_BOTS;
+                    wanted.set((!done).then_some(since));
                     to.y -= bounds.top() - view.top();
                     scroll.set_offset(to);
                 }
@@ -594,6 +609,7 @@ impl VoiceScreen {
             return div().into_any_element();
         };
         let (section, scroll) = (page.section, page.scroll.clone());
+        let [wheeled, pressed, typed] = std::array::from_fn(|_| page.to_bots.clone());
         let width = window.viewport_size().width;
         let pad = sp(match width < theme::scaled(1100., window) {
             true => 16.,
@@ -638,6 +654,8 @@ impl VoiceScreen {
                 .size_full()
                 .overflow_y_scroll()
                 .track_scroll(&scroll)
+                // The page is the person's as soon as they use it.
+                .on_scroll(move |_, _, _| wheeled.set(None))
                 .p(pad)
                 .child(column(body))
                 .into_any_element()
@@ -682,6 +700,8 @@ impl VoiceScreen {
                     .relative()
                     .flex_1()
                     .min_h_0()
+                    .capture_any_mouse_down(move |_, _, _| pressed.set(None))
+                    .capture_key_down(move |_, _, _| typed.set(None))
                     .child(body)
                     .when(section != Section::Roles || stacked, |d| {
                         d.child(Scrollbar::new("server-settings-bar", &scroll))
@@ -1252,6 +1272,76 @@ mod tests {
         // Nor does it open for them.
         open(&screen, Some(Section::Roles), cx);
         assert_eq!(at(&screen, cx), None);
+    }
+
+    #[gpui::test]
+    fn integrations_gains_what_the_person_may_now_manage(cx: &mut TestAppContext) {
+        let (screen, cx) = screen("server-settings-webhooks-bots", cx);
+        let may = |permission: &'static [&'static str]| {
+            move |view: &mut View| {
+                view.board.standing.admin = false;
+                view.board.standing.permissions =
+                    permission.iter().map(|p| p.to_string()).collect();
+            }
+        };
+        let parts = |screen: &Entity<VoiceScreen>, cx: &mut VisualTestContext| {
+            screen.read_with(cx, |s, _| {
+                let page = s.server_settings.as_ref().unwrap();
+                (page.webhooks.is_some(), page.bots.is_some())
+            })
+        };
+        for (first, before) in [("webhook.manage", (true, false)), (MANAGE, (false, true))] {
+            let first: &'static [&'static str] = match first {
+                MANAGE => &[MANAGE],
+                _ => &["webhook.manage"],
+            };
+            say(&screen, cx, may(first));
+            open(&screen, Some(Section::Integrations), cx);
+            assert_eq!(parts(&screen, cx), before);
+            say(&screen, cx, may(&["webhook.manage", MANAGE]));
+            assert_eq!(parts(&screen, cx), (true, true));
+        }
+    }
+
+    #[gpui::test]
+    fn the_bots_are_held_in_place_only_until_the_person_scrolls(cx: &mut TestAppContext) {
+        let (screen, cx) = screen("server-settings-webhooks-bots", cx);
+        let held = |screen: &Entity<VoiceScreen>, cx: &mut VisualTestContext| {
+            screen.read_with(cx, |s, _| {
+                s.server_settings.as_ref().unwrap().to_bots.get().is_some()
+            })
+        };
+        let start = |cx: &mut VisualTestContext| {
+            say(&screen, cx, |v| {
+                v.community.webhooks = None;
+                v.community.webhooks_refused = None;
+            });
+            screen.update_in(cx, |s, window, cx| s.open_bots(window, cx));
+            cx.run_until_parked();
+            screen.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        };
+        start(cx);
+        assert!(held(&screen, cx));
+        let page = screen.read_with(cx, |s, _| {
+            s.server_settings.as_ref().unwrap().scroll.bounds()
+        });
+        cx.simulate_event(gpui::ScrollEvent {
+            position: page.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(30.))),
+            ..Default::default()
+        });
+        assert!(!held(&screen, cx));
+        // Nor for long when the list doesn't come.
+        start(cx);
+        screen.update(cx, |s, cx| {
+            let page = s.server_settings.as_ref().unwrap();
+            let long_ago = std::time::Instant::now().checked_sub(TO_BOTS);
+            page.to_bots.set(long_ago);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(!held(&screen, cx));
     }
 
     #[gpui::test]

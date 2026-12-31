@@ -245,7 +245,7 @@ title, author, field names and footer are drawn as they came; its
 description and field values have formatting.
 
 Bots: `voice-bots` (the tag in chat, replies and Members, commands that were
-sent, and a person's words that only look like one), `voice-bot-card` and
+sent, one with a text that tries to look like another option, and a person's words that only look like one), `voice-bot-card` and
 `voice-bot-menu`, and `voice-bots-need-token` (the notice that a change ended
 some bots' tokens, over whatever page is open; `VoiceScreen::token_notice`).
 A bot's card is `profile_card::Person` with its `bot` set, and is never looked
@@ -257,7 +257,10 @@ option), `-wrong` (what is missing or can't be read), `-find` (someone to pick)
 and `-offline`. A message with `Message::command` is drawn from that record,
 never from its body, which a changed app can make say something else: use
 `command::plain(view, m)` wherever a message is put in words, and
-`command::editable(m)` before offering Edit.
+`command::editable(m)` before offering Edit. Texts in it are in quotes and
+cleaned of line breaks and direction marks, so that none looks like another
+option. `voice-command-again` is one whose connection dropped, with Send
+again (`PendingStatus::twice`).
 
 Server icons: `rail-icons` (icons and initials with every mark over them),
 `browse-icons`, `voice-bookmarks-icons`, and changing one in `server-icon`,

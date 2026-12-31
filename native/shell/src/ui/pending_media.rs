@@ -214,6 +214,7 @@ pub struct PendingStatus {
     stage: Stage,
     retry: Option<Action>,
     remove: Option<Action>,
+    twice: Option<&'static str>,
 }
 
 impl PendingStatus {
@@ -223,11 +224,19 @@ impl PendingStatus {
             stage: stage.clone(),
             retry: None,
             remove: None,
+            twice: None,
         }
     }
 
     pub fn on_retry(mut self, retry: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.retry = Some(Rc::new(retry));
+        self
+    }
+
+    /// It may have arrived all the same, and sending it again does
+    /// something twice: the words say so, beside Send again.
+    pub fn twice(mut self, words: &'static str) -> Self {
+        self.twice = Some(words);
         self
     }
 
@@ -261,6 +270,7 @@ impl RenderOnce for PendingStatus {
                 .into_any_element();
         };
         let said = match reason {
+            Some(reason) if self.twice.is_some() => reason,
             Some(reason) => format!("Couldn't send. {reason}"),
             None => "Couldn't send.".to_owned(),
         };
@@ -274,12 +284,17 @@ impl RenderOnce for PendingStatus {
                     .child(Icon::new("error").size(sp(14.)).color(theme::DANGER_TEXT))
                     .child(said),
             )
+            .children(self.twice)
             .when_some(self.retry, |d, retry| {
                 d.child(
                     div().debug_selector(|| "pending-retry".into()).child(
                         Link::new(
                             ElementId::NamedChild(Arc::new(id.clone()), "retry".into()),
-                            "Retry",
+                            if self.twice.is_some() {
+                                "Send again"
+                            } else {
+                                "Retry"
+                            },
                         )
                         .text_size(theme::TEXT_META)
                         .on_click(move |_, window, cx| retry(window, cx)),

@@ -43,8 +43,17 @@ pub(super) struct ChannelDraft {
     attempt: Option<(u64, u64)>,
     /// The message the server made of it, once Sent.
     sent_as: Option<u64>,
+    /// A command that failed and may have arrived all the same.
+    unsure: bool,
     /// Its link preview, ready or awaited.
     pub(super) preview: super::preview::DraftPreview,
+}
+
+#[cfg(test)]
+impl ChannelDraft {
+    pub(super) fn unsure(&self) -> bool {
+        self.unsure
+    }
 }
 
 /// Pending messages by server address and channel.
@@ -77,6 +86,23 @@ fn kind_of(path: &std::path::Path) -> (Option<MediaKind>, &'static str) {
 /// refused by the core anyway.
 const READ_LIMIT: u64 = 64 * 1024 * 1024;
 
+/// The core's word for a request that got no answer.
+pub(super) const LOST: &str = "The connection was lost.";
+/// A command that may have reached its bot, though nobody said so.
+const UNSURE: &str = "The connection dropped before the server confirmed this.";
+
+/// Why a row failed that may have been sent all the same. A message sent
+/// twice is only said twice; a command is done twice, and says so.
+fn unsure(out: &mut Outbox<u64, ChannelDraft>, key: u64, why: &str) {
+    let command = out.get(&key).is_some_and(|p| p.draft.command.is_some());
+    let why = if command { UNSURE } else { why };
+    if out.failed(&key, Some(why.into()))
+        && let Some(p) = out.get_mut(&key)
+    {
+        p.draft.unsure = command;
+    }
+}
+
 /// Moves one pending row by the core's word on its attempt: `server` is
 /// the connection now up to the server it was written for and what is sent
 /// on it, None without one.
@@ -91,9 +117,10 @@ fn follow(
         return;
     };
     let Some((connection, sends)) = server else {
-        out.failed(
-            &key,
-            Some("The connection to the server ended before it was sent.".into()),
+        unsure(
+            out,
+            key,
+            "The connection to the server ended before it was sent.",
         );
         return;
     };
@@ -111,15 +138,13 @@ fn follow(
                 p.draft.sent_as = Some(*id);
             }
         }
+        Some(Sending::Failed(why)) if why == LOST => unsure(out, key, why),
         Some(Sending::Failed(why)) => {
             out.failed(&key, Some(why.clone()));
         }
         // Not heard of on this connection: it went on one that dropped.
         None if on != connection => {
-            out.failed(
-                &key,
-                Some("The connection dropped before it was sent.".into()),
-            );
+            unsure(out, key, "The connection dropped before it was sent.");
         }
         None => {}
     }
@@ -230,6 +255,7 @@ impl Chat {
                 created_at: super::super::session::now_ms(),
                 attempt: None,
                 sent_as: None,
+                unsure: false,
                 preview,
             },
         );
@@ -366,6 +392,7 @@ impl Chat {
             };
             let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
             next.draft.attempt = Some((nonce, connection));
+            next.draft.unsure = false;
             let (key, draft) = (next.key, &next.draft);
             let post = Post {
                 nonce,
@@ -546,6 +573,7 @@ impl Chat {
             ));
         }
         let status = PendingStatus::new(("vpending-status", id as usize), &stage)
+            .when(draft.unsure, |s| s.twice("The bot may get this twice."))
             .on_retry({
                 let this = cx.entity().downgrade();
                 move |_, cx| {
@@ -581,7 +609,10 @@ impl Chat {
             .role(gpui::Role::ListItem)
             .aria_label(SharedString::from(format!(
                 "{author}: {}. {}",
-                draft.body,
+                match &draft.command {
+                    Some(command) => super::command::words(&view, command),
+                    None => draft.body.clone(),
+                },
                 crate::ui::pending_media::spoken(&stage)
             )))
             .relative()
@@ -696,6 +727,24 @@ impl Chat {
             .into_any_element()
     }
 
+    /// A command whose connection dropped before the server had it
+    /// (previews).
+    #[cfg(any(test, feature = "preview"))]
+    pub fn fixture_unsure(&mut self, cx: &mut Context<Self>) {
+        self.fixture_pending("/coin", None, Stage::Failed(Some(UNSURE.into())), cx);
+        let Some(place) = self.place() else { return };
+        let out = self.outbox.get_mut(&place);
+        for p in out.into_iter().flat_map(|out| out.items_mut()) {
+            p.draft.unsure = true;
+            p.draft.command = Some(Invocation {
+                bot: (1 << 52) + 20,
+                name: "coin".into(),
+                args: Vec::new(),
+            });
+        }
+        cx.notify();
+    }
+
     /// The preview's states: a pending message with a picture, at `stage`.
     pub fn fixture_pending(
         &mut self,
@@ -736,6 +785,7 @@ impl Chat {
                     .map_or_else(super::super::session::now_ms, |m| m.created_at + 60_000),
                 attempt: None,
                 sent_as: None,
+                unsure: false,
                 preview: Default::default(),
             },
         );
@@ -762,6 +812,7 @@ mod tests {
             created_at: 0,
             attempt,
             sent_as: None,
+            unsure: false,
             preview: Default::default(),
         }
     }

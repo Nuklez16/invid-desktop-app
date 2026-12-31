@@ -5,12 +5,15 @@
 //! changed app could make say something else.
 use super::*;
 use crate::theme::sp;
-use crate::ui::segmented::Segmented;
+use crate::ui::{Scrollbar, segmented::Segmented};
 use gpui::{EventEmitter, FocusHandle, KeyDownEvent, ScrollHandle};
 use invid_core::command::{
     Argument, ArgumentValue, BotCommands, CommandOption, Invocation, OptionKind, SlashCommand,
 };
 use invid_core::sidebar::Row;
+use std::cell::Cell;
+
+const CHANGED: &str = "This command has changed. Choose it again.";
 
 /// The most people, channels or roles listed for an option at once: typing
 /// finds the rest.
@@ -39,42 +42,84 @@ fn named(view: &View, value: &ArgumentValue) -> String {
     }
 }
 
-/// A command's record, to draw in place of the message's text. Only a text
-/// option can mention someone; those chosen from a list are named.
+/// An argument's text on one line, without what a changed app could put in
+/// it to look like more than one: breaks become a space, and characters that
+/// turn the direction of text or can't be seen go. The joiners stay: emoji
+/// and some scripts need them.
+fn clean(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\u{061C}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' => {}
+            '\u{2060}'..='\u{206F}' | '\u{FEFF}' => {}
+            '\u{2028}' | '\u{2029}' => out.push(' '),
+            c if c.is_control() => {
+                if !out.ends_with(' ') {
+                    out.push(' ');
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// A command's record, to draw in place of the message's text. The names of
+/// its options are bold, and texts are in quotes, so that no text can pass
+/// for another option. Only a text option can mention someone; those chosen
+/// from a list are named.
 pub(super) fn parts(
     view: &View,
     command: &Invocation,
     custom: &dyn Fn(&str) -> bool,
 ) -> Vec<lines::Part> {
-    let name = markup::Style {
+    let bold = markup::Style {
         bold: true,
         ..Default::default()
     };
-    let mut said = Vec::new();
+    let text = |text: String| vec![Piece::Text(text)];
+    let mut runs = vec![(bold, text(format!("/{}", command.name)))];
     for Argument { name, value } in &command.args {
-        said.push(Piece::Text(format!(" {name}: ")));
+        runs.push((bold, text(format!(" {name}:"))));
+        let mut said = text(" ".into());
         match value {
-            ArgumentValue::String(s) => said.extend(lines::pieces(s, custom)),
-            other => said.push(Piece::Text(named(view, other))),
+            ArgumentValue::String(s) => {
+                said.push(Piece::Text("\u{201C}".into()));
+                said.extend(lines::pieces(&clean(s), custom));
+                said.push(Piece::Text("\u{201D}".into()));
+            }
+            other => said.push(Piece::Text(clean(&named(view, other)))),
         }
-    }
-    let mut runs = vec![(name, vec![Piece::Text(format!("/{}", command.name))])];
-    if !said.is_empty() {
         runs.push((Default::default(), said));
     }
     vec![lines::Part::Inline { quote: false, runs }]
 }
 
-/// The same as plain words, for a reply's quote, a pin and Copy text.
+/// The same as plain words, for a reply's quote, a pin and Copy text. With
+/// nothing bold here, double quotes inside a text become single ones: it
+/// can't seem to end early.
 pub(in crate::screens::voice) fn words(view: &View, command: &Invocation) -> String {
-    let parts = parts(view, command, &|_| false);
-    lines::read_pieces(&parts)
-        .map(|piece| match piece {
-            Piece::Text(text) | Piece::Link { text, .. } => text.clone(),
-            Piece::Emoji { name, .. } => format!(":{name}:"),
-            mention => model::mention_text(view, mention).unwrap_or_default(),
-        })
-        .collect()
+    let mut out = format!("/{}", command.name);
+    for Argument { name, value } in &command.args {
+        let shown = match value {
+            ArgumentValue::String(s) => {
+                let said: String = (lines::pieces(&clean(s), &|_| false).iter())
+                    .map(|piece| match piece {
+                        Piece::Text(text) | Piece::Link { text, .. } => text.clone(),
+                        Piece::Emoji { name, .. } => format!(":{name}:"),
+                        mention => model::mention_text(view, mention).unwrap_or_default(),
+                    })
+                    .collect();
+                let double = [
+                    '"', '\u{201C}', '\u{201D}', '\u{201E}', '\u{201F}', '\u{FF02}',
+                ];
+                format!("\u{201C}{}\u{201D}", clean(&said).replace(double, "'"))
+            }
+            other => clean(&named(view, other)),
+        };
+        out.push_str(&format!(" {name}: {shown}"));
+    }
+    out
 }
 
 /// A message's text as plain words: a command's from its record.
@@ -287,6 +332,10 @@ impl Chat {
     ) {
         let key = &event.keystroke;
         if key.key != "tab" || key.modifiers.modified() {
+            return;
+        }
+        // An input method has Tab while it composes.
+        if self.composer.read(cx).buffer().composing() {
             return;
         }
         if let Some(at) = self.slash.as_ref().map(|s| s.chosen) {
@@ -552,9 +601,10 @@ enum Input {
         field: Entity<TextField>,
         chosen: Option<Choice>,
         open: bool,
-        /// The row the arrow keys are on; none until something is typed, so
-        /// that Enter in an empty field sends.
-        active: Option<usize>,
+        /// What the arrow keys are on, not its row: the list changes under
+        /// it as people come and go. None until something is typed, so that
+        /// Enter in an empty field sends.
+        active: Option<ArgumentValue>,
         scroll: ScrollHandle,
     },
 }
@@ -580,6 +630,9 @@ pub(super) struct CommandForm {
     scroll: ScrollHandle,
     /// How high the options may be.
     room: gpui::Rems,
+    /// Whether they are higher than that, and how many aren't wholly in
+    /// sight below, as last drawn.
+    below: Rc<Cell<(bool, usize)>>,
 }
 
 impl EventEmitter<CommandEvent> for CommandForm {}
@@ -611,6 +664,7 @@ impl CommandForm {
             send: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             room: sp(200.),
+            below: Default::default(),
         }
     }
 
@@ -664,6 +718,7 @@ impl CommandForm {
             FieldEvent::Blurred => self.open_list(i, false),
             FieldEvent::Changed => {
                 self.refused = None;
+                let first = self.choices(i, cx).into_iter().next().map(|c| c.value);
                 if let Input::Pick {
                     field,
                     chosen,
@@ -677,7 +732,7 @@ impl CommandForm {
                     if chosen.as_ref().is_none_or(|c| c.name != text) {
                         *chosen = None;
                         *open = true;
-                        *active = (!text.trim().is_empty()).then_some(0);
+                        *active = first.filter(|_| !text.trim().is_empty());
                     }
                 }
             }
@@ -725,7 +780,19 @@ impl CommandForm {
                     let _ = this.update(cx, |_, cx| cx.emit(CommandEvent::Cancel));
                 });
             }
-            FieldKey::Escape => self.open_list(i, false),
+            FieldKey::Escape => {
+                window.defer(cx, move |_, cx| {
+                    let _ = this.update(cx, |form, cx| {
+                        // A list with nobody in it isn't seen: nothing to
+                        // close but the command.
+                        match form.choices(i, cx).is_empty() {
+                            true => cx.emit(CommandEvent::Cancel),
+                            false => form.open_list(i, false),
+                        }
+                        cx.notify();
+                    });
+                });
+            }
             FieldKey::Up | FieldKey::Down => {
                 window.defer(cx, move |_, cx| {
                     let _ = this.update(cx, |form, cx| form.step(i, key == FieldKey::Down, cx));
@@ -733,14 +800,14 @@ impl CommandForm {
             }
             FieldKey::Enter => {
                 let Input::Pick {
-                    active: Some(at), ..
+                    active: Some(on), ..
                 } = &self.fields[i].input
                 else {
                     return false;
                 };
-                let at = *at;
+                let on = on.clone();
                 window.defer(cx, move |window, cx| {
-                    let _ = this.update(cx, |form, cx| form.pick(i, at, window, cx));
+                    let _ = this.update(cx, |form, cx| form.pick(i, &on, window, cx));
                 });
             }
             FieldKey::ShiftEnter => return false,
@@ -750,27 +817,36 @@ impl CommandForm {
     }
 
     fn step(&mut self, i: usize, down: bool, cx: &mut Context<Self>) {
-        let n = self.choices(i, cx).len();
+        let found = self.choices(i, cx);
+        let n = found.len();
         if let Input::Pick { active, scroll, .. } = &mut self.fields[i].input
             && n > 0
         {
-            let at = match (*active, down) {
+            let was = (active.as_ref()).and_then(|on| found.iter().position(|c| c.value == *on));
+            let at = match (was, down) {
                 (None, true) => 0,
                 (None, false) => n - 1,
                 (Some(at), true) => (at + 1) % n,
-                (Some(at), false) => (at.min(n) + n - 1) % n,
+                (Some(at), false) => (at + n - 1) % n,
             };
-            *active = Some(at);
+            *active = Some(found[at].value.clone());
             scroll.scroll_to_item(at);
             cx.notify();
         }
     }
 
     /// One of the list was chosen for option `i`: on to the next empty one.
-    fn pick(&mut self, i: usize, at: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let picked = self.choices(i, cx).into_iter().nth(at);
+    fn pick(
+        &mut self,
+        i: usize,
+        value: &ArgumentValue,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let picked = (self.choices(i, cx).into_iter()).find(|c| c.value == *value);
         let Some(picked) = picked else {
-            // Nothing by that name: said under the field.
+            // Gone from the list meanwhile, and nobody takes its place
+            // unasked: said under the field.
             self.tried = true;
             cx.notify();
             return;
@@ -930,16 +1006,44 @@ impl CommandForm {
             name: self.command.name.clone(),
             args,
         };
-        let fits = (self.view(cx).and_then(|v| self.current(v))).map(|now| command.fits(now));
+        let now = self.view(cx).and_then(|v| self.current(v));
+        let changed = now.is_some_and(|now| now.options != self.command.options);
+        let fits = now.map(|now| command.fits(now));
         match fits {
             Some(Ok(())) => cx.emit(CommandEvent::Send(command)),
-            Some(Err(why)) => self.refused = Some(why),
+            // What it needs isn't on screen when the bot changed it.
+            Some(Err(why)) => self.refused = Some(if changed { CHANGED } else { why }),
             None => {}
         }
     }
 
     pub(super) fn set_room(&mut self, room: gpui::Rems) {
         self.room = room;
+    }
+
+    /// Finds how many options are out of sight below, once they are placed,
+    /// and draws again when that has changed.
+    fn measure(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (this, scroll) = (cx.weak_entity(), self.scroll.clone());
+        let (was, n) = (self.below.clone(), self.fields.len());
+        gpui::canvas(
+            move |_, window, _| {
+                let end = scroll.bounds().bottom() - scroll.offset().y + gpui::px(1.);
+                let hidden = (0..n)
+                    .filter_map(|i| scroll.bounds_for_item(i))
+                    .filter(|b| b.bottom() > end)
+                    .count();
+                let now = (scroll.max_offset().y > gpui::px(0.), hidden);
+                if was.replace(now) != now {
+                    window.on_next_frame(move |_, cx| {
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_0()
     }
 
     fn header(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -993,7 +1097,7 @@ impl CommandForm {
                 active,
                 scroll,
                 ..
-            } => self.finder(i, field, *open, *active, scroll, cx),
+            } => self.finder(i, field, *open, active.as_ref(), scroll, cx),
         };
         div()
             .flex()
@@ -1056,9 +1160,6 @@ impl CommandForm {
         let this = cx.entity().downgrade();
         let needed = if option.required { ", required" } else { "" };
         div()
-            .id(("vcommand-truths", i))
-            .role(gpui::Role::RadioGroup)
-            .aria_label(format!("{}, {}{needed}", option.name, option.description))
             .w(sp(if option.required { 140. } else { 220. }))
             .child(
                 Segmented::new(
@@ -1066,6 +1167,7 @@ impl CommandForm {
                     choices.iter().map(|(words, _)| *words),
                     at.unwrap_or(usize::MAX),
                 )
+                .label(format!("{}, {}{needed}", option.name, option.description))
                 .on_change(move |to, _, cx| {
                     let _ = this.update(cx, |form, cx| {
                         form.fields[i].input = Input::Truth(choices[to].1);
@@ -1083,7 +1185,7 @@ impl CommandForm {
         i: usize,
         field: &Entity<TextField>,
         open: bool,
-        active: Option<usize>,
+        active: Option<&ArgumentValue>,
         scroll: &ScrollHandle,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1095,7 +1197,8 @@ impl CommandForm {
         let this = cx.entity().downgrade();
         let rows: Vec<AnyElement> = (found.iter().enumerate())
             .map(|(at, c)| {
-                let on = active == Some(at);
+                let on = active == Some(&c.value);
+                let (over_it, value) = (c.value.clone(), c.value.clone());
                 div()
                     .id(("vcommand-choice", at))
                     .debug_selector(move || format!("vcommand-choice-{at}"))
@@ -1121,11 +1224,13 @@ impl CommandForm {
                     .children(Tag::for_author(c.kind))
                     .on_hover(cx.listener(move |form, over: &bool, _, cx| {
                         if *over && let Input::Pick { active, .. } = &mut form.fields[i].input {
-                            *active = Some(at);
+                            *active = Some(over_it.clone());
                             cx.notify();
                         }
                     }))
-                    .on_click(cx.listener(move |form, _, window, cx| form.pick(i, at, window, cx)))
+                    .on_click(
+                        cx.listener(move |form, _, window, cx| form.pick(i, &value, window, cx)),
+                    )
                     .into_any_element()
             })
             .collect();
@@ -1141,6 +1246,7 @@ impl CommandForm {
             },
         )
         .block()
+        .beside_players()
         .placement(Placement::AboveStart)
         .content(
             popover_surface()
@@ -1161,6 +1267,26 @@ impl CommandForm {
         )
         .into_any_element()
     }
+}
+
+/// That the form goes on below what shows of it.
+fn more_below(n: usize) -> AnyElement {
+    let words = match n {
+        1 => "1 more option below".to_owned(),
+        n => format!("{n} more options below"),
+    };
+    div()
+        .id("vcommand-more")
+        .debug_selector(|| "vcommand-more".into())
+        .role(gpui::Role::Label)
+        .aria_label(words.clone())
+        .flex()
+        .items_center()
+        .gap(sp(4.))
+        .text_color(theme::TEXT_2)
+        .child(Icon::new("expand_more").size(sp(16.)).color(theme::TEXT_2))
+        .child(words)
+        .into_any_element()
 }
 
 /// What a text or number option is given, or why it can't be that.
@@ -1242,6 +1368,7 @@ fn choices(view: &View, kind: OptionKind, typed: &str) -> Vec<Choice> {
 
 impl Render for CommandForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (over, below) = self.below.get();
         let offline = (self.view(cx)).is_some_and(|v| !v.online(self.bot));
         let barred = self.barred(cx);
         let wrong = barred.or(self.refused);
@@ -1287,14 +1414,22 @@ impl Render for CommandForm {
             .when(!rows.is_empty(), |d| {
                 d.child(
                     div()
-                        .id("vcommand-options")
-                        .flex()
-                        .flex_col()
-                        .gap(sp(10.))
-                        .max_h(self.room)
-                        .overflow_y_scroll()
-                        .track_scroll(&self.scroll)
-                        .children(rows),
+                        .relative()
+                        .child(
+                            div()
+                                .id("vcommand-options")
+                                .flex()
+                                .flex_col()
+                                .gap(sp(10.))
+                                .max_h(self.room)
+                                // Beside the fields, not over them.
+                                .when(over, |d| d.pr(sp(12.)))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.scroll)
+                                .children(rows),
+                        )
+                        .child(self.measure(cx))
+                        .child(Scrollbar::new("vcommand-options-bar", &self.scroll)),
                 )
             })
             .child(
@@ -1307,6 +1442,7 @@ impl Render for CommandForm {
                             .flex_1()
                             .min_w_0()
                             .text_size(theme::TEXT_META)
+                            .children((below > 0).then(|| more_below(below)))
                             .children(note),
                     )
                     .child(
@@ -1521,6 +1657,7 @@ mod tests {
             }
             m.mine = true;
             assert_eq!(plain(view, &m), "/roll for: @ben sides: 20");
+            assert!(m.command.is_some());
             assert!(!editable(&m));
             m.command = None;
             assert_eq!(plain(view, &m), "/roll for:@eve sides:2");
@@ -1549,5 +1686,322 @@ mod tests {
         });
         press("up", cx);
         chat.read_with(cx, |c, _| assert_eq!(c.write, Write::Edit(expect)));
+    }
+
+    /// Fills in /roll up to the person it is for, with `typed` there.
+    fn roll_for(typed: &str, cx: &mut VisualTestContext) {
+        cx.simulate_input("/roll");
+        press("enter", cx);
+        cx.simulate_input("20");
+        press("tab", cx);
+        cx.simulate_input(typed);
+        cx.run_until_parked();
+    }
+
+    fn change_member(chat: &Entity<Chat>, cx: &mut VisualTestContext, id: u64, name: Option<&str>) {
+        view(chat, cx, |v| {
+            let mut members = (*v.members).clone();
+            members.retain(|m| m.id != id);
+            members.extend(name.map(|name| fixtures::member(id, name, None)));
+            v.members = members.into();
+        });
+    }
+
+    #[gpui::test]
+    fn a_text_cannot_pass_for_another_option(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        chat.read_with(cx, |c, cx| {
+            let view = c.session.read(cx).connected_view().unwrap();
+            let say = |text: &str| Invocation {
+                bot: 1 << 52,
+                name: "say".into(),
+                args: vec![Argument {
+                    name: "text".into(),
+                    value: ArgumentValue::String(text.into()),
+                }],
+            };
+            let sly = say("spam who: @eve");
+            assert_eq!(
+                words(view, &sly),
+                "/say text: \u{201C}spam who: @eve\u{201D}"
+            );
+            let [lines::Part::Inline { runs, .. }] = &parts(view, &sly, &|_| false)[..] else {
+                panic!("one paragraph");
+            };
+            // Only what the command itself names is bold.
+            let bold: String = (runs.iter().filter(|(style, _)| style.bold))
+                .flat_map(|(_, pieces)| pieces)
+                .map(|p| match p {
+                    Piece::Text(t) => t.as_str(),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(bold, "/say text:");
+            // Nor ends its quotes, its line or its direction.
+            let odd = "a\u{201D} who: \"x\r\n\u{202E}b\u{2067}\u{2028}c\u{200B}";
+            let shown = words(view, &say(odd));
+            assert_eq!(shown, "/say text: \u{201C}a' who: 'x b c\u{201D}");
+            let drawn: String = lines::read_pieces(&parts(view, &say(odd), &|_| false))
+                .map(|p| match p {
+                    Piece::Text(t) => t.clone(),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert!(!drawn.contains(['\n', '\r', '\u{202E}', '\u{2067}', '\u{2028}']));
+            // An emoji of several people stays one.
+            assert_eq!(clean("👩\u{200D}🚀"), "👩\u{200D}🚀");
+        });
+    }
+
+    #[gpui::test]
+    fn the_highlight_stays_on_whom_it_was(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        roll_for("a", cx);
+        // Someone comes in above the one highlighted.
+        change_member(&chat, cx, 40, Some("aaron"));
+        let form = chat.read_with(cx, |c, _| c.form().unwrap());
+        form.read_with(cx, |f, cx| {
+            let names: Vec<_> = f.choices(1, cx).into_iter().map(|c| c.name).collect();
+            assert_eq!(names[..2], ["aaron", "ana"]);
+        });
+        press("enter", cx);
+        press("enter", cx);
+        let went = invoked(&chat, cx);
+        assert_eq!(
+            went[0].1.arg("for"),
+            Some(&ArgumentValue::User(fixtures::ANA))
+        );
+        // It arrived: the next one needn't wait for it.
+        let nonce = went[0].0.nonce;
+        view(&chat, cx, |v| {
+            Arc::make_mut(&mut v.text.sends).insert(nonce, invid_core::text::Sending::Sent(900));
+        });
+        // The one highlighted leaves: Enter takes nobody else.
+        roll_for("aa", cx);
+        change_member(&chat, cx, 40, Some("bo"));
+        change_member(&chat, cx, 41, Some("aamir"));
+        press("enter", cx);
+        assert_eq!(invoked(&chat, cx).len(), 1);
+        assert!(cx.debug_bounds("vcommand-error-1").is_some());
+        press("down", cx);
+        press("enter", cx);
+        press("enter", cx);
+        assert_eq!(
+            invoked(&chat, cx)[1].1.arg("for"),
+            Some(&ArgumentValue::User(41))
+        );
+    }
+
+    #[gpui::test]
+    fn escape_closes_a_list_seen_and_gives_up_past_one_that_is_not(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        roll_for("ev", cx);
+        press("escape", cx);
+        assert!(cx.debug_bounds("vcommand-choices").is_none());
+        assert!(cx.debug_bounds("vcommand").is_some());
+        press("escape", cx);
+        assert!(cx.debug_bounds("vcommand").is_none());
+        roll_for("nobody", cx);
+        assert!(cx.debug_bounds("vcommand-choices").is_none());
+        press("escape", cx);
+        chat.read_with(cx, |c, _| assert!(c.forms.is_empty()));
+    }
+
+    #[gpui::test]
+    fn a_file_attached_closes_the_picker(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        cx.simulate_input("/ro");
+        assert!(!listed(&chat, cx).is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "a").unwrap();
+        let item = gpui::ClipboardItem {
+            entries: vec![gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                vec![path].into(),
+            ))],
+        };
+        assert!(chat.update(cx, |c, cx| c.paste(&item, cx)));
+        cx.run_until_parked();
+        assert!(listed(&chat, cx).is_empty());
+        // Enter would send the file with the words, not ask a bot.
+        assert!(cx.debug_bounds("vslash").is_none());
+        chat.update(cx, |c, cx| {
+            c.files.clear();
+            c.update_slash(cx);
+        });
+        assert!(!listed(&chat, cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_form_waits_for_an_edit_and_for_its_channel(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        cx.simulate_input("/roll");
+        press("enter", cx);
+        cx.simulate_input("2");
+        // An edit has the box meanwhile.
+        chat.update_in(cx, |c, window, cx| {
+            let mine = c.messages.iter().rev().find(|m| editable(m)).cloned();
+            c.edit(&mine.unwrap(), window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("vcommand").is_none());
+        press("escape", cx);
+        assert!(cx.debug_bounds("vcommand").is_some());
+        // And the keyboard is back in the form.
+        press("end", cx);
+        cx.simulate_input("0");
+        let sides = |chat: &Entity<Chat>, cx: &mut VisualTestContext| {
+            chat.read_with(cx, |c, cx| c.form().map(|f| f.read(cx).value(0, cx)))
+        };
+        assert_eq!(sides(&chat, cx), Some(Ok(Some(ArgumentValue::Integer(20)))));
+        // Another channel has a box of its own, and this one its form.
+        view(&chat, cx, |v| v.text.channel = Some("gaming".into()));
+        assert_eq!(sides(&chat, cx), None);
+        view(&chat, cx, |v| v.text.channel = Some("lobby".into()));
+        assert_eq!(sides(&chat, cx), Some(Ok(Some(ArgumentValue::Integer(20)))));
+        // What it is sent as a reply to.
+        chat.update_in(cx, |c, window, cx| c.reply(91, window, cx));
+        cx.run_until_parked();
+        press("enter", cx);
+        let went = invoked(&chat, cx);
+        assert_eq!((went.len(), went[0].0.reply), (1, Some(91)));
+        chat.read_with(cx, |c, _| assert_eq!(c.write, Write::New));
+    }
+
+    #[gpui::test]
+    fn a_command_goes_to_the_thread_it_was_filled_in_for(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        view(&chat, cx, |v| {
+            v.text.parent = v.text.channel.replace("thread-0".into());
+            v.text.thread = serde_json::from_value(serde_json::json!({
+                "id": "thread-0", "name": "Raid plans", "kind": "thread",
+                "parentId": "lobby", "originId": null, "creatorId": 1,
+                "count": 1, "locked": false, "archived": false
+            }))
+            .ok();
+            assert!(v.text.thread.is_some());
+        });
+        cx.simulate_input("/coin");
+        press("enter", cx);
+        press("enter", cx);
+        let went = invoked(&chat, cx);
+        assert_eq!((went.len(), went[0].0.channel.as_str()), (1, "thread-0"));
+    }
+
+    #[gpui::test]
+    fn a_command_changed_meanwhile_is_not_sent(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        cx.simulate_input("/coin");
+        press("enter", cx);
+        // It needs something now that the form doesn't have.
+        view(&chat, cx, |v| {
+            let mut bots = (*v.community.commands).clone();
+            let commands = bots.iter_mut().flat_map(|b| &mut b.commands);
+            for c in commands.filter(|c| c.name == "coin") {
+                c.options.push(CommandOption {
+                    name: "times".into(),
+                    description: "How often".into(),
+                    kind: OptionKind::Integer,
+                    required: true,
+                });
+            }
+            v.community.commands = bots.into();
+        });
+        press("enter", cx);
+        assert!(invoked(&chat, cx).is_empty());
+        let form = chat.read_with(cx, |c, _| c.form().unwrap());
+        form.read_with(cx, |f, _| assert_eq!(f.refused, Some(CHANGED)));
+    }
+
+    #[gpui::test]
+    fn a_command_that_may_have_arrived_says_so_before_it_goes_again(cx: &mut TestAppContext) {
+        use crate::outbox::Stage;
+        use invid_core::text::Sending;
+        let (chat, cx) = open(cx);
+        let coin = |cx: &mut VisualTestContext| {
+            cx.simulate_input("/coin");
+            press("enter", cx);
+            press("enter", cx);
+        };
+        let heard = |chat: &Entity<Chat>, nonce, now, cx: &mut VisualTestContext| {
+            view(chat, cx, |v| {
+                Arc::make_mut(&mut v.text.sends).insert(nonce, now);
+            })
+        };
+        let row = |chat: &Entity<Chat>, cx: &mut VisualTestContext| {
+            chat.read_with(cx, |c, _| {
+                let p = c.pending_here()?.items().first()?;
+                Some((p.stage.clone(), p.draft.unsure()))
+            })
+        };
+        // Refused: it can go again without a word.
+        coin(cx);
+        let nonce = invoked(&chat, cx)[0].0.nonce;
+        heard(&chat, nonce, Sending::Failed("Slow down.".into()), cx);
+        assert_eq!(
+            row(&chat, cx),
+            Some((Stage::Failed(Some("Slow down.".into())), false))
+        );
+        // Lost: the bot may have it.
+        let retry = cx.debug_bounds("pending-retry").expect("Retry");
+        cx.simulate_click(retry.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        let nonce = invoked(&chat, cx)[1].0.nonce;
+        heard(&chat, nonce, Sending::Failed(pending::LOST.into()), cx);
+        let (stage, unsure) = row(&chat, cx).unwrap();
+        assert!(matches!(stage, Stage::Failed(Some(_))) && unsure);
+        // And it had: the late answer settles it, and nothing goes twice.
+        heard(&chat, nonce, Sending::Sent(900), cx);
+        assert!(matches!(row(&chat, cx), None | Some((Stage::Sent, _))));
+        assert_eq!(invoked(&chat, cx).len(), 2);
+    }
+
+    #[gpui::test]
+    fn a_long_form_says_there_is_more(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        cx.simulate_resize(gpui::size(gpui::px(940.), gpui::px(600.)));
+        cx.simulate_input("/remind");
+        press("enter", cx);
+        let again = |cx: &mut VisualTestContext| {
+            chat.update(cx, |c, cx| {
+                c.form().unwrap().update(cx, |_, cx| cx.notify())
+            });
+            cx.run_until_parked();
+        };
+        again(cx);
+        assert!(cx.debug_bounds("vcommand-more").is_some());
+        let form = chat.read_with(cx, |c, _| c.form().unwrap());
+        form.read_with(cx, |f, _| assert!(f.below.get().1 >= 3));
+        // Not once the last is in sight.
+        form.update_in(cx, |f, window, cx| f.focus(5, window, cx));
+        again(cx);
+        again(cx);
+        form.read_with(cx, |f, _| assert_eq!(f.below.get(), (true, 0)));
+        assert!(cx.debug_bounds("vcommand-more").is_none());
+    }
+
+    #[gpui::test]
+    fn the_lists_leave_a_player_in_place(cx: &mut TestAppContext) {
+        let (_, cx) = open(cx);
+        let hides = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| crate::ui::layers::others_open(window, cx, None))
+        };
+        let covers = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let id = window.window_handle().window_id();
+                (crate::ui::cover::covers(id, cx).iter())
+                    .map(|c| c.bounds)
+                    .collect::<Vec<_>>()
+            })
+        };
+        cx.simulate_input("/ro");
+        let list = cx.debug_bounds("vslash").unwrap();
+        assert!(!hides(cx) && covers(cx).contains(&list), "{list:?}");
+        press("enter", cx);
+        cx.simulate_input("20");
+        press("tab", cx);
+        cx.simulate_input("e");
+        let list = cx.debug_bounds("vcommand-choices").unwrap();
+        assert!(!hides(cx) && covers(cx).contains(&list), "{list:?}");
     }
 }

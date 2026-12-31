@@ -143,8 +143,8 @@ impl Live {
         let any = view.members.iter().any(|m| bot(m.kind))
             || (view.community.known.iter().flatten()).any(|k| bot(k.kind));
         if any && view.community.bots.is_none() && super::super::bots::may_manage(view) {
-            self.listed_bots = true;
-            self.send(Command::Community(Request::ListBots));
+            // Asked again later when the connection couldn't take it.
+            self.listed_bots = self.send(Command::Community(Request::ListBots));
         }
     }
 

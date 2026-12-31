@@ -1,6 +1,6 @@
 # Bots and their commands in the app
 
-A bot is a program that takes part in a voice server as a member. This guide is about what you see of bots in Invid Desktop, how to ask one for something, and how to manage them. It needs Voice Server 1.14.0 or later.
+A bot is a program that takes part in a voice server as a member. This guide is about what you see of bots in Invid Desktop, how to ask one for something, and how to manage them. To run a bot of your own, see [Bots](bots.md). It needs Voice Server 1.14.0 or later.
 
 ## Telling a bot from a person
 
@@ -14,7 +14,7 @@ A bot reads every channel its roles let it see, and so can whoever runs it.
 
 1. Type `/` in an empty message box. The commands of the server's bots are listed, each bot's under its name. Type more to narrow the list.
 2. Pick one with the arrow keys and Enter or Tab, or choose it with the mouse.
-3. Fill in its options. Those the command needs come first; the others say **Optional**. For a person, channel or role, type part of the name and pick from the list.
+3. Fill in its options. Those the command needs come first; the others say **Optional**. For a person, channel or role, type part of the name and pick from the list. If more options are below what fits, a line beside **Send** says how many.
 4. Press Enter or **Send**. Escape gives the command up.
 
 You need the **Use bot commands** permission in the channel. Without it, or if no bot has a command that starts with what you typed, `/` is ordinary text. It is also ordinary text in direct messages, while you edit a message, and when files are attached.
@@ -25,11 +25,12 @@ A bot that is offline still shows its commands, dimmed. You can send one, but th
 
 ## What others see
 
-A command shows as a message with its options and, under it, "Used /roll from Dice". The app shows what was really asked, from the signed command, and not the words sent along with it. A message without that line only looks like a command.
+A command shows as a message with its options and, under it, "Used /roll from Dice". The app shows what was really asked, from the signed command, and not the words sent along with it. The names of its options are bold and texts are in quotes, so a text can't pass for another option. A message without the "Used" line only looks like a command.
 
 - Everyone who can read the channel can read the command.
 - A text option can mention people, as a message can, if you may mention them. Picking someone for an option doesn't mention them.
 - A command can't be edited. Delete it and send another.
+- If the connection drops while a command is on its way, the app can't tell whether it arrived. **Send again** then warns that the bot may get it twice.
 - Older versions of the app and the phone app show a command as its plain words, and a bot as an ordinary member.
 
 ## Managing bots

@@ -172,6 +172,8 @@ pub(super) struct Pick {
     pub(super) label: String,
     pub(super) insert: String,
     pub(super) icon: PickIcon,
+    /// Whether it is a bot.
+    pub(super) kind: AuthorKind,
 }
 
 #[derive(Clone, Debug)]
@@ -189,6 +191,7 @@ impl Pick {
             label,
             insert,
             icon: PickIcon::None,
+            kind: AuthorKind::Person,
         }
     }
 }
@@ -1274,7 +1277,10 @@ impl Chat {
                 .members
                 .iter()
                 .filter(|m| model::mention_matches(m, &word))
-                .map(|m| Pick::plain(model::mention_label(m), format!("<@{}> ", m.id)))
+                .map(|m| Pick {
+                    kind: m.kind,
+                    ..Pick::plain(model::mention_label(m), format!("<@{}> ", m.id))
+                })
                 .take(8)
                 .collect();
             for r in &view.community.roles {
@@ -1315,6 +1321,7 @@ impl Chat {
                         label: format!(":{name}:"),
                         insert: format!(":{name}: "),
                         icon,
+                        kind: AuthorKind::Person,
                     }
                 })
                 .collect();
@@ -1780,6 +1787,7 @@ impl Chat {
                         chat.files.push(p);
                     }
                 }
+                chat.update_slash(cx);
                 cx.notify();
             });
         })
@@ -1822,6 +1830,10 @@ impl Chat {
             );
         }
         self.files.extend(found.into_iter().take(room));
+        // A command takes no files. The box is busy with the paste.
+        if !self.files.is_empty() {
+            self.slash = None;
+        }
         cx.notify();
         true
     }
@@ -4645,7 +4657,7 @@ impl Chat {
                     div()
                         .id(("vpick", i))
                         .role(gpui::Role::ListBoxOption)
-                        .aria_label(SharedString::from(pick.label.clone()))
+                        .aria_label(crate::ui::tag::spoken(&pick.label, pick.kind))
                         .flex()
                         .items_center()
                         .gap(theme::sp(8.))
@@ -4666,6 +4678,7 @@ impl Chat {
                                 .child(i)
                         }))
                         .child(div().min_w_0().truncate().child(pick.label.clone()))
+                        .children(crate::ui::tag::Tag::for_author(pick.kind))
                         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                             if *hovered && let Some((_, chosen)) = &mut this.picker {
                                 *chosen = i;
@@ -4734,6 +4747,7 @@ impl Chat {
                                     if i < this.files.len() {
                                         this.files.remove(i);
                                     }
+                                    this.update_slash(cx);
                                     cx.notify();
                                 })),
                         ),
@@ -4752,6 +4766,14 @@ impl Chat {
         self.composer
             .update(cx, |f, cx| f.set_max_height(theme::sp(text), cx));
         if let Some(form) = &form {
+            // The box is out of sight under it, as when an edit ended: the
+            // keyboard goes to the form.
+            if self.composer.focus_handle(cx).is_focused(window) {
+                let form = form.downgrade();
+                window.defer(cx, move |window, cx| {
+                    let _ = form.update(cx, |f, cx| f.focus_first(window, cx));
+                });
+            }
             // Its options have more room than text would: the chat gives way
             // while it is filled in, down to a few lines.
             let strip = if mode.is_some() { 30. } else { 0. };
@@ -4941,6 +4963,7 @@ impl Chat {
                     let _ = this.update(cx, |chat, cx| chat.close_slash(cx));
                 })
                 .block()
+                .beside_players()
                 .placement(Placement::AboveStart);
                 match slash {
                     Some(list) => popover.content(list),
