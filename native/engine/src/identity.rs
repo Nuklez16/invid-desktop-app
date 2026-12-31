@@ -82,17 +82,19 @@ mod protected {
             return Err("invalid device".into());
         }
         let mut domain = format!("invid-device-v1:{device}").into_bytes();
-        (protection.protect(data, &mut domain, seal)).map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
-            if error.kind() == std::io::ErrorKind::NotConnected {
-                NoKeyring.into()
-            } else if error.kind() == std::io::ErrorKind::PermissionDenied {
-                KeyringLocked.into()
-            } else if seal {
-                error.into()
-            } else {
-                Unprotected.into()
-            }
-        })
+        (protection.protect(data, &mut domain, seal)).map_err(
+            |error| -> Box<dyn std::error::Error + Send + Sync> {
+                if error.kind() == std::io::ErrorKind::NotConnected {
+                    NoKeyring.into()
+                } else if error.kind() == std::io::ErrorKind::PermissionDenied {
+                    KeyringLocked.into()
+                } else if seal {
+                    error.into()
+                } else {
+                    Unprotected.into()
+                }
+            },
+        )
     }
     fn open(protection: &Protection, v: &Value) -> Result<Zeroizing<Vec<u8>>> {
         let bytes = protect(
