@@ -207,6 +207,7 @@ impl Desk {
             return Err(Refusal::invalid("That is a category, not a channel."));
         }
         let nonce = self.next();
+        let at = channel.clone();
         let post = Post {
             nonce,
             channel,
@@ -217,12 +218,22 @@ impl Desk {
             preview: None,
         };
         self.send(Command::Post(post)).await?;
-        self.until(session, SEND, |v| match v.text.sends.get(&nonce)? {
-            Sending::Sent(id) => Some(Ok(*id)),
-            Sending::Failed(why) => Some(Err(Refusal::said(why))),
-            _ => None,
-        })
-        .await?
+        let id = self
+            .until(session, SEND, |v| match v.text.sends.get(&nonce)? {
+                Sending::Sent(id) => Some(Ok(*id)),
+                Sending::Failed(why) => Some(Err(Refusal::said(why))),
+                _ => None,
+            })
+            .await??;
+        // The core says so a moment before an open channel has the message,
+        // which couldn't be edited until then. It is sent all the same.
+        let there = |v: &View| {
+            let t = &v.text;
+            (t.channel.as_deref() != Some(&*at) || t.messages.iter().any(|m| m.id == id))
+                .then_some(())
+        };
+        let _ = self.until(session, Duration::from_secs(2), there).await;
+        Ok(id)
     }
 
     /// Deletes, pins or reacts. A message's number is enough for the server,

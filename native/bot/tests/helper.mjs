@@ -187,6 +187,13 @@ const steps = [
       [["/ping", "ok"], ["Pong, [as asked](https://example.com/)", "ok"], ["/ping", "ok"]]);
     assert.equal((await good("GET", `/channels/${channel}/messages/${sent.id}`)).edited, true);
     assert.equal((await ask("GET", "/channels/nowhere/messages")).status, 404);
+    // Changed the moment it is sent, in the channel that is open.
+    await good("GET", `/channels/${channel}/messages?limit=1`);
+    for (let n = 0; n < 4; n++) {
+      const quick = await good("POST", `/channels/${channel}/messages`, { content: "quick" });
+      await good("PATCH", `/channels/${channel}/messages/${quick.id}`, { content: "quicker" });
+      await good("DELETE", `/channels/${channel}/messages/${quick.id}`);
+    }
     return "second";
   }],
   ["Edited", async (_, said) => {

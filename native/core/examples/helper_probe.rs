@@ -130,7 +130,18 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     open(&mut admin, talk).await?;
     let first = say(&mut admin, 4, talk, "before").await?;
     let edit = Command::WriteText(talk.clone(), "after".into(), Write::Edit(first));
+    // "Sent" may be told just before the message is there to be edited.
+    let there = |v: &View| shown(v, "before").is_some();
+    admin.until("the message", 20, there).await?;
+    let before = admin.view.text.completed;
     admin.feed.voice(edit);
+    admin
+        .until("the edit", 60, |v| {
+            v.text.completed != before && !v.text.sending
+        })
+        .await?;
+    let t = &admin.view.text;
+    assert!(t.write_ok, "not edited: {:?}, {:?}", t.notice, t.messages);
     have(&format!("Edited {first} {talk}")).await;
     let delete = Command::ActText(talk.clone(), first, Action::Delete);
     admin.feed.voice(delete);
