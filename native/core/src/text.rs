@@ -415,7 +415,9 @@ pub struct Media {
     pub kind: MediaKind,
     pub mime: String,
     pub bytes: Arc<Zeroizing<Vec<u8>>>,
-    /// An image's first frame, decoded with bounds (at most 2048 a side).
+    /// An image attachment's first frame, decoded with bounds (at most 2048 a
+    /// side). None for a picture the server fetched for a webhook's message,
+    /// though that was found to decode.
     pub picture: Option<Arc<crate::avatars::Avatar>>,
 }
 
@@ -1763,7 +1765,13 @@ impl Text {
                         let mime = file.mime().to_owned();
                         let bytes = shared.media.plain(file).await?;
                         let bytes = Arc::new(bytes);
-                        let picture = if kind == MediaKind::Image {
+                        let picture = if embed::picture_at(index).is_some() {
+                            let data = bytes.clone();
+                            blocking(move || crate::avatars::fetched(&data))
+                                .await?
+                                .map_err(|_| Fail("This picture cannot be shown.".into()))?;
+                            None
+                        } else if kind == MediaKind::Image {
                             let data = bytes.clone();
                             let picture = blocking(move || crate::avatars::picture(&data)).await?;
                             Some(Arc::new(
@@ -2383,7 +2391,7 @@ impl Shared {
             *(state.uids.entry(opened.uid().to_owned())).or_insert(line.id)
         };
         if first == line.id {
-            opened.show(&mut line);
+            opened.show(&mut line, message);
         }
         (line, false)
     }
@@ -2909,6 +2917,10 @@ impl Shared {
             .filter(|o| o.channel == channel)
             .and_then(|o| o.raw.get(&id))
             .ok_or_else(|| Fail("The message is unavailable.".into()))?;
+        if let Some(n) = embed::picture_at(index) {
+            return webhook::picture(&state, channel, (id, m), n)
+                .ok_or_else(|| Fail("Attachment unavailable.".into()));
+        }
         let opened = Self::verified(&state, channel, id, m)?;
         if index == PREVIEW {
             let image = (opened.preview.as_ref())

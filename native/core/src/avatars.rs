@@ -99,6 +99,25 @@ pub fn picture(data: &[u8]) -> Result<Avatar, Error> {
     bounded(data, 64 * 1024 * 1024, 8192, PICTURE)
 }
 
+/// The largest file the server fetches for a webhook's message, and the most
+/// pixels one may have.
+pub(crate) const FETCHED_BYTES: usize = 2 * 1024 * 1024;
+const FETCHED_PIXELS: u64 = 20_000_000;
+
+/// Whether a picture the server fetched for a webhook's message decodes as
+/// `picture` has it. Anyone who may post chooses it and the server looks at
+/// its first bytes alone, so how much it unpacks to is held down as well.
+pub(crate) fn fetched(data: &[u8]) -> Result<(), Error> {
+    let side = 8192;
+    let (width, height) = reader(data, FETCHED_BYTES, side)?
+        .into_dimensions()
+        .map_err(|_| Error::Invalid)?;
+    if u64::from(width) * u64::from(height) > FETCHED_PIXELS {
+        return Err(Error::Invalid);
+    }
+    open(data, FETCHED_BYTES, side).map(drop)
+}
+
 /// Decode a link preview's picture (`crate::link_preview`): up to 5 MiB
 /// and 4096 pixels a side in, scaled to at most 960 a side.
 pub(crate) fn preview_source(data: &[u8]) -> Result<Avatar, Error> {
@@ -143,6 +162,20 @@ fn bounded(data: &[u8], max_bytes: usize, max_side: u32, out: u32) -> Result<Ava
 
 /// A picture of a type read here, decoded within bounds.
 fn open(data: &[u8], max_bytes: usize, max_side: u32) -> Result<image::DynamicImage, Error> {
+    let image = reader(data, max_bytes, max_side)?
+        .decode()
+        .map_err(|_| Error::Invalid)?;
+    if image.width() == 0 || image.height() == 0 {
+        return Err(Error::Invalid);
+    }
+    Ok(image)
+}
+
+fn reader(
+    data: &[u8],
+    max_bytes: usize,
+    max_side: u32,
+) -> Result<image::ImageReader<std::io::Cursor<&[u8]>>, Error> {
     use image::{ImageFormat, ImageReader, Limits};
     if data.len() > max_bytes {
         return Err(Error::Invalid);
@@ -164,11 +197,7 @@ fn open(data: &[u8], max_bytes: usize, max_side: u32) -> Result<image::DynamicIm
     limits.max_image_height = Some(max_side);
     limits.max_alloc = Some(320 * 1024 * 1024);
     reader.limits(limits);
-    let image = reader.decode().map_err(|_| Error::Invalid)?;
-    if image.width() == 0 || image.height() == 0 {
-        return Err(Error::Invalid);
-    }
-    Ok(image)
+    Ok(reader)
 }
 
 fn pixels(image: image::DynamicImage) -> Avatar {

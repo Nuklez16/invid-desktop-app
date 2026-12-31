@@ -65,7 +65,15 @@ impl Chat {
     fn delivered(&mut self, m: &Message, n: usize, cx: &mut Context<Self>) -> Option<Delivered> {
         let slot = m.pictures.get(n).filter(|p| p.id.is_some())?;
         let key = (m.id, picture_index(n));
-        let picture = self.picture(key, &slot.mime, cx);
+        // Large only where it is drawn large or opens in the viewer.
+        let large = (m.embeds.iter())
+            .flat_map(|e| [&e.image, &e.thumbnail])
+            .any(|p| p.as_ref().is_some_and(|p| p.slot == Some(n)));
+        let picture = if large {
+            self.picture(key, &slot.mime, cx)
+        } else {
+            self.picture_as(key, &slot.mime, cx, media::decode_icon)
+        };
         if matches!(self.pictures.get(&key), Some(Picture::Failed)) {
             return None;
         }

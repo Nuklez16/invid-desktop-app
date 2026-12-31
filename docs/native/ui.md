@@ -231,12 +231,13 @@ Webhooks: `voice-webhook` (the tag beside a name, a reply to one, a masked
 link and the same marks in a person's message), `voice-webhook-embed` and
 `voice-webhook-fields` (embed cards, one with a picture that wasn't
 delivered), `voice-webhook-names` (one webhook posting under several names),
-`voice-webhook-link` (the question before a masked link opens) and
+`voice-webhook-link` (the question before a masked link opens),
+`voice-webhook-pictures` (a picture in every place that takes one, and one
+that wasn't delivered), `voice-webhook-viewer` (one of them in the viewer) and
 `voice-webhook-pins`. In each, the header says that the server can read the
-channel; in `voice-webhook-key` also that the server's webhook key changed, and in
-`voice-webhook-still` that it can read on until the channel's next key, though
-no webhook is left.
-A message's author is always named with
+channel; in `voice-webhook-key` also that the server's webhook key changed,
+and in `voice-webhook-still` that it can read on until the channel's next key,
+though no webhook is left. A message's author is always named with
 `View::message_author`, its text read with `lines::formatted_with(body,
 m.kind.markup(), …)` or `Message::plain`, and a link whose text hides its
 address opened through `Chat::ask_link`, never `cx.open_url`. An embed's

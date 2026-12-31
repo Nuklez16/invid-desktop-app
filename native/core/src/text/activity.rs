@@ -343,7 +343,7 @@ impl Shared {
             author: message["author"]["username"].as_str().unwrap_or("").into(),
             ..Default::default()
         };
-        opened.show(&mut line);
+        opened.show(&mut line, message);
         let said = line.plain().unwrap_or_default();
         let alert = Alert {
             seq: 0,

@@ -1048,6 +1048,8 @@ pub fn pointer(state: &str) -> Option<(u32, u32)> {
         "voice-bar-muted-hover" => Some(MIC_POINTER),
         // Over the code of the second message.
         "voice-code-copy" => Some((700, 360)),
+        // Over the mark in the header that says the server can read on.
+        "voice-webhook-still" => Some((419, 110)),
         _ => None,
     }
 }

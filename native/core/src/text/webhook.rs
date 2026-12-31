@@ -13,7 +13,9 @@
 //! is the one place that says when it gets one; [`open`] the one that reads
 //! what it sealed.
 use super::{
-    AuthorKind, Content, Message, PictureSlot, ROTATE_MS, Shared, State, blocking, embed, now_ms,
+    AuthorKind, Content, Message, PictureSlot, ROTATE_MS, Shared, State, blocking, embed,
+    files::{self, File},
+    now_ms,
 };
 use crate::{
     device::Bundle,
@@ -298,6 +300,26 @@ struct Picture {
     size: u64,
 }
 
+impl Picture {
+    /// The file it is kept as, if `message` says that the server has one.
+    /// What that is and how it opens is told by the signed plaintext alone.
+    fn file(&self, message: &Value) -> Option<File> {
+        let types = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+        let size = usize::try_from(self.size).ok()?;
+        let whole = files::valid_id(&self.id)
+            && types.contains(&self.mime.as_str())
+            && (1..=crate::avatars::FETCHED_BYTES).contains(&size);
+        let mut rows = message["pictures"].as_array().into_iter().flatten();
+        (whole
+            && rows.any(|row| {
+                row["id"] == self.id.as_str()
+                    && row["kind"] == "image"
+                    && row["size"] == self.size + 16
+            }))
+        .then(|| File::picture(&self.id, &self.key, &self.iv, &self.mime, size))
+    }
+}
+
 impl Drop for Picture {
     fn drop(&mut self) {
         self.key.zeroize();
@@ -435,19 +457,20 @@ impl Opened {
         &self.plain.uid
     }
 
-    /// Puts what it says on `line`, whose author the server named.
-    pub(super) fn show(self, line: &mut Message) {
+    /// Puts what it says on `line`, whose author the server named in
+    /// `message`.
+    pub(super) fn show(self, line: &mut Message, message: &Value) {
         let mut plain = self.plain;
         line.content = Content::Text {
             body: std::mem::take(&mut plain.body),
             verified: true,
             attachments: 0,
         };
-        // Named, so that embeds find their places, but none is fetched yet.
+        // One the server didn't keep has a place without a file.
         let pictures = (plain.pictures.iter())
             .map(|p| PictureSlot {
                 name: p.id.clone(),
-                id: None,
+                id: p.file(message).map(|_| p.id.clone()),
                 mime: p.mime.clone(),
                 size: None,
             })
@@ -485,6 +508,24 @@ pub(super) fn read(state: &State, channel: &str, message: &Value) -> Read {
         Ok(opened) => Read::Opened(Box::new(opened)),
         Err(Invalid) => Read::Refused,
     }
+}
+
+/// Picture `n` of a webhook's message in the open channel, checked as the
+/// message was to be shown.
+pub(super) fn picture(
+    state: &State,
+    channel: &str,
+    (id, message): (u64, &Value),
+    n: usize,
+) -> Option<File> {
+    let unlisted = (state.open.as_ref()).is_none_or(|o| o.unlisted.contains(&id));
+    let Read::Opened(opened) = read(state, channel, message) else {
+        return None;
+    };
+    if unlisted || message["deleted"] == true || state.uids.get(opened.uid()) != Some(&id) {
+        return None;
+    }
+    opened.plain.pictures.get(n)?.file(message)
 }
 
 /// How a message the server says a webhook posted is shown until it proves
@@ -935,11 +976,13 @@ mod tests {
         canonical(&v["content"]["embeds"], &mut fields);
         assert!(text("signedFields").contains(&fields));
         let mut line = Message::default();
-        opened.show(&mut line);
+        let row =
+            |size: u64| json!({"pictures":[{"id":"att_Picture_01","kind":"image","size":size}]});
+        opened.show(&mut line, &row(5136));
         assert!(line.kind == AuthorKind::Webhook);
         assert_eq!(line.shown_name.as_deref(), Some("CI – café"));
         assert_eq!(line.shown_picture, Some(0));
-        assert_eq!(line.pictures[0].id, None);
+        assert_eq!(line.pictures[0].id.as_deref(), Some("att_Picture_01"));
         let thumbnail = line.embeds[0].thumbnail.as_ref().unwrap();
         assert_eq!(thumbnail.slot, Some(0));
 
@@ -1359,6 +1402,148 @@ mod tests {
         b.answer(&asked, json!({"ok":true,"latest":5,"epochs":[]}));
         need.await.unwrap();
         assert!(b.sent.try_recv().is_err());
+    }
+
+    /// A PNG of `width` by `height`.
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::GrayImage::new(width, height)
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+        out.into_inner()
+    }
+
+    /// `plain` as the server stores it, how the sealed message describes it,
+    /// and its row beside that.
+    fn kept_picture(id: &str, mime: &str, plain: &[u8]) -> (Vec<u8>, Value, Value) {
+        let (key, iv) = ([4; 32], [6; 12]);
+        let stored = e2ee::encrypt(&key, iv, plain, b"").unwrap();
+        let sealed = json!({"id":id,"key":B64.encode(key),"iv":B64.encode(iv),"type":mime,
+            "size":plain.len()});
+        let row = json!({"id":id,"kind":"image","type":"application/octet-stream",
+            "name":"attachment","size":stored.len()});
+        (stored, sealed, row)
+    }
+
+    #[tokio::test]
+    async fn a_picture_is_fetched_only_as_the_signed_message_says() {
+        let b = bench();
+        b.open("news");
+        let (stored, sealed, row) = kept_picture("att_one", "image/png", &png(8, 4));
+        let (_, second, _) = kept_picture("att_two", "image/gif", b"GIF89a");
+        let more = |pictures: Value| {
+            json!({"pictures":pictures,"webhook":{"name":null,"avatar":"att_one"},
+                "embeds":[{"image":{"url":"https://a.example/p.png","picture":"att_two"}}]})
+        };
+        let mut said = post(&b.hook, 10, ("news", 1), more(json!([sealed, second])));
+        // The second isn't here, and nobody signed for the other.
+        let mut other = row.clone();
+        other["id"] = "att_other".into();
+        said["pictures"] = json!([other, row]);
+        b.live(&said).await;
+        let line = b.view.borrow().messages[0].clone();
+        let ids: Vec<_> = line.pictures.iter().map(|p| p.id.as_deref()).collect();
+        assert_eq!(ids, [Some("att_one"), None]);
+        assert_eq!(line.shown_picture, Some(0));
+        assert_eq!(line.pictures[0].file_name(), "picture.png");
+        let ask =
+            |b: &Bench, id, n| (b.text.shared).attachment("news", id, embed::picture_index(n));
+        let file = ask(&b, 10, 0).ok().unwrap();
+        assert_eq!((file.id.as_str(), file.mime()), ("att_one", "image/png"));
+        let plain = files::open(&file, &stored).ok().unwrap();
+        assert!(crate::avatars::fetched(&plain).is_ok());
+        for n in [1, 2, embed::MAX_PICTURES] {
+            assert!(ask(&b, 10, n).is_err());
+        }
+        assert!((b.text.shared).attachment("news", 10, 0).is_err());
+        // The same post again has no pictures either, nor one of a person's.
+        said["id"] = json!(11);
+        b.live(&said).await;
+        assert!(ask(&b, 11, 0).is_err());
+
+        // Rows that don't fit what was signed, and signed ones that can't be.
+        let mut n = 11;
+        let refused = [
+            (json!({}), json!({"size":1})),
+            (json!({}), json!({"kind":"video"})),
+            (json!({"type":"image/svg+xml"}), json!({})),
+            (json!({"type":"video/mp4"}), json!({})),
+            (json!({"size":0}), json!({"size":16})),
+            (json!({"size":2_097_153}), json!({"size":2_097_169})),
+            (json!({"id":"../att"}), json!({"id":"../att"})),
+        ];
+        for (signed, outer) in refused {
+            let with = |base: &Value, change: &Value| {
+                let mut value = base.clone();
+                for (name, v) in change.as_object().unwrap() {
+                    value[name] = v.clone();
+                }
+                value
+            };
+            n += 1;
+            let pictures = json!([with(&sealed, &signed)]);
+            let mut said = post(&b.hook, n, ("news", 1), json!({"pictures":pictures}));
+            said["pictures"] = json!([with(&row, &outer)]);
+            b.live(&said).await;
+            let line = b.view.borrow().messages.last().unwrap().clone();
+            assert_eq!((line.id, line.pictures.len()), (n, 1));
+            assert_eq!(line.pictures[0].id, None, "{signed} {outer}");
+            assert!(ask(&b, n, 0).is_err(), "{signed} {outer}");
+        }
+    }
+
+    #[test]
+    fn a_picture_that_isnt_as_signed_is_never_shown() {
+        let shown = |bytes: &[u8], sealed: &Value, row: &Value| {
+            let picture = Picture::deserialize(sealed).unwrap();
+            let file = picture.file(&json!({"pictures":[row]}))?;
+            let plain = files::open(&file, bytes).ok()?;
+            crate::avatars::fetched(&plain).ok()
+        };
+        let whole = png(8, 4);
+        let (stored, sealed, row) = kept_picture("att_one", "image/png", &whole);
+        assert!(shown(&stored, &sealed, &row).is_some());
+        // Another key or IV, changed or cut bytes, and another size.
+        for (name, value) in [
+            ("key", B64.encode([5; 32])),
+            ("iv", B64.encode([5; 12])),
+            ("key", "short".into()),
+        ] {
+            let mut other = sealed.clone();
+            other[name] = value.into();
+            assert!(shown(&stored, &other, &row).is_none(), "{name}");
+        }
+        let mut changed = stored.clone();
+        changed[0] ^= 1;
+        assert!(shown(&changed, &sealed, &row).is_none());
+        assert!(shown(&stored[..stored.len() - 1], &sealed, &row).is_none());
+        let (mut longer, mut grown) = (sealed.clone(), row.clone());
+        longer["size"] = json!(whole.len() + 1);
+        grown["size"] = json!(whole.len() + 17);
+        assert!(shown(&stored, &longer, &grown).is_none());
+        // Encrypted as signed, but something else, cut short, too wide or
+        // unpacking to too much.
+        for (mime, plain) in [
+            ("image/gif", whole.clone()),
+            (
+                "image/png",
+                b"<svg xmlns='http://www.w3.org/2000/svg'/>".to_vec(),
+            ),
+            ("image/png", b"\x89PNG\r\n\x1a\n".to_vec()),
+            ("image/png", whole[..whole.len() / 2].to_vec()),
+            ("image/webp", b"RIFF\x10\0\0\0WEBPVP8 ".to_vec()),
+            ("image/png", png(8193, 1)),
+            ("image/png", png(5000, 4001)),
+        ] {
+            let (stored, sealed, row) = kept_picture("att_one", mime, &plain);
+            assert!(
+                shown(&stored, &sealed, &row).is_none(),
+                "{mime} {}",
+                plain.len()
+            );
+        }
+        let (stored, sealed, row) = kept_picture("att_one", "image/png", &png(5000, 4000));
+        assert!(shown(&stored, &sealed, &row).is_some());
     }
 
     #[tokio::test]

@@ -166,6 +166,10 @@ pub const SCENES: &[&str] = &[
     "voice-webhook-names",
     "voice-webhook-link",
     "voice-webhook-pins",
+    // Pictures as the server delivers them, whose size nobody knows before
+    // they are here, one that wasn't delivered, and one in the viewer.
+    "voice-webhook-pictures",
+    "voice-webhook-viewer",
     "voice-webhook-key",
     // The webhook gone, and its key not replaced yet: what the header says.
     "voice-webhook-still",
@@ -622,6 +626,51 @@ fn link_preview_view(state: &str) -> View {
 const HOOK: (u64, &str) = (1 << 52, "Builds");
 pub(super) const HOOKED: u64 = 81;
 
+/// A post with a picture in every place that takes one, and a second card
+/// whose picture wasn't delivered.
+fn pictured() -> (serde_json::Value, serde_json::Value) {
+    use serde_json::json;
+    let webhook = json!({"name": "Grafana", "avatar": "p0"});
+    let embeds = json!([{
+        "color": 0xf2_a900,
+        "author": {"name": "Alerting", "icon_url": "https://grafana.example.com/bell.png", "icon_picture": "p2"},
+        "title": "Voice relay, last hour",
+        "url": "https://grafana.example.com/d/relay",
+        "description": "Loss is back under **0.1%**.",
+        "thumbnail": {"url": "https://grafana.example.com/logo.png", "picture": "p3"},
+        "image": {"url": "https://grafana.example.com/render/8.png", "picture": "p1"},
+        "footer": {"text": "Grafana 11", "icon_url": "https://grafana.example.com/g.png", "icon_picture": "p4"},
+    }, {
+        "title": "Memory, last hour",
+        "image": {"url": "https://grafana.example.com/render/9.png", "picture": "p5"},
+    }]);
+    (webhook, embeds)
+}
+
+/// Its pictures as the server lists them; the last wasn't delivered.
+fn picture_slots() -> Vec<invid_core::text::PictureSlot> {
+    (0..6)
+        .map(|n| invid_core::text::PictureSlot {
+            name: format!("p{n}"),
+            id: (n < 5).then(|| format!("att_{n}")),
+            mime: "image/png".into(),
+            size: None,
+        })
+        .collect()
+}
+
+/// A PNG file's bytes, read as those the server delivers are.
+fn delivered(
+    width: u32,
+    height: u32,
+    colour: impl Fn(u32, u32) -> [u8; 4],
+) -> Option<Arc<gpui::RenderImage>> {
+    let picture = image::RgbaImage::from_fn(width, height, |x, y| image::Rgba(colour(x, y)));
+    let mut file = std::io::Cursor::new(Vec::new());
+    picture.write_to(&mut file, image::ImageFormat::Png).ok()?;
+    super::media::decode(file.get_ref(), "image/png", true)
+}
+
 /// Lobby's chat with what webhooks post there.
 fn webhook_view(state: &str) -> View {
     use invid_core::text::{AuthorKind, PictureSlot};
@@ -688,6 +737,11 @@ fn webhook_view(state: &str) -> View {
                 ],
             );
             vec![hooked]
+        }
+        "voice-webhook-pictures" | "voice-webhook-viewer" => {
+            let (webhook, embeds) = pictured();
+            hooked.set_webhook(&webhook, &embeds, picture_slots());
+            vec![ana, hooked]
         }
         "voice-webhook-names" => {
             let post = |id, name: &str, body: &str, minutes| {
@@ -3098,6 +3152,24 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
                     solid(160, 160, [0x1a, 0x6a, 0xe8, 0xff]),
                     gradient(800, 300),
                 ],
+                "voice-webhook-pictures" | "voice-webhook-viewer" => vec![
+                    delivered(200, 200, |x, _| [0xf4, (x / 2) as u8 + 60, 0x20, 0xff]),
+                    // A line over a grid, as a graph.
+                    delivered(1200, 480, |x, y| {
+                        let line =
+                            300 - ((f64::from(x) / 70.).sin() * 90.) as i64 - i64::from(x / 12);
+                        match (i64::from(y) - line).abs() {
+                            0..=4 => [0x73, 0xbf, 0x69, 0xff],
+                            _ if x % 120 == 0 || y % 80 == 0 => [0x33, 0x36, 0x3d, 0xff],
+                            _ => [0x18, 0x1b, 0x1f, 0xff],
+                        }
+                    }),
+                    delivered(48, 48, |_, _| [0xe0, 0x2f, 0x44, 0xff]),
+                    delivered(300, 200, |x, y| {
+                        [0x32, (x / 3) as u8, (y / 2) as u8 + 90, 0xff]
+                    }),
+                    delivered(48, 48, |_, _| [0x57, 0x94, 0xf2, 0xff]),
+                ],
                 _ => Vec::new(),
             };
             for (n, picture) in pictures.into_iter().enumerate() {
@@ -3115,6 +3187,7 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
                     c.ask_link_for_test(&url, cx)
                 }
                 "voice-webhook-pins" => c.panel = Some(Panel::Pins),
+                "voice-webhook-viewer" => c.view_picture_for_test(HOOKED, picture_index(1)),
                 _ => {}
             }
             cx.notify();

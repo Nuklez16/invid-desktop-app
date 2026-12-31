@@ -44,6 +44,14 @@ pub const fn picture_index(n: usize) -> usize {
     super::PREVIEW - 1 - n
 }
 
+/// The picture that an index of [`picture_index`] is of; None for the index
+/// of an attachment or the link preview.
+pub(super) fn picture_at(index: usize) -> Option<usize> {
+    (super::PREVIEW - 1)
+        .checked_sub(index)
+        .filter(|n| *n < MAX_PICTURES)
+}
+
 /// A card in a message. Its description and its fields' values have
 /// formatting ([`AuthorKind::markup`]); its other texts are shown as they
 /// are.
@@ -107,6 +115,13 @@ pub struct PictureSlot {
     pub mime: String,
     /// In pixels, to keep room for it while it loads.
     pub size: Option<(u32, u32)>,
+}
+
+impl PictureSlot {
+    /// The name it is saved under: only what it is comes from the message.
+    pub fn file_name(&self) -> String {
+        format!("picture.{}", super::files::extension(&self.mime))
+    }
 }
 
 impl Embed {
@@ -680,5 +695,11 @@ mod tests {
     fn picture_indices_are_never_an_attachments_or_the_previews() {
         assert_eq!(picture_index(0), super::super::PREVIEW - 1);
         assert!(picture_index(MAX_PICTURES) > usize::MAX / 2);
+        for n in [0, 5, MAX_PICTURES - 1] {
+            assert_eq!(picture_at(picture_index(n)), Some(n));
+        }
+        for index in [0, 3, super::super::PREVIEW, picture_index(MAX_PICTURES)] {
+            assert_eq!(picture_at(index), None);
+        }
     }
 }

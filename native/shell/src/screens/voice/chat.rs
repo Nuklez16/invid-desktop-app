@@ -35,7 +35,7 @@ use gpui::{
 use invid_core::{
     session::View,
     sounds::Playback,
-    text::{Action, AuthorKind, Content, MediaKind, Message, Write, markup},
+    text::{Action, AuthorKind, Content, MediaKind, Message, Write, embed::picture_index, markup},
     voice::Command,
 };
 use std::{
@@ -1984,6 +1984,20 @@ impl Chat {
         mime: &str,
         cx: &mut Context<Self>,
     ) -> Option<Arc<RenderImage>> {
+        let still = cx.reduce_motion();
+        self.picture_as(key, mime, cx, move |bytes, mime| {
+            media::decode(bytes, mime, still)
+        })
+    }
+
+    /// The same, decoded by `decode` the first time it is asked for.
+    fn picture_as(
+        &mut self,
+        key: Key,
+        mime: &str,
+        cx: &mut Context<Self>,
+        decode: impl FnOnce(&[u8], &str) -> Option<Arc<RenderImage>> + Send + 'static,
+    ) -> Option<Arc<RenderImage>> {
         match self.pictures.get(&key) {
             Some(Picture::Ready(image)) => return Some(image.clone()),
             Some(_) => return None,
@@ -1992,14 +2006,13 @@ impl Chat {
         let channel = self.shown.clone()?;
         let (command, reply) = Command::media(channel, key.0, key.1);
         self.session.read(cx).send(command);
-        let still = cx.reduce_motion();
         let mime = mime.to_owned();
         let task = cx.spawn(async move |this, cx| {
             let media = reply.await.ok().and_then(Result::ok);
             let image = match media {
                 Some(m) => {
                     cx.background_executor()
-                        .spawn(async move { media::decode(&m.bytes, &mime, still) })
+                        .spawn(async move { decode(&m.bytes, &mime) })
                         .await
                 }
                 None => None,
@@ -4408,6 +4421,12 @@ impl Chat {
         self.ask_link(url, cx);
     }
 
+    /// Opens a picture of message `id` in the viewer (previews).
+    #[cfg(any(test, feature = "preview"))]
+    pub(super) fn view_picture_for_test(&mut self, id: u64, index: usize) {
+        self.lightbox = Some((vec![(id, index)], 0));
+    }
+
     /// Plays the link in message `id`, as Play on its card (previews).
     #[cfg(any(test, feature = "preview"))]
     pub(super) fn play_for_test(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -5035,8 +5054,13 @@ impl Render for Chat {
                     .messages
                     .iter()
                     .find(|m| m.id == key.0)
-                    .and_then(|m| m.attachments.get(key.1))
-                    .map_or_else(|| "picture".to_owned(), |a| a.name.clone());
+                    .and_then(|m| match m.attachments.get(key.1) {
+                        Some(a) => Some(a.name.clone()),
+                        None => (m.pictures.iter().enumerate())
+                            .find(|(n, _)| picture_index(*n) == key.1)
+                            .map(|(_, p)| p.file_name()),
+                    })
+                    .unwrap_or_else(|| "picture".to_owned());
                 let order: Vec<Key> = ready.iter().map(|(k, _)| *k).collect();
                 let all = keys.clone();
                 let menu_name = name.clone();
@@ -8202,6 +8226,32 @@ mod tests {
                 c.leaving.as_deref(),
                 Some("https://evil.example/%E2%80%8Bmoc.knab//:sptth")
             );
+        });
+    }
+
+    #[gpui::test]
+    fn a_picture_that_cant_be_shown_is_a_link_or_nothing(cx: &mut TestAppContext) {
+        let (chat, cx) = open_in("voice-webhook", cx);
+        let embeds = serde_json::json!([{"image": {"url": "https://a.example/p.png", "picture": "p0"},
+            "footer": {"text": "CI", "icon_url": "https://a.example/i.png", "icon_picture": "p0"}}]);
+        change(&chat, cx, |v| {
+            let mut m = hooked("", embeds, (1, 1));
+            m.shown_picture = Some(0);
+            v.text.messages = Arc::new(vec![m]);
+        });
+        chat.update(cx, |c, cx| {
+            c.pictures.insert((81, picture_index(0)), Picture::Failed);
+            cx.notify();
+        });
+        frame(cx);
+        let at = |what: &str| -> &'static str {
+            Box::leak(format!("vembed-image{what}-{}", 81 * 16).into_boxed_str())
+        };
+        assert!(cx.debug_bounds(at("")).is_none());
+        assert!(cx.debug_bounds(at("-link")).is_some());
+        chat.update(cx, |c, cx| {
+            let m = c.messages[0].clone();
+            assert!(c.author_picture(&m, cx).is_none());
         });
     }
 
