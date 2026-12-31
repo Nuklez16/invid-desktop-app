@@ -253,6 +253,7 @@ fn card(
     let channel = channel.to_owned();
     let id = m.id;
     let body = match &m.content {
+        Content::Text { .. } if m.command.is_some() => super::chat::command::plain(view, m),
         Content::Text {
             body, attachments, ..
         } if body.is_empty() && *attachments > 0 => {

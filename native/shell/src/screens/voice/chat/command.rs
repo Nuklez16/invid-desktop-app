@@ -1,0 +1,1277 @@
+//! Slash commands in the message box (docs/native/slash-commands.md). `/` at
+//! the start of an empty box lists what the server's bots can be asked for;
+//! one chosen takes the box's place as a form with its options; and one sent
+//! is drawn from its signed record, never from the words beside it, which a
+//! changed app could make say something else.
+use super::*;
+use crate::theme::sp;
+use crate::ui::segmented::Segmented;
+use gpui::{EventEmitter, FocusHandle, KeyDownEvent, ScrollHandle};
+use invid_core::command::{
+    Argument, ArgumentValue, BotCommands, CommandOption, Invocation, OptionKind, SlashCommand,
+};
+use invid_core::sidebar::Row;
+
+/// The most people, channels or roles listed for an option at once: typing
+/// finds the rest.
+const LISTED: usize = 50;
+
+// ---- What was sent -------------------------------------------------------------------
+
+/// A name as an argument shows it, or `gone` for one nobody knows any more.
+fn named(view: &View, value: &ArgumentValue) -> String {
+    match value {
+        ArgumentValue::String(s) => s.clone(),
+        ArgumentValue::Integer(n) => n.to_string(),
+        ArgumentValue::Boolean(yes) => if *yes { "yes" } else { "no" }.into(),
+        ArgumentValue::User(id) => match view.name_of(*id) {
+            Some(name) => format!("@{name}"),
+            None => format!("unknown person ({id})"),
+        },
+        ArgumentValue::Channel(id) => match model::find_channel(&view.channels, id) {
+            Some(c) => format!("#{}", c.name),
+            None => "unknown channel".into(),
+        },
+        ArgumentValue::Role(id) => match view.community.role(id) {
+            Some(role) => format!("@{}", role.name.trim_start_matches('@')),
+            None => "unknown role".into(),
+        },
+    }
+}
+
+/// A command's record, to draw in place of the message's text. Only a text
+/// option can mention someone; those chosen from a list are named.
+pub(super) fn parts(
+    view: &View,
+    command: &Invocation,
+    custom: &dyn Fn(&str) -> bool,
+) -> Vec<lines::Part> {
+    let name = markup::Style {
+        bold: true,
+        ..Default::default()
+    };
+    let mut said = Vec::new();
+    for Argument { name, value } in &command.args {
+        said.push(Piece::Text(format!(" {name}: ")));
+        match value {
+            ArgumentValue::String(s) => said.extend(lines::pieces(s, custom)),
+            other => said.push(Piece::Text(named(view, other))),
+        }
+    }
+    let mut runs = vec![(name, vec![Piece::Text(format!("/{}", command.name))])];
+    if !said.is_empty() {
+        runs.push((Default::default(), said));
+    }
+    vec![lines::Part::Inline { quote: false, runs }]
+}
+
+/// The same as plain words, for a reply's quote, a pin and Copy text.
+pub(in crate::screens::voice) fn words(view: &View, command: &Invocation) -> String {
+    let parts = parts(view, command, &|_| false);
+    lines::read_pieces(&parts)
+        .map(|piece| match piece {
+            Piece::Text(text) | Piece::Link { text, .. } => text.clone(),
+            Piece::Emoji { name, .. } => format!(":{name}:"),
+            mention => model::mention_text(view, mention).unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// A message's text as plain words: a command's from its record.
+pub(in crate::screens::voice) fn plain(view: &View, m: &Message) -> String {
+    match &m.command {
+        Some(command) => words(view, command),
+        None => m.plain().unwrap_or_default(),
+    }
+}
+
+/// Whether one's own message may be edited: a command was asked once, and an
+/// edit wouldn't ask again.
+pub(super) fn editable(m: &Message) -> bool {
+    m.mine && m.command.is_none() && matches!(m.content, Content::Text { verified: true, .. })
+}
+
+fn bot_name(view: &View, command: &Invocation) -> String {
+    let listed = || (view.community.commands.iter()).find(|b| b.id == command.bot);
+    (view.name_of(command.bot))
+        .or_else(|| listed().map(|b| b.name.as_str()))
+        .map_or_else(|| "a bot that is gone".into(), str::to_owned)
+}
+
+/// The line under a command: "Used /roll from Dice".
+pub(super) fn used(view: &View, command: &Invocation) -> AnyElement {
+    let bot = bot_name(view, command);
+    let known = view.kind_of(command.bot) == AuthorKind::Bot;
+    div()
+        .id("vcommand-used")
+        .debug_selector(|| "vcommand-used".into())
+        .role(gpui::Role::Label)
+        .aria_label(format!("Used /{} from {bot}", command.name))
+        .flex()
+        .items_center()
+        .gap(sp(4.))
+        .h(sp(18.))
+        .min_w_0()
+        .text_size(theme::TEXT_META)
+        .text_color(theme::TEXT_3)
+        .child(Icon::new("bolt").size(sp(14.)).color(theme::TEXT_3))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .child(format!("Used /{} from {bot}", command.name)),
+        )
+        .when(known, |d| d.children(Tag::for_author(AuthorKind::Bot)))
+        .into_any_element()
+}
+
+// ---- The picker ----------------------------------------------------------------------
+
+/// A command that can be chosen, and whose it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Found {
+    bot: u64,
+    name: String,
+    online: bool,
+    command: SlashCommand,
+}
+
+/// What was typed after a `/` that starts the message, while it may still be
+/// a command's name.
+fn typed(text: &str) -> Option<&str> {
+    let word = text.strip_prefix('/')?;
+    let name = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    word.chars().all(name).then_some(word)
+}
+
+/// The commands that begin with `word`, those of connected bots first.
+fn matching(view: &View, word: &str) -> Vec<Found> {
+    let word = word.to_lowercase();
+    let mut bots: Vec<&BotCommands> = view.community.commands.iter().collect();
+    bots.sort_by_key(|b| (!view.online(b.id), b.name.to_lowercase(), b.id));
+    (bots.into_iter())
+        .flat_map(|b| {
+            let name = view.author_name(b.id, &b.name).to_owned();
+            let online = view.online(b.id);
+            (b.commands.iter())
+                .filter(|c| c.name.starts_with(&word))
+                .map(move |c| Found {
+                    bot: b.id,
+                    name: name.clone(),
+                    online,
+                    command: c.clone(),
+                })
+        })
+        .collect()
+}
+
+/// Said of a bot that isn't connected: it isn't told later what was asked.
+fn away(bot: &str) -> String {
+    format!("{bot} is offline, so it won't answer")
+}
+
+/// The commands to choose from, over the message box.
+pub(super) struct Slash {
+    found: Vec<Found>,
+    chosen: usize,
+    scroll: ScrollHandle,
+}
+
+/// The forms being filled in, by server address and channel.
+pub(super) type Forms = HashMap<(String, String), (Entity<CommandForm>, Subscription)>;
+
+impl Chat {
+    fn here(&self) -> Option<(String, String)> {
+        Some((self.server.clone()?, self.shown.clone()?))
+    }
+
+    /// The command being filled in for the channel on screen, unless a
+    /// message is being edited or a voice message recorded.
+    pub(super) fn form(&self) -> Option<Entity<CommandForm>> {
+        if matches!(self.write, Write::Edit(_)) || self.taking.is_some() {
+            return None;
+        }
+        Some(self.forms.get(&self.here()?)?.0.clone())
+    }
+
+    /// Opens, narrows or closes the command picker for what is in the box.
+    pub(super) fn update_slash(&mut self, cx: &App) {
+        let text = self.composer.read(cx).value();
+        if !text.starts_with('/') {
+            self.slash_closed = false;
+        }
+        let found = match typed(text) {
+            Some(word)
+                if !self.slash_closed
+                    && !self.slash_draft
+                    && !matches!(self.write, Write::Edit(_))
+                    && self.files.is_empty()
+                    && self.taking.is_none()
+                    && self.form().is_none() =>
+            {
+                (self.session.read(cx).connected_view())
+                    .filter(|v| v.text.can_command && v.text.channel == self.shown)
+                    .map(|v| (matching(v, word), word.to_lowercase()))
+            }
+            _ => None,
+        };
+        let Some((found, word)) = found.filter(|(found, _)| !found.is_empty()) else {
+            self.slash = None;
+            return;
+        };
+        let exact = found.iter().position(|f| f.command.name == word);
+        // The same one stays chosen while the list changes under it.
+        let kept = self.slash.as_ref().and_then(|s| {
+            let was = s.found.get(s.chosen)?;
+            (found.iter()).position(|f| f.bot == was.bot && f.command.name == was.command.name)
+        });
+        let same = self.slash.as_ref().is_some_and(|s| s.found == found);
+        let chosen = match same {
+            true => kept,
+            false => exact.or(kept),
+        }
+        .unwrap_or(0);
+        let scroll = self.slash.take().map(|s| s.scroll).unwrap_or_default();
+        self.slash = Some(Slash {
+            found,
+            chosen,
+            scroll,
+        });
+    }
+
+    /// The picker goes until the box is no longer about a command.
+    pub(super) fn close_slash(&mut self, cx: &mut Context<Self>) {
+        self.slash = None;
+        self.slash_closed = true;
+        cx.notify();
+    }
+
+    /// A key while the picker is open; whether it was for the picker.
+    pub(super) fn slash_key(
+        &mut self,
+        key: FieldKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(slash) = &mut self.slash else {
+            return false;
+        };
+        let n = slash.found.len();
+        match key {
+            FieldKey::Up => slash.chosen = (slash.chosen + n - 1) % n,
+            FieldKey::Down => slash.chosen = (slash.chosen + 1) % n,
+            FieldKey::Enter => {
+                let (at, this) = (slash.chosen, cx.weak_entity());
+                // The box is busy with the key.
+                window.defer(cx, move |window, cx| {
+                    let _ = this.update(cx, |chat, cx| chat.choose_command(at, window, cx));
+                });
+                return true;
+            }
+            FieldKey::Escape => self.close_slash(cx),
+            FieldKey::ShiftEnter => return false,
+        }
+        if let Some(slash) = &self.slash {
+            slash.scroll.scroll_to_item(slash.line_of(slash.chosen));
+        }
+        cx.notify();
+        true
+    }
+
+    /// Tab chooses, as Enter does.
+    pub(super) fn slash_tab(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = &event.keystroke;
+        if key.key != "tab" || key.modifiers.modified() {
+            return;
+        }
+        if let Some(at) = self.slash.as_ref().map(|s| s.chosen) {
+            window.prevent_default();
+            cx.stop_propagation();
+            self.choose_command(at, window, cx);
+        }
+    }
+
+    /// A command takes the box's place, to fill in its options.
+    pub(super) fn choose_command(
+        &mut self,
+        at: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let found = self.slash.as_ref().and_then(|s| s.found.get(at)).cloned();
+        let (Some(found), Some((server, channel))) = (found, self.here()) else {
+            return;
+        };
+        self.slash = None;
+        self.composer.update(cx, |f, cx| f.clear(cx));
+        let session = self.session.clone();
+        let form = cx.new(|cx| CommandForm::new(session, server.clone(), found, cx));
+        let heard = cx.subscribe_in(&form, window, Self::command_event);
+        self.forms.insert((server, channel), (form.clone(), heard));
+        form.update(cx, |f, cx| f.focus_first(window, cx));
+        cx.notify();
+    }
+
+    fn command_event(
+        &mut self,
+        form: &Entity<CommandForm>,
+        event: &CommandEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.form().as_ref() != Some(form) {
+            return;
+        }
+        let Some(here) = self.here() else {
+            return;
+        };
+        match event {
+            CommandEvent::Changed => {}
+            CommandEvent::Cancel => {
+                self.forms.remove(&here);
+                window.focus(&self.composer.focus_handle(cx), cx);
+            }
+            CommandEvent::Send(command) => {
+                let Some(view) = self.session.read(cx).connected_view() else {
+                    return;
+                };
+                let body = command.words(view);
+                self.forms.remove(&here);
+                let reply = match self.write {
+                    Write::Reply(id) => Some(id),
+                    _ => None,
+                };
+                self.write = Write::New;
+                self.forget_unread_line(cx);
+                window.focus(&self.composer.focus_handle(cx), cx);
+                self.ask_bot(here.1, body, command.clone(), reply, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// The commands to choose from: each bot's under its name.
+    pub(super) fn slash_list(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let slash = self.slash.as_ref()?;
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut last = None;
+        for (i, f) in slash.found.iter().enumerate() {
+            if last != Some(f.bot) {
+                last = Some(f.bot);
+                rows.push(slash_head(f));
+            }
+            rows.push(slash_row(i, f, i == slash.chosen, cx));
+        }
+        let bounds = self.box_bounds.get().unwrap_or_default();
+        // Under the title bar.
+        let above = bounds.top() - theme::scaled(56., window);
+        let most = theme::scaled(320., window).min(above.max(theme::scaled(80., window)));
+        Some(
+            popover_surface()
+                .id("vslash")
+                .debug_selector(|| "vslash".into())
+                .role(gpui::Role::ListBox)
+                .aria_label("Commands")
+                .w(bounds.size.width)
+                .max_h(most)
+                .p(sp(4.))
+                .overflow_y_scroll()
+                .track_scroll(&slash.scroll)
+                // The box keeps the keyboard.
+                .capture_any_mouse_down(|_, window, _| window.prevent_default())
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+}
+
+impl Slash {
+    pub(super) fn chosen(&self) -> usize {
+        self.chosen
+    }
+
+    /// Where a command is among the rows drawn, its bot's names included.
+    fn line_of(&self, at: usize) -> usize {
+        let heads = (self.found.iter().take(at + 1))
+            .fold((0, None), |(n, last), f| match last == Some(f.bot) {
+                true => (n, last),
+                false => (n + 1, Some(f.bot)),
+            })
+            .0;
+        at + heads
+    }
+}
+
+fn slash_head(f: &Found) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(sp(6.))
+        .h(sp(26.))
+        .px(sp(8.))
+        .text_size(theme::TEXT_META)
+        .text_color(theme::TEXT_3)
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(f.name.clone()),
+        )
+        .children(Tag::for_author(AuthorKind::Bot))
+        .when(!f.online, |d| {
+            d.child(div().flex_none().child(away(&f.name)))
+        })
+        .into_any_element()
+}
+
+fn slash_row(i: usize, f: &Found, active: bool, cx: &mut Context<Chat>) -> AnyElement {
+    let (name, about) = (&f.command.name, &f.command.description);
+    let of = tag::spoken(&f.name, AuthorKind::Bot);
+    let label = match f.online {
+        true => format!("/{name}, {about}, {of}"),
+        false => format!("/{name}, {about}, {of}, {}", away(&f.name)),
+    };
+    div()
+        .id(("vslash-row", i))
+        .debug_selector(move || format!("vslash-row-{i}"))
+        .role(gpui::Role::ListBoxOption)
+        .aria_label(label)
+        .aria_selected(active)
+        .flex()
+        .items_center()
+        .gap(sp(10.))
+        .h(sp(32.))
+        .px(sp(8.))
+        .rounded(theme::RADIUS_CONTROL)
+        .cursor_pointer()
+        .text_size(theme::TEXT_CONTROL)
+        .when(active, |d| d.bg(theme::CONTROL_HOVER))
+        .when(!f.online, |d| d.opacity(0.6))
+        .child(
+            div()
+                .flex_none()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::TEXT)
+                .child(format!("/{name}")),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_color(theme::TEXT_3)
+                .child(about.clone()),
+        )
+        .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+            if *over && let Some(slash) = &mut this.slash {
+                slash.chosen = i;
+                cx.notify();
+            }
+        }))
+        .on_click(cx.listener(move |this, _, window, cx| this.choose_command(i, window, cx)))
+        .into_any_element()
+}
+
+// ---- The form ------------------------------------------------------------------------
+
+pub(super) enum CommandEvent {
+    /// It may be another height now.
+    Changed,
+    Send(Invocation),
+    Cancel,
+}
+
+/// Someone or something an option can be: what it is, what it is called and,
+/// for a member, whether they are a bot.
+#[derive(Clone, Debug, PartialEq)]
+struct Choice {
+    value: ArgumentValue,
+    name: String,
+    icon: Option<&'static str>,
+    kind: AuthorKind,
+}
+
+enum Input {
+    Text(Entity<TextField>),
+    Truth(Option<bool>),
+    /// Someone, a channel or a role, found by typing.
+    Pick {
+        field: Entity<TextField>,
+        chosen: Option<Choice>,
+        open: bool,
+        /// The row the arrow keys are on; none until something is typed, so
+        /// that Enter in an empty field sends.
+        active: Option<usize>,
+        scroll: ScrollHandle,
+    },
+}
+
+struct OptionField {
+    option: CommandOption,
+    input: Input,
+}
+
+/// A chosen command and its options, in the message box's place.
+pub(super) struct CommandForm {
+    session: Entity<VoiceSession>,
+    server: String,
+    bot: u64,
+    bot_name: String,
+    command: SlashCommand,
+    fields: Vec<OptionField>,
+    /// Send was pressed: what is missing is said.
+    tried: bool,
+    /// Why it couldn't be sent as a whole.
+    refused: Option<&'static str>,
+    send: FocusHandle,
+    scroll: ScrollHandle,
+    /// How high the options may be.
+    room: gpui::Rems,
+}
+
+impl EventEmitter<CommandEvent> for CommandForm {}
+
+impl CommandForm {
+    fn new(
+        session: Entity<VoiceSession>,
+        server: String,
+        found: Found,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // Names, and whether the bot is there, change.
+        cx.observe(&session, |_, _, cx| cx.notify()).detach();
+        // Those it needs first, each part as the bot lists them.
+        let mut options = found.command.options.clone();
+        options.sort_by_key(|o| !o.required);
+        let fields = (options.into_iter().enumerate())
+            .map(|(i, option)| Self::field(i, option, cx))
+            .collect();
+        Self {
+            session,
+            server,
+            bot: found.bot,
+            bot_name: found.name,
+            command: found.command,
+            fields,
+            tried: false,
+            refused: None,
+            send: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+            room: sp(200.),
+        }
+    }
+
+    fn field(i: usize, option: CommandOption, cx: &mut Context<Self>) -> OptionField {
+        if option.kind == OptionKind::Boolean {
+            return OptionField {
+                option,
+                input: Input::Truth(None),
+            };
+        }
+        let needed = if option.required { ", required" } else { "" };
+        let label = format!("{}, {}{needed}", option.name, option.description);
+        let hint = match option.kind {
+            OptionKind::Integer => "A whole number",
+            OptionKind::User => "Find someone",
+            OptionKind::Channel => "Find a channel",
+            OptionKind::Role => "Find a role",
+            _ => "",
+        };
+        let keys = cx.weak_entity();
+        let field = cx.new(|cx| {
+            TextField::new(cx)
+                .label(label)
+                .placeholder(hint)
+                .on_key(move |key, window, cx| {
+                    keys.update(cx, |form, cx| form.key(i, key, window, cx))
+                        .unwrap_or(false)
+                })
+        });
+        cx.subscribe(&field, move |form: &mut Self, _, event: &FieldEvent, cx| {
+            form.typed(i, event, cx)
+        })
+        .detach();
+        let input = match option.kind {
+            OptionKind::User | OptionKind::Channel | OptionKind::Role => Input::Pick {
+                field,
+                chosen: None,
+                open: false,
+                active: None,
+                scroll: ScrollHandle::new(),
+            },
+            _ => Input::Text(field),
+        };
+        OptionField { option, input }
+    }
+
+    fn typed(&mut self, i: usize, event: &FieldEvent, cx: &mut Context<Self>) {
+        match event {
+            FieldEvent::Submit => self.submit(cx),
+            FieldEvent::Focused => self.open_list(i, true),
+            FieldEvent::Blurred => self.open_list(i, false),
+            FieldEvent::Changed => {
+                self.refused = None;
+                if let Input::Pick {
+                    field,
+                    chosen,
+                    open,
+                    active,
+                    ..
+                } = &mut self.fields[i].input
+                {
+                    let text = field.read(cx).value();
+                    // Not the name just put there.
+                    if chosen.as_ref().is_none_or(|c| c.name != text) {
+                        *chosen = None;
+                        *open = true;
+                        *active = (!text.trim().is_empty()).then_some(0);
+                    }
+                }
+            }
+            _ => return,
+        }
+        cx.emit(CommandEvent::Changed);
+        cx.notify();
+    }
+
+    fn open_list(&mut self, i: usize, on: bool) {
+        self.scroll.scroll_to_item(i);
+        if let Input::Pick {
+            open,
+            active,
+            chosen,
+            ..
+        } = &mut self.fields[i].input
+        {
+            *open = on && chosen.is_none();
+            if !on {
+                *active = None;
+            }
+        }
+    }
+
+    /// The keys of option `i` before its field has them. The field is busy
+    /// with the key, so changes to it come after.
+    fn key(
+        &mut self,
+        i: usize,
+        key: FieldKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let this = cx.weak_entity();
+        // The typed text is being read by its own field.
+        let listed = match &self.fields[i].input {
+            Input::Pick { open: true, .. } => true,
+            _ if key != FieldKey::Escape => return false,
+            _ => false,
+        };
+        match key {
+            FieldKey::Escape if !listed => {
+                window.defer(cx, move |_, cx| {
+                    let _ = this.update(cx, |_, cx| cx.emit(CommandEvent::Cancel));
+                });
+            }
+            FieldKey::Escape => self.open_list(i, false),
+            FieldKey::Up | FieldKey::Down => {
+                window.defer(cx, move |_, cx| {
+                    let _ = this.update(cx, |form, cx| form.step(i, key == FieldKey::Down, cx));
+                });
+            }
+            FieldKey::Enter => {
+                let Input::Pick {
+                    active: Some(at), ..
+                } = &self.fields[i].input
+                else {
+                    return false;
+                };
+                let at = *at;
+                window.defer(cx, move |window, cx| {
+                    let _ = this.update(cx, |form, cx| form.pick(i, at, window, cx));
+                });
+            }
+            FieldKey::ShiftEnter => return false,
+        }
+        cx.notify();
+        true
+    }
+
+    fn step(&mut self, i: usize, down: bool, cx: &mut Context<Self>) {
+        let n = self.choices(i, cx).len();
+        if let Input::Pick { active, scroll, .. } = &mut self.fields[i].input
+            && n > 0
+        {
+            let at = match (*active, down) {
+                (None, true) => 0,
+                (None, false) => n - 1,
+                (Some(at), true) => (at + 1) % n,
+                (Some(at), false) => (at.min(n) + n - 1) % n,
+            };
+            *active = Some(at);
+            scroll.scroll_to_item(at);
+            cx.notify();
+        }
+    }
+
+    /// One of the list was chosen for option `i`: on to the next empty one.
+    fn pick(&mut self, i: usize, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = self.choices(i, cx).into_iter().nth(at);
+        let Some(picked) = picked else {
+            // Nothing by that name: said under the field.
+            self.tried = true;
+            cx.notify();
+            return;
+        };
+        if let Input::Pick {
+            field,
+            chosen,
+            open,
+            active,
+            ..
+        } = &mut self.fields[i].input
+        {
+            let name = picked.name.clone();
+            *chosen = Some(picked);
+            (*open, *active) = (false, None);
+            field.update(cx, |f, cx| f.set_value(&name, cx));
+        }
+        self.next_after(i, window, cx);
+        cx.emit(CommandEvent::Changed);
+        cx.notify();
+    }
+
+    fn next_after(&self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        match self.fields.get(i + 1) {
+            Some(_) => self.focus(i + 1, window, cx),
+            None => window.focus(&self.send, cx),
+        }
+    }
+
+    fn focus(&self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = match &self.fields[i].input {
+            Input::Text(field) | Input::Pick { field, .. } => field.focus_handle(cx),
+            // Its first button.
+            Input::Truth(_) => {
+                let id = gpui::ElementId::from(("vcommand-truth", i));
+                crate::ui::focus::handle(SharedString::from(format!("{id:?}-0")), window, cx)
+            }
+        };
+        self.scroll.scroll_to_item(i);
+        window.focus(&handle, cx);
+    }
+
+    pub(super) fn focus_first(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.fields.is_empty() {
+            true => window.focus(&self.send, cx),
+            false => self.focus(0, window, cx),
+        }
+    }
+
+    fn view<'a>(&self, cx: &'a App) -> Option<&'a View> {
+        self.session.read(cx).connection(&self.server)?.now()
+    }
+
+    /// Whom or what option `i` can be, going by what is typed.
+    fn choices(&self, i: usize, cx: &App) -> Vec<Choice> {
+        let (OptionField { option, input }, Some(view)) = (&self.fields[i], self.view(cx)) else {
+            return Vec::new();
+        };
+        let Input::Pick { field, .. } = input else {
+            return Vec::new();
+        };
+        choices(view, option.kind, field.read(cx).value())
+    }
+
+    /// What option `i` is now: nothing, a value, or why it can't be that.
+    fn value(&self, i: usize, cx: &App) -> Result<Option<ArgumentValue>, &'static str> {
+        let OptionField { option, input } = &self.fields[i];
+        match input {
+            Input::Truth(yes) => Ok(yes.map(ArgumentValue::Boolean)),
+            Input::Text(field) => {
+                let text = field.read(cx).value();
+                if text.trim().is_empty() {
+                    return Ok(None);
+                }
+                text_value(option.kind, text).map(Some)
+            }
+            Input::Pick {
+                chosen: Some(choice),
+                ..
+            } => Ok(Some(choice.value.clone())),
+            Input::Pick { field, .. } if field.read(cx).value().trim().is_empty() => Ok(None),
+            Input::Pick { .. } => Err(match option.kind {
+                OptionKind::User => "Choose someone from the list.",
+                OptionKind::Channel => "Choose a channel from the list.",
+                _ => "Choose a role from the list.",
+            }),
+        }
+    }
+
+    /// What is wrong with option `i`, to say under it now.
+    fn error(&self, i: usize, cx: &App) -> Option<&'static str> {
+        let option = &self.fields[i].option;
+        match self.value(i, cx) {
+            // Still being typed.
+            Err(_) if !self.tried && matches!(self.fields[i].input, Input::Pick { .. }) => None,
+            Err(why) => Some(why),
+            Ok(None) if option.required && self.tried => Some(match option.kind {
+                OptionKind::Boolean => "Choose yes or no.",
+                OptionKind::User => "Choose someone.",
+                OptionKind::Channel => "Choose a channel.",
+                OptionKind::Role => "Choose a role.",
+                _ => "This is needed.",
+            }),
+            Ok(_) => None,
+        }
+    }
+
+    /// Why nothing can be sent here now, whatever is filled in.
+    fn barred(&self, cx: &App) -> Option<&'static str> {
+        let Some(view) = self.view(cx) else {
+            return Some("You aren't connected to this server.");
+        };
+        if !view.text.can_command {
+            return Some("You can't use commands in this channel any more.");
+        }
+        match self.current(view) {
+            None => Some("The bot no longer has this command."),
+            Some(_) => None,
+        }
+    }
+
+    /// The command as its bot has it now.
+    fn current<'a>(&self, view: &'a View) -> Option<&'a SlashCommand> {
+        (view.community.commands.iter())
+            .find(|b| b.id == self.bot)?
+            .commands
+            .iter()
+            .find(|c| c.name == self.command.name)
+    }
+
+    /// Sends it, or says what is wrong.
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        self.tried = true;
+        self.refused = None;
+        cx.emit(CommandEvent::Changed);
+        cx.notify();
+        if self.barred(cx).is_some() {
+            return;
+        }
+        if let Some(i) = (0..self.fields.len()).find(|i| self.error(*i, cx).is_some()) {
+            self.scroll.scroll_to_item(i);
+            return;
+        }
+        let mut args: Vec<Argument> = Vec::new();
+        // In the bot's order.
+        for option in &self.command.options {
+            let at = (self.fields.iter()).position(|f| f.option.name == option.name);
+            if let Some(Ok(Some(value))) = at.map(|i| self.value(i, cx)) {
+                args.push(Argument {
+                    name: option.name.clone(),
+                    value,
+                });
+            }
+        }
+        let command = Invocation {
+            bot: self.bot,
+            name: self.command.name.clone(),
+            args,
+        };
+        let fits = (self.view(cx).and_then(|v| self.current(v))).map(|now| command.fits(now));
+        match fits {
+            Some(Ok(())) => cx.emit(CommandEvent::Send(command)),
+            Some(Err(why)) => self.refused = Some(why),
+            None => {}
+        }
+    }
+
+    pub(super) fn set_room(&mut self, room: gpui::Rems) {
+        self.room = room;
+    }
+
+    fn header(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .items_center()
+            .gap(sp(8.))
+            .child(
+                div()
+                    .flex_none()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::TEXT)
+                    .child(format!("/{}", self.command.name)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(theme::TEXT_CONTROL)
+                    .text_color(theme::TEXT_3)
+                    .child(self.command.description.clone()),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .max_w(sp(160.))
+                    .truncate()
+                    .text_size(theme::TEXT_META)
+                    .text_color(theme::TEXT_2)
+                    .child(self.bot_name.clone()),
+            )
+            .children(Tag::for_author(AuthorKind::Bot))
+            .child(
+                IconButton::new("vcommand-cancel", "close", "Cancel command")
+                    .icon_size(sp(16.))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(CommandEvent::Cancel))),
+            )
+            .into_any_element()
+    }
+
+    fn row(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+        let OptionField { option, input } = &self.fields[i];
+        let error = self.error(i, cx);
+        let input = match input {
+            Input::Text(field) => field.clone().into_any_element(),
+            Input::Truth(yes) => self.truth(i, option, *yes, cx),
+            Input::Pick {
+                field,
+                open,
+                active,
+                scroll,
+                ..
+            } => self.finder(i, field, *open, *active, scroll, cx),
+        };
+        div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .gap(sp(4.))
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(sp(6.))
+                    .text_size(theme::TEXT_META)
+                    .text_color(theme::TEXT_3)
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::TEXT_2)
+                            .child(option.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(option.description.clone()),
+                    )
+                    .when(!option.required, |d| {
+                        d.child(div().flex_none().child("Optional"))
+                    }),
+            )
+            .child(input)
+            .when_some(error, |d, why| {
+                d.child(
+                    div()
+                        .id(("vcommand-error", i))
+                        .debug_selector(move || format!("vcommand-error-{i}"))
+                        .role(gpui::Role::Alert)
+                        .text_size(theme::TEXT_META)
+                        .text_color(theme::DANGER_TEXT)
+                        .child(why),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn truth(
+        &self,
+        i: usize,
+        option: &CommandOption,
+        yes: Option<bool>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // An option that isn't needed can be left out again.
+        let choices: &'static [(&str, Option<bool>)] = match option.required {
+            true => &[("Yes", Some(true)), ("No", Some(false))],
+            false => &[("Yes", Some(true)), ("No", Some(false)), ("Not set", None)],
+        };
+        let at = choices.iter().position(|(_, v)| *v == yes);
+        let this = cx.entity().downgrade();
+        let needed = if option.required { ", required" } else { "" };
+        div()
+            .id(("vcommand-truths", i))
+            .role(gpui::Role::RadioGroup)
+            .aria_label(format!("{}, {}{needed}", option.name, option.description))
+            .flex()
+            .child(
+                Segmented::new(
+                    ("vcommand-truth", i),
+                    choices.iter().map(|(words, _)| *words),
+                    at.unwrap_or(usize::MAX),
+                )
+                .on_change(move |to, _, cx| {
+                    let _ = this.update(cx, |form, cx| {
+                        form.fields[i].input = Input::Truth(choices[to].1);
+                        cx.emit(CommandEvent::Changed);
+                        cx.notify();
+                    });
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// The field of a person, channel or role, and those it finds.
+    fn finder(
+        &self,
+        i: usize,
+        field: &Entity<TextField>,
+        open: bool,
+        active: Option<usize>,
+        scroll: &ScrollHandle,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let found = if open {
+            self.choices(i, cx)
+        } else {
+            Vec::new()
+        };
+        let this = cx.entity().downgrade();
+        let rows: Vec<AnyElement> = (found.iter().enumerate())
+            .map(|(at, c)| {
+                let on = active == Some(at);
+                div()
+                    .id(("vcommand-choice", at))
+                    .debug_selector(move || format!("vcommand-choice-{at}"))
+                    .role(gpui::Role::ListBoxOption)
+                    .aria_label(tag::spoken(&c.name, c.kind))
+                    .aria_selected(on)
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(sp(6.))
+                    .h(sp(30.))
+                    .px(sp(8.))
+                    .rounded(theme::RADIUS_CONTROL)
+                    .cursor_pointer()
+                    .text_size(theme::TEXT_CONTROL)
+                    .text_color(if on { theme::TEXT } else { theme::TEXT_2 })
+                    .when(on, |d| d.bg(theme::CONTROL_HOVER))
+                    .children(c.icon.map(|i| Icon::new(i).size(sp(16.)).color(theme::TEXT_3)))
+                    .child(div().min_w_0().truncate().child(c.name.clone()))
+                    .children(Tag::for_author(c.kind))
+                    .on_hover(cx.listener(move |form, over: &bool, _, cx| {
+                        if *over && let Input::Pick { active, .. } = &mut form.fields[i].input {
+                            *active = Some(at);
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |form, _, window, cx| form.pick(i, at, window, cx)))
+                    .into_any_element()
+            })
+            .collect();
+        Popover::new(
+            ("vcommand-find", i),
+            open && !rows.is_empty(),
+            field.clone(),
+            move |_, cx| {
+                let _ = this.update(cx, |form, cx| {
+                    form.open_list(i, false);
+                    cx.notify();
+                });
+            },
+        )
+        .block()
+        .placement(Placement::AboveStart)
+        .content(
+            popover_surface()
+                .id("vcommand-choices")
+                .debug_selector(|| "vcommand-choices".into())
+                .role(gpui::Role::ListBox)
+                .aria_label(self.fields[i].option.name.clone())
+                .flex()
+                .flex_col()
+                .w(sp(280.))
+                .max_h(sp(200.))
+                .p(sp(4.))
+                .overflow_y_scroll()
+                .track_scroll(scroll)
+                // The field keeps the keyboard.
+                .capture_any_mouse_down(|_, window, _| window.prevent_default())
+                .children(rows),
+        )
+        .into_any_element()
+    }
+}
+
+/// What a text or number option is given, or why it can't be that.
+fn text_value(kind: OptionKind, text: &str) -> Result<ArgumentValue, &'static str> {
+    use invid_core::command::{INTEGER_MAX, STRING_MAX};
+    if kind != OptionKind::Integer {
+        return match text.chars().count() > STRING_MAX {
+            true => Err("That is too long: 1000 characters at most."),
+            false => Ok(ArgumentValue::String(text.to_owned())),
+        };
+    }
+    let text = text.trim();
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Enter a whole number, such as 20.");
+    }
+    match text.parse::<i64>() {
+        Ok(n) if (-INTEGER_MAX..=INTEGER_MAX).contains(&n) => Ok(ArgumentValue::Integer(n)),
+        _ => Err("That number is too large."),
+    }
+}
+
+fn choices(view: &View, kind: OptionKind, typed: &str) -> Vec<Choice> {
+    let word = typed.trim().trim_start_matches(['@', '#']).to_lowercase();
+    let starts = |name: &str| {
+        let name = name.to_lowercase();
+        name.starts_with(&word) || name.split_whitespace().any(|w| w.starts_with(&word))
+    };
+    let mut out: Vec<Choice> = match kind {
+        OptionKind::User => {
+            let known = view.community.known.as_deref();
+            let [online, away, offline] = model::group_users(known, &view.members, &[]);
+            (online.into_iter().chain(away).chain(offline))
+                .filter(|e| starts(&e.name) || starts(&e.account))
+                .map(|e| Choice {
+                    value: ArgumentValue::User(e.id),
+                    // By both names, so people called alike can be told apart.
+                    name: match e.name == e.account {
+                        true => e.name,
+                        false => format!("{} ({})", e.name, e.account),
+                    },
+                    icon: None,
+                    kind: e.kind,
+                })
+                .collect()
+        }
+        OptionKind::Channel => (view.channels.iter())
+            .filter_map(|row| match row {
+                Row::Text { id, name, .. } => Some((id, name, "chat_bubble")),
+                Row::Voice { id, name, .. } => Some((id, name, "volume_up")),
+                Row::Category { .. } => None,
+            })
+            .filter(|(_, name, _)| starts(name))
+            .map(|(id, name, icon)| Choice {
+                value: ArgumentValue::Channel(id.clone()),
+                name: name.clone(),
+                icon: Some(icon),
+                kind: AuthorKind::Person,
+            })
+            .collect(),
+        OptionKind::Role => {
+            let mut roles: Vec<_> = view.community.roles.iter().collect();
+            roles.sort_by_key(|r| std::cmp::Reverse(r.position));
+            (roles.into_iter())
+                .filter(|r| starts(r.name.trim_start_matches('@')))
+                .map(|r| Choice {
+                    value: ArgumentValue::Role(r.id.clone()),
+                    name: r.name.clone(),
+                    icon: Some("shield"),
+                    kind: AuthorKind::Person,
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    out.truncate(LISTED);
+    out
+}
+
+impl Render for CommandForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let offline = (self.view(cx)).is_some_and(|v| !v.online(self.bot));
+        let barred = self.barred(cx);
+        let wrong = barred.or(self.refused);
+        let rows: Vec<AnyElement> = (0..self.fields.len()).map(|i| self.row(i, cx)).collect();
+        let note = match wrong {
+            Some(why) => Some(
+                div()
+                    .id("vcommand-wrong")
+                    .debug_selector(|| "vcommand-wrong".into())
+                    .role(gpui::Role::Alert)
+                    .text_color(theme::DANGER_TEXT)
+                    .child(why),
+            ),
+            None => offline.then(|| {
+                div()
+                    .id("vcommand-offline")
+                    .debug_selector(|| "vcommand-offline".into())
+                    .role(gpui::Role::Status)
+                    .text_color(theme::WARN)
+                    .child(format!("{}.", away(&self.bot_name)))
+            }),
+        };
+        div()
+            .id("vcommand")
+            .debug_selector(|| "vcommand".into())
+            .role(gpui::Role::Form)
+            .aria_label(format!("Command /{} of {}", self.command.name, self.bot_name))
+            .on_key_down(cx.listener(|_, e: &KeyDownEvent, _, cx| {
+                if e.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    cx.emit(CommandEvent::Cancel);
+                }
+            }))
+            .flex()
+            .flex_col()
+            .gap(sp(10.))
+            .px(sp(12.))
+            .py(sp(10.))
+            .child(self.header(cx))
+            .when(!rows.is_empty(), |d| {
+                d.child(
+                    div()
+                        .id("vcommand-options")
+                        .flex()
+                        .flex_col()
+                        .gap(sp(10.))
+                        .max_h(self.room)
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
+                        .children(rows),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(sp(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(theme::TEXT_META)
+                            .children(note),
+                    )
+                    .child(
+                        Button::new("vcommand-send", "Send")
+                            .primary()
+                            .small()
+                            .icon("send")
+                            .track_focus(&self.send)
+                            .disabled(barred.is_some())
+                            .on_click(cx.listener(|form, _, window, cx| {
+                                form.submit(cx);
+                                // On to what is wrong.
+                                if let Some(i) =
+                                    (0..form.fields.len()).find(|i| form.error(*i, cx).is_some())
+                                {
+                                    form.focus(i, window, cx);
+                                }
+                            })),
+                    ),
+            )
+    }
+}

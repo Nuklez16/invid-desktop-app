@@ -376,7 +376,7 @@ impl Chat {
             return None;
         }
         let plays = playable(m);
-        let Some(p) = m.preview.as_ref() else {
+        let Some(p) = m.preview.as_ref().filter(|_| m.command.is_none()) else {
             return plays.map(|media| self.play_row(m.id, media, view, cx));
         };
         let on_card = plays.is_some() && watch::parse(&p.url) == plays;
@@ -689,6 +689,10 @@ impl Chat {
 /// The link of `m` that Play is for: its card's if that plays, else the
 /// first in its text that does, where a card's link would be looked for.
 pub(super) fn playable(m: &Message) -> Option<Media> {
+    // A command shows its record, not the words beside it.
+    if m.command.is_some() {
+        return None;
+    }
     let (Content::Text { body, .. } | Content::Unencrypted(body)) = &m.content else {
         return None;
     };
