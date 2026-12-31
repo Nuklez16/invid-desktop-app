@@ -247,6 +247,7 @@ fn scope(command: &Command) -> Scope {
         | Command::ServerIcon(..)
         | Command::Media(..)
         | Command::ActText(..)
+        | Command::ActOn(..)
         | Command::Poll(..)
         | Command::SendVoice(..)
         | Command::Post(_)
