@@ -2,6 +2,7 @@
 //! require replaying a previous epoch or saving an MLS sender ratchet.
 use crate::{
     groups::{Result, Scope},
+    identity::Protection,
     room::Room,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -9,30 +10,39 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use zeroize::Zeroizing;
 
-#[derive(Default)]
-pub struct Groups(HashMap<String, Room>);
+pub struct Groups {
+    rooms: HashMap<String, Room>,
+    /// What this device's credential is sealed with.
+    protection: Protection,
+}
 impl Groups {
+    pub fn new(protection: Protection) -> Self {
+        Self {
+            rooms: HashMap::new(),
+            protection,
+        }
+    }
     pub fn handle(&mut self, mut cmd: Value) -> Result<Value> {
         let channel: String = serde_json::from_value(cmd["channelId"].take())?;
         let op: String = serde_json::from_value(cmd["op"].take())?;
         if op == "expire" {
             if self
-                .0
+                .rooms
                 .get(&channel)
                 .is_some_and(|room| cmd["generation"] == room.generation)
             {
-                self.0.remove(&channel);
+                self.rooms.remove(&channel);
             }
             return Ok(Value::Null);
         }
         let generation: String = serde_json::from_value(cmd["generation"].take())?;
         if op == "roster" {
-            self.0.remove(&channel);
-            if self.0.len() >= 32 {
+            self.rooms.remove(&channel);
+            if self.rooms.len() >= 32 {
                 return Err("too many text groups".into());
             }
             let roster = serde_json::from_value(cmd["roster"].take())?;
-            let secret = crate::identity::signing_seed(&cmd)?;
+            let secret = crate::identity::signing_seed(&self.protection, &cmd)?;
             let mut room = Room::new(
                 Scope::Text,
                 cmd["server"].as_str().ok_or("missing server")?,
@@ -48,11 +58,11 @@ impl Groups {
             } else {
                 None
             };
-            self.0.insert(channel, room);
+            self.rooms.insert(channel, room);
             return Ok(json!({"package":package,"confirmation":confirmation}));
         }
         let room = self
-            .0
+            .rooms
             .get_mut(&channel)
             .filter(|r| r.generation == generation)
             .ok_or("expired text group")?;

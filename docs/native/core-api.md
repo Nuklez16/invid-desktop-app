@@ -134,3 +134,48 @@ website's list; voice servers never get it or its names.
 | How watched shares arrive (new) | `ShareView::arriving`: sharer → `Arriving { fps, loss_tenths, delay_ms, keyframes_expired }`, each second |
 | Keyframes that can't arrive (new) | Linux encodes with OpenH264's rate control off: `encoding::Quantiser` keeps every frame within `keyframe_budget` (a quarter second of the bitrate, 32 to 128 kB), making a too-large frame again as a coarser keyframe, and as a last resort a smaller picture for 30 s. Receivers give a frame 150 ms plus 2 ms a datagram (up to 1 s) to arrive. `Sending::{largest_keyframe, trouble}`: `Trouble::Keyframes` when deltas were held 5 s for a keyframe that fits the upload, `Trouble::Viewers` when a viewer reported frames but no pictures for 5 s ("Viewers can't see your screen"); a Linux viewer's tile says when no full picture arrived for 5 s. `share::keyframe_diagnostics()` for the diagnostics |
 | Keyframe requests and receiver reports (new) | Engine only, on servers with `share.feedback` (`local.config` `shareFeedback`); `engine/src/share/feedback.rs`. This app declares `share.keyframe` in `client.caps` there; only while every other member of the channel lists it (`shareKeyframePeers`) does the encoder drop its 2 s rebuild for requested IDRs and one every 10 s, so viewers on older apps never wait long for a picture |
+
+## Headless
+
+For programs that run on a machine without a desktop, such as a bot on a bare Linux server ([ADR 0013](../adr/0013-a-headless-core-with-a-key-file.md)).
+
+```toml
+invid-core = { path = "../core", default-features = false }
+```
+
+The default feature `desktop` is the app's build. `invid-engine`, `invid-devices` and `invid-capture` have one of the same name, which core's turns on. Without it:
+
+| Stays | Not there |
+| --- | --- |
+| Discovery, TLS, the account, voice passes, sessions and reconnecting | Sound devices: `audio_profile::list_devices` is empty, sounds and voice notes don't play or record |
+| Text: archive keys and MLS groups, files, pictures, search, webhooks | Voice: `Command::Join` sets the notice "This device cannot join voice." and asks the server nothing |
+| `community::Request`, roles, moderation, the Server log | Screen sharing and watching a share |
+| Every sealed file, with a key file | Playing video attachments (they can still be downloaded), and downloading Cisco's codec |
+| | On Linux the desktop's keyring: `KeyStore::System` fails there. On Windows DPAPI stays |
+
+The program links only libc, libm and libgcc on Linux: no PipeWire, PulseAudio, X11, Wayland, D-Bus or GTK. `scripts/check-headless.sh` checks that, and CI builds and tests this core on Linux, before the desktop's libraries are installed, and on Windows. The code that decodes sound (Symphonia, Opus) is still compiled in; it needs no library. `examples/headless_probe.rs` is a small client, run by `tests/headless.mjs`.
+
+Build it by itself (`-p`). In one `cargo` command with the app, Cargo gives both the app's features.
+
+| What | Core |
+| --- | --- |
+| Open a profile | `NativeProfile::open_with(folder, vault::KeyStore::File)`. The folder is given in full; if it is missing it is made, private to the user. Opened first, it gets a new key and an empty profile. `NativeProfile::open(folder)` is `KeyStore::System`, the app's |
+| Its key | `native-profile.key` (`vault::KEY_FILE`) in the folder. Other files may be there too, but none named `native-…` or ending in `.sealed` |
+| A server | `add_server(address, name)`, then `Discovery::trust(address, fingerprint)` once, with the certificate's SHA-256 as the operator gave it. `Discovery` has its own runtime: drop it outside asynchronous code |
+| A device | made at the first connection to a server, as in the app, and sealed with the same key |
+
+The folder may be reached through a link, as `/var/lib/<name>` is with systemd's `DynamicUser=yes`; the app's may not. A first start that was cut short is taken up again: a key file that is empty or incomplete is replaced while nothing in the folder is sealed.
+
+`open_with(folder, KeyStore::File)` fails with the kinds below. It never changes a profile or its key then, but it may have made the folder and its lock file, `native-profile.lock`.
+
+| `ErrorKind` | Why |
+| --- | --- |
+| `InvalidInput` | The folder isn't given in full. With `KeyStore::System`, also when the folder is a link |
+| `NotFound` | There is a profile but no key file: the key was lost, or the profile is the app's, in a folder of its own choosing. A new key is never made then, as it could open nothing |
+| `PermissionDenied` | The folder is the app's own data folder (`au.invid.desktop`) or in it, whatever it holds; nothing is made there. Or the key file can be read or written by others, is another user's, is a link or not a plain file, or has a second name. On Linux only, also when the folder is another user's or others can write to it. With `KeyStore::System`, the folder has a key file (`vault::has_key_file(&error)` tells that from the rest) |
+| `InvalidData` | The key file is damaged, or is not the one this profile was sealed with. On Windows, also when another account made it |
+| `WouldBlock` | Another program has the profile open |
+
+Other kinds are the system's own, such as a full disk.
+
+**Who can read the key.** Whoever can read the key file and the folder has the device's private keys and every text key kept there: they can read what the bot could, and sign as its device. That is the trust a bot's token file has, so keep the folder as you keep the token, and leave it out of backups others can read. On Linux the file has mode 600 and holds the key itself, so root, and anything running as the same user, can read it; run a bot as a user of its own. On Windows the key in it is sealed with DPAPI for the user who made it: a copy is of no use to another user or on another computer, and it has to be opened by the account the bot runs as. If the key may have leaked, remove the bot's device from the server and start with a new folder.

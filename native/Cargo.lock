@@ -1058,6 +1058,7 @@ dependencies = [
  "cipher",
  "cpufeatures 0.3.2",
  "rand_core 0.10.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -1070,6 +1071,7 @@ dependencies = [
  "chacha20",
  "cipher",
  "poly1305",
+ "zeroize",
 ]
 
 [[package]]
@@ -4052,6 +4054,7 @@ dependencies = [
  "openh264-sys2",
  "secret-service",
  "sha2 0.11.3",
+ "tempfile",
  "wasapi",
  "windows 0.62.2",
  "windows-sys 0.61.2",

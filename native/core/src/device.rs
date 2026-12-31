@@ -9,7 +9,11 @@ use crate::{
 };
 use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use invid_engine::{handoff::Store, identity, transport::Transport};
+use invid_engine::{
+    handoff::Store,
+    identity::{self, Protection},
+    transport::Transport,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -23,6 +27,13 @@ use zeroize::Zeroize;
 pub(crate) struct Device {
     pub(crate) credential: String,
     pub(crate) bundle: Bundle,
+    /// What the credential is sealed with: the profile's own. Not kept.
+    #[serde(skip, default = "unread")]
+    pub(crate) protection: Protection,
+}
+/// Until `NativeProfile::device_for` says which.
+fn unread() -> Protection {
+    Protection::System
 }
 impl Drop for Device {
     fn drop(&mut self) {
@@ -97,11 +108,11 @@ impl Bundle {
 impl Device {
     /// New protected keys for `user`, with a bundle signed by them, as 1.0.0
     /// makes them (`protectedDevice`).
-    fn create(user: u64, created_at: u64) -> Result<Self, Error> {
+    fn create(user: u64, created_at: u64, protection: &Protection) -> Result<Self, Error> {
         let mut id = [0u8; 16];
         aws_lc_rs::rand::fill(&mut id).map_err(|_| Error::Credential)?;
         let device_id = B64.encode(id);
-        let made = identity::handle(json!({"op":"create","device":device_id}))
+        let made = identity::handle_with(protection, json!({"op":"create","device":device_id}))
             .map_err(|_| Error::Credential)?;
         let field = |name: &str| {
             made[name]
@@ -121,6 +132,7 @@ impl Device {
                 created_at,
                 sig: String::new(),
             },
+            protection: protection.clone(),
         };
         let input = device.bundle.signed().ok_or(Error::Credential)?;
         device.bundle.sig = device.sign(&input)?;
@@ -131,13 +143,20 @@ impl Device {
     }
 
     fn sign(&self, input: &[u8]) -> Result<String, Error> {
-        let signature = identity::handle(json!({"op":"sign","credential":self.credential,
-            "device":self.bundle.device_id,"data":B64.encode(input)}))
-        .map_err(|_| Error::Credential)?;
+        let request = json!({"op":"sign","credential":self.credential,
+            "device":self.bundle.device_id,"data":B64.encode(input)});
+        let signature =
+            identity::handle_with(&self.protection, request).map_err(|_| Error::Credential)?;
         signature
             .as_str()
             .map(String::from)
             .ok_or(Error::Credential)
+    }
+
+    /// Whether it can join voice: only the app's can. A headless build has no
+    /// sound, and the engine's voice opens no key file.
+    pub(crate) fn has_voice(&self) -> bool {
+        cfg!(feature = "desktop") && matches!(self.protection, Protection::System)
     }
 
     pub(crate) fn verify(&self) -> Result<[u8; 16], Error> {
@@ -217,7 +236,9 @@ impl NativeProfile {
         // written again, and one made here replaces no imported device.
         let mut made = self.device_file().map_err(|_| Error::Credential)?;
         if let Some(value) = made.remove(&slot) {
-            let device: Device = serde_json::from_value(value).map_err(|_| Error::Credential)?;
+            let mut device: Device =
+                serde_json::from_value(value).map_err(|_| Error::Credential)?;
+            device.protection = self.root.protection().clone();
             if device.bundle.user_id != user {
                 return Err(Error::Credential);
             }
@@ -237,7 +258,9 @@ impl NativeProfile {
         {
             // An imported identity that fails stops here; it is never replaced.
             let data = record.decode().map_err(|_| Error::Credential)?;
-            let device: Device = serde_json::from_slice(&data).map_err(|_| Error::Credential)?;
+            let mut device: Device =
+                serde_json::from_slice(&data).map_err(|_| Error::Credential)?;
+            device.protection = self.root.protection().clone();
             if device.bundle.user_id != user {
                 return Err(Error::Credential);
             }
@@ -248,7 +271,7 @@ impl NativeProfile {
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| Error::Credential)?
             .as_millis() as u64;
-        let device = Device::create(user, now)?;
+        let device = Device::create(user, now, self.root.protection())?;
         let value = serde_json::to_value(&device).map_err(|_| Error::Credential)?;
         self.save_device(slot, value)
             .map_err(|_| Error::Credential)?;

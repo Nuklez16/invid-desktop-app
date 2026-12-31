@@ -11,7 +11,6 @@ use crate::{
     community::{display, plain_id, user_id},
     migration::{NativeProfile, exists, read},
 };
-use invid_devices::protection::protect;
 use serde_json::Value;
 use std::{collections::HashMap, io, num::NonZeroU16};
 use zeroize::Zeroizing;
@@ -600,7 +599,7 @@ impl NativeProfile {
             return Ok(Kept::new());
         }
         let mut sealed = read(&path)?;
-        let plain = protect(&mut sealed, &mut DOMAIN.to_vec(), false)?;
+        let plain = self.root.unseal(&mut sealed, DOMAIN)?;
         serde_json::from_slice(&plain).map_err(|_| io::ErrorKind::InvalidData.into())
     }
 
@@ -616,7 +615,7 @@ impl NativeProfile {
         }
         let mut plain =
             Zeroizing::new(serde_json::to_vec(&kept).map_err(|_| io::ErrorKind::InvalidData)?);
-        let sealed = protect(&mut plain, &mut DOMAIN.to_vec(), true)?;
+        let sealed = self.root.seal(&mut plain, DOMAIN)?;
         crate::migration::write_sealed(&self.root, FILE, &sealed)
     }
 

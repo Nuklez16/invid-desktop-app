@@ -11,12 +11,12 @@ use crate::{
     Servers,
     account::{Api, Error as AccountError},
     migration::{NativeProfile, exists, read},
+    vault::Vault,
 };
 use hyper::Method;
-use invid_devices::protection::protect;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{collections::HashMap, io::Write, path::Path, sync::Arc};
+use std::{collections::HashMap, io::Write, sync::Arc};
 
 const FILE: &str = "native-servers-sync-v1.sealed";
 const DOMAIN: &[u8] = b"au.invid.desktop:native-servers-sync:v1";
@@ -290,20 +290,20 @@ struct Stored {
     skipped: usize,
 }
 
-fn load(root: &Path) -> std::io::Result<Stored> {
+fn load(root: &Vault) -> std::io::Result<Stored> {
     let path = root.join(FILE);
     if !exists(&path)? {
         return Ok(Stored::default());
     }
     let mut sealed = read(&path)?;
-    let plain = protect(&mut sealed, &mut DOMAIN.to_vec(), false)?;
+    let plain = root.unseal(&mut sealed, DOMAIN)?;
     serde_json::from_slice(&plain).map_err(|_| std::io::ErrorKind::InvalidData.into())
 }
 
-fn save(root: &Path, stored: &Stored) -> std::io::Result<()> {
+fn save(root: &Vault, stored: &Stored) -> std::io::Result<()> {
     let mut plain = serde_json::to_vec(stored)
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
-    let sealed = protect(&mut plain, &mut DOMAIN.to_vec(), true)?;
+    let sealed = root.seal(&mut plain, DOMAIN)?;
     let mut temp = tempfile::NamedTempFile::new_in(root)?;
     temp.write_all(&sealed)?;
     temp.as_file().sync_all()?;

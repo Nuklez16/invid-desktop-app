@@ -37,8 +37,17 @@ impl std::fmt::Display for KeyringLocked {
 }
 impl std::error::Error for KeyringLocked {}
 
+/// What a credential is sealed with: the profile's choice.
+#[cfg(devices)]
+pub use invid_devices::sealing::Protection;
 #[cfg(not(devices))]
-pub fn signing_seed(_request: &Value) -> Result<Vec<u8>> {
+#[derive(Clone, Debug)]
+pub enum Protection {
+    System,
+}
+
+#[cfg(not(devices))]
+pub fn signing_seed(_protection: &Protection, _request: &Value) -> Result<Vec<u8>> {
     // Test builds only: a plain seed stands in for the protected credential.
     #[cfg(feature = "testing")]
     if let Some(seed) = _request["testSeed"].as_str() {
@@ -49,7 +58,7 @@ pub fn signing_seed(_request: &Value) -> Result<Vec<u8>> {
 }
 
 #[cfg(devices)]
-pub use protected::{handle, signing_seed};
+pub use protected::{handle, handle_with, signing_seed};
 #[cfg(devices)]
 mod protected {
     use super::*;
@@ -63,29 +72,33 @@ mod protected {
     fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
         v[k].as_str().ok_or_else(|| "missing identity field".into())
     }
-    fn protect(data: &mut [u8], device: &str, seal: bool) -> Result<Zeroizing<Vec<u8>>> {
+    fn protect(
+        protection: &Protection,
+        data: &mut [u8],
+        device: &str,
+        seal: bool,
+    ) -> Result<Zeroizing<Vec<u8>>> {
         if B64.decode(device)?.len() != 16 {
             return Err("invalid device".into());
         }
-        invid_devices::protection::protect(
-            data,
-            &mut format!("invid-device-v1:{device}").into_bytes(),
-            seal,
+        let mut domain = format!("invid-device-v1:{device}").into_bytes();
+        (protection.protect(data, &mut domain, seal)).map_err(
+            |error| -> Box<dyn std::error::Error + Send + Sync> {
+                if error.kind() == std::io::ErrorKind::NotConnected {
+                    NoKeyring.into()
+                } else if error.kind() == std::io::ErrorKind::PermissionDenied {
+                    KeyringLocked.into()
+                } else if seal {
+                    error.into()
+                } else {
+                    Unprotected.into()
+                }
+            },
         )
-        .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
-            if error.kind() == std::io::ErrorKind::NotConnected {
-                NoKeyring.into()
-            } else if error.kind() == std::io::ErrorKind::PermissionDenied {
-                KeyringLocked.into()
-            } else if seal {
-                error.into()
-            } else {
-                Unprotected.into()
-            }
-        })
     }
-    fn open(v: &Value) -> Result<Zeroizing<Vec<u8>>> {
+    fn open(protection: &Protection, v: &Value) -> Result<Zeroizing<Vec<u8>>> {
         let bytes = protect(
+            protection,
             &mut B64.decode(field(v, "credential")?)?,
             field(v, "device")?,
             false,
@@ -95,17 +108,23 @@ mod protected {
         }
         Ok(bytes)
     }
-    pub fn signing_seed(v: &Value) -> Result<Vec<u8>> {
+    pub fn signing_seed(protection: &Protection, v: &Value) -> Result<Vec<u8>> {
         // Test builds only: a plain seed stands in for the protected credential.
         #[cfg(feature = "testing")]
         if let Some(seed) = v["testSeed"].as_str() {
             return Ok(B64.decode(seed)?);
         }
-        Ok(open(v)?[..32].to_vec())
+        Ok(open(protection, v)?[..32].to_vec())
     }
 
-    pub fn handle(mut v: Value) -> Result<Value> {
-        let result = operate(&v);
+    /// `handle_with` the system's own protection.
+    pub fn handle(v: Value) -> Result<Value> {
+        handle_with(&Protection::System, v)
+    }
+    /// Makes a device, signs with it or derives a wrapping key. The
+    /// credential it takes or gives is sealed with `protection`.
+    pub fn handle_with(protection: &Protection, mut v: Value) -> Result<Value> {
+        let result = operate(protection, &v);
         if let Some(keys) = v.get_mut("secrets").and_then(Value::as_object_mut) {
             for key in keys.values_mut() {
                 if let Value::String(bytes) = key {
@@ -115,7 +134,7 @@ mod protected {
         }
         result
     }
-    fn operate(v: &Value) -> Result<Value> {
+    fn operate(protection: &Protection, v: &Value) -> Result<Value> {
         let id = field(&v, "device")?;
         let op = field(&v, "op")?;
         if op == "create" || op == "import" {
@@ -140,11 +159,11 @@ mod protected {
             // FIPS 203 decapsulation key contains the encapsulation key after dk_PKE.
             let kem = B64.encode(&raw[64 + 1152..64 + 2336]);
             return Ok(
-                json!({"credential":B64.encode(&*protect(&mut raw,id,true)?),
+                json!({"credential":B64.encode(&*protect(protection,&mut raw,id,true)?),
             "ed25519":B64.encode(ed.verifying_key().as_bytes()),"x25519":B64.encode(x),"mlkem":kem}),
             );
         }
-        let raw = open(&v)?;
+        let raw = open(protection, &v)?;
         let input = B64.decode(field(&v, "data")?)?;
         match op {
             "sign" => {

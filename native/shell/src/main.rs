@@ -88,6 +88,7 @@ fn main() -> ExitCode {
         .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
         && plain
         && NativeProfile::can_offer_setup();
+    let key_file = result.as_ref().is_err_and(invid_core::vault::has_key_file);
     let profile = match result {
         Ok(profile) => Some(profile),
         Err(e) => {
@@ -114,6 +115,8 @@ fn main() -> ExitCode {
                         "Another instance is using this profile."
                     } else if e.kind() == io::ErrorKind::AlreadyExists {
                         "Existing data detected. Reopen the native profile or upgrade through 1.0.0."
+                    } else if key_file {
+                        startup::KEY_FILE
                     } else {
                         "Cannot open the protected profile. Check the 1.0.0 handoff and unlock the original keyring."
                     }
@@ -168,7 +171,7 @@ fn main() -> ExitCode {
             if let Some(profile) = profile {
                 gate.begin(profile, hidden, None, slot, cx);
             } else {
-                startup::show(slot, fresh, gate, cx);
+                startup::show(slot, fresh, key_file, gate, cx);
             }
         });
     // The session ends properly first. After an update from the tray, the

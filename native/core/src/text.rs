@@ -1145,6 +1145,8 @@ pub(crate) struct Setup {
     pub(crate) media: files::Endpoint,
     pub(crate) keys: Arc<dyn DeviceKeys>,
     pub(crate) credential: Zeroizing<String>,
+    /// What the credential is sealed with.
+    pub(crate) protection: invid_engine::identity::Protection,
     pub(crate) me: u64,
     pub(crate) server: String,
     pub(crate) address: String,
@@ -1214,7 +1216,9 @@ impl Text {
                 secrets: setup.kept.secrets,
                 ..Default::default()
             }),
-            groups: Default::default(),
+            groups: Arc::new(Mutex::new(invid_engine::text::Groups::new(
+                setup.protection,
+            ))),
             cache: Default::default(),
             pictures: Default::default(),
             revision: watch::channel(0).0,

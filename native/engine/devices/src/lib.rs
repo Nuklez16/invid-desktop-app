@@ -18,21 +18,28 @@ pub struct Endpoint {
     pub label: String,
     pub capture: bool,
 }
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop"))]
 mod wasapi_audio;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop"))]
 pub(crate) use wasapi_audio::Apartment;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop"))]
 pub use wasapi_audio::{AudioPriority, TimerResolution, endpoints};
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop"))]
 use wasapi_audio::run;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "desktop"))]
 mod pulse;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "desktop"))]
 pub use pulse::{AudioPriority, TimerResolution, endpoints};
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "desktop"))]
 use pulse::run;
+
+#[cfg(not(feature = "desktop"))]
+mod headless;
+#[cfg(not(feature = "desktop"))]
+pub use headless::{AudioPriority, TimerResolution, endpoints, video};
+#[cfg(not(feature = "desktop"))]
+use headless::run;
 
 pub(crate) struct Audio {
     pub(crate) stop: AtomicBool,
@@ -99,6 +106,11 @@ impl Stream {
         stereo: bool,
         failed: impl FnOnce(String) + Send + 'static,
     ) -> std::io::Result<Self> {
+        // Said at once: a stream that failed on its thread would be retried.
+        if !cfg!(feature = "desktop") {
+            let why = "this build has no sound devices";
+            return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, why));
+        }
         let audio = Arc::new(Audio::default());
         let worker = audio.clone();
         let handle = thread::Builder::new()
@@ -181,14 +193,20 @@ impl Drop for Stream {
     }
 }
 
+/// What the system seals secrets with: DPAPI on Windows, the desktop's
+/// keyring on Linux.
 #[cfg(windows)]
 pub mod protection;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "desktop"))]
 #[path = "protection_linux.rs"]
 pub mod protection;
-#[cfg(windows)]
+#[cfg(all(target_os = "linux", not(feature = "desktop")))]
+pub use headless::protection;
+/// That, or a key file: the profile's choice.
+pub mod sealing;
+#[cfg(all(windows, feature = "desktop"))]
 pub mod video;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "desktop"))]
 #[path = "video_linux.rs"]
 pub mod video;
 /// The share encoder's controls and pacing, shared by both platforms' video.

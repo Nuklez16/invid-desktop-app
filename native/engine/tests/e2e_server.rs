@@ -14,6 +14,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use ed25519_dalek::{Signer, SigningKey};
 use invid_engine::{
     groups::Result,
+    identity,
     session::{self, Input, Queues},
     whisper::{Hold, Order},
     text::Groups,
@@ -222,7 +223,7 @@ impl Client {
             events,
             seen: Vec::new(),
             counter: 0,
-            groups: Groups::default(),
+            groups: Groups::new(identity::Protection::System),
             task,
             lobby: String::new(),
         };

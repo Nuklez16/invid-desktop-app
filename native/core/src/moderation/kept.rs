@@ -16,15 +16,14 @@ use super::log::{LogEntry, LogKind, LogWho, RECONNECTING, ServerLog, icon};
 use crate::{
     e2ee::{decrypt, encrypt},
     migration::{NativeProfile, exists, read, write_sealed},
+    vault::Vault,
 };
 use aws_lc_rs::{digest, rand};
-use invid_devices::protection::protect;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
     io::{self, ErrorKind, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -199,16 +198,16 @@ fn random<const N: usize>() -> io::Result<[u8; N]> {
 }
 
 /// The key the files are sealed with, made when there is none.
-fn profile_key(folder: &Path) -> io::Result<Key> {
+fn profile_key(folder: &Vault) -> io::Result<Key> {
     let path = folder.join(KEY);
     if exists(&path)? {
-        let plain = protect(&mut read(&path)?, &mut DOMAIN.to_vec(), false)?;
+        let plain = folder.unseal(&mut read(&path)?, DOMAIN)?;
         let key = plain[..].try_into().map_err(|_| ErrorKind::InvalidData)?;
         return Ok(Zeroizing::new(key));
     }
     let key = Zeroizing::new(random::<32>()?);
     let mut plain = Zeroizing::new(key.to_vec());
-    let sealed = protect(&mut plain, &mut DOMAIN.to_vec(), true)?;
+    let sealed = folder.seal(&mut plain, DOMAIN)?;
     write_sealed(folder, KEY, &sealed)?;
     Ok(key)
 }
@@ -283,12 +282,12 @@ struct Current {
 }
 
 struct Store {
-    folder: PathBuf,
+    folder: Vault,
     keep: Keep,
     /// The person chose `keep`, rather than it being the default or the
     /// settings not opening.
     chosen: bool,
-    make_key: fn(&Path) -> io::Result<Key>,
+    make_key: fn(&Vault) -> io::Result<Key>,
     key: Option<Key>,
     /// The key couldn't be had: not asked for again until the next
     /// connection or a change of the setting, as asking may put up the
@@ -300,9 +299,9 @@ struct Store {
 }
 
 impl Store {
-    fn new(root: &Path, keep: Option<Keep>, make_key: fn(&Path) -> io::Result<Key>) -> Self {
+    fn new(root: &Vault, keep: Option<Keep>, make_key: fn(&Vault) -> io::Result<Key>) -> Self {
         Self {
-            folder: root.join(FOLDER),
+            folder: root.within(FOLDER),
             keep: keep.unwrap_or_default(),
             chosen: keep.is_some(),
             make_key,
@@ -878,10 +877,11 @@ async fn reply<T>(answered: oneshot::Receiver<Reply<T>>) -> Reply<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     const NOW: u64 = 1_800_000_000_000;
 
-    fn test_key(folder: &Path) -> io::Result<Key> {
+    fn test_key(folder: &Vault) -> io::Result<Key> {
         let path = folder.join(KEY);
         if !exists(&path)? {
             fs::write(&path, random::<32>()?)?;
@@ -890,7 +890,7 @@ mod tests {
     }
 
     fn store(root: &Path, keep: Keep) -> Store {
-        Store::new(root, Some(keep), test_key)
+        Store::new(&Vault::system(root).unwrap(), Some(keep), test_key)
     }
 
     /// A log whose lines are `(seq, age in days)`.
@@ -1037,7 +1037,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let slot = Slot::new("srv", 1);
         store(root.path(), Keep::AllTime).follow(slot.clone(), log(1, &[(1, 0)]), false, NOW);
-        Store::new(root.path(), None, test_key).prune(NOW).unwrap();
+        Store::new(&Vault::system(root.path()).unwrap(), None, test_key)
+            .prune(NOW)
+            .unwrap();
         assert_eq!(
             texts(&mut store(root.path(), Keep::AllTime), &slot).len(),
             1
@@ -1163,13 +1165,17 @@ mod tests {
     fn a_refused_key_is_not_asked_for_with_every_line() {
         use std::sync::atomic::AtomicUsize;
         static ASKED: AtomicUsize = AtomicUsize::new(0);
-        fn refuse(_: &Path) -> io::Result<Key> {
+        fn refuse(_: &Vault) -> io::Result<Key> {
             ASKED.fetch_add(1, Ordering::Relaxed);
             Err(ErrorKind::PermissionDenied.into())
         }
         let root = tempfile::tempdir().unwrap();
         let slot = Slot::new("srv", 1);
-        let mut store = Store::new(root.path(), Some(Keep::AllTime), refuse);
+        let mut store = Store::new(
+            &Vault::system(root.path()).unwrap(),
+            Some(Keep::AllTime),
+            refuse,
+        );
         store.follow(slot.clone(), log(1, &[(1, 0)]), false, NOW);
         store.follow(slot.clone(), log(1, &[(1, 0), (2, 0)]), false, NOW);
         assert_eq!(ASKED.load(Ordering::Relaxed), 1);

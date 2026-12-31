@@ -4,33 +4,54 @@ version = "0.1.0"
 publish = false
 edition = "2024"
 
+[features]
+default = ["desktop"]
+# Sound devices, screen share video and, on Linux, the desktop's keyring.
+# Without it they answer that this build has none (src/headless.rs), and no
+# sound, video or D-Bus library is linked. invid-engine, invid-capture and
+# invid-core have a feature of the same name that turns this one on.
+desktop = [
+    "dep:yuv", "dep:libpulse-binding", "dep:libpulse-simple-binding", "dep:zbus", "dep:secret-service",
+    "dep:sha2", "dep:openh264", "dep:openh264-sys2", "dep:wasapi", "dep:windows",
+]
+
 [dependencies]
 crossbeam-queue = "0.3"
-yuv = "0.8"
+yuv = { version = "0.8", optional = true }
 zeroize = "1"
+# What a key file seals (sealing.rs) and, on Linux, what the keyring's keys do.
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
+getrandom = "0.4"
+tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
-wasapi = "0.28"
-windows = { version = "0.62", features = ["Win32_Media_MediaFoundation","Win32_System_Com","Win32_System_Ole","Win32_System_Variant","Win32_UI_WindowsAndMessaging","Win32_Graphics_Gdi","Win32_System_Threading"] }
+wasapi = { version = "0.28", optional = true }
+windows = { version = "0.62", optional = true, features = ["Win32_Media_MediaFoundation","Win32_System_Com","Win32_System_Ole","Win32_System_Variant","Win32_UI_WindowsAndMessaging","Win32_Graphics_Gdi","Win32_System_Threading"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_Security_Cryptography"] }
 
 # Audio through PulseAudio's API (pulse.rs), which PipeWire also serves; the
 # credential's wrapping key in the desktop keyring (protection_linux.rs);
 # thread priority from RTKit over D-Bus.
 [target.'cfg(target_os = "linux")'.dependencies]
-libpulse-binding = "2.28"
-libpulse-simple-binding = "2.28"
+libpulse-binding = { version = "2.28", optional = true }
+libpulse-simple-binding = { version = "2.28", optional = true }
 libc = "0.2"
-zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
-secret-service = { version = "5", features = ["rt-async-io-crypto-rust"] }
-chacha20poly1305 = "0.11"
-getrandom = "0.4"
-sha2 = "0.11"
+zbus = { version = "5", optional = true, default-features = false, features = ["blocking-api", "async-io"] }
+secret-service = { version = "5", optional = true, features = ["rt-async-io-crypto-rust"] }
+sha2 = { version = "0.11", optional = true }
 # Screen share video (video_linux.rs): Cisco's OpenH264 binary, loaded at run
 # time and checked against its known SHA-256. Never compiled in.
-openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
+openh264 = { version = "0.9", optional = true, default-features = false, features = ["libloading"] }
 # Its encoder parameters (`SEncParamExt`), to set the keyframe's QP.
-openh264-sys2 = { version = "0.9", default-features = false, features = ["libloading"] }
+openh264-sys2 = { version = "0.9", optional = true, default-features = false, features = ["libloading"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
+
+[[test]]
+name = "keyring"
+required-features = ["desktop"]
+
+[[test]]
+name = "video_codec"
+required-features = ["desktop"]

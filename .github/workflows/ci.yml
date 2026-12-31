@@ -98,6 +98,14 @@ jobs:
       - name: Test native voice, text and device protection (the engine)
         run: cargo test --locked --manifest-path engine/Cargo.toml
       - run: cargo test --locked -p invid-core --lib -- --ignored --test-threads=1
+      # As a bot has it: no sound, capture or video, and a key file.
+      - name: Test the core without a desktop
+        run: |
+          cargo test --locked -p invid-core --no-default-features --lib
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path engine/devices/Cargo.toml --no-default-features --lib
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked -p invid-core --no-default-features --example headless_probe
       # Last: it leaves an installed app and a profile on this disposable guest.
       # Packs the debug app into setup, installs over 1.0.0, reinstalls,
       # uninstalls and installs again.
@@ -118,15 +126,28 @@ jobs:
     env:
       RUSTFLAGS: -C link-arg=-fuse-ld=mold
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Builds the core twice, with and without a desktop.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          workspaces: native/engine
+          workspaces: |
+            native/engine
+            native
           key: ci-native-linux
+      # Before the desktop's libraries are installed: the headless core, as a
+      # bot has it, builds and runs without them.
+      - name: Test the core without a desktop
+        env:
+          RUSTFLAGS: ''
+        working-directory: native
+        run: |
+          cargo test --locked -p invid-core --no-default-features --lib
+          cargo test --locked --manifest-path engine/devices/Cargo.toml --no-default-features --lib
+          bash ../scripts/check-headless.sh
       - run: sudo apt-get update && sudo apt-get install -y libpulse-dev libopus-dev libdbus-1-dev libpipewire-0.3-dev libclang-dev mold
       - run: cargo test --locked --manifest-path native/engine/Cargo.toml
 

@@ -857,10 +857,7 @@ impl Session<'_> {
         let Some(device) = self.device else {
             return;
         };
-        let keys = crate::e2ee::Protected {
-            device: device.bundle.device_id.clone(),
-            credential: zeroize::Zeroizing::new(device.credential.clone()),
-        };
+        let keys = crate::e2ee::Protected::of(device);
         let done = self.whisper_done.clone();
         tokio::task::spawn_blocking(move || {
             let _ = done.blocking_send(work(&keys));
@@ -1415,7 +1412,7 @@ impl Session<'_> {
                 if self.asked.is_some() || self.view.voice.channel.as_deref() == Some(&channel) {
                     return Ok(());
                 }
-                if self.device.is_none() || self.pins.is_none() {
+                if !self.device.is_some_and(|d| d.has_voice()) || self.pins.is_none() {
                     self.view.voice.notice = Some("This device cannot join voice.".into());
                     return self.publish();
                 }
@@ -2024,17 +2021,14 @@ impl Session<'_> {
     }
 
     fn moderate(&mut self, user: u64, action: crate::moderation::Action) -> Result<(), Error> {
-        use crate::e2ee::{Protected, seal_poke};
+        use crate::e2ee::seal_poke;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
         let (me, device, pins) = (self.me, self.device, self.pins.as_deref());
         let seal = |to: u64, text: &str| {
             let (device, pins) = (device?, pins?);
-            let keys = Protected {
-                device: device.bundle.device_id.clone(),
-                credential: zeroize::Zeroizing::new(device.credential.clone()),
-            };
+            let keys = crate::e2ee::Protected::of(device);
             let trust = pins.trust();
             let recipients: Vec<_> = (trust.devices.values())
                 .filter(|b| b.user_id == to)
@@ -2053,14 +2047,11 @@ impl Session<'_> {
 
     /// A `poke` event: open its note, if any, with this device's keys.
     fn poked(&mut self, event: &Value) {
-        use crate::e2ee::{Protected, open_poke};
+        use crate::e2ee::open_poke;
         let (me, device, pins) = (self.me, self.device, self.pins.as_deref());
         let open = |sealed: &crate::e2ee::SealedPoke| {
             let (device, pins) = (device?, pins?);
-            let keys = Protected {
-                device: device.bundle.device_id.clone(),
-                credential: zeroize::Zeroizing::new(device.credential.clone()),
-            };
+            let keys = crate::e2ee::Protected::of(device);
             let trust = pins.trust();
             let sender = (trust.pinned.get(&sealed.device)).filter(|b| b.user_id == sealed.from);
             open_poke(sealed, &keys, me, sender).ok()
@@ -3203,17 +3194,15 @@ impl Connected {
         let (local, local_rx) = mpsc::channel(1024);
         let (capture, capture_rx) = mpsc::channel(8);
         let (share_events, mut shares) = mpsc::channel(16);
-        let codec = crate::video_codec::folder(self.profile.as_deref().map(|p| p.root.as_path()));
+        let codec = crate::video_codec::folder(self.profile.as_deref().map(|p| &*p.root));
         let (events, mut records) = mpsc::channel::<String>(1024);
         let (text, mut text_view) = match (self.device.as_ref(), self.pins.as_ref()) {
             (Some(device), Some(pins)) => {
                 let (text, view) = crate::text::Text::start(crate::text::Setup {
                     media: self.media.clone(),
-                    keys: std::sync::Arc::new(crate::e2ee::Protected {
-                        device: device.bundle.device_id.clone(),
-                        credential: zeroize::Zeroizing::new(device.credential.clone()),
-                    }),
+                    keys: std::sync::Arc::new(crate::e2ee::Protected::of(device)),
                     credential: zeroize::Zeroizing::new(device.credential.clone()),
+                    protection: device.protection.clone(),
                     me,
                     server: server.clone(),
                     address: pins.server().to_owned(),

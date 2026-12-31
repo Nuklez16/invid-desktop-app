@@ -11,17 +11,22 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 pub type Worker = Rc<RefCell<Option<Arc<Discovery>>>>;
 
+/// Said instead of asking for the keyring, which wouldn't help.
+pub const KEY_FILE: &str = "The profile folder holds native-profile.key, the key file of a program that runs without the app, such as a bot. Move that program's files to a folder of their own, then try again. Your keyring is not the cause.";
+
 struct Startup {
     window: AnyWindowHandle,
     focus: FocusHandle,
     worker: Worker,
     updates: update::Gate,
     fresh: bool,
+    /// The profile was refused for having another program's key file.
+    key_file: bool,
     busy: bool,
     failed: bool,
 }
 
-pub fn show(worker: Worker, fresh: bool, updates: update::Gate, cx: &mut App) {
+pub fn show(worker: Worker, fresh: bool, key_file: bool, updates: update::Gate, cx: &mut App) {
     let window = cx.open_window(update::card_window_options(cx), move |win, cx| {
         invid_shell::root::match_frame(win);
         win.set_window_title(if fresh {
@@ -42,6 +47,7 @@ pub fn show(worker: Worker, fresh: bool, updates: update::Gate, cx: &mut App) {
                 worker,
                 updates,
                 fresh,
+                key_file,
                 busy: false,
                 failed: false,
             }
@@ -87,6 +93,7 @@ impl Startup {
                 Err(e) => {
                     view.busy = false;
                     view.failed = true;
+                    view.key_file = invid_core::vault::has_key_file(&e);
                     // Existing data or ambiguous roots permanently disable creation
                     // for this attempt, even if a subsequent check fails.
                     view.fresh &= NativeProfile::can_offer_setup();
@@ -111,6 +118,8 @@ impl Render for Startup {
                 "Create a protected profile on this computer. If you already use Invid, open version 1.0.0 under your original account to transfer your data first.",
                 "Create profile",
             )
+        } else if self.key_file {
+            ("Reopen your profile", KEY_FILE, "Try again")
         } else {
             (
                 "Reopen your profile",
@@ -120,6 +129,8 @@ impl Render for Startup {
         };
         let (sub, indicator) = if self.busy {
             ("Opening protected profile…", Indicator::Spinner)
+        } else if self.failed && self.key_file {
+            (detail, Indicator::Failed("error"))
         } else if self.failed {
             (
                 "Invid could not open the profile. Check access and try again.",
