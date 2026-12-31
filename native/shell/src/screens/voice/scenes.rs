@@ -512,7 +512,7 @@ pub(super) const HOOKED: u64 = 81;
 
 /// Lobby's chat with what webhooks post there.
 fn webhook_view(state: &str) -> View {
-    use invid_core::text::PictureSlot;
+    use invid_core::text::{AuthorKind, PictureSlot};
     use serde_json::json;
     let mut view = server_view();
     view.members = Arc::new(vec![
@@ -578,6 +578,18 @@ fn webhook_view(state: &str) -> View {
                 m.set_webhook(&json!({"name": name}), &json!([]), Vec::new());
                 m
             };
+            let answer = |id, (author_id, author): (u64, &str), kind, minutes| {
+                let mut m = message(id, (BEN, "ben"), "noted", minutes, false);
+                m.reply_to = Some(id - 50);
+                m.quote = Some(invid_core::text::Quote {
+                    author_id,
+                    kind,
+                    author: author.into(),
+                    words: "all checks pass".into(),
+                });
+                m
+            };
+            let long = "ana \u{b7} yes, go ahead and send it to everyone who asked";
             vec![
                 ana,
                 post(81, "Deploys", "Staging is on `9f3d1e7`", 9),
@@ -586,6 +598,9 @@ fn webhook_view(state: &str) -> View {
                 // Named as a person here is: the tag tells them apart.
                 post(85, "ana", "free gems, honest", 6),
                 message(86, (ANA, "ana"), "that one isn't me", 5, false),
+                // Replies to messages that aren't loaded.
+                answer(87, (HOOK.0, long), AuthorKind::Webhook, 4),
+                answer(88, (ANA, "ana"), AuthorKind::Person, 3),
             ]
         }
         _ => {
