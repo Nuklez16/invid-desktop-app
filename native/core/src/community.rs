@@ -723,7 +723,7 @@ impl crate::session::View {
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let line = format!(
             "{}: {}",
-            self.author_name(alert.author_id, &alert.author),
+            alert.sender(self),
             if text.is_empty() {
                 "Sent an attachment"
             } else {
@@ -850,14 +850,18 @@ fn done(kind: Kind) -> &'static str {
 }
 
 /// As the server cleans names: no control or invisible characters.
-fn clean_name(name: &str) -> String {
+pub(crate) fn clean_name(name: &str) -> String {
     let mut kept = String::with_capacity(name.len());
-    for c in name.chars() {
-        let hidden = c.is_control()
-            || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}');
-        // A joiner inside an emoji ("👩‍💻") stays.
-        let joins = c == '\u{200D}'
-            && (kept.chars().next_back()).is_some_and(|p| !p.is_ascii() && !p.is_alphabetic());
+    let mut rest = name.chars().peekable();
+    while let Some(c) = rest.next() {
+        let hidden = c.is_control() || crate::text::markup::invisible(c);
+        // What is part of an emoji ("👩‍💻", "❤️", "1️⃣", a flag's tags) stays.
+        let joins = matches!(
+            c,
+            '\u{200D}' | '\u{FE0E}' | '\u{FE0F}' | '\u{E0020}'..='\u{E007F}'
+        ) && ((kept.chars().next_back())
+            .is_some_and(|p| !p.is_ascii() && !p.is_alphabetic())
+            || (c == '\u{FE0F}' && rest.peek() == Some(&'\u{20E3}')));
         if !hidden || joins {
             kept.push(c);
         }
@@ -1448,7 +1452,9 @@ mod picture_tests {
             channel: "c1".into(),
             message_id: 9,
             author_id: 6,
+            kind: Default::default(),
             author: "Ana".into(),
+            shown_name: None,
             text: "hi   <@5> there".into(),
             attachments: 0,
             mentioned: true,
@@ -1642,12 +1648,26 @@ mod picture_tests {
             channel: "c".into(),
             message_id: 1,
             author_id: 6,
+            kind: Default::default(),
             author: "Ana".into(),
+            shown_name: None,
             text: "hi <@5>".into(),
             attachments: 0,
             mentioned: false,
         };
         assert_eq!(view.notification(&alert).1, "Wren: hi @Captain");
+        // A webhook's says so, however it is called and whoever has its number.
+        let hooked = |name: &str| crate::text::Alert {
+            kind: crate::text::AuthorKind::Webhook,
+            shown_name: Some(name.into()),
+            ..alert.clone()
+        };
+        assert_eq!(
+            view.notification(&hooked("ana")).1,
+            "ana (webhook): hi @Captain"
+        );
+        let long = view.notification(&hooked(&"n".repeat(80))).1;
+        assert_eq!(long, format!("{}… (webhook): hi @Captain", "n".repeat(31)));
         let quote = crate::text::Quote {
             author_id: 5,
             kind: Default::default(),
