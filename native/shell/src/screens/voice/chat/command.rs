@@ -1059,7 +1059,7 @@ impl CommandForm {
             .id(("vcommand-truths", i))
             .role(gpui::Role::RadioGroup)
             .aria_label(format!("{}, {}{needed}", option.name, option.description))
-            .flex()
+            .w(sp(if option.required { 140. } else { 220. }))
             .child(
                 Segmented::new(
                     ("vcommand-truth", i),

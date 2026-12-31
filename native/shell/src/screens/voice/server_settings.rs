@@ -361,22 +361,20 @@ impl VoiceScreen {
             || view.community.webhooks.is_some()
             || view.community.webhooks_refused.is_some();
         let (scroll, wanted) = (page.scroll.clone(), page.to_bots.clone());
-        let this = cx.entity().downgrade();
         let place = gpui::canvas(
-            move |bounds, _, cx| {
+            move |bounds, window, _| {
                 if !wanted.get() {
                     return;
                 }
                 let (view, mut to) = (scroll.bounds(), scroll.offset());
-                if settled {
-                    wanted.set(false);
-                }
-                let was = to.y;
-                to.y -= bounds.top() - view.top();
-                if to.y != was {
+                // Before the page was first drawn there is nothing to scroll.
+                let drawn = view.size.height > gpui::Pixels::ZERO;
+                if drawn {
+                    wanted.set(!settled);
+                    to.y -= bounds.top() - view.top();
                     scroll.set_offset(to);
-                    let _ = this.update(cx, |_, cx| cx.notify());
                 }
+                window.on_next_frame(|window, _| window.refresh());
             },
             |_, _, _, _| {},
         )

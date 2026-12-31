@@ -4755,7 +4755,11 @@ impl Chat {
             // Its options have more room than text would: the chat gives way
             // while it is filled in, down to a few lines.
             let strip = if mode.is_some() { 30. } else { 0. };
-            let options = room.map_or(320., |r| (r - strip - 230.).clamp(60., 320.));
+            // The window less its title bar, the channel's header, the form's
+            // own lines and a message or two.
+            let window = window.viewport_size().height / theme::scaled(1., window) - 400.;
+            let free = room.map_or(window, |r| window.min(r - 230.)) - strip;
+            let options = free.clamp(60., 320.);
             form.update(cx, |f, _| f.set_room(theme::sp(options)));
         }
         // The message box itself keeps its height; the rest gives way.
