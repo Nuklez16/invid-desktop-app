@@ -426,12 +426,11 @@ impl WebhookEditor {
     }
 
     /// The channel for a new webhook: the one chosen, if messages can be sent
-    /// there, or the first there is when none was.
+    /// there. None is taken for it, as the server gets the key of whichever
+    /// it is.
     fn chosen(&self, places: &[(String, String)]) -> Option<usize> {
-        match &self.channel {
-            Some(id) => places.iter().position(|(p, _)| p == id),
-            None => (!places.is_empty()).then_some(0),
-        }
+        let id = self.channel.as_ref()?;
+        places.iter().position(|(p, _)| p == id)
     }
 
     fn create(&mut self, cx: &mut Context<Self>) {
@@ -1521,6 +1520,32 @@ mod tests {
             e.create(cx);
             assert!(e.waiting.is_none());
         });
+    }
+
+    #[gpui::test]
+    fn a_webhook_goes_only_in_a_channel_that_was_picked(cx: &mut TestAppContext) {
+        let (screen, _, cx) = open("server-settings-webhooks", "alerts", cx);
+        // From Server settings, not from a channel's menu.
+        let editor = screen.update_in(cx, |s, window, cx| {
+            s.open_server_settings(COMMS, Some(Section::Integrations), window, cx);
+            let page = s.server_settings.as_ref().unwrap();
+            page.webhooks.clone().unwrap()
+        });
+        cx.run_until_parked();
+        let before = sent(&screen, "create webhook", cx);
+        let name = editor.update_in(cx, |e, window, cx| {
+            assert_eq!(e.channel, None);
+            assert_eq!(e.chosen(&places(e.view(cx).unwrap())), None);
+            let focus = e.name.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            e.name.clone()
+        });
+        name.update(cx, |f, cx| f.set_value("Deploys", cx));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(sent(&screen, "create webhook", cx), before);
+        editor.update(cx, |e, _| e.channel = Some("alerts".into()));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(sent(&screen, "create webhook", cx), before + 1);
     }
 
     #[gpui::test]

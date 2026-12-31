@@ -3525,6 +3525,11 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             let items = super::menus::channel_items(s, "alerts", cx);
             crate::ui::context_menu::open(point(px(120.), px(200.)), items, window, cx);
         }
+        "server-settings-webhooks-unset" => {
+            // From Server settings: no channel is picked yet.
+            let section = Some(super::server_settings::Section::Integrations);
+            s.open_server_settings(super::fixtures::COMMS, section, window, cx);
+        }
         name if name.starts_with("server-settings-webhooks") => {
             // The voice channel this person is in isn't theirs to write in.
             let lobby = (s.session.read(cx).connected_view())

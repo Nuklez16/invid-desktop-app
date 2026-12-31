@@ -579,7 +579,7 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
 }
 
 /// The states of the server rail and All servers.
-const RAIL_STATES: [&str; 39] = [
+const RAIL_STATES: [&str; 40] = [
     "voice-look",
     "voice-look-channel",
     "rail",
@@ -617,6 +617,7 @@ const RAIL_STATES: [&str; 39] = [
     "server-settings-webhooks-blocked",
     "server-settings-webhooks-failed",
     "server-settings-webhooks-empty",
+    "server-settings-webhooks-unset",
     "server-settings-webhooks-regenerate",
     "server-settings-webhooks-menu",
 ];
@@ -1126,7 +1127,7 @@ pub(super) fn watch_view(state: &str) -> invid_core::watch::View {
 }
 
 /// The voice states the preview can show.
-pub const STATES: [&str; 71] = [
+pub const STATES: [&str; 72] = [
     "voice-watch",
     "voice-watch-queue",
     "voice-watch-viewer",
@@ -1177,6 +1178,7 @@ pub const STATES: [&str; 71] = [
     "server-settings-webhooks-blocked",
     "server-settings-webhooks-failed",
     "server-settings-webhooks-empty",
+    "server-settings-webhooks-unset",
     "server-settings-webhooks-regenerate",
     "server-settings-webhooks-menu",
     "voice-bookmarks-icons",
