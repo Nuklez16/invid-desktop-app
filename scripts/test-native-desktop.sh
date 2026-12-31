@@ -37,7 +37,7 @@ cargo build --locked -p invid-core --example share_probe --features test-source
 cargo build --locked -p invid-core --example whisper_probe --features test-audio
 
 # The core without a desktop, last: its probe replaces the one built above.
-cargo clippy --locked -p invid-core --no-default-features --lib --tests --example headless_probe -- -D warnings
+cargo clippy --locked -p invid-core --no-default-features --lib --tests --example headless_probe --example bot_probe -- -D warnings
 cargo test --locked -p invid-core --no-default-features --lib
 cargo test --locked --manifest-path engine/devices/Cargo.toml --no-default-features --lib
 bash ../scripts/check-headless.sh

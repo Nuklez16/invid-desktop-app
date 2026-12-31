@@ -39,6 +39,7 @@ pub fn member(id: u64, name: &str, channel: Option<&str>) -> Member {
         caps: Vec::new(),
         recording: false,
         priority: false,
+        kind: Default::default(),
     }
 }
 

@@ -2168,6 +2168,7 @@ mod members_panel_tests {
             caps: Vec::new(),
             recording: false,
             priority: false,
+            kind: Default::default(),
         }
     }
 

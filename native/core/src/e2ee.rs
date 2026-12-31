@@ -1575,8 +1575,9 @@ pub(crate) mod tests {
             (&plain["v"], &plain["body"]),
             (&1.into(), &"/roll sides:20".into())
         );
+        type Input = fn((&str, u64, u64), &str, &str, &RawValue) -> Vec<u8>;
         // Signed again as `Value` orders its fields, for the changes below.
-        let sign = |who: &Raw, how: fn((&str, u64, u64), &str, &str, &RawValue) -> Vec<u8>| {
+        let sign = |who: &Raw, how: Input| {
             let text = |name: &str| plain[name].as_str().unwrap();
             let raw = serde_json::value::to_raw_value(&plain["command"]).unwrap();
             let input = how(("ch_1", 1, 1), text("uid"), text("sig"), &raw);
