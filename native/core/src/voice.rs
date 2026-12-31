@@ -24,6 +24,9 @@ const ELSEWHERE_LOCKED: &str =
     "Voice is on your other device. Move it here to change mute or deafen here.";
 
 pub enum Command {
+    /// A control record as it is, for a probe.
+    #[cfg(feature = "test-request")]
+    Request(Value),
     ManageChannels {
         snapshot: std::sync::Arc<Vec<Row>>,
         ticket: u64,
@@ -1597,6 +1600,11 @@ impl Session<'_> {
                     let id = self.request(record)?;
                     self.watch_requests.insert(id);
                 }
+            }
+            #[cfg(feature = "test-request")]
+            Command::Request(record) => {
+                self.request(record)?;
+                return Ok(());
             }
             #[cfg(feature = "test-audio")]
             Command::Engine(to) => {

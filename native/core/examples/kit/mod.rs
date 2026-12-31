@@ -27,6 +27,9 @@ pub struct Fixture {
     server: String,
     /// Two voice channels.
     pub channels: [String; 2],
+    /// The text channels the check asked for.
+    #[serde(default)]
+    pub texts: Vec<String>,
     /// A role with the permission being tried, which client 1 has.
     pub role: String,
     pub clients: Vec<Client>,

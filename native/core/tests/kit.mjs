@@ -8,6 +8,7 @@ import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { request } from "node:https";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join, dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -19,6 +20,9 @@ const from = path => import(pathToFileURL(join(checkout, path)).href);
 const { Store } = await from("src/store.ts");
 const { makeSelfSigned } = await from("src/tls.ts");
 const { makeIssuer, makeDevice } = await from("test/helpers.ts");
+
+/** The keys of a webhook device, as the server stores its own. */
+export const makeWebhookDevice = () => makeDevice(2 ** 53 - 1);
 
 const over = child => child.exitCode !== null || child.signalCode !== null;
 async function end(child) {
@@ -73,13 +77,13 @@ export async function oldApp({ peer, id, channel, port, cert, issuer, serverId, 
 
 /**
  * `clients` are who connects, by account: 11 is an Admin, 12 has the extra
- * permission, 14 has nothing.
+ * permission, 14 has nothing. `texts` names text channels to make.
  *
  * Runs `probe` against `program` (invid-control). Its lines have to be those
  * in `steps`: `[line, note]`, or `[line, async server => {}]` for what the
  * probe asks to be done, answered when that is.
  */
-export async function run({ program, probe, permission, steps, clients = [11, 12] }) {
+export async function run({ program, probe, permission, steps, clients = [11, 12], texts = [] }) {
   const dir = mkdtempSync(join(tmpdir(), "invid-kit-"));
   const issuer = makeIssuer();
   const children = [];
@@ -93,27 +97,55 @@ export async function run({ program, probe, permission, steps, clients = [11, 12
     const role = store.createRole({ name: "Crew", colour: null, permissions: [permission], mentionable: false, hoist: false });
     store.grantRole(12, role.id, "fixture");
     const channels = ["Lounge", "Studio"].map(name => store.createChannel({ name, kind: "voice" }).id);
+    const written = texts.map(name => store.createChannel({ name, kind: "text" }).id);
     store.close();
     const pair = await makeSelfSigned(["127.0.0.1"]);
     mkdirSync(join(dir, "tls"));
     writeFileSync(join(dir, "tls/cert"), pair.cert);
     writeFileSync(join(dir, "tls/key"), pair.key, { mode: 0o600 });
-    child = spawn(program, ["serve-staged-admission", db, join(dir, "tls/cert"), join(dir, "tls/key"), issuer.keysFile],
-      { stdio: ["ignore", "pipe", "inherit"] });
-    const [line] = await once(child.stdout, "data", { signal: AbortSignal.timeout(10000) });
-    const port = Number(String(line).split(":")[1]);
+    let output;
+    const line = async () => {
+      const result = await Promise.race([output.next(), sleep(10000, null, { ref: false })]);
+      assert(result && !result.done, "the server said nothing");
+      return result.value;
+    };
+    const serve = async env => {
+      child = spawn(program, ["serve-staged-admission", db, join(dir, "tls/cert"), join(dir, "tls/key"), issuer.keysFile],
+        { stdio: ["pipe", "pipe", "inherit"], env: { ...process.env, INVID_STAGED_POSTS: "1", ...env } });
+      output = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+      return Number((await line()).split(":")[1]);
+    };
+    const port = await serve({});
     const server = {
       channels,
+      texts: written,
+      db,
+      /** Posts to a webhook, as a debug build of a server that has them takes it: what became of it. */
+      async post(record) {
+        child.stdin.write(JSON.stringify(record) + "\n");
+        // Its log comes the same way.
+        for (;;) {
+          const text = await line();
+          if (text.startsWith("{")) return JSON.parse(text);
+        }
+      },
       stop: () => end(child),
+      /** Stops the server, does `work` with its database and starts it again where it was. */
+      async restart(work) {
+        await end(child);
+        const open = new DatabaseSync(db);
+        try { work(open); } finally { open.close(); }
+        await serve({ INVID_STAGED_PORT: String(port) });
+      },
       /** Someone in a voice channel whose app declares nothing. Gives how to make them leave. */
       async old(peer, id, channel) {
         const old = await oldApp({ peer, id, channel, port, cert: pair.cert, issuer, serverId, children });
         return old.leave;
       },
     };
-    const fixture = { port, server: serverId, channels, role: role.id, pin: new X509Certificate(pair.cert).fingerprint256,
+    const fixture = { port, server: serverId, channels, texts: written, role: role.id, pin: new X509Certificate(pair.cert).fingerprint256,
       clients: clients.map(id => ({ account: id,
-        passes: [1, 2].map(() => issuer.pass(serverId, { id, name: `probe${id}` })) })) };
+        passes: [1, 2, 3].map(() => issuer.pass(serverId, { id, name: `probe${id}` })) })) };
     const asked = spawn(probe, [], { stdio: ["pipe", "pipe", "inherit"] });
     children.push(asked);
     const said = createInterface({ input: asked.stdout })[Symbol.asyncIterator]();

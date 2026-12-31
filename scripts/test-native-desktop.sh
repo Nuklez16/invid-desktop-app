@@ -35,6 +35,8 @@ node watch/tests/player.mjs
 cargo build --locked -p invid-core --example share_probe --features test-source
 # With tones for a microphone; the other probes keep the engine the app has.
 cargo build --locked -p invid-core --example whisper_probe --features test-audio
+# It asks for a webhook as the settings screen will.
+cargo build --locked -p invid-core --example webhook_probe --features test-request
 
 # Keep secrets and test identities out of the running desktop session.
 umask 077
@@ -130,6 +132,13 @@ if grep -q '"server.update"' "$server/native/control/src/discovery.rs"; then
   check_keyring
 else
   echo 'Skipping the server name: the server checkout predates changing it.'
+fi
+# Webhooks need Voice Server 1.13.0 or later.
+if grep -q '"webhook"' "$server/native/control/src/discovery.rs"; then
+  node native/core/tests/webhook.mjs "$control" "$probes/webhook_probe"
+  check_keyring
+else
+  echo 'Skipping webhooks: the server checkout predates them.'
 fi
 # And whispers, judged by the sound each engine plays.
 if grep -q '"voice.whisper"' "$server/native/control/src/permissions.rs"; then
