@@ -22,7 +22,7 @@ use crate::{
 pub use activity::{Alert, Badge};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 pub use embed::{Embed, PictureSlot};
-pub use listen::{Incoming, Listener};
+pub use listen::{Changed, Incoming, Listener, Told};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -670,6 +670,13 @@ pub enum Request {
     Threads(String, Threads),
     Pins(String, bool),
     Act(String, u64, Action),
+    /// The same on any message the server lets this member act on, whatever is
+    /// open, with an answer (`voice::Command::act`).
+    ActOn(
+        u64,
+        Action,
+        oneshot::Sender<std::result::Result<(), String>>,
+    ),
     /// Post a poll in a channel.
     Poll(String, NewPoll),
     Open(String, Option<String>),
@@ -946,20 +953,25 @@ fn action_record(open: &Open, id: u64, action: Action) -> Option<Value> {
     if message["deleted"] == true {
         return None;
     }
+    if matches!(action, Action::Vote(_) | Action::EndPoll) && message["poll"].is_null() {
+        return None;
+    }
+    Some(act(id, action))
+}
+
+/// The request for an action on a message.
+fn act(id: u64, action: Action) -> Value {
     match action {
         // Someone else's needs `text.manage`, which the server checks.
-        Action::Delete => Some(json!({"op":"text.delete","messageId":id})),
+        Action::Delete => json!({"op":"text.delete","messageId":id}),
         Action::Pin(on) => {
-            Some(json!({"op":if on {"message.pin"} else {"message.unpin"},"messageId":id}))
+            json!({"op":if on {"message.pin"} else {"message.unpin"},"messageId":id})
         }
-        Action::Reaction { emoji, add } => Some(
-            json!({"op":if add {"reaction.add"} else {"reaction.remove"},"messageId":id,"emoji":emoji}),
-        ),
-        Action::Vote(answers) => (!message["poll"].is_null())
-            .then(|| json!({"op":"poll.vote","messageId":id,"answers":answers})),
-        Action::EndPoll => {
-            (!message["poll"].is_null()).then(|| json!({"op":"poll.end","messageId":id}))
+        Action::Reaction { emoji, add } => {
+            json!({"op":if add {"reaction.add"} else {"reaction.remove"},"messageId":id,"emoji":emoji})
         }
+        Action::Vote(answers) => json!({"op":"poll.vote","messageId":id,"answers":answers}),
+        Action::EndPoll => json!({"op":"poll.end","messageId":id}),
     }
 }
 
@@ -1710,6 +1722,14 @@ impl Text {
                     shared.publish();
                 });
             }
+            Request::ActOn(id, action, answer) => self.spawn(async move {
+                let result = match shared.ask(act(id, action)).await {
+                    Ok(reply) if reply["ok"] == true => Ok(()),
+                    Ok(reply) => Err(refusal(&reply)),
+                    Err(Fail(why)) => Err(why),
+                };
+                let _ = answer.send(result);
+            }),
             Request::Poll(channel, poll) => {
                 let record = poll.record(&channel);
                 self.spawn(async move {
@@ -2261,6 +2281,18 @@ impl Shared {
 
     /// One message as the person sees it, and whether its key is missing.
     fn render(&self, channel: &str, message: &Value, quote: bool) -> (Message, bool) {
+        self.render_live(channel, message, quote, None)
+    }
+
+    /// [`Self::render`] for one whose live record had this digest, where the
+    /// open channel doesn't hold it.
+    fn render_live(
+        &self,
+        channel: &str,
+        message: &Value,
+        quote: bool,
+        digest: Option<[u8; 48]>,
+    ) -> (Message, bool) {
         let id = message["id"].as_u64().unwrap_or(0);
         let author_id = message["author"]["id"].as_u64().unwrap_or(0);
         let mut line = Message {
@@ -2348,7 +2380,7 @@ impl Shared {
             return (line, true);
         };
         let key = e2ee::derive_key(secret, "text", channel, sealed.epoch);
-        let live = (state.open.as_ref()).and_then(|o| o.live.get(&id).copied());
+        let live = digest.or_else(|| (state.open.as_ref()).and_then(|o| o.live.get(&id).copied()));
         let sender = (state.trust.pinned.get(&sealed.device)).filter(|b| b.user_id == author_id);
         let current = (state.trust.devices.get(&sealed.device))
             .is_some_and(|b| sender.is_some_and(|s| s.ed25519 == b.ed25519));
@@ -3456,6 +3488,7 @@ impl Shared {
             // Keep it shown, as unreadable: never as its archive's text.
             record["sealed"] = json!({"forged":true});
         }
+        let changed;
         {
             let mut state = self.lock();
             state.webhooks.learn(&record);
@@ -3471,6 +3504,8 @@ impl Shared {
                 forged = true;
                 record["sealed"] = json!({"forged":true});
             }
+            changed = (event["event"] == "message.updated" && self.listener.is_some())
+                .then(|| record.clone());
             let unlisted =
                 hooked && event["event"] == "message" && !state.webhooks.posts_in(channel);
             if record["deleted"] == true {
@@ -3496,6 +3531,7 @@ impl Shared {
                     (v.badges, v.alert) = (badges, alert);
                     true
                 });
+                self.tell_changed(channel, changed, digest);
                 return;
             };
             match digest {
@@ -3518,6 +3554,7 @@ impl Shared {
             }
             open.raw.insert(id, record);
         }
+        self.tell_changed(channel, changed, digest);
         self.publish();
         self.keep().await;
     }

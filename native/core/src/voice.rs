@@ -108,6 +108,12 @@ pub enum Command {
         tokio::sync::oneshot::Sender<Result<crate::text::Media, String>>,
     ),
     ActText(String, u64, crate::text::Action),
+    /// See `Command::act`.
+    ActOn(
+        u64,
+        crate::text::Action,
+        tokio::sync::oneshot::Sender<Result<(), String>>,
+    ),
     /// Post a poll in a text channel.
     Poll(String, crate::text::NewPoll),
     /// Ask something of Watch together in this device's voice channel.
@@ -205,6 +211,16 @@ impl Command {
     ) {
         let (reply, result) = tokio::sync::oneshot::channel();
         (Self::Media(channel, id, index, reply), result)
+    }
+
+    /// Delete, pin or react to a message, whichever channel is open. The
+    /// error is for the person; none comes when the connection ends first.
+    pub fn act(
+        id: u64,
+        action: crate::text::Action,
+    ) -> (Self, tokio::sync::oneshot::Receiver<Result<(), String>>) {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        (Self::ActOn(id, action, reply), result)
     }
 
     /// Fetch a custom emoji or category picture over the session.
@@ -1780,6 +1796,15 @@ impl Session<'_> {
             Command::ActText(channel, id, action) => {
                 if let Some(text) = self.text.as_mut() {
                     text.request(crate::text::Request::Act(channel, id, action));
+                }
+                return Ok(());
+            }
+            Command::ActOn(id, action, answer) => {
+                match self.text.as_mut() {
+                    Some(text) => text.request(crate::text::Request::ActOn(id, action, answer)),
+                    None => {
+                        let _ = answer.send(Err("The connection was lost.".into()));
+                    }
                 }
                 return Ok(());
             }

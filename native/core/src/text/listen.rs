@@ -1,12 +1,15 @@
 //! New messages one by one, for a program that acts on them (a bot). The
 //! view shows the open channel as it is now, so what comes in others, or two
 //! at once, can't be read from it.
-use super::{AuthorKind, REFETCH, Shared, State};
+use super::{AuthorKind, Message, REFETCH, Shared, State};
 use crate::command::Invocation;
 use serde_json::Value;
 use std::{
     collections::{HashSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tokio::sync::mpsc;
 
@@ -54,20 +57,59 @@ impl std::fmt::Debug for Incoming {
     }
 }
 
+/// A message that was there already and is other than it was: edited,
+/// deleted, pinned, or given a reaction or a thread. Anyone's, the listener's
+/// own too, and as [`super::TextView::messages`] would show it now: only
+/// `Content::Text` with `verified` is sure to be by its author.
+#[derive(Clone, Debug)]
+pub struct Changed {
+    pub channel: String,
+    pub message: Message,
+}
+
+/// What a listener is told, beside the session's feed.
+pub struct Told {
+    pub messages: mpsc::Receiver<Incoming>,
+    pub changes: mpsc::Receiver<Changed>,
+    /// How many of either weren't taken in time and are lost.
+    pub lost: Arc<AtomicU64>,
+}
+
 /// Tells one program of new messages, through every reconnection.
 #[derive(Clone)]
 pub struct Listener(Arc<Inner>);
 
 struct Inner {
     to: mpsc::Sender<Incoming>,
+    changes: mpsc::Sender<Changed>,
+    lost: Arc<AtomicU64>,
     seen: Mutex<(HashSet<String>, VecDeque<String>)>,
 }
 
 impl Listener {
     pub fn new() -> (Self, mpsc::Receiver<Incoming>) {
-        let (to, from) = mpsc::channel(QUEUE);
+        let (listener, told) = Self::with_changes();
+        (listener, told.messages)
+    }
+
+    /// One that is also told of changes to messages.
+    pub fn with_changes() -> (Self, Told) {
+        let (to, messages) = mpsc::channel(QUEUE);
+        let (changes, changed) = mpsc::channel(QUEUE);
+        let lost = Arc::new(AtomicU64::new(0));
+        let told = Told {
+            messages,
+            changes: changed,
+            lost: lost.clone(),
+        };
         let seen = Default::default();
-        (Self(Arc::new(Inner { to, seen })), from)
+        let inner = Inner {
+            to,
+            changes,
+            lost,
+            seen,
+        };
+        (Self(Arc::new(inner)), told)
     }
 
     /// Tells of the message with this number, the first time it comes.
@@ -84,12 +126,35 @@ impl Listener {
             known.remove(&old);
         }
         if let Err(mpsc::error::TrySendError::Full(lost)) = self.0.to.try_send(message()) {
+            self.0.lost.fetch_add(1, Ordering::Relaxed);
             eprintln!("A message wasn't taken in time and is skipped: {lost:?}");
         }
     }
 }
 
 impl Shared {
+    /// Tells the listener of a message that changed, if it takes changes.
+    pub(super) fn tell_changed(
+        &self,
+        channel: &str,
+        message: Option<Value>,
+        digest: Option<[u8; 48]>,
+    ) {
+        let (Some(message), Some(listener)) = (message, &self.listener) else {
+            return;
+        };
+        if listener.0.changes.is_closed() {
+            return;
+        }
+        let changed = Changed {
+            channel: channel.to_owned(),
+            message: self.render_live(channel, &message, false, digest).0,
+        };
+        if let Err(mpsc::error::TrySendError::Full(_)) = listener.0.changes.try_send(changed) {
+            listener.0.lost.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Someone who looks at a channel has its keys fetched. A listener looks
     /// at none, so a message that waits for a key has it asked for.
     pub(super) fn fetch_for(self: &Arc<Self>, state: &mut State, channel: &str, message: &Value) {
@@ -142,6 +207,8 @@ mod tests {
     struct Bench {
         text: Text,
         messages: mpsc::Receiver<Incoming>,
+        changes: mpsc::Receiver<Changed>,
+        lost: Arc<AtomicU64>,
         sam: Raw,
         bundle: Bundle,
         _ends: (mpsc::Receiver<String>, mpsc::Receiver<String>),
@@ -163,7 +230,7 @@ mod tests {
         };
         let (control, sent) = mpsc::channel(64);
         let (stream, texts) = mpsc::channel(64);
-        let (listener, messages) = Listener::new();
+        let (listener, told) = Listener::with_changes();
         let token = Zeroizing::new(String::new());
         let (text, _) = Text::start(Setup {
             media: files::Endpoint::new("127.0.0.1".into(), 1, [0; 32], token),
@@ -182,7 +249,9 @@ mod tests {
         });
         Bench {
             text,
-            messages,
+            messages: told.messages,
+            changes: told.changes,
+            lost: told.lost,
             sam,
             bundle,
             _ends: (sent, texts),
@@ -283,6 +352,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_change_is_told_in_any_channel_to_who_asked_for_changes() {
+        let mut b = bench();
+        b.hold().await;
+        let first = b.seal(Source::Fresh("[]"), now_ms(), None);
+        b.live("message", &message(1, &first, Value::Null)).await;
+        assert!(b.changes.try_recv().is_err());
+        let edit = b.seal(Source::Edit(&b.opened(&first)), now_ms(), None);
+        b.live("message.updated", &message(1, &edit, Value::Null))
+            .await;
+        let change = b.changes.try_recv().unwrap();
+        assert_eq!((change.channel.as_str(), change.message.id), ("c", 1));
+        assert!(matches!(
+            change.message.content,
+            Content::Text { verified: true, .. }
+        ));
+        // By nobody's device, so its text isn't shown.
+        let mut forged = edit.clone();
+        forged["device"] = json!("AAAAAAAAAAAAAAAAAAAAAA");
+        b.live("message.updated", &message(1, &forged, Value::Null))
+            .await;
+        let change = b.changes.try_recv().unwrap();
+        assert!(!matches!(
+            change.message.content,
+            Content::Text { verified: true, .. }
+        ));
+        let mut gone = message(1, &Value::Null, Value::Null);
+        gone["deleted"] = json!(true);
+        b.live("message.updated", &gone).await;
+        let change = b.changes.try_recv().unwrap();
+        assert_eq!(change.message.content, Content::Deleted);
+        assert_eq!(b.messages.try_recv().unwrap().id, 1);
+        assert!(b.messages.try_recv().is_err());
+        assert_eq!(b.lost.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
     async fn an_edit_shows_what_was_asked_and_a_changed_flag_shows_words() {
         let b = bench();
         b.hold().await;
@@ -317,7 +422,8 @@ mod tests {
 
     #[test]
     fn each_message_is_told_once_and_a_full_queue_holds_nobody_up() {
-        let (listener, mut from) = Listener::new();
+        let (listener, told) = Listener::with_changes();
+        let mut from = told.messages;
         let message = |id| Incoming {
             id,
             channel: "c".into(),
@@ -343,6 +449,10 @@ mod tests {
             listener.tell(&format!("u{n}"), || message(n));
         }
         assert_eq!(from.len(), QUEUE);
+        assert_eq!(
+            told.lost.load(Ordering::Relaxed),
+            10 + (SEEN - QUEUE) as u64
+        );
         assert_eq!(listener.0.seen.lock().unwrap().0.len(), SEEN);
     }
 }

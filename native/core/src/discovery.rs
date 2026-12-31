@@ -396,8 +396,19 @@ impl Discovery {
         crate::session::Feed,
         tokio::sync::mpsc::Receiver<crate::text::Incoming>,
     ) {
+        let (feed, told) = self.follow_bot(address, token);
+        (feed, told.messages)
+    }
+
+    /// As [`Self::open_bot`], told also of messages that change in any channel
+    /// the bot can see, and of how much it was too slow to take.
+    pub fn follow_bot(
+        &self,
+        address: String,
+        token: crate::bot::Token,
+    ) -> (crate::session::Feed, crate::text::Told) {
         use crate::session::{Error, Retry, Run};
-        let (listener, messages) = crate::text::Listener::new();
+        let (listener, told) = crate::text::Listener::with_changes();
         let run = Run {
             place: self.connections.place(Some(&address)),
             retry: Retry::BACKGROUND,
@@ -416,7 +427,7 @@ impl Discovery {
                 Ok(peer.with_profile(profile.clone()))
             }
         });
-        (feed, messages)
+        (feed, told)
     }
 
     /// The servers with a feed now: connected, connecting or reconnecting.
