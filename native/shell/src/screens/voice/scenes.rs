@@ -441,7 +441,7 @@ fn webhooks_made(state: &str, view: &mut View) {
     let c = &mut *view.community;
     c.server.features.push(FEATURE.into());
     c.webhooks = Some(list);
-    c.integrations_port = (!state.ends_with("-off")).then_some(9988);
+    c.integrations_port = (!state.ends_with("-off")).then_some(9989);
     if state == "server-settings-webhooks-made-local"
         && let Some(reached) = &mut c.reached
     {

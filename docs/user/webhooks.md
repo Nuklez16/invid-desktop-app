@@ -17,7 +17,7 @@ A channel can have 15 webhooks and a server 500.
 
 ## If there is no address
 
-Webhooks use a port of their own, the integrations port, which is off until whoever runs the server turns it on in the web panel. Until then the app makes the webhook but has no address to show. Once the port is on, press **New address** to get one.
+Webhooks use a port of their own, which is off until whoever runs the server sets **Webhook port (TCP)** in the web panel, under **Settings**, **Webhooks**. Until then the app makes the webhook but has no address to show. Once the port is on, press **New address** to get one.
 
 The address uses the server's public address if its owner has set one, and otherwise the address you're connected with. If that address only works on the server's own network, whichever of the two it is, the app says so: programs elsewhere can't post to it.
 
@@ -30,7 +30,7 @@ The address takes messages in Discord's format. To try it, with your own address
 ```sh
 curl -H "Content-Type: application/json" \
   -d '{"username": "Deploys", "content": "Version 2.4 is **live**."}' \
-  "https://voice.example.com:9988/api/webhooks/4503599627370496/your-webhooks-secret"
+  "https://voice.example.com:9989/api/webhooks/4503599627370496/your-webhooks-secret"
 ```
 
 `content` is the message. `username` is the name to show for this message, and `embeds` adds cards with a title, text and fields. Files can't be sent.
