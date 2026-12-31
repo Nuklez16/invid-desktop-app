@@ -45,6 +45,7 @@ pub mod voice_note;
 pub mod voice_settings;
 mod voice_tls;
 pub mod watch;
+pub mod webhook;
 pub mod whisper;
 
 use serde::{Deserialize, Serialize};

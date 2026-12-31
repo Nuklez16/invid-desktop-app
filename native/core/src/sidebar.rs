@@ -70,6 +70,8 @@ pub struct Details {
     pub afk: Option<u32>,
     pub can_manage_files: bool,
     pub can_upload_files: bool,
+    /// This person may send messages in it, a voice channel's chat included.
+    pub can_send_text: bool,
     pub overrides: Vec<Override>,
 }
 
@@ -170,6 +172,7 @@ pub(crate) fn snapshot(hello: &Value, events: &[Value]) -> Result<Vec<Row>, Erro
             }),
             can_manage_files: keys.contains("text.manage"),
             can_upload_files: keys.contains("text.attach"),
+            can_send_text: keys.contains("text.send"),
             overrides: overrides.remove(&ch.id).unwrap_or_default(),
         };
         let row = match ch.kind {
@@ -260,6 +263,14 @@ mod tests {
         assert!(matches!(&rows[1], Row::Voice { details, .. } if details.has_password));
         assert!(matches!(&snapshot(&hello, &[]).unwrap()[1],
             Row::Voice { details, .. } if !details.has_password));
+        let can_send = |hello: &Value| match &snapshot(hello, &[]).unwrap()[1] {
+            Row::Voice { details, .. } => details.can_send_text,
+            _ => panic!("not the voice channel"),
+        };
+        assert!(!can_send(&hello));
+        let mut writes = hello.clone();
+        writes["channelPermissions"]["v"] = json!(["channel.view", "text.send"]);
+        assert!(can_send(&writes));
         // The AFK channel and its timeout; a voice channel only, and an odd
         // timeout reads as the default.
         let mut afk = hello.clone();

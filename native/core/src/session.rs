@@ -1138,6 +1138,10 @@ pub(crate) fn apply_event(
             hello["overrides"] = merged.into();
             return Ok(true);
         }
+        Some("webhooks") => {
+            hello["webhooks"] = event;
+            return Ok(false);
+        }
         Some("hello" | "kick" | "disconnect") => return Err(Error::Identity),
         Some(name) if !name.is_empty() && !name.starts_with("native.") => return Ok(false),
         _ => return Err(Error::Invalid),

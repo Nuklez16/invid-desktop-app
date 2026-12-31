@@ -497,6 +497,25 @@ pub enum Request {
     /// with the answer in `opened_invite`; one the connection ends before is
     /// never answered.
     OpenInvite(u64, crate::invite::Link),
+    /// Load the webhooks of the channels this person can view into
+    /// `webhooks` ([`crate::webhook::FEATURE`], [`crate::webhook::MANAGE`]).
+    ListWebhooks,
+    /// Make a webhook that posts in a channel, answered in `made_webhook`.
+    CreateWebhook {
+        name: String,
+        channel: String,
+    },
+    /// Rename a webhook, move it to another channel, or both; None leaves
+    /// one as it is.
+    UpdateWebhook {
+        id: u64,
+        name: Option<String>,
+        channel: Option<String>,
+    },
+    DeleteWebhook(u64),
+    /// Give a webhook a new address, answered in `made_webhook`; the old one
+    /// stops working at once.
+    RegenerateWebhook(u64),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -550,6 +569,11 @@ pub enum Kind {
     CreateInvite,
     ListInvites,
     RevokeInvite,
+    ListWebhooks,
+    CreateWebhook,
+    UpdateWebhook,
+    DeleteWebhook,
+    RegenerateWebhook,
 }
 
 /// The answer to one request, in words for the person.
@@ -618,6 +642,14 @@ pub struct Community {
     /// The answer to the last `Request::OpenInvite`, by its number: the
     /// channel the invite leads to, if any, or why it no longer works.
     pub opened_invite: Option<(u64, Result<Option<String>, String>)>,
+    /// The webhooks this person may manage, once listed, oldest first.
+    pub webhooks: Option<Vec<crate::webhook::Webhook>>,
+    /// The webhook last made or given a new address here, with that address,
+    /// which the server tells only once.
+    pub made_webhook: Option<crate::webhook::Made>,
+    /// The port programs outside post to webhooks at, or None while the
+    /// server takes no posts.
+    pub integrations_port: Option<u16>,
     /// This person's notification settings for the server, as the unread
     /// counts follow them.
     pub notify: std::sync::Arc<crate::voice_settings::ServerNotify>,
@@ -820,7 +852,7 @@ fn refusal(reply: &Value) -> String {
         "invalid_key" => "That key is not valid.",
         "slow_down" => "Wait a moment and try again.",
         "timed_out" => "You are timed out.",
-        "full" => "The limit has been reached.",
+        "full" | "limit" => "The limit has been reached.",
         "unknown_op" => "This server cannot do that.",
         _ => "The server refused that.",
     }
@@ -835,7 +867,15 @@ fn done(kind: Kind) -> &'static str {
         Kind::ReorderRoles => "Role order saved.",
         Kind::MemberRoles => "Roles updated.",
         Kind::MemberAdmin => "Admin updated.",
-        Kind::ListMembers | Kind::ListBans | Kind::Info | Kind::ListInvites => "",
+        Kind::ListMembers
+        | Kind::ListBans
+        | Kind::Info
+        | Kind::ListInvites
+        | Kind::ListWebhooks => "",
+        Kind::CreateWebhook => "Webhook made.",
+        Kind::UpdateWebhook => "Webhook saved.",
+        Kind::DeleteWebhook => "Webhook deleted.",
+        Kind::RegenerateWebhook => "Webhook address changed.",
         Kind::CreateInvite => "Invite link made.",
         Kind::RevokeInvite => "Invite revoked.",
         Kind::Unban => "Unbanned.",
@@ -850,7 +890,7 @@ fn done(kind: Kind) -> &'static str {
 }
 
 /// As the server cleans names: no control or invisible characters.
-fn clean_name(name: &str) -> String {
+pub(crate) fn clean_name(name: &str) -> String {
     let mut kept = String::with_capacity(name.len());
     for c in name.chars() {
         let hidden = c.is_control()
@@ -1080,6 +1120,21 @@ impl Tracker {
                 json!({"op":"invite.open","token":link.token()}),
                 Pending::Opened(number),
             )),
+            Request::ListWebhooks => Ok((json!({"op":"webhook.list"}), plain(Kind::ListWebhooks))),
+            Request::CreateWebhook { name, channel } => crate::webhook::create(&name, &channel)
+                .map(|record| (record, plain(Kind::CreateWebhook)))
+                .map_err(|e| (Kind::CreateWebhook, e)),
+            Request::UpdateWebhook { id, name, channel } => {
+                crate::webhook::update(id, name.as_deref(), channel.as_deref())
+                    .map(|record| (record, plain(Kind::UpdateWebhook)))
+                    .map_err(|e| (Kind::UpdateWebhook, e))
+            }
+            Request::DeleteWebhook(id) => {
+                Ok((json!({"op":"webhook.delete","webhookId":id}), plain(Kind::DeleteWebhook)))
+            }
+            Request::RegenerateWebhook(id) => {
+                Ok((json!({"op":"webhook.token","webhookId":id}), plain(Kind::RegenerateWebhook)))
+            }
             // Answered by the session from its pins.
             Request::SecurityCode(_) | Request::ConfirmCode(..) => return None,
         };
@@ -1231,6 +1286,24 @@ impl Tracker {
                     return Some(Follow::Nothing);
                 }
                 match kind {
+                    // Asked for again while one isn't ready: no outcome, which
+                    // could take the place of another's.
+                    Kind::ListWebhooks => {
+                        view.webhooks = Some(crate::webhook::webhooks(&reply["webhooks"]));
+                        return Some(Follow::Nothing);
+                    }
+                    Kind::CreateWebhook | Kind::UpdateWebhook | Kind::RegenerateWebhook => {
+                        if kind != Kind::UpdateWebhook {
+                            view.made_webhook = crate::webhook::Made::read(reply);
+                        }
+                        let webhook = crate::webhook::Webhook::read(&reply["webhook"]);
+                        if let (Some(webhook), Some(list)) = (webhook, &mut view.webhooks) {
+                            match list.iter_mut().find(|w| w.id == webhook.id) {
+                                Some(old) => *old = webhook,
+                                None => list.push(webhook),
+                            }
+                        }
+                    }
                     Kind::ListBans => view.bans = Some(bans(&reply["bans"])),
                     Kind::ListInvites => {
                         view.invites = Some(crate::invite::invites(&reply["invites"]));
@@ -1266,6 +1339,10 @@ impl Tracker {
                         json!({"op":"invite.list"}),
                         Pending::Plain(Kind::ListInvites),
                     ),
+                    Kind::DeleteWebhook => Follow::Send(
+                        json!({"op":"webhook.list"}),
+                        Pending::Plain(Kind::ListWebhooks),
+                    ),
                     _ => Follow::Nothing,
                 })
             }
@@ -1280,6 +1357,13 @@ impl Tracker {
             "roles" => view.roles = roles(&event["roles"]),
             "bans" => view.bans = Some(bans(&event["bans"])),
             "emojis" => view.emojis = emojis(&event["emojis"]),
+            "webhooks" => {
+                let port = crate::webhook::integrations_port(event);
+                if port == view.integrations_port {
+                    return false;
+                }
+                view.integrations_port = port;
+            }
             // The sidebar reads the rest of this event too.
             "categories" => {
                 view.category_images = category_images(&event["categories"]);
@@ -1388,6 +1472,7 @@ impl Tracker {
         view.roles = roles(&hello["roles"]);
         view.emojis = emojis(&hello["emojis"]);
         view.category_images = category_images(&hello["categories"]);
+        view.integrations_port = crate::webhook::integrations_port(&hello["webhooks"]);
     }
 
     /// People who left since the last presence were last seen now; their
@@ -1867,6 +1952,7 @@ mod picture_tests {
             ("poll.create", "poll.create"),
             ("nickname.manage", "member.nickname"),
             ("invite.create", "invite"),
+            (crate::webhook::MANAGE, crate::webhook::FEATURE),
             ("voice.record", "voice.record"),
             ("voice.priority", "voice.priority"),
             ("voice.whisper", "voice.whisper"),
