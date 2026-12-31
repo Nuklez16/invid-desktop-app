@@ -2,7 +2,7 @@
 
 A webhook lets another program, such as GitHub, Grafana or a script of your own, post messages in one channel of your voice server. The program sends each message to the webhook's address. It can't read anything.
 
-The voice server needs a version that has webhooks; on an older one the app doesn't offer them. You need the **Manage webhooks** permission, which only Admins have to start with, and you must be able to send messages in the channel.
+It needs Voice Server 1.13.0 or later; on an older one the app doesn't offer webhooks. You need the **Manage webhooks** permission, which only Admins have to start with, and you must be able to send messages in the channel.
 
 ## Making a webhook
 
@@ -11,7 +11,7 @@ The voice server needs a version that has webhooks; on an older one the app does
 3. Press **Create webhook**, then **Copy**.
 4. Paste the address where the other program asks for a webhook URL. If it offers several kinds, choose Discord.
 
-The address is shown only once, because the server doesn't keep it: it goes when you press **Done**, open another section or close the page. If you copied it, it stays in your clipboard until you copy something else. Anyone who has it can post in the channel, so keep it as safe as a password. If you lose it, or someone has it who shouldn't, press **New address** beside the webhook. The old address stops working at once.
+The address is shown only once, because the server doesn't keep it: it goes when you press **Done**, open another section, close the page or open it again, go to another server, or lose the connection, even if the app reconnects by itself. If you copied it, it stays in your clipboard until you copy something else. Anyone who has it can post in the channel, so keep it as safe as a password. If you lose it, or someone has it who shouldn't, press **New address** beside the webhook. The old address stops working at once.
 
 A channel can have 15 webhooks and a server 500.
 
@@ -35,6 +35,8 @@ curl -H "Content-Type: application/json" \
 
 `content` is the message. `username` is the name to show for this message, and `embeds` adds cards with a title, text and fields. Files can't be sent.
 
+A webhook takes 5 posts in 2 seconds. More than that are refused, and the answer says how long to wait.
+
 ## Pictures
 
 `avatar_url` is the picture beside this message's name, and embeds can name pictures too. The server fetches each one once and stores it encrypted for the channel, so the site it comes from sees the server and never who reads the message.
@@ -57,7 +59,7 @@ Messages in a channel are encrypted, and the server needs the channel's key befo
 
 Normally the server can't read a channel's messages. A webhook's messages reach the server unencrypted, and the server encrypts them itself with the channel's key. So **the server, and whoever runs it, can read the messages in a channel that has a webhook**, including those people write. If a channel must stay private from the server, don't make a webhook there.
 
-After a channel's last webhook is deleted or moved away, the next message anyone sends makes a new key that the server doesn't have. Until then the channel's header says that the server can still read it. The server could still read what was written while it had the old one.
+After a channel's last webhook is deleted or moved away, the server asks for a new key at once, and the app of someone who is online makes one that the server doesn't have. If nobody's could, the next message anyone sends does. Until then the channel's header says that the server can still read it. The server could still read what was written while it had the old one.
 
 ## Changing and deleting
 
