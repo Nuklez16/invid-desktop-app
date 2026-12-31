@@ -162,7 +162,7 @@ impl Invocation {
     }
 
     /// Checked against what the bot said the command takes.
-    pub(crate) fn fits(&self, command: &SlashCommand) -> Result<(), &'static str> {
+    pub fn fits(&self, command: &SlashCommand) -> Result<(), &'static str> {
         self.check()?;
         let known = |a: &Argument| {
             (command.options.iter()).any(|o| o.name == a.name && o.kind == a.value.kind())
@@ -180,7 +180,7 @@ impl Invocation {
     /// The message's words, which every app shows: `/roll sides:20`. People,
     /// channels and roles go by the names `view` has for them. Those mention
     /// nobody: naming someone for an option isn't talking to them.
-    pub(crate) fn words(&self, view: &crate::session::View) -> String {
+    pub fn words(&self, view: &crate::session::View) -> String {
         use crate::sidebar::Row;
         let mut out = format!("/{}", self.name);
         for Argument { name, value } in &self.args {
