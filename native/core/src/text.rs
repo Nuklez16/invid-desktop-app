@@ -3873,7 +3873,7 @@ mod tests {
         let kept = load(&profile, "127.0.0.1:9", 5).unwrap();
         assert_eq!(
             format!("{:?}", kept.webhooks),
-            r#"Kept { given: {"ch_a": 7}, listed: {}, threads: {"talk"} }"#
+            r#"Kept { given: {"ch_a": 7}, unread: {}, listed: {}, threads: {"talk"} }"#
         );
         let held = kept.secrets;
         assert_eq!(held.len(), 2);
