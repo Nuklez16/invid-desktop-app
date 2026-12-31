@@ -18,9 +18,9 @@ http-body-util = "0.1"
 # src/inbox/live.rs), over the same rustls connection as its HTTPS.
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
-invid-engine = { path = "../engine" }
-invid-devices = { path = "../engine/devices" }
-invid-capture = { path = "../capture" }
+invid-engine = { path = "../engine", default-features = false }
+invid-devices = { path = "../engine/devices", default-features = false }
+invid-capture = { path = "../capture", default-features = false }
 dirs = "6"
 tempfile = "3"
 serde = { version = "1", features = ["derive"] }
@@ -47,17 +47,27 @@ windows = { version = "=0.62.2", features = ["Media_Core", "Media_SpeechSynthesi
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["process", "net", "fs"] }
 # Cisco's OpenH264 for share video, unpacked (src/video_codec.rs).
-bzip2 = "0.6"
+bzip2 = { version = "0.6", optional = true }
 # Video attachments (src/video/decoder.rs): the same Cisco library, loaded
 # at run time and checked by SHA-256 again. Never compiled in.
-openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
+openh264 = { version = "0.9", optional = true, default-features = false, features = ["libloading"] }
+
 [features]
+default = ["desktop"]
+# What needs a desktop: sound devices, screen capture, video and, on Linux,
+# the keyring. Without it (--no-default-features) the core is headless: it
+# seals with a key file and links none of their libraries, and voice, screen
+# sharing and video say they aren't available (docs/native/core-api.md).
+desktop = [
+    "invid-engine/desktop", "invid-devices/desktop", "invid-capture/desktop",
+    "dep:bzip2", "dep:openh264",
+]
 # A test pattern among the share sources (examples/share_probe.rs). Never
 # enabled by the app.
 test-source = ["invid-capture/test-source"]
 # Tones instead of a microphone, and the engine's queue for a probe
 # (examples/whisper_probe.rs). Never enabled by the app.
-test-audio = ["invid-engine/testing"]
+test-audio = ["desktop", "invid-engine/testing"]
 
 [[example]]
 name = "share_probe"

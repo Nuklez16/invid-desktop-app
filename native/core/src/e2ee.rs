@@ -5,6 +5,7 @@
 use crate::device::Bundle;
 use aws_lc_rs::{aead, digest, hmac, rand, signature};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use invid_engine::identity::{self, Protection};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use zeroize::Zeroizing;
@@ -37,6 +38,24 @@ pub(crate) trait DeviceKeys: Send + Sync {
 pub(crate) struct Protected {
     pub(crate) device: String,
     pub(crate) credential: Zeroizing<String>,
+    /// What the credential is sealed with.
+    pub(crate) protection: Protection,
+}
+
+impl Protected {
+    pub(crate) fn of(device: &crate::device::Device) -> Self {
+        Self {
+            device: device.bundle.device_id.clone(),
+            credential: Zeroizing::new(device.credential.clone()),
+            protection: device.protection.clone(),
+        }
+    }
+
+    fn ask(&self, op: &str, data: &[u8]) -> Result<serde_json::Value> {
+        let request = serde_json::json!({"op":op,"device":self.device,
+            "credential":*self.credential,"data":B64.encode(data)});
+        identity::handle_with(&self.protection, request).map_err(|_| Invalid)
+    }
 }
 
 impl DeviceKeys for Protected {
@@ -44,15 +63,11 @@ impl DeviceKeys for Protected {
         &self.device
     }
     fn sign(&self, input: &[u8]) -> Result<String> {
-        let value = invid_engine::identity::handle(serde_json::json!({"op":"sign",
-            "device":self.device,"credential":*self.credential,"data":B64.encode(input)}))
-        .map_err(|_| Invalid)?;
+        let value = self.ask("sign", input)?;
         value.as_str().map(String::from).ok_or(Invalid)
     }
     fn derive(&self, info: &[u8]) -> Result<Secret> {
-        let value = invid_engine::identity::handle(serde_json::json!({"op":"derive",
-            "device":self.device,"credential":*self.credential,"data":B64.encode(info)}))
-        .map_err(|_| Invalid)?;
+        let value = self.ask("derive", info)?;
         let key = Zeroizing::new(unb64(value.as_str().ok_or(Invalid)?, Some(32))?);
         Ok(Zeroizing::new(key[..].try_into().map_err(|_| Invalid)?))
     }

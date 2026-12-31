@@ -11,16 +11,16 @@ use tokio::sync::{mpsc, watch};
 #[cfg(feature = "test-source")]
 pub use invid_capture::TEST_SOURCE;
 /// The app's registered connection to the desktop portal (Linux).
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "desktop"))]
 pub use invid_capture::portal_connection;
 /// The ScreenCast portal's answers and the last capture's outcome, for the
 /// diagnostics report; `probe_portal` reads the portal's (Linux).
 pub use invid_capture::{Kind, Source, Sources, diagnostics as capture_diagnostics, probe_portal};
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop"))]
 pub use invid_engine::video::set_frame_sink;
 /// The window's side of watching on Linux: the engine's viewers decode
 /// on their own threads and hand BGRA pictures to the installed presenter.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "desktop"))]
 pub use invid_engine::video::{Presenter, Surface, last_error as viewer_last_error, set_presenter};
 
 /// How to share, as the WebView app's share popover offered it.

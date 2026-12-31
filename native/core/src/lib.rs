@@ -38,7 +38,9 @@ pub mod sidebar;
 pub mod sounds;
 pub mod status;
 pub mod text;
+pub mod vault;
 pub mod video;
+#[cfg_attr(not(feature = "desktop"), path = "video_codec/headless.rs")]
 mod video_codec;
 pub mod voice;
 pub mod voice_note;

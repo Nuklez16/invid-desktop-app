@@ -341,7 +341,7 @@ impl Worker {
             self.clips.get(key("spoken"), || speak(event.phrase))
         } else if let Some(local) = pack.strip_prefix("local:") {
             let cache = &mut self.cache;
-            match cache.lookup(profile.folder(), local, event.id) {
+            match cache.lookup(&profile.root, local, event.id) {
                 import::Lookup::Silent => return Own::Silent,
                 import::Lookup::Unset => None,
                 import::Lookup::Clip(data) => self

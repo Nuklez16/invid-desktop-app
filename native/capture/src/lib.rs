@@ -4,10 +4,12 @@
 //! and the sound comes from an app the person picks. Frames go through the
 //! engine's encoder (`publish`) into the voice session's capture queue, where
 //! the engine seals them for the current group. Nothing here sends anything.
-//! invid-core drives it (share.rs).
+//! invid-core drives it (share.rs). Without the `desktop` feature there is
+//! nothing to capture.
 // These files came from the WebView app (1.0.0) and keep its formatting and
 // lints for now.
 
+#[cfg(feature = "desktop")]
 #[rustfmt::skip]
 #[allow(clippy::all)]
 mod convert;
@@ -18,24 +20,24 @@ pub mod feed;
 #[allow(clippy::all)]
 mod publish;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "desktop"))]
 #[rustfmt::skip]
 #[allow(clippy::all)]
 mod app_audio;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "desktop"))]
 #[rustfmt::skip]
 #[allow(clippy::all)]
 mod portal;
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop"))]
 #[rustfmt::skip]
 #[allow(clippy::all)]
 mod audio;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop"))]
 #[rustfmt::skip]
 #[allow(clippy::all)]
 mod sources;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop"))]
 #[rustfmt::skip]
 #[allow(clippy::all)]
 mod video;
@@ -67,7 +69,7 @@ pub mod session {
 /// reads the desktop's settings at start. Registering also fails where the
 /// app's desktop file isn't installed (the AppImage); the requests then go
 /// unregistered, as before. None without a session bus.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "desktop"))]
 pub async fn portal_connection() -> Option<ashpd::zbus::Connection> {
     static CONNECTION: tokio::sync::OnceCell<Option<ashpd::zbus::Connection>> =
         tokio::sync::OnceCell::const_new();
@@ -97,13 +99,13 @@ pub async fn portal_connection() -> Option<ashpd::zbus::Connection> {
 }
 
 /// The app's ID, as its desktop file is named.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "desktop"))]
 const APP_ID: &str = "au.invid.desktop";
 
 /// Reads what the desktop's ScreenCast portal offers, for the diagnostics.
 /// Nothing is shared or asked. Linux only; elsewhere it does nothing.
 pub async fn probe_portal() {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "desktop"))]
     {
         use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
         let proxy = match portal_connection().await {
@@ -178,12 +180,12 @@ pub mod diagnostics {
         }
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(all(target_os = "linux", feature = "desktop")), allow(dead_code))]
     pub(crate) fn set_portal(text: String) {
         note(|n| n.portal = Some(text));
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(all(target_os = "linux", feature = "desktop")), allow(dead_code))]
     pub(crate) fn set_registration(text: String) {
         note(|n| n.registration = Some(text));
     }
@@ -210,7 +212,7 @@ pub mod diagnostics {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "desktop"))]
 use tokio::spawn;
 
 /// What can be shared.
@@ -250,7 +252,7 @@ pub struct Sources {
 }
 
 /// The largest thumbnail kept.
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop"))]
 const THUMBNAIL_MAX: usize = 1024 * 1024;
 
 /// A source only test builds offer: a flat picture of a known colour,
@@ -272,7 +274,7 @@ pub fn list() -> Result<Sources, String> {
     Ok(sources)
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop"))]
 fn list_platform() -> Result<Sources, String> {
     use base64::Engine as _;
     let found = sources::list();
@@ -304,7 +306,7 @@ fn list_platform() -> Result<Sources, String> {
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "desktop"))]
 fn list_platform() -> Result<Sources, String> {
     // No sound server only means no app sound to offer.
     let apps = app_audio::apps().unwrap_or_default();
@@ -324,7 +326,7 @@ fn list_platform() -> Result<Sources, String> {
     })
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(all(any(windows, target_os = "linux"), feature = "desktop")))]
 fn list_platform() -> Result<Sources, String> {
     Err("Screen sharing is only available on Windows and Linux.".into())
 }
@@ -371,7 +373,7 @@ pub async fn start(
     started
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "desktop"))]
 async fn platform(
     _source: Option<String>,
     sound_from: Option<String>,
@@ -407,7 +409,7 @@ async fn platform(
     }))
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop"))]
 async fn platform(
     source: Option<String>,
     sound_from: Option<String>,
@@ -451,7 +453,7 @@ async fn platform(
     .map_err(|error| error.to_string())?
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(all(any(windows, target_os = "linux"), feature = "desktop")))]
 async fn platform(
     _: Option<String>,
     _: Option<String>,

@@ -877,6 +877,7 @@ mod tests {
             media: files::Endpoint::new("127.0.0.1".into(), 1, [0; 32], token),
             keys: Arc::new(me),
             credential: Default::default(),
+            protection: invid_engine::identity::Protection::System,
             me: ME,
             server: "s".into(),
             address: "127.0.0.1:1".into(),

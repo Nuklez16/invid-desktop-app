@@ -5,13 +5,12 @@
 //! A file that exists but cannot be opened (a locked keyring, damage) is
 //! never overwritten: reads fall back to the imported values and saves fail
 //! with the storage error, so nothing saved earlier is lost.
-use crate::migration::{NativeProfile, exists, read};
-use invid_devices::protection::protect;
-use serde_json::{Map, Value, json};
-use std::{
-    io::{self, ErrorKind, Write},
-    path::Path,
+use crate::{
+    migration::{NativeProfile, exists, read},
+    vault::Vault,
 };
+use serde_json::{Map, Value, json};
+use std::io::{self, ErrorKind, Write};
 
 pub(crate) const FILE: &str = "native-settings-v1.sealed";
 const DOMAIN: &[u8] = b"au.invid.desktop:native-settings:v1";
@@ -76,13 +75,13 @@ impl MessagePrefs {
     }
 }
 
-fn load(root: &Path) -> io::Result<Map<String, Value>> {
+fn load(root: &Vault) -> io::Result<Map<String, Value>> {
     let path = root.join(FILE);
     if !exists(&path)? {
         return Ok(Map::new());
     }
     let mut sealed = read(&path)?;
-    let plain = protect(&mut sealed, &mut DOMAIN.to_vec(), false)?;
+    let plain = root.unseal(&mut sealed, DOMAIN)?;
     if plain.len() > MAX_BYTES {
         return Err(ErrorKind::InvalidData.into());
     }
@@ -92,12 +91,12 @@ fn load(root: &Path) -> io::Result<Map<String, Value>> {
     }
 }
 
-fn store(root: &Path, all: &Map<String, Value>) -> io::Result<()> {
+fn store(root: &Vault, all: &Map<String, Value>) -> io::Result<()> {
     let mut plain = serde_json::to_vec(all).map_err(|_| ErrorKind::InvalidData)?;
     if plain.len() > MAX_BYTES {
         return Err(ErrorKind::InvalidData.into());
     }
-    let sealed = protect(&mut plain, &mut DOMAIN.to_vec(), true)?;
+    let sealed = root.seal(&mut plain, DOMAIN)?;
     let mut temp = tempfile::NamedTempFile::new_in(root)?;
     temp.write_all(&sealed)?;
     temp.as_file().sync_all()?;

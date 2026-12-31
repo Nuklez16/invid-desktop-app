@@ -8,7 +8,6 @@
 //! password, and only once its certificate and identity were checked as on
 //! any connection (`NativeProfile::connect_with`).
 use crate::migration::{NativeProfile, exists, read, write_sealed};
-use invid_devices::protection::protect;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     collections::{HashMap, HashSet},
@@ -92,7 +91,7 @@ impl NativeProfile {
             return Ok(Kept::new());
         }
         let mut sealed = read(&path)?;
-        let plain = protect(&mut sealed, &mut DOMAIN.to_vec(), false)?;
+        let plain = self.root.unseal(&mut sealed, DOMAIN)?;
         serde_json::from_slice(&plain).map_err(|_| io::ErrorKind::InvalidData.into())
     }
 
@@ -112,7 +111,7 @@ impl NativeProfile {
         }
         let mut plain =
             Zeroizing::new(serde_json::to_vec(&kept).map_err(|_| io::ErrorKind::InvalidData)?);
-        let sealed = protect(&mut plain, &mut DOMAIN.to_vec(), true)?;
+        let sealed = self.root.seal(&mut plain, DOMAIN)?;
         write_sealed(&self.root, FILE, &sealed)
     }
 

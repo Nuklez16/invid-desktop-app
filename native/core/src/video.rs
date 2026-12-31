@@ -12,11 +12,12 @@
 //! clock is. Frames whose time has passed are dropped rather than shown
 //! late, so pictures never drift from the sound.
 mod audio;
+#[cfg_attr(not(feature = "desktop"), path = "video/headless.rs")]
 mod decoder;
 mod h264;
 mod mp4;
 mod picture;
-#[cfg(test)]
+#[cfg(all(test, feature = "desktop"))]
 mod tests;
 
 pub use mp4::Refusal;
@@ -859,6 +860,7 @@ struct Output {
     failed: Arc<AtomicBool>,
     stream: Option<invid_devices::Stream>,
     #[cfg(test)]
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     written: u64,
 }
 
@@ -878,7 +880,7 @@ impl Output {
     /// Writes a block; false when the output is not there.
     fn write(&mut self, block: [f32; 480]) -> bool {
         // Tests play to nowhere, paced the same way.
-        #[cfg(test)]
+        #[cfg(all(test, feature = "desktop"))]
         if self.id == tests::NULL_OUTPUT {
             self.written += 1;
             return true;
