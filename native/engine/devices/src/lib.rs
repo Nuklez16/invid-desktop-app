@@ -106,6 +106,11 @@ impl Stream {
         stereo: bool,
         failed: impl FnOnce(String) + Send + 'static,
     ) -> std::io::Result<Self> {
+        // Said at once: a stream that failed on its thread would be retried.
+        if !cfg!(feature = "desktop") {
+            let why = "this build has no sound devices";
+            return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, why));
+        }
         let audio = Arc::new(Audio::default());
         let worker = audio.clone();
         let handle = thread::Builder::new()

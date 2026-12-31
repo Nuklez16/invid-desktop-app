@@ -125,11 +125,13 @@ impl NativeProfile {
     /// Opens a profile sealed with `keys`, never one sealed the other way.
     /// With `KeyStore::File`, for programs without a desktop, a folder that
     /// is missing or has no profile yet is given one, and its key. The folder
-    /// is given in full. Nothing is imported into such a profile.
+    /// is given in full, may be reached through a link, and is never the
+    /// app's own. Nothing is imported into such a profile.
     pub fn open_with(folder: &Path, keys: KeyStore) -> io::Result<Self> {
-        if keys == KeyStore::File {
-            make_folder(folder)?;
-        }
+        let folder = &match keys {
+            KeyStore::System => folder.to_owned(),
+            KeyStore::File => own_folder(folder)?,
+        };
         let lock = profile_lock(folder)?;
         let root = match keys {
             KeyStore::System => Vault::system(folder)?,
@@ -686,11 +688,14 @@ fn current(root: &Vault, resume: Option<&[u8]>, imported: &[u8]) -> io::Result<c
     crate::Servers::read(&saved, resume).map_err(|_| ErrorKind::InvalidData.into())
 }
 
+/// The app's folder in the user's data, configuration and cache folders.
+const APP_FOLDER: &str = "au.invid.desktop";
+
 fn application_path(base: Option<std::path::PathBuf>) -> io::Result<std::path::PathBuf> {
     let dir = base
         .filter(|p| p.is_absolute())
         .ok_or(ErrorKind::NotFound)?;
-    Ok(dir.join("au.invid.desktop"))
+    Ok(dir.join(APP_FOLDER))
 }
 
 pub(crate) fn exists(path: &Path) -> io::Result<bool> {
@@ -716,12 +721,56 @@ fn first_run(root: &Vault) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
     Ok(sealed)
 }
 
-/// The folder of a profile with a key file, private to this user when it has
-/// to be made.
-fn make_folder(folder: &Path) -> io::Result<()> {
+/// The folder of a profile with a key file, as it is without links: systemd's
+/// `DynamicUser=` makes `/var/lib/<name>` one. Made, private to this user, if
+/// it is missing.
+fn own_folder(folder: &Path) -> io::Result<std::path::PathBuf> {
     if !folder.is_absolute() {
         return Err(ErrorKind::InvalidInput.into());
     }
+    // Before anything is made: the app sets itself up only where there is
+    // nothing, and doesn't open a folder with a key file.
+    if is_the_apps(&resolved(folder)?) {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "this folder is the desktop app's",
+        ));
+    }
+    make_folder(folder)?;
+    folder.canonicalize()
+}
+
+/// Whether a folder, without links, is one of the app's or in one.
+fn is_the_apps(folder: &Path) -> bool {
+    let named = |part: std::path::Component| part.as_os_str().eq_ignore_ascii_case(APP_FOLDER);
+    folder.components().any(named)
+        // One that is itself a link elsewhere.
+        || NativeProfile::install_paths().is_ok_and(|roots| {
+            let mut roots = roots.iter().filter_map(|root| resolved(root).ok());
+            roots.any(|root| folder.starts_with(root))
+        })
+}
+
+/// A path without links, as far as it exists.
+fn resolved(path: &Path) -> io::Result<std::path::PathBuf> {
+    for base in path.ancestors() {
+        match base.canonicalize() {
+            Ok(real) => {
+                let rest = path.strip_prefix(base).map_err(io::Error::other)?;
+                let plain = |part| matches!(part, std::path::Component::Normal(_));
+                if !rest.components().all(plain) {
+                    return Err(ErrorKind::InvalidInput.into());
+                }
+                return Ok(real.join(rest));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(ErrorKind::NotFound.into())
+}
+
+fn make_folder(folder: &Path) -> io::Result<()> {
     let mut options = std::fs::DirBuilder::new();
     options.recursive(true);
     #[cfg(unix)]

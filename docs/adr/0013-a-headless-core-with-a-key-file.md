@@ -8,9 +8,9 @@ A bot is a real encrypted member: it holds its own device keys and text keys, an
 
 **Keys may be sealed with a key file, if the program asks for it by name** (`KeyStore::File`). The profile's files, their formats and names stay the same; only what seals them differs. The key is 32 random bytes, used with XChaCha20-Poly1305 and each file's own domain as associated data.
 
-**Neither way opens the other's profile.** The app refuses a folder with a key file. The sealed data starts with a different version, and a profile without its key file is an error rather than a reason to make a new key. There is no fallback from the keyring to a file: the app on a desktop without a keyring still refuses voice.
+**Neither way opens the other's profile.** The app refuses a folder with a key file, and a program with a key file refuses the app's own data folder, even an empty one: the app sets itself up only where there is none. The sealed data starts with a different version, and a profile without its key file is an error rather than a reason to make a new key. There is no fallback from the keyring to a file: the app on a desktop without a keyring still refuses voice.
 
-**The key file has to be private.** It is made new, with mode 600, and refused if anyone else can open it, if another user owns it, or if it is a link. On Windows the key inside is sealed with DPAPI for the current user, which needs no desktop.
+**The key file has to be private.** It is written in full before it gets its name, with mode 600, and refused if anyone else can open it, if another user owns it, or if it is a link. The folder may be reached through one, as systemd's `DynamicUser=` needs. On Windows the key inside is sealed with DPAPI for the current user, which needs no desktop.
 
 ## Considered options
 

@@ -677,6 +677,13 @@ impl Drop for Playback {
     }
 }
 
+/// How long to wait before an output that stopped by itself is opened again:
+/// hardly at first, as after a change of device, and half a second at most
+/// while it keeps failing.
+fn reopen_after(failures: u32) -> Duration {
+    Duration::from_millis((20 << failures.min(5)).min(500))
+}
+
 fn run(state: &PlayState, output: &str, mut source: decode::Streaming) {
     use std::sync::atomic::Ordering::Relaxed;
     // Twice the room, for a second ahead at double speed.
@@ -684,6 +691,7 @@ fn run(state: &PlayState, output: &str, mut source: decode::Streaming) {
     let mut stretcher = stretch::Stretcher::new();
     let mut ended = false;
     let mut stream: Option<invid_devices::Stream> = None;
+    let mut failures = 0;
     let mut due = Instant::now();
     while !state.stop.load(Relaxed) {
         let seek = state.seek.swap(u64::MAX, Relaxed);
@@ -763,7 +771,13 @@ fn run(state: &PlayState, output: &str, mut source: decode::Streaming) {
         let Some(s) = stream.as_ref() else { continue };
         if !s.current(1) {
             stream = None;
+            std::thread::sleep(reopen_after(failures));
+            failures += 1;
+            due = Instant::now();
             continue;
+        }
+        if s.stable() {
+            failures = 0;
         }
         let level = f32::from_bits(state.volume.load(Relaxed));
         let mut frame = [0.; 480];
@@ -817,6 +831,12 @@ fn play(stream: &invid_devices::Stream, samples: &[f32], level: f32, asked: Inst
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failing_output_is_not_opened_in_a_tight_loop() {
+        let waits = [0, 1, 4, 5, 100, u32::MAX].map(|n| reopen_after(n).as_millis());
+        assert_eq!(waits, [20, 40, 320, 500, 500, 500]);
+    }
 
     #[test]
     fn a_sound_is_decoded_once_and_again_when_its_source_changes() {

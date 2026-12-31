@@ -107,3 +107,17 @@ pub mod protection {
         Err(io::Error::new(io::ErrorKind::NotConnected, "no keyring: this build uses a key file"))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::ErrorKind;
+
+    #[test]
+    fn no_stream_starts() {
+        for capture in [false, true] {
+            let failed = |_| panic!("said on the stream's thread");
+            let error = crate::Stream::start(String::new(), capture, failed).err();
+            assert_eq!(error.expect("no stream").kind(), ErrorKind::Unsupported);
+        }
+    }
+}

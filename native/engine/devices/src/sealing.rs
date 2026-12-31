@@ -60,33 +60,27 @@ impl std::fmt::Debug for KeyFile {
 
 impl KeyFile {
     /// Makes a new key in a new file only its owner can read. Fails when
-    /// there is a file already, whatever it holds.
+    /// there is a file already, whatever it holds. The file has its name only
+    /// once it is whole and on the disk.
     pub fn create(path: &Path) -> io::Result<Self> {
+        let folder = path.parent().ok_or(ErrorKind::InvalidInput)?;
         let mut key = Zeroizing::new([0; 32]);
         getrandom::fill(&mut *key).map_err(|_| io::Error::other("randomness unavailable"))?;
-        let kept = stored(&key)?;
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(path)?;
-        let written = (file.write_all(HEADER))
-            .and_then(|()| file.write_all(&kept))
-            .and_then(|()| file.sync_all());
-        drop(file);
+        // Made with mode 600 on Unix.
+        let mut temp = tempfile::NamedTempFile::new_in(folder)?;
+        temp.write_all(HEADER)?;
+        temp.write_all(&stored(&key)?)?;
+        temp.as_file().sync_all()?;
         // Read back as the next start will: nothing is sealed with a key
         // that couldn't be had again.
-        let read = written.and_then(|()| Self::open(path));
-        match read {
-            Ok(read) if *read.0 == key => Ok(read),
-            other => {
-                let _ = std::fs::remove_file(path);
-                Err(other.err().unwrap_or_else(|| ErrorKind::InvalidData.into()))
-            }
+        let read = Self::open(temp.path())?;
+        if *read.0 != key {
+            return Err(ErrorKind::InvalidData.into());
         }
+        temp.persist_noclobber(path).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        File::open(folder)?.sync_all()?;
+        Ok(read)
     }
 
     /// Reads the key. Refuses a file that others can read or change, that
@@ -155,7 +149,10 @@ fn stored(key: &[u8; 32]) -> io::Result<Zeroizing<Vec<u8>>> {
 }
 #[cfg(windows)]
 fn loaded(kept: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
-    protection::protect(&mut kept.to_vec(), &mut DOMAIN.to_vec(), false)
+    protection::protect(&mut kept.to_vec(), &mut DOMAIN.to_vec(), false).map_err(|e| {
+        let why = format!("the key file is damaged, or another account made it: {e}");
+        io::Error::new(ErrorKind::InvalidData, why)
+    })
 }
 
 #[cfg(unix)]
@@ -166,7 +163,11 @@ fn open_private(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+        .open(path)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) => refused("the key file is a link"),
+            _ => e,
+        })?;
     let meta = file.metadata()?;
     if !meta.is_file() || meta.nlink() != 1 {
         return Err(refused("the key file is not a file of its own"));
@@ -292,7 +293,13 @@ mod tests {
         // A link is no key, and nor is a file with a second name.
         let link = folder.0.join("link");
         symlink(&key, &link).unwrap();
-        assert!(KeyFile::open(&link).is_err());
+        refused(&link);
+        // Nor is a pipe, which is not waited on.
+        let pipe = folder.0.join("pipe");
+        let name = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: the name is a string that ends in a zero and outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        refused(&pipe);
         std::fs::hard_link(&key, folder.0.join("second")).unwrap();
         refused(&key);
     }

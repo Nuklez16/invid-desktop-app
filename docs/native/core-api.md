@@ -164,13 +164,18 @@ Build it by itself (`-p`). In one `cargo` command with the app, Cargo gives both
 | A server | `add_server(address, name)`, then `Discovery::trust(address, fingerprint)` once, with the certificate's SHA-256 as the operator gave it. `Discovery` has its own runtime: drop it outside asynchronous code |
 | A device | made at the first connection to a server, as in the app, and sealed with the same key |
 
-`open_with` fails, and changes nothing, with:
+The folder may be reached through a link, as `/var/lib/<name>` is with systemd's `DynamicUser=yes`; the app's may not. A first start that was cut short is taken up again: a key file that is empty or incomplete is replaced while nothing in the folder is sealed.
+
+`open_with(folder, KeyStore::File)` fails with the kinds below. It never changes a profile or its key then, but it may have made the folder and its lock file, `native-profile.lock`.
 
 | `ErrorKind` | Why |
 | --- | --- |
-| `NotFound` | There is a profile but no key file. A new key is never made then, as it could open nothing |
-| `PermissionDenied` | The key file is readable or writable by others, is another user's, is a link or has a second name; or the folder is another user's or writable by others. Also `KeyStore::System` on a profile with a key file |
-| `InvalidData` | The key file is damaged or another profile's, or the profile is the app's |
+| `InvalidInput` | The folder isn't given in full. With `KeyStore::System`, also when the folder is a link |
+| `NotFound` | There is a profile but no key file: the key was lost, or the profile is the app's, in a folder of its own choosing. A new key is never made then, as it could open nothing |
+| `PermissionDenied` | The folder is the app's own data folder (`au.invid.desktop`) or in it, whatever it holds; nothing is made there. Or the key file can be read or written by others, is another user's, is a link or not a plain file, or has a second name. On Linux only, also when the folder is another user's or others can write to it. With `KeyStore::System`, the folder has a key file (`vault::has_key_file(&error)` tells that from the rest) |
+| `InvalidData` | The key file is damaged, or is not the one this profile was sealed with. On Windows, also when another account made it |
 | `WouldBlock` | Another program has the profile open |
+
+Other kinds are the system's own, such as a full disk.
 
 **Who can read the key.** Whoever can read the key file and the folder has the device's private keys and every text key kept there: they can read what the bot could, and sign as its device. That is the trust a bot's token file has, so keep the folder as you keep the token, and leave it out of backups others can read. On Linux the file has mode 600 and holds the key itself, so root, and anything running as the same user, can read it; run a bot as a user of its own. On Windows the key in it is sealed with DPAPI for the user who made it: a copy is of no use to another user or on another computer, and it has to be opened by the account the bot runs as. If the key may have leaked, remove the bot's device from the server and start with a new folder.
