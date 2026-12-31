@@ -131,6 +131,13 @@ if grep -q '"server.update"' "$server/native/control/src/discovery.rs"; then
 else
   echo 'Skipping the server name: the server checkout predates changing it.'
 fi
+# Webhooks need Voice Server 1.13.0 or later.
+if grep -q '"webhook"' "$server/native/control/src/discovery.rs"; then
+  node native/core/tests/webhook.mjs "$server/native/target/debug/invid-voice" "$probes/webhook_probe"
+  check_keyring
+else
+  echo 'Skipping webhooks: the server checkout predates them.'
+fi
 # And whispers, judged by the sound each engine plays.
 if grep -q '"voice.whisper"' "$server/native/control/src/permissions.rs"; then
   node native/core/tests/whisper.mjs "$control" "$probes/whisper_probe"

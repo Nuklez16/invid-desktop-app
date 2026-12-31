@@ -819,7 +819,7 @@ impl InviteEditor {
 }
 
 /// "#general", or a voice channel's name saying so.
-fn channel_name(c: &model::Channel<'_>) -> String {
+pub(super) fn channel_name(c: &model::Channel<'_>) -> String {
     if c.voice {
         format!("{} (voice)", c.name)
     } else {

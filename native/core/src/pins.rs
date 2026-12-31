@@ -1,10 +1,14 @@
 //! Device pins: trust on first use, as the 1.0.0 client kept them. A roster
 //! is approved only when every member's signing key is one pinned here.
-use crate::{device::Bundle, migration::NativeProfile, session::Error};
+use crate::{device::Bundle, migration::NativeProfile, session::Error, text::webhook};
 use aws_lc_rs::digest;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+
+/// Where a server's webhook device is pinned, with that server's id: another
+/// server at the same address has a device of its own.
+const WEBHOOK_SLOT: &str = "webhook\0";
 
 pub(crate) struct Pins {
     /// `host:port`, the key 1.0.0 stored pins under.
@@ -20,6 +24,23 @@ pub(crate) struct Pins {
     listed: HashSet<String>,
     /// Those devices' bundles, for security codes and own devices.
     directory: HashMap<String, Bundle>,
+    /// The webhook device as first seen here, by the server's id.
+    webhooks: HashMap<String, Bundle>,
+}
+
+/// The server's webhook device, as it stands against the one pinned here.
+#[derive(Clone, Default)]
+pub(crate) struct WebhookPin {
+    /// The one pinned, which every webhook message is checked against.
+    pub(crate) device: Option<Bundle>,
+    /// The one the server presents, by its number, pinned here or not:
+    /// others may have pinned it, and give it keys.
+    pub(crate) shown: Option<String>,
+    /// The server presents the one pinned now, so it may be given keys.
+    pub(crate) current: bool,
+    /// The server presents another. It is never made for a second time, so
+    /// nothing takes the pinned one's place.
+    pub(crate) changed: bool,
 }
 
 #[derive(Default)]
@@ -88,6 +109,7 @@ impl Pins {
         let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidData);
         let mut pinned = HashMap::new();
         let mut codes = HashMap::new();
+        let mut webhooks = HashMap::new();
         for (slot, value) in profile.pin_slots(&prefix)? {
             let rest = &slot[prefix.len()..];
             if rest == format!("{me}\0verified") {
@@ -95,12 +117,18 @@ impl Pins {
                 for (user, code) in saved {
                     codes.insert(user.parse().map_err(|_| invalid())?, code);
                 }
+            } else if let Some(id) = rest.strip_prefix(WEBHOOK_SLOT) {
+                let bundle = Bundle::deserialize(value).map_err(|_| invalid())?;
+                webhooks.insert(id.to_owned(), bundle);
             } else if let Ok(user) = rest.parse::<u64>() {
                 let bundles = Vec::<Bundle>::deserialize(value).map_err(|_| invalid())?;
                 pinned.insert(user, bundles);
             }
         }
-        Ok(Self::new(server, me, own, pinned, codes))
+        Ok(Self {
+            webhooks,
+            ..Self::new(server, me, own, pinned, codes)
+        })
     }
 
     fn new(
@@ -120,6 +148,7 @@ impl Pins {
             pinned,
             codes,
             devices,
+            webhooks: HashMap::new(),
         }
     }
 
@@ -135,7 +164,8 @@ impl Pins {
             let Ok(bundle) = Bundle::deserialize(bundle) else {
                 continue;
             };
-            if !bundle.valid() || bundle.user_id == 0 {
+            // The server's own devices are nobody's, and never listed.
+            if !bundle.valid() || matches!(bundle.user_id, 0 | webhook::USER) {
                 continue;
             }
             if directory.insert(bundle.device_id.clone(), bundle).is_some() {
@@ -188,6 +218,44 @@ impl Pins {
         self.devices
             .insert(self.own.device_id.clone(), self.own.clone());
         Ok(change)
+    }
+
+    /// Take the webhook device that `server_id` presents, null for none yet.
+    /// The first is pinned, with the write to save before relying on it; a
+    /// different one later is refused and reported.
+    pub(crate) fn webhook(
+        &mut self,
+        server_id: &str,
+        device: &Value,
+    ) -> (WebhookPin, Vec<(String, Value)>) {
+        let shown = Bundle::deserialize(device)
+            .ok()
+            .filter(|b| b.valid() && b.user_id == webhook::USER);
+        let mut writes = Vec::new();
+        if !self.webhooks.contains_key(server_id)
+            && let Some(first) = shown.as_ref().filter(|b| !self.anyones(b))
+            && let Ok(value) = serde_json::to_value(first)
+        {
+            let slot = format!("{}\0{WEBHOOK_SLOT}{server_id}", self.server);
+            writes.push((slot, value));
+            self.webhooks.insert(server_id.to_owned(), first.clone());
+        }
+        let pinned = self.webhooks.get(server_id);
+        let current = pinned.zip(shown.as_ref()).is_some_and(|(a, b)| same(a, b));
+        let pin = WebhookPin {
+            device: pinned.cloned(),
+            shown: shown.map(|b| b.device_id),
+            current,
+            changed: pinned.is_some() && !device.is_null() && !current,
+        };
+        (pin, writes)
+    }
+
+    /// Whether `bundle` has the number or the key of a person's device.
+    fn anyones(&self, bundle: &Bundle) -> bool {
+        (self.directory.values())
+            .chain(self.pinned.values().flatten())
+            .any(|b| b.device_id == bundle.device_id || b.ed25519 == bundle.ed25519)
     }
 
     /// Someone's security code over the devices the server lists for them
@@ -514,6 +582,65 @@ mod tests {
         assert_eq!(change.writes[0].0, "host:1\x001\x00verified");
         assert_eq!(change.writes[0].1, json!({"2": code}));
         assert_eq!(pins.standing(2), KeyTrust::Verified);
+    }
+
+    #[test]
+    fn the_first_webhook_device_is_pinned_and_no_other_takes_its_place() {
+        const USER: u64 = webhook::USER;
+        let (me, sam) = (device(1, 1), device(2, 2));
+        let new = |saved: HashMap<String, Bundle>| Pins {
+            webhooks: saved,
+            ..Pins::new("host:1", 1, me.clone(), HashMap::new(), HashMap::new())
+        };
+        let mut pins = new(HashMap::new());
+        pins.set(&json!([me, sam])).unwrap();
+        // Before the first webhook there is none.
+        let (pin, writes) = pins.webhook("s", &Value::Null);
+        assert!(pin.device.is_none() && !pin.current && !pin.changed && writes.is_empty());
+        // Nobody else's device, the history device's or a person's twin.
+        let twin = |mut b: Bundle| {
+            b.device_id = sam.device_id.clone();
+            resign(b)
+        };
+        let mut unsigned = device(USER, 7);
+        unsigned.created_at += 1;
+        for wrong in [device(3, 7), device(0, 7), twin(device(USER, 7)), unsigned] {
+            let (pin, writes) = pins.webhook("s", &json!(wrong));
+            assert!(pin.device.is_none() && !pin.current && writes.is_empty());
+        }
+
+        let hook = device(USER, 8);
+        let (pin, writes) = pins.webhook("s", &json!(hook));
+        assert!(pin.current && !pin.changed);
+        assert_eq!(writes[0].0, "host:1\0webhook\0s");
+        let saved = Bundle::deserialize(&writes[0].1).unwrap();
+        // After a restart, from what was saved.
+        let mut pins = new(HashMap::from([("s".to_owned(), saved)]));
+        let (pin, writes) = pins.webhook("s", &json!(hook));
+        assert!(pin.current && !pin.changed && writes.is_empty());
+        // Another device, also one that only took over its number.
+        let mut posing = device(USER, 9);
+        posing.device_id = hook.device_id.clone();
+        for other in [device(USER, 9), resign(posing), device(5, 9)] {
+            let (pin, writes) = pins.webhook("s", &json!(other));
+            assert!(pin.changed && !pin.current && writes.is_empty());
+            assert_eq!(pin.device.unwrap().ed25519, hook.ed25519);
+        }
+        // The one pinned is still good; none at all is no change.
+        assert!(pins.webhook("s", &json!(hook)).0.current);
+        assert!(!pins.webhook("s", &Value::Null).0.changed);
+        // Another server at this address, which the person had to trust anew.
+        assert!(pins.webhook("t", &json!(device(USER, 9))).0.current);
+
+        // It is never one of the devices keys, pokes and whispers go to.
+        pins.set(&json!([me, sam, hook])).unwrap();
+        assert!(pins.device(&hook.device_id).is_none());
+        let trust = pins.trust();
+        assert!(!trust.pinned.contains_key(&hook.device_id));
+        assert_eq!(
+            pins.approves(&json!([seat(&me), seat(&hook)])),
+            Verdict::Waiting
+        );
     }
 
     const REFERENCE: &str =

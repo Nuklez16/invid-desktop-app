@@ -382,12 +382,6 @@ pub(crate) fn names(
     named(body, users, roles)
 }
 
-/// A body as the chat shows it, for matching and snippets: formatting
-/// markers out, spoilers hidden (`markup::plain`), mentions as names.
-fn visible(raw: &str, users: &HashMap<u64, String>, roles: &HashMap<String, String>) -> String {
-    named(&super::markup::plain(raw), users, roles)
-}
-
 fn named(body: &str, users: &HashMap<u64, String>, roles: &HashMap<String, String>) -> String {
     let mut out = String::with_capacity(body.len());
     let mut rest = body;
@@ -460,8 +454,10 @@ pub struct Hit {
     pub channel_name: String,
     /// For a message in a thread: the thread's id, name and channel.
     pub thread: Option<(String, String, String)>,
+    /// The account name, or what a webhook called itself.
     pub author: String,
     pub author_id: u64,
+    pub kind: super::AuthorKind,
     pub author_avatar: Option<String>,
     pub created_at: u64,
     pub pinned: bool,
@@ -670,15 +666,23 @@ impl Shared {
                     Content::Unencrypted(body) => (body.clone(), true),
                     _ => (String::new(), false),
                 };
+                // Of a message with embeds alone, the first one's headline is
+                // all that is searched for now.
+                let plain = line.plain().unwrap_or_default();
                 let item = Item {
-                    // What the chat shows: no markers, spoilers hidden.
-                    body: visible(&raw, &scope.users, &scope.roles),
+                    // What the chat shows: no markers, spoilers hidden,
+                    // mentions as names.
+                    body: named(&plain, &scope.users, &scope.roles),
                     readable,
-                    author: [Some(&line.author), scope.users.get(&line.author_id)]
-                        .into_iter()
-                        .flatten()
-                        .cloned()
-                        .collect(),
+                    author: [
+                        Some(&line.author),
+                        line.shown_name.as_ref(),
+                        scope.users.get(&line.author_id),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .collect(),
                     channel: next.channel_name.clone(),
                     thread: next.thread.as_ref().map(|t| t.1.clone()),
                     kinds: line
@@ -692,7 +696,8 @@ impl Shared {
                         .collect(),
                     created_at: line.created_at,
                     pinned: line.pinned,
-                    mentioned: if readable {
+                    // A webhook mentions nobody, whatever its text says.
+                    mentioned: if readable && line.kind != super::AuthorKind::Webhook {
                         let mut names = mentioned(&raw, &scope.users, &scope.roles);
                         names.extend(mentioned(&raw, &scope.accounts, &HashMap::new()));
                         names
@@ -707,8 +712,12 @@ impl Shared {
                         channel_id: next.id.clone(),
                         channel_name: next.channel_name.clone(),
                         thread: next.thread.clone(),
-                        author: crate::community::display(&Value::String(line.author), 64),
+                        author: match line.shown_name {
+                            Some(name) => name,
+                            None => crate::community::display(&Value::String(line.author), 64),
+                        },
                         author_id: line.author_id,
+                        kind: line.kind,
                         author_avatar: line.author_avatar,
                         created_at: line.created_at,
                         pinned: line.pinned,
@@ -882,8 +891,8 @@ mod tests {
     #[test]
     fn formatted_messages_match_their_visible_words() {
         let users = HashMap::from([(12, "ana".to_owned())]);
-        let body = visible(
-            "**the PLAN** for <@12>: ||meet at dawn|| `make`",
+        let body = named(
+            &super::super::markup::plain("**the PLAN** for <@12>: ||meet at dawn|| `make`"),
             &users,
             &HashMap::new(),
         );

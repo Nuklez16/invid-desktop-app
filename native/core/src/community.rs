@@ -497,6 +497,36 @@ pub enum Request {
     /// with the answer in `opened_invite`; one the connection ends before is
     /// never answered.
     OpenInvite(u64, crate::invite::Link),
+    /// Load the webhooks of the channels this person can view into
+    /// `webhooks` ([`crate::webhook::FEATURE`], [`crate::webhook::MANAGE`]).
+    /// It is asked for again and again, so a refusal is only told in
+    /// `webhooks_refused`.
+    ListWebhooks,
+    /// Make a webhook that posts in a channel. The caller's number comes back
+    /// in `webhook_answer`, and with the address in `made_webhook`; one the
+    /// connection ends before is never answered. So it is with the next two.
+    CreateWebhook {
+        number: u64,
+        name: String,
+        channel: String,
+    },
+    /// Rename a webhook, move it to another channel, or both; None leaves
+    /// one as it is.
+    UpdateWebhook {
+        number: u64,
+        id: u64,
+        name: Option<String>,
+        channel: Option<String>,
+    },
+    DeleteWebhook(u64),
+    /// Give a webhook a new address; the old one stops working at once.
+    RegenerateWebhook {
+        number: u64,
+        id: u64,
+    },
+    /// Drop the address the request of this number got, or is still to get:
+    /// the caller has it, or no longer wants it.
+    ForgetWebhook(u64),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -550,6 +580,10 @@ pub enum Kind {
     CreateInvite,
     ListInvites,
     RevokeInvite,
+    CreateWebhook,
+    UpdateWebhook,
+    DeleteWebhook,
+    RegenerateWebhook,
 }
 
 /// The answer to one request, in words for the person.
@@ -618,6 +652,19 @@ pub struct Community {
     /// The answer to the last `Request::OpenInvite`, by its number: the
     /// channel the invite leads to, if any, or why it no longer works.
     pub opened_invite: Option<(u64, Result<Option<String>, String>)>,
+    /// The webhooks this person may manage, once listed, oldest first.
+    pub webhooks: Option<Vec<crate::webhook::Webhook>>,
+    /// Why the list last asked for didn't come, until it is asked for again.
+    pub webhooks_refused: Option<String>,
+    /// The last numbered webhook request answered, and whether it was taken.
+    pub webhook_answer: Option<(u64, bool)>,
+    /// The webhook the request of this number made or gave a new address,
+    /// with that address, which the server tells only once. It is here until
+    /// `Request::ForgetWebhook`, a newer such request, or its deletion.
+    pub made_webhook: Option<(u64, crate::webhook::Made)>,
+    /// The port programs outside post to webhooks at, or None while the
+    /// server takes no posts.
+    pub integrations_port: Option<u16>,
     /// This person's notification settings for the server, as the unread
     /// counts follow them.
     pub notify: std::sync::Arc<crate::voice_settings::ServerNotify>,
@@ -723,7 +770,7 @@ impl crate::session::View {
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let line = format!(
             "{}: {}",
-            self.author_name(alert.author_id, &alert.author),
+            alert.sender(self),
             if text.is_empty() {
                 "Sent an attachment"
             } else {
@@ -762,6 +809,13 @@ pub(crate) enum Pending {
     Refresh,
     /// `OpenInvite`, by its number.
     Opened(u64),
+    /// `ListWebhooks`: no outcome either way, as it is asked for again and
+    /// again and could take the place of another's.
+    Webhooks,
+    /// Making or changing a webhook, by the caller's number.
+    Webhook(u64, Kind),
+    /// Deleting the webhook with this id.
+    WebhookGone(u64),
     Page {
         after: Option<u64>,
         page: u32,
@@ -777,6 +831,8 @@ pub(crate) struct Tracker {
     typed: Option<(String, Instant)>,
     /// When to send the status again that a time-out refused.
     status_again: Option<Instant>,
+    /// The webhook request whose address is wanted, by its number.
+    address_for: Option<u64>,
 }
 
 /// The longest wait before a status refused for a time-out is tried again.
@@ -820,7 +876,7 @@ fn refusal(reply: &Value) -> String {
         "invalid_key" => "That key is not valid.",
         "slow_down" => "Wait a moment and try again.",
         "timed_out" => "You are timed out.",
-        "full" => "The limit has been reached.",
+        "full" | "limit" => "The limit has been reached.",
         "unknown_op" => "This server cannot do that.",
         _ => "The server refused that.",
     }
@@ -836,6 +892,10 @@ fn done(kind: Kind) -> &'static str {
         Kind::MemberRoles => "Roles updated.",
         Kind::MemberAdmin => "Admin updated.",
         Kind::ListMembers | Kind::ListBans | Kind::Info | Kind::ListInvites => "",
+        Kind::CreateWebhook => "Webhook made.",
+        Kind::UpdateWebhook => "Webhook saved.",
+        Kind::DeleteWebhook => "Webhook deleted.",
+        Kind::RegenerateWebhook => "Webhook address changed.",
         Kind::CreateInvite => "Invite link made.",
         Kind::RevokeInvite => "Invite revoked.",
         Kind::Unban => "Unbanned.",
@@ -849,8 +909,11 @@ fn done(kind: Kind) -> &'static str {
     }
 }
 
-/// As the server cleans names: no control or invisible characters.
-fn clean_name(name: &str) -> String {
+/// A name someone types, as the server cleans it: no control characters, and
+/// none of those that show as nothing or turn the text's direction, except
+/// what emoji are made of. A webhook's name in a message is cleaned of more
+/// (`text::embed::name`).
+pub(crate) fn clean_name(name: &str) -> String {
     let mut kept = String::with_capacity(name.len());
     for c in name.chars() {
         let hidden = c.is_control()
@@ -1080,6 +1143,53 @@ impl Tracker {
                 json!({"op":"invite.open","token":link.token()}),
                 Pending::Opened(number),
             )),
+            Request::ListWebhooks => {
+                view.webhooks_refused = None;
+                Ok((json!({"op":"webhook.list"}), Pending::Webhooks))
+            }
+            Request::CreateWebhook {
+                number,
+                name,
+                channel,
+            } => {
+                self.await_address(view, number);
+                let kind = Kind::CreateWebhook;
+                crate::webhook::create(&name, &channel)
+                    .map(|record| (record, Pending::Webhook(number, kind)))
+                    .map_err(|e| {
+                        view.webhook_answer = Some((number, false));
+                        (kind, e)
+                    })
+            }
+            Request::UpdateWebhook {
+                number,
+                id,
+                name,
+                channel,
+            } => {
+                let kind = Kind::UpdateWebhook;
+                crate::webhook::update(id, name.as_deref(), channel.as_deref())
+                    .map(|record| (record, Pending::Webhook(number, kind)))
+                    .map_err(|e| {
+                        view.webhook_answer = Some((number, false));
+                        (kind, e)
+                    })
+            }
+            Request::DeleteWebhook(id) => {
+                Ok((json!({"op":"webhook.delete","webhookId":id}), Pending::WebhookGone(id)))
+            }
+            Request::RegenerateWebhook { number, id } => {
+                self.await_address(view, number);
+                Ok((
+                    json!({"op":"webhook.token","webhookId":id}),
+                    Pending::Webhook(number, Kind::RegenerateWebhook),
+                ))
+            }
+            Request::ForgetWebhook(number) => {
+                self.address_for = self.address_for.filter(|n| *n != number);
+                view.made_webhook = view.made_webhook.take().filter(|(n, _)| *n != number);
+                return None;
+            }
             // Answered by the session from its pins.
             Request::SecurityCode(_) | Request::ConfirmCode(..) => return None,
         };
@@ -1090,6 +1200,12 @@ impl Tracker {
                 None
             }
         }
+    }
+
+    /// Only the newest request for a webhook's address keeps it.
+    fn await_address(&mut self, view: &mut Community, number: u64) {
+        self.address_for = Some(number);
+        view.made_webhook = None;
     }
 
     pub(crate) fn sent(&mut self, id: u64, pending: Pending) {
@@ -1167,6 +1283,49 @@ impl Tracker {
                     },
                 ));
                 Some(Follow::Nothing)
+            }
+            Pending::Webhooks => {
+                match ok {
+                    true => view.webhooks = Some(crate::webhook::webhooks(&reply["webhooks"])),
+                    false => view.webhooks_refused = Some(refusal(reply)),
+                }
+                Some(Follow::Nothing)
+            }
+            Pending::Webhook(number, kind) => {
+                view.webhook_answer = Some((number, ok));
+                if !ok {
+                    self.finish(view, kind, false, refusal(reply), None);
+                    return Some(Follow::Nothing);
+                }
+                if self.address_for == Some(number) {
+                    view.made_webhook =
+                        crate::webhook::Made::read(reply).map(|made| (number, made));
+                }
+                let webhook = crate::webhook::Webhook::read(&reply["webhook"]);
+                if let (Some(webhook), Some(list)) = (webhook, &mut view.webhooks) {
+                    match list.iter_mut().find(|w| w.id == webhook.id) {
+                        Some(old) => *old = webhook,
+                        None => list.push(webhook),
+                    }
+                }
+                self.finish(view, kind, true, done(kind).into(), None);
+                Some(Follow::Nothing)
+            }
+            Pending::WebhookGone(id) => {
+                let kind = Kind::DeleteWebhook;
+                if !ok {
+                    self.finish(view, kind, false, refusal(reply), None);
+                    return Some(Follow::Nothing);
+                }
+                if let Some(list) = &mut view.webhooks {
+                    list.retain(|w| w.id != id);
+                }
+                view.made_webhook = (view.made_webhook.take()).filter(|(_, m)| m.webhook.id != id);
+                self.finish(view, kind, true, done(kind).into(), None);
+                Some(Follow::Send(
+                    json!({"op":"webhook.list"}),
+                    Pending::Webhooks,
+                ))
             }
             Pending::Page { after, page } => {
                 let Some(mut list) = self.paging.take() else {
@@ -1280,6 +1439,18 @@ impl Tracker {
             "roles" => view.roles = roles(&event["roles"]),
             "bans" => view.bans = Some(bans(&event["bans"])),
             "emojis" => view.emojis = emojis(&event["emojis"]),
+            "webhooks" => {
+                // Not said is not changed: a server that takes no posts any
+                // more says 0.
+                if event.get("integrationsPort").is_none() {
+                    return false;
+                }
+                let port = crate::webhook::integrations_port(event);
+                if port == view.integrations_port {
+                    return false;
+                }
+                view.integrations_port = port;
+            }
             // The sidebar reads the rest of this event too.
             "categories" => {
                 view.category_images = category_images(&event["categories"]);
@@ -1388,6 +1559,7 @@ impl Tracker {
         view.roles = roles(&hello["roles"]);
         view.emojis = emojis(&hello["emojis"]);
         view.category_images = category_images(&hello["categories"]);
+        view.integrations_port = crate::webhook::integrations_port(&hello["webhooks"]);
     }
 
     /// People who left since the last presence were last seen now; their
@@ -1448,7 +1620,9 @@ mod picture_tests {
             channel: "c1".into(),
             message_id: 9,
             author_id: 6,
+            kind: Default::default(),
             author: "Ana".into(),
+            shown_name: None,
             text: "hi   <@5> there".into(),
             attachments: 0,
             mentioned: true,
@@ -1551,6 +1725,29 @@ mod picture_tests {
     }
 
     #[test]
+    fn names_people_type_keep_their_emoji() {
+        for name in [
+            "\u{1f170}\u{fe0f} Team",
+            "❤\u{fe0f}",
+            "1\u{fe0f}\u{20e3}",
+            "👩\u{200d}💻",
+        ] {
+            assert_eq!(clean_name(name), name);
+            assert_eq!(role_name(name).as_deref(), Ok(name));
+            assert_eq!(server_name(name).as_deref(), Ok(name));
+            assert_eq!(nickname(name), Ok(Some(name.to_owned())));
+        }
+        for name in [
+            "a\u{200b}na",
+            "ana\u{200d}",
+            "\u{202e}ana",
+            "\u{2066}ana\u{feff}\n",
+        ] {
+            assert_eq!(clean_name(name), "ana", "{name:?}");
+        }
+    }
+
+    #[test]
     fn invites_are_made_listed_and_revoked() {
         use crate::invite::State;
         let token = "AbCdEfGhIjKlMnOpQrSt_-";
@@ -1642,18 +1839,39 @@ mod picture_tests {
             channel: "c".into(),
             message_id: 1,
             author_id: 6,
+            kind: Default::default(),
             author: "Ana".into(),
+            shown_name: None,
             text: "hi <@5>".into(),
             attachments: 0,
             mentioned: false,
         };
         assert_eq!(view.notification(&alert).1, "Wren: hi @Captain");
+        // A webhook's says so, however it is called and whoever has its number.
+        let hooked = |name: &str| crate::text::Alert {
+            kind: crate::text::AuthorKind::Webhook,
+            shown_name: Some(name.into()),
+            ..alert.clone()
+        };
+        assert_eq!(
+            view.notification(&hooked("ana")).1,
+            "ana (webhook): hi @Captain"
+        );
+        let long = view.notification(&hooked(&"n".repeat(80))).1;
+        assert_eq!(long, format!("{}… (webhook): hi @Captain", "n".repeat(31)));
         let quote = crate::text::Quote {
             author_id: 5,
+            kind: Default::default(),
             author: "Sam".into(),
             words: "in 5".into(),
         };
         assert_eq!(quote.line(&view), "Captain · in 5");
+        // A webhook goes by the name it gave itself, whoever has its number.
+        let quote = crate::text::Quote {
+            kind: crate::text::AuthorKind::Webhook,
+            ..quote
+        };
+        assert_eq!(quote.line(&view), "Sam (webhook) · in 5");
     }
 
     #[test]
@@ -1860,6 +2078,7 @@ mod picture_tests {
             ("poll.create", "poll.create"),
             ("nickname.manage", "member.nickname"),
             ("invite.create", "invite"),
+            (crate::webhook::MANAGE, crate::webhook::FEATURE),
             ("voice.record", "voice.record"),
             ("voice.priority", "voice.priority"),
             ("voice.whisper", "voice.whisper"),

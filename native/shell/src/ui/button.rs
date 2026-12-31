@@ -44,6 +44,7 @@ pub struct Button {
     square: bool,
     justify_start: bool,
     title: Option<SharedString>,
+    why: Option<SharedString>,
     focus: Option<FocusHandle>,
     on_click: Option<Handler>,
     trailing: Option<AnyElement>,
@@ -72,6 +73,7 @@ impl Button {
             square: false,
             justify_start: false,
             title: None,
+            why: None,
             focus: None,
             on_click: None,
             trailing: None,
@@ -169,6 +171,13 @@ impl Button {
     /// The tooltip, and the accessible name of an icon-only button.
     pub fn title(mut self, title: impl Into<SharedString>) -> Self {
         self.title = Some(title.into());
+        self
+    }
+
+    /// Why it can't be used: its tooltip in place of the title, and its
+    /// accessible description. Its name stays what it does.
+    pub fn why(mut self, why: impl Into<SharedString>) -> Self {
+        self.why = Some(why.into());
         self
     }
 
@@ -277,6 +286,7 @@ impl RenderOnce for Button {
             .track_focus(&handle)
             .role(gpui::Role::Button)
             .aria_label(accessible)
+            .when_some(self.why.clone(), |d, why| d.aria_description(why))
             .relative()
             .flex()
             .flex_none()
@@ -316,7 +326,9 @@ impl RenderOnce for Button {
             })
             .when(!self.square && !self.label.is_empty(), |d| d.child(label))
             .children(self.trailing)
-            .when_some(self.title, |d, title| d.tooltip(tooltip(title)))
+            .when_some(self.why.or(self.title), |d, words| {
+                d.tooltip(tooltip(words))
+            })
             .when(ring, |d| d.child(focus::ring(theme::RADIUS_CONTROL)))
             .when_some(on_click.filter(|_| !disabled), |d, handler| {
                 d.on_click(move |event, window, cx| handler(event, window, cx))

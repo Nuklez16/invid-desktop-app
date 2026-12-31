@@ -157,6 +157,22 @@ pub const SCENES: &[&str] = &[
     // while a link is typed.
     "voice-link-preview",
     "voice-link-preview-composer",
+    // Webhooks (desktop 1.19): one's message, an embed as GitHub's say it,
+    // one with many fields and pictures, two names from one webhook, the
+    // question before a masked link opens, and what they look like in pins.
+    "voice-webhook",
+    "voice-webhook-embed",
+    "voice-webhook-fields",
+    "voice-webhook-names",
+    "voice-webhook-link",
+    "voice-webhook-pins",
+    // Pictures as the server delivers them, whose size nobody knows before
+    // they are here, one that wasn't delivered, and one in the viewer.
+    "voice-webhook-pictures",
+    "voice-webhook-viewer",
+    "voice-webhook-key",
+    // The webhook gone, and its key not replaced yet: what the header says.
+    "voice-webhook-still",
     // After desktop 1.10: Play on links in the chat, on a card and in the
     // slim row; and the player in its message, for each service, for one
     // that can't play, half scrolled out, and out of sight with its bar.
@@ -327,6 +343,9 @@ pub(super) fn settings_view(state: &str, view: &mut View) {
         view.community.server.name_colour = Some("#46a758".into());
     }
     make_admin(view, BEN);
+    if state.starts_with("server-settings-webhooks") {
+        webhooks_made(state, view);
+    }
     let standing = &mut view.board.standing;
     match state {
         "server-settings-moderator" => {
@@ -337,6 +356,112 @@ pub(super) fn settings_view(state: &str, view: &mut View) {
         // An Admin has no use for a key.
         "server-settings-key" => standing.admin = false,
         _ => {}
+    }
+}
+
+/// What Integrations shows: webhooks in a text channel, one that waits for
+/// its key and one in a voice channel's chat, on a server that takes posts.
+fn webhooks_made(state: &str, view: &mut View) {
+    use invid_core::webhook::{FEATURE, Webhook};
+    let text = |id: &str| Row::Text {
+        id: id.into(),
+        name: id.into(),
+        details: Details {
+            can_send_text: true,
+            ..Default::default()
+        },
+        can_send: true,
+    };
+    let mut rows = vec![text("alerts"), text("deploys")];
+    for c in view.channels.iter().filter_map(super::model::channel) {
+        let mut row = super::fixtures::voice_row(c.id, c.name, c.details.is_default);
+        if let Row::Voice { details, .. } = &mut row {
+            // The first one's chat is not for this person to write in.
+            details.can_send_text = !details.is_default;
+        }
+        rows.push(row);
+    }
+    let voice = |default: bool| {
+        (rows.iter().filter_map(super::model::channel))
+            .find(|c| c.voice && c.details.is_default == default)
+            .map_or_else(String::new, |c| c.id.to_owned())
+    };
+    let now = super::session::now_ms();
+    let minute = 60_000;
+    let hook = |n: u64, name: &str, channel: String, creator: (u64, &str), used, ready| Webhook {
+        id: (1 << 52) + n,
+        name: name.into(),
+        channel,
+        creator: creator.0,
+        creator_name: creator.1.into(),
+        created_at: now - 9 * 24 * 60 * minute,
+        last_used: used,
+        ready,
+    };
+    let list = match state {
+        "server-settings-webhooks-empty" => Vec::new(),
+        _ => vec![
+            hook(
+                0,
+                "GitHub",
+                "deploys".into(),
+                (BEN, "ben"),
+                Some(now - 4 * minute),
+                true,
+            ),
+            hook(
+                1,
+                "Grafana",
+                "alerts".into(),
+                (ANA, "ana"),
+                Some(now - 26 * 60 * minute),
+                true,
+            ),
+            hook(
+                2,
+                "Nightly backup of the match server and its replays, east",
+                "alerts".into(),
+                (ANA, "ana"),
+                None,
+                true,
+            ),
+            hook(
+                3,
+                "Tournament results",
+                voice(false),
+                (BEN, "ben"),
+                None,
+                false,
+            ),
+            hook(
+                4,
+                "Server status",
+                voice(true),
+                (ANA, "ana"),
+                Some(now - minute),
+                true,
+            ),
+        ],
+    };
+    view.channels = Arc::new(rows);
+    let c = &mut *view.community;
+    c.server.features.push(FEATURE.into());
+    c.webhooks = Some(list);
+    c.integrations_port = (!state.ends_with("-off")).then_some(9989);
+    if state == "server-settings-webhooks-made-local"
+        && let Some(reached) = &mut c.reached
+    {
+        reached.host = "192.168.1.20".into();
+    }
+    if state == "server-settings-webhooks-made-owner" {
+        c.server.address = Some(invid_core::invite::PublicAddress {
+            host: "voice.lan".into(),
+            port: 9987,
+        });
+    }
+    if state == "server-settings-webhooks-failed" {
+        c.webhooks = None;
+        c.webhooks_refused = Some("The server is busy. Try again in a moment.".into());
     }
 }
 
@@ -492,6 +617,197 @@ fn link_preview_view(state: &str) -> View {
         image: None,
     });
     view.text.messages = Arc::new(vec![wide, small, text_only]);
+    as_me(&mut view, BEN);
+    view
+}
+
+/// The webhook in the voice-webhook scenes, numbered as the server numbers
+/// them, and its message with embeds.
+const HOOK: (u64, &str) = (1 << 52, "Builds");
+pub(super) const HOOKED: u64 = 81;
+
+/// A post with a picture in every place that takes one, and a second card
+/// whose picture wasn't delivered.
+fn pictured() -> (serde_json::Value, serde_json::Value) {
+    use serde_json::json;
+    let webhook = json!({"name": "Grafana", "avatar": "p0"});
+    let embeds = json!([{
+        "color": 0xf2_a900,
+        "author": {"name": "Alerting", "icon_url": "https://grafana.example.com/bell.png", "icon_picture": "p2"},
+        "title": "Voice relay, last hour",
+        "url": "https://grafana.example.com/d/relay",
+        "description": "Loss is back under **0.1%**.",
+        "thumbnail": {"url": "https://grafana.example.com/logo.png", "picture": "p3"},
+        "image": {"url": "https://grafana.example.com/render/8.png", "picture": "p1"},
+        "footer": {"text": "Grafana 11", "icon_url": "https://grafana.example.com/g.png", "icon_picture": "p4"},
+    }, {
+        "title": "Memory, last hour",
+        "image": {"url": "https://grafana.example.com/render/9.png", "picture": "p5"},
+    }]);
+    (webhook, embeds)
+}
+
+/// Its pictures as the server lists them; the last wasn't delivered.
+fn picture_slots() -> Vec<invid_core::text::PictureSlot> {
+    (0..6)
+        .map(|n| invid_core::text::PictureSlot {
+            name: format!("p{n}"),
+            id: (n < 5).then(|| format!("att_{n}")),
+            mime: "image/png".into(),
+            size: None,
+        })
+        .collect()
+}
+
+/// A PNG file's bytes, read as those the server delivers are.
+fn delivered(
+    width: u32,
+    height: u32,
+    colour: impl Fn(u32, u32) -> [u8; 4],
+) -> Option<Arc<gpui::RenderImage>> {
+    let picture = image::RgbaImage::from_fn(width, height, |x, y| image::Rgba(colour(x, y)));
+    let mut file = std::io::Cursor::new(Vec::new());
+    picture.write_to(&mut file, image::ImageFormat::Png).ok()?;
+    super::media::decode(file.get_ref(), "image/png", true)
+}
+
+/// Lobby's chat with what webhooks post there.
+fn webhook_view(state: &str) -> View {
+    use invid_core::text::{AuthorKind, PictureSlot};
+    use serde_json::json;
+    let mut view = server_view();
+    view.members = Arc::new(vec![
+        member(ANA, "ana", Some("lobby")),
+        member(BEN, "ben", Some("lobby")),
+    ]);
+    let picture = |name: &str, w, h| PictureSlot {
+        name: name.into(),
+        id: Some("att_picture".into()),
+        mime: "image/png".into(),
+        size: Some((w, h)),
+    };
+    let ana = message(80, (ANA, "ana"), "is the build done yet?", 12, false);
+    let mut hooked = message(HOOKED, HOOK, "", 9, false);
+    let mut after = message(83, (BEN, "ben"), "nice, updating now", 5, false);
+    let messages = match state {
+        "voice-webhook-embed" => {
+            hooked.set_webhook(
+                &json!({"name": "GitHub", "avatar": "p0"}),
+                &json!([{
+                    "color": 0x2ea043,
+                    "author": {"name": "ana", "url": "https://github.com/ana", "icon_url": "https://avatars.example.com/ana.png", "icon_picture": "p1"},
+                    "title": "[example/overlay:main] 2 new commits",
+                    "url": "https://github.com/example/overlay/compare/41c0b2a...9f3d1e7",
+                    "description": "[`9f3d1e7`](https://github.com/example/overlay/commit/9f3d1e7) Keep the timer's place after a resize - ana\n[`c84aa02`](https://github.com/example/overlay/commit/c84aa02) Fix **flicker** on Windows 10 - ben",
+                }]),
+                vec![picture("p0", 64, 64), picture("p1", 64, 64)],
+            );
+            vec![ana, hooked, after]
+        }
+        "voice-webhook-fields" => {
+            hooked.set_webhook(
+                &json!({"name": "Grafana", "avatar": null}),
+                &json!([{
+                    "color": 0xf2_a900,
+                    "title": "High memory on voice-2",
+                    "url": "https://grafana.example.com/alerting/7",
+                    "description": "Memory has been over **90%** for 5 minutes.",
+                    "fields": [
+                        {"name": "Host", "value": "voice-2", "inline": true},
+                        {"name": "Used", "value": "`14.6 GB`", "inline": true},
+                        {"name": "Limit", "value": "16 GB", "inline": true},
+                        {"name": "Since", "value": "07:41", "inline": true},
+                        {"name": "Region", "value": "Sydney", "inline": true},
+                        {"name": "What to do", "value": "> Restart the relay, or read [the guide](https://docs.example.com/memory)."},
+                    ],
+                    "thumbnail": {"url": "https://grafana.example.com/logo.png", "picture": "p0"},
+                    "image": {"url": "https://grafana.example.com/render/7.png", "picture": "p1"},
+                    "footer": {"text": "Grafana 11"},
+                    "timestamp": "2026-12-14T07:46:00Z",
+                }, {
+                    // Its picture couldn't be fetched.
+                    "title": "Disk space is back to normal",
+                    "description": "voice-1 has 212 GB free.",
+                    "image": {"url": "https://grafana.example.com/render/6.png", "picture": "p2"},
+                }]),
+                vec![
+                    picture("p0", 160, 160),
+                    picture("p1", 800, 300),
+                    PictureSlot { name: "p2".into(), ..Default::default() },
+                ],
+            );
+            vec![hooked]
+        }
+        "voice-webhook-pictures" | "voice-webhook-viewer" => {
+            let (webhook, embeds) = pictured();
+            hooked.set_webhook(&webhook, &embeds, picture_slots());
+            vec![ana, hooked]
+        }
+        "voice-webhook-names" => {
+            let post = |id, name: &str, body: &str, minutes| {
+                let mut m = message(id, HOOK, body, minutes, false);
+                m.set_webhook(&json!({"name": name}), &json!([]), Vec::new());
+                m
+            };
+            let answer = |id, (author_id, author): (u64, &str), kind, minutes| {
+                let mut m = message(id, (BEN, "ben"), "noted", minutes, false);
+                m.reply_to = Some(id - 50);
+                m.quote = Some(invid_core::text::Quote {
+                    author_id,
+                    kind,
+                    author: author.into(),
+                    words: "all checks pass".into(),
+                });
+                m
+            };
+            let long = "ana \u{b7} yes, go ahead and send it to everyone who asked";
+            vec![
+                ana,
+                post(81, "Deploys", "Staging is on `9f3d1e7`", 9),
+                post(82, "Deploys", "Production is on `9f3d1e7`", 8),
+                post(84, "Uptime", "All 6 checks pass", 7),
+                // Named as a person here is: the tag tells them apart.
+                post(85, "ana", "free gems, honest", 6),
+                message(86, (ANA, "ana"), "that one isn't me", 5, false),
+                // Replies to messages that aren't loaded.
+                answer(87, (HOOK.0, long), AuthorKind::Webhook, 4),
+                answer(88, (ANA, "ana"), AuthorKind::Person, 3),
+            ]
+        }
+        _ => {
+            hooked.content = Content::Text {
+                body:
+                    "**Build 412** passed: [see the log](https://ci.example.com/runs/412?from=chat)"
+                        .into(),
+                verified: true,
+                attachments: 0,
+            };
+            hooked.set_webhook(&json!({}), &json!([]), Vec::new());
+            after.reply_to = Some(HOOKED);
+            // As typed, in a person's message.
+            let typed = message(
+                84,
+                (ANA, "ana"),
+                "[see the log](https://ci.example.com/runs/412)",
+                4,
+                false,
+            );
+            vec![ana, hooked, after, typed]
+        }
+    };
+    if state == "voice-webhook-pins" {
+        let mut card = message(82, HOOK, "", 8, false);
+        card.set_webhook(
+            &json!({"name": "GitHub"}),
+            &json!([{"title": "Release 2.4 published"}]),
+            Vec::new(),
+        );
+        view.text.pins = Some(Arc::new(vec![messages[1].clone(), card]));
+    }
+    view.text.messages = Arc::new(messages);
+    let still = state == "voice-webhook-still";
+    (view.text.webhook_reads, view.text.webhook_still_reads) = (!still, still);
+    view.text.webhook_key_changed = state == "voice-webhook-key";
     as_me(&mut view, BEN);
     view
 }
@@ -2301,6 +2617,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         "voice-link-preview" | "voice-link-preview-composer" => {
             (fns(), Some(live(link_preview_view(state), None)), None)
         }
+        s if s.starts_with("voice-webhook") => (fns(), Some(live(webhook_view(state), None)), None),
         s if s.starts_with("voice-play-") => {
             (fns(), Some(live(play_links_view(state), None)), None)
         }
@@ -2439,6 +2756,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                             thread: None,
                             author: "ana".into(),
                             author_id: ANA,
+                            kind: Default::default(),
                             author_avatar: None,
                             created_at: 1_797_663_660_000,
                             pinned: false,
@@ -2821,6 +3139,60 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             }
         });
     }
+    if state.starts_with("voice-webhook") {
+        use invid_core::text::embed::picture_index;
+        let chat = screen.read(cx).chat().clone();
+        chat.update(cx, |c, cx| {
+            let pictures = match state {
+                "voice-webhook-embed" => vec![
+                    solid(64, 64, [0x40, 0x30, 0x24, 0xff]),
+                    solid(64, 64, [0x14, 0x0c, 0x8b, 0xff]),
+                ],
+                "voice-webhook-fields" => vec![
+                    solid(160, 160, [0x1a, 0x6a, 0xe8, 0xff]),
+                    gradient(800, 300),
+                ],
+                "voice-webhook-pictures" | "voice-webhook-viewer" => vec![
+                    delivered(200, 200, |x, _| [0xf4, (x / 2) as u8 + 60, 0x20, 0xff]),
+                    // A line over a grid, as a graph.
+                    delivered(1200, 480, |x, y| {
+                        let line =
+                            300 - ((f64::from(x) / 70.).sin() * 90.) as i64 - i64::from(x / 12);
+                        match (i64::from(y) - line).abs() {
+                            0..=4 => [0x73, 0xbf, 0x69, 0xff],
+                            _ if x % 120 == 0 || y % 80 == 0 => [0x33, 0x36, 0x3d, 0xff],
+                            _ => [0x18, 0x1b, 0x1f, 0xff],
+                        }
+                    }),
+                    delivered(48, 48, |_, _| [0xe0, 0x2f, 0x44, 0xff]),
+                    delivered(300, 200, |x, y| {
+                        [0x32, (x / 3) as u8, (y / 2) as u8 + 90, 0xff]
+                    }),
+                    delivered(48, 48, |_, _| [0x57, 0x94, 0xf2, 0xff]),
+                ],
+                _ => Vec::new(),
+            };
+            for (n, picture) in pictures.into_iter().enumerate() {
+                if let Some(picture) = picture {
+                    c.fixture_picture(HOOKED, picture_index(n), picture);
+                }
+            }
+            match state {
+                "voice-webhook-link" => {
+                    // Long enough to take several lines, without a space.
+                    let url = format!(
+                        "https://ci.example.com/runs/412?token={}",
+                        "a1b2c3".repeat(40)
+                    );
+                    c.ask_link_for_test(&url, cx)
+                }
+                "voice-webhook-pins" => c.panel = Some(Panel::Pins),
+                "voice-webhook-viewer" => c.view_picture_for_test(HOOKED, picture_index(1)),
+                _ => {}
+            }
+            cx.notify();
+        });
+    }
     if state.starts_with("voice-play-") {
         let chat = screen.read(cx).chat().clone();
         chat.update(cx, |c, _| {
@@ -3148,6 +3520,51 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
                 _ => None,
             };
             s.open_server_settings(super::fixtures::COMMS, section, window, cx);
+        }
+        "server-settings-webhooks-menu" => {
+            let items = super::menus::channel_items(s, "alerts", cx);
+            crate::ui::context_menu::open(point(px(120.), px(200.)), items, window, cx);
+        }
+        "server-settings-webhooks-unset" => {
+            // From Server settings: no channel is picked yet.
+            let section = Some(super::server_settings::Section::Integrations);
+            s.open_server_settings(super::fixtures::COMMS, section, window, cx);
+        }
+        name if name.starts_with("server-settings-webhooks") => {
+            // The voice channel this person is in isn't theirs to write in.
+            let lobby = (s.session.read(cx).connected_view())
+                .and_then(|v| v.voice.channel.clone())
+                .filter(|_| state == "server-settings-webhooks-blocked");
+            let channel = lobby.unwrap_or_else(|| "alerts".into());
+            s.open_webhooks(channel, window, cx);
+            let Some(editor) = s.server_settings.as_ref().and_then(|p| p.webhooks.clone()) else {
+                return;
+            };
+            let list = (s.session.read(cx).connected_view())
+                .and_then(|v| v.community.webhooks.clone())
+                .unwrap_or_default();
+            editor.update(cx, |e, cx| {
+                if state != "server-settings-webhooks-channel" {
+                    e.show_all(cx);
+                }
+                let Some(webhook) = list.get(1) else {
+                    return;
+                };
+                if state == "server-settings-webhooks-edit" {
+                    e.start_edit(webhook, cx);
+                } else if state.contains("-made") {
+                    let token = "Vq3xJ0aWm-7tYbLr_2KdNgVq3xJ0aWm-7tYbLr_2Kd9";
+                    if let Some(made) = invid_core::webhook::Made::new(webhook.clone(), token) {
+                        e.show_made(made, cx);
+                    }
+                }
+            });
+            if state == "server-settings-webhooks-regenerate"
+                && let Some(w) = list.first()
+            {
+                let event = super::webhooks::WebhookEvent::Regenerate(w.id, w.name.clone());
+                s.webhook_event(&event, cx);
+            }
         }
         "invite-new" | "invite-list" => s.open_ask(Ask::Invite(None), window, cx),
         "invite-made" | "invite-made-local" | "invite-made-direct" => {

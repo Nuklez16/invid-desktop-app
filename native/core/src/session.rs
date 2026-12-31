@@ -122,8 +122,8 @@ pub struct Connected {
     /// In: mute and deafen to keep after a lost connection. Out: as they
     /// were when this session ended. Nobody comes back talking after a drop.
     pub(crate) kept: Option<(bool, bool)>,
-    /// Text epoch secrets this computer holds for the account.
-    pub(crate) epochs: std::collections::HashMap<(String, u64), crate::e2ee::Secret>,
+    /// What text has kept on this computer for the account.
+    pub(crate) epochs: crate::text::Kept,
     /// In: the Server log of the last session of this feed, to carry on.
     /// Out: this session's, when it ended.
     pub(crate) log: Option<crate::moderation::Carried>,
@@ -414,6 +414,35 @@ impl View {
     /// `stored`, the account name it carries, for people who left.
     pub fn author_name<'a>(&'a self, user: u64, stored: &'a str) -> &'a str {
         self.name_of(user).unwrap_or(stored)
+    }
+
+    /// [`Self::author_name`] for any kind of author. A webhook's number is
+    /// never looked up among people: it goes by the name it came with.
+    pub fn shown_author<'a>(
+        &'a self,
+        kind: crate::text::AuthorKind,
+        id: u64,
+        stored: &'a str,
+    ) -> &'a str {
+        match kind {
+            crate::text::AuthorKind::Webhook => stored,
+            _ => self.author_name(id, stored),
+        }
+    }
+
+    /// The colour of an author's name, from their roles: a webhook has none.
+    pub fn author_colour(&self, kind: crate::text::AuthorKind, id: u64) -> Option<String> {
+        match kind {
+            crate::text::AuthorKind::Webhook => None,
+            _ => self.community.author_colour(id, &self.members),
+        }
+    }
+
+    /// The name to show for a message's author: what a webhook called itself,
+    /// else as [`Self::shown_author`].
+    pub fn message_author<'a>(&'a self, message: &'a crate::text::Message) -> &'a str {
+        (message.shown_name.as_deref())
+            .unwrap_or_else(|| self.shown_author(message.kind, message.author_id, &message.author))
     }
 
     /// The name to show for someone the server names by account name alone,
@@ -1131,6 +1160,17 @@ pub(crate) fn apply_event(
             hello["overrides"] = merged.into();
             return Ok(true);
         }
+        Some("webhooks") => {
+            // One that doesn't say the port leaves it as it was; the device
+            // and channels it carries are always taken.
+            if event.get("integrationsPort").is_none()
+                && let Some(port) = hello["webhooks"].get("integrationsPort").cloned()
+            {
+                event["integrationsPort"] = port;
+            }
+            hello["webhooks"] = event;
+            return Ok(false);
+        }
         Some("hello" | "kick" | "disconnect") => return Err(Error::Identity),
         Some(name) if !name.is_empty() && !name.starts_with("native.") => return Ok(false),
         _ => return Err(Error::Invalid),
@@ -1143,7 +1183,7 @@ pub(crate) fn apply_event(
 mod tests {
     use super::*;
     use crate::connections::Connections;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     #[test]
     fn the_emoji_list_sent_after_registration_joins_hello() {
@@ -1151,6 +1191,68 @@ mod tests {
         let event = json!({"event":"emojis","emojis":[{"id":"e1","name":"topkek"}]});
         assert_eq!(apply_event(&mut hello, event), Ok(true));
         assert_eq!(hello["emojis"], json!([{"id":"e1","name":"topkek"}]));
+    }
+
+    #[test]
+    fn the_webhook_device_sent_before_registration_joins_hello() {
+        let mut hello = json!({});
+        let event = json!({"event":"webhooks","device":null,"channels":["c"]});
+        assert_eq!(apply_event(&mut hello, event), Ok(false));
+        assert_eq!(hello["webhooks"]["channels"], json!(["c"]));
+    }
+
+    #[test]
+    fn a_webhooks_event_replaces_all_but_a_port_it_leaves_out() {
+        let mut hello =
+            json!({"webhooks":{"device":null,"channels":["a"],"integrationsPort":9989}});
+        let mut tell = |event| {
+            assert_eq!(apply_event(&mut hello, event), Ok(false));
+            let now = &hello["webhooks"];
+            (
+                now["device"].clone(),
+                now["channels"].clone(),
+                now["integrationsPort"].clone(),
+            )
+        };
+        let (device, other) = (json!({"deviceId":"one"}), json!({"deviceId":"two"}));
+        assert_eq!(
+            tell(json!({"event":"webhooks","device":device,"channels":["b"]})),
+            (device, json!(["b"]), json!(9989))
+        );
+        // Off, and still off with the next event that doesn't say.
+        for port in [json!(0), Value::Null] {
+            tell(json!({"event":"webhooks","device":other,"channels":[],"integrationsPort":9989}));
+            tell(json!({"event":"webhooks","device":other,"channels":[],"integrationsPort":port}));
+            assert_eq!(
+                tell(json!({"event":"webhooks","device":other,"channels":["c"]})),
+                (other.clone(), json!(["c"]), port)
+            );
+        }
+    }
+
+    #[test]
+    fn a_webhook_without_a_name_isnt_the_member_with_its_number() {
+        let view = View {
+            channels: Default::default(),
+            members: std::sync::Arc::new(vec![Member {
+                id: 7,
+                username: "ana".into(),
+                ..Default::default()
+            }]),
+            voice: Default::default(),
+            text: Default::default(),
+            board: Default::default(),
+            community: Default::default(),
+        };
+        let mut message = crate::text::Message {
+            author: "Builds".into(),
+            author_id: 7,
+            ..Default::default()
+        };
+        assert_eq!(view.message_author(&message), "ana");
+        message.kind = crate::text::AuthorKind::Webhook;
+        assert_eq!(view.message_author(&message), "Builds");
+        assert_eq!(view.author_colour(message.kind, 7), None);
     }
 
     fn run(connections: &Connections, address: &str, retry: Retry) -> Run {

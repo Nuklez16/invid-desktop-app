@@ -17,13 +17,13 @@ use crate::{
     theme,
     ui::{
         Avatar, Button, FieldChrome, FieldEvent, FieldKey, Icon, IconButton, Lightbox, MenuRow,
-        Popover, Scrollbar, Selection, TextField, Toast,
+        Popover, Scrollbar, Selection, Tag, TextField, Toast,
         context_menu::Item,
         menu_rule,
         popover::Placement,
         popover_surface,
         profile_card::{self, Person},
-        toast,
+        tag, toast,
     },
 };
 use gpui::{
@@ -35,7 +35,11 @@ use gpui::{
 use invid_core::{
     session::View,
     sounds::Playback,
-    text::{Action, Content, MediaKind, Message, Write, markup},
+    text::{
+        Action, AuthorKind, Content, MediaKind, Message, Write,
+        embed::{picture_at, picture_index},
+        markup,
+    },
     voice::Command,
 };
 use std::{
@@ -190,6 +194,7 @@ impl Pick {
 }
 
 mod code;
+mod embed;
 mod jump;
 pub(super) mod kept_log;
 mod pending;
@@ -279,6 +284,8 @@ pub struct Chat {
     taking: Option<Taking>,
     /// The Create poll dialog, while open.
     poll_form: Option<poll::PollForm>,
+    /// The address of a link that hides it, while asking to open it.
+    leaving: Option<String>,
     /// Answers picked in polls not yet voted in, by message.
     poll_picks: HashMap<u64, Vec<usize>>,
     /// Spoilers clicked open, by message and their number in it. Forgotten
@@ -349,6 +356,21 @@ pub struct Chat {
     log_source: u64,
     _subscriptions: Vec<Subscription>,
 }
+
+/// Whether there is text to copy: a webhook's message may be embeds alone.
+fn has_text(m: &Message) -> bool {
+    matches!(&m.content, Content::Text { body, .. }
+        if m.embeds.is_empty() || !body.trim().is_empty())
+}
+
+/// What the header of a channel with a webhook says of it. Integrations
+/// says the same of such channels (`webhooks::READS`).
+const WEBHOOK_NOTICE: &str =
+    "Webhooks can post here, so this server can read this channel's messages.";
+/// What it says once it has none, while the server still holds its key.
+const WEBHOOK_STILL_NOTICE: &str = "This server was given this channel's key for a webhook, so it can read this channel's messages until the key changes.";
+/// What it says when the server's webhook device isn't the one first seen.
+const WEBHOOK_KEY_NOTICE: &str = "This server's webhook key changed. Webhook messages it signs with the new key can't be verified here.";
 
 impl Chat {
     /// Ctrl+F: the keyboard to the channel's search box, its text selected.
@@ -613,6 +635,7 @@ impl Chat {
             audio: None,
             taking: None,
             poll_form: None,
+            leaving: None,
             poll_picks: HashMap::new(),
             revealed: Default::default(),
             unread_line: UnreadLine::Off,
@@ -707,6 +730,7 @@ impl Chat {
         self.kept_log.asking = false;
         self.lightbox = None;
         self.poll_form = None;
+        self.leaving = None;
         self.poll_picks.clear();
         self.picker = None;
         self.volume_open = None;
@@ -1898,7 +1922,9 @@ impl Chat {
                 .icon("content_copy")
                 .hint("Ctrl+C"),
             );
-        } else if let Content::Text { body, .. } = &m.content {
+        } else if let Content::Text { body, .. } = &m.content
+            && has_text(m)
+        {
             let body = body.clone();
             items.push(
                 Item::action("Copy text", move |_, cx| {
@@ -1921,7 +1947,7 @@ impl Chat {
             let thread = this.clone();
             // Named from the words as shown: no markers, no spoiler.
             let body = match &m.content {
-                Content::Text { body, .. } => markup::plain(body),
+                Content::Text { .. } => m.plain().unwrap_or_default(),
                 _ => String::new(),
             };
             items.push(
@@ -1962,6 +1988,20 @@ impl Chat {
         mime: &str,
         cx: &mut Context<Self>,
     ) -> Option<Arc<RenderImage>> {
+        let still = cx.reduce_motion();
+        self.picture_as(key, mime, cx, move |bytes, mime| {
+            media::decode(bytes, mime, still)
+        })
+    }
+
+    /// The same, decoded by `decode` the first time it is asked for.
+    fn picture_as(
+        &mut self,
+        key: Key,
+        mime: &str,
+        cx: &mut Context<Self>,
+        decode: impl FnOnce(&[u8], &str) -> Option<Arc<RenderImage>> + Send + 'static,
+    ) -> Option<Arc<RenderImage>> {
         match self.pictures.get(&key) {
             Some(Picture::Ready(image)) => return Some(image.clone()),
             Some(_) => return None,
@@ -1970,15 +2010,21 @@ impl Chat {
         let channel = self.shown.clone()?;
         let (command, reply) = Command::media(channel, key.0, key.1);
         self.session.read(cx).send(command);
-        let still = cx.reduce_motion();
         let mime = mime.to_owned();
         let task = cx.spawn(async move |this, cx| {
             let media = reply.await.ok().and_then(Result::ok);
             let image = match media {
                 Some(m) => {
-                    cx.background_executor()
-                        .spawn(async move { media::decode(&m.bytes, &mime, still) })
-                        .await
+                    // Those a webhook's post brought wait for one another.
+                    let turn = match picture_at(key.1) {
+                        Some(_) => Some(invid_core::avatars::decode_turn().await),
+                        None => None,
+                    };
+                    let decodes = async move {
+                        let _turn = turn;
+                        decode(&m.bytes, &mime)
+                    };
+                    cx.background_executor().spawn(decodes).await
                 }
                 None => None,
             };
@@ -2250,6 +2296,14 @@ impl Chat {
         let offline = view.community.service != invid_core::community::Service::Running;
         let slow = channel.details.slowmode;
         let history = view.text.operator_reads;
+        let here = view.text.channel.as_deref() == Some(channel.id);
+        let hooked = match &view.text {
+            _ if !here => None,
+            text if text.webhook_reads => Some(WEBHOOK_NOTICE),
+            text if text.webhook_still_reads => Some(WEBHOOK_STILL_NOTICE),
+            _ => None,
+        };
+        let hook_changed = here && view.text.webhook_key_changed;
         let id = channel.id.to_owned();
         let members_list = view.community.server.has("members.list");
         // A double-click in the channel list joins too; this is the way
@@ -2503,6 +2557,28 @@ impl Chat {
                                         .child(Icon::new("visibility").size(theme::sp(13.)).color(theme::WARN)),
                                 )
                             })
+                            .when_some(hooked, |d, notice| {
+                                d.child(
+                                    div()
+                                        .id("vseal-webhooks")
+                                        .debug_selector(|| "vseal-webhooks".into())
+                                        .role(gpui::Role::Image)
+                                        .aria_label(notice)
+                                        .tooltip(crate::ui::tooltip(notice))
+                                        .child(Icon::new("webhook").size(theme::sp(13.)).color(theme::WARN)),
+                                )
+                            })
+                            .when(hook_changed, |d| {
+                                d.child(
+                                    div()
+                                        .id("vseal-webhook-key")
+                                        .debug_selector(|| "vseal-webhook-key".into())
+                                        .role(gpui::Role::Image)
+                                        .aria_label(WEBHOOK_KEY_NOTICE)
+                                        .tooltip(crate::ui::tooltip(WEBHOOK_KEY_NOTICE))
+                                        .child(Icon::new("gpp_maybe").size(theme::sp(13.)).color(theme::WARN)),
+                                )
+                            })
                             .when(slow > 0, |d| {
                                 d.child(
                                     div()
@@ -2689,15 +2765,14 @@ impl Chat {
         };
         let prev = ix.checked_sub(1).and_then(|i| messages.get(i));
         let grouped = prev.is_some_and(|p| {
-            p.author_id == m.author_id
+            same_author(p, m)
                 && m.reply_to.is_none()
                 && m.created_at.saturating_sub(p.created_at) < 7 * 60 * 1000
                 && !matches!(p.content, Content::Deleted)
         });
         let me = view.board.standing.me;
         let colour = view
-            .community
-            .author_colour(m.author_id, &view.members)
+            .author_colour(m.kind, m.author_id)
             .as_deref()
             .and_then(style::hex_colour);
         let custom: Vec<String> = view
@@ -2720,10 +2795,12 @@ impl Chat {
                 runs: vec![(Default::default(), vec![Piece::Text(body.clone())])],
             }]
         } else {
-            lines::formatted(&body, &is_custom)
+            lines::formatted_with(&body, m.kind.markup(), &is_custom)
         };
         let pieces: Vec<Piece> = lines::read_pieces(&parts).cloned().collect();
+        // A webhook mentions nobody, whatever its text says.
         let mentioned = !m.mine
+            && m.kind != AuthorKind::Webhook
             && pieces.iter().any(|p| match p {
                 Piece::User(id) => *id == me,
                 Piece::Everyone | Piece::Here => true,
@@ -2758,9 +2835,12 @@ impl Chat {
         let picture = if grouped {
             None
         } else {
-            self.avatar(m.author_avatar.as_deref(), cx)
+            self.author_picture(m, cx)
         };
-        let shown_author = view.author_name(m.author_id, &m.author).to_owned();
+        let shown_author = view.message_author(m).to_owned();
+        let kind = m.kind;
+        // A webhook is nobody: it has no profile.
+        let profile = m.author_id != 0 && kind != AuthorKind::Webhook;
         let mut avatar = Avatar::new(shown_author.clone())
             .size(theme::sp(32.))
             .round(true);
@@ -2803,12 +2883,14 @@ impl Chat {
                 .is_some_and(|o| matches!(o.content, Content::Waiting | Content::Unreadable));
             let body: String = match original.as_ref().map(|o| &o.content) {
                 // Shown plainly: no markers, spoilers hidden.
-                Some(Content::Text { body, .. }) => markup::plain(body).chars().take(160).collect(),
+                Some(Content::Text { .. } | Content::Unencrypted(_)) => {
+                    let said = original.as_ref().and_then(Message::plain);
+                    said.unwrap_or_default().chars().take(160).collect()
+                }
                 Some(Content::Deleted) => lines::DELETED_REPLY_TEXT.into(),
                 Some(Content::Waiting) => lines::WAITING_TEXT.into(),
                 Some(Content::Unreadable) => lines::FAILED_TEXT.into(),
-                Some(Content::Unencrypted(b)) => markup::plain(b).chars().take(160).collect(),
-                None => (m.quote.as_ref()).map_or_else(String::new, |q| q.line(&view)),
+                None => (m.quote.as_ref()).map_or_else(String::new, |q| q.words.clone()),
             };
             let words = if !deleted && body.trim().is_empty() && count > 0 {
                 if count == 1 {
@@ -2860,22 +2942,31 @@ impl Chat {
                             .color(theme::TEXT_3),
                         ),
                 });
+            let coloured =
+                |kind, id| (view.author_colour(kind, id).as_deref()).and_then(style::hex_colour);
             let who = original.as_ref().filter(|_| !deleted).map(|o| {
-                let colour = view
-                    .community
-                    .author_colour(o.author_id, &view.members)
-                    .as_deref()
-                    .and_then(style::hex_colour);
-                let picture = self.avatar(o.author_avatar.as_deref(), cx);
-                let name = view.author_name(o.author_id, &o.author).to_owned();
+                let colour = coloured(o.kind, o.author_id);
+                let picture = self.author_picture(o, cx);
+                let name = view.message_author(o).to_owned();
                 let mut small = Avatar::new(name.clone()).size(theme::sp(16.)).round(true);
                 if let Some(p) = picture {
                     small = small.picture(p);
                 }
-                (name, colour, small)
+                (name, colour, Some(small), o.kind)
             });
+            // One that isn't loaded, from what came with the reply.
+            let quote = (m.quote.as_ref())
+                .filter(|q| original.is_none() && !q.author.is_empty())
+                .map(|q| {
+                    let name = view.shown_author(q.kind, q.author_id, &q.author);
+                    let colour = coloured(q.kind, q.author_id);
+                    (name.to_owned(), colour, None, q.kind)
+                });
+            let who = who.or(quote);
             let label = match &who {
-                Some((name, ..)) => format!("Replying to {name}: {words}"),
+                Some((name, .., kind)) => {
+                    format!("Replying to {}: {words}", tag::spoken(name, *kind))
+                }
                 None if deleted => "Replying to a deleted message".to_owned(),
                 None => format!("Replying to: {words}"),
             };
@@ -2921,18 +3012,30 @@ impl Chat {
                         .border_color(theme::BORDER)
                         .rounded_tl(theme::sp(6.)),
                 )
-                .when_some(who, |d, (name, colour, small)| {
-                    d.child(div().flex_none().child(small)).child(
-                        div()
-                            .flex_none()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .when_some(colour, |d, c| d.text_color(c))
-                            .child(name),
-                    )
+                .when_some(who, |d, (name, colour, small, kind)| {
+                    d.children(small.map(|small| div().flex_none().child(small)))
+                        .child(
+                            div()
+                                .debug_selector(move || format!("vreply-name-{id}"))
+                                .flex_none()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .when(kind != AuthorKind::Person, |d| {
+                                    d.max_w(theme::sp(240.)).truncate()
+                                })
+                                .when_some(colour, |d, c| d.text_color(c))
+                                .child(kind.short_name(&name)),
+                        )
+                        .children(Tag::for_author(kind).map(|tag| {
+                            div()
+                                .debug_selector(move || format!("vreply-tag-{id}"))
+                                .flex_none()
+                                .child(tag)
+                        }))
                 })
                 .children(thumb)
                 .child(
                     div()
+                        .debug_selector(move || format!("vreply-words-{id}"))
                         .min_w_0()
                         .truncate()
                         .pr(theme::sp(3.))
@@ -2943,6 +3046,7 @@ impl Chat {
                 )
         });
         let link_card = self.message_card(m, &view, cx);
+        let embeds = self.embed_cards(m, &view, cx);
         let attachments = self.attachments(m, cx);
         let poll = m.poll.as_ref().map(|p| self.poll_card(m, p, &view, cx));
         let reactions = self.reactions(m, &view, cx);
@@ -3052,11 +3156,24 @@ impl Chat {
                                                 .id(("channel-author", id))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(colour.unwrap_or(theme::TEXT))
-                                                .when(author_id != 0, |d| {
+                                                // Its own name may be long.
+                                                .when(kind != AuthorKind::Person, |d| {
+                                                    d.min_w_0().truncate()
+                                                })
+                                                .when(!profile, |d| {
+                                                    d.role(gpui::Role::Group).aria_label(
+                                                        tag::spoken(&shown_author, kind),
+                                                    )
+                                                })
+                                                .when(profile, |d| {
                                                     d.keyboard()
+                                                        .debug_selector(move || {
+                                                            format!("channel-author-{id}")
+                                                        })
                                                         .role(gpui::Role::Button)
                                                         .aria_label(format!(
-                                                            "Show profile for {shown_author}"
+                                                            "Show profile for {}",
+                                                            tag::spoken(&shown_author, kind)
                                                         ))
                                                         .cursor_pointer()
                                                         .hover(|s| s.underline())
@@ -3078,7 +3195,13 @@ impl Chat {
                                                             );
                                                         })
                                                 })
-                                                .child(shown_author.clone()),
+                                                .child(kind.short_name(&shown_author)),
+                                        )
+                                        // Not on the baseline, as text is.
+                                        .children(
+                                            Tag::for_author(kind).map(|tag| {
+                                                div().flex_none().self_center().child(tag)
+                                            }),
                                         )
                                         .child(
                                             div()
@@ -3101,6 +3224,7 @@ impl Chat {
                             .when(poll.is_none(), |d| d.child(text))
                             .children(poll)
                             .children(link_card)
+                            .children(embeds)
                             .children(attachments)
                             .children(reactions),
                     ),
@@ -3229,46 +3353,7 @@ impl Chat {
             && matches!(parts, [lines::Part::Inline { quote: false, runs }]
                 if runs.iter().all(|(s, _)| !s.code && s.spoiler.is_none()))
             && lines::only_emoji(&lines::read_pieces(parts).cloned().collect::<Vec<_>>());
-        let blocks: Vec<AnyElement> = parts
-            .iter()
-            .enumerate()
-            .map(|(i, part)| {
-                // Each part is a text of its own in the selection, in order.
-                let key = text_key(m.id, i);
-                match part {
-                    lines::Part::Inline { quote, runs } => {
-                        let text =
-                            self.inline_text(key, m, runs, sealed, view, &emoji_pictures, &this);
-                        if *quote {
-                            div()
-                                .relative()
-                                .pl(theme::sp(12.))
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .left_0()
-                                        .top_0()
-                                        .bottom_0()
-                                        .w(theme::sp(4.))
-                                        .rounded(theme::sp(2.))
-                                        .bg(theme::CONTROL_HOVER),
-                                )
-                                .child(text)
-                                .into_any_element()
-                        } else {
-                            text
-                        }
-                    }
-                    lines::Part::Code { lang, text } => code::CodeBlock {
-                        key,
-                        lang: lang.clone(),
-                        text: text.clone(),
-                        selection: self.selection.clone(),
-                    }
-                    .into_any_element(),
-                }
-            })
-            .collect();
+        let blocks = self.rich_blocks(m, 0, parts, sealed, view, &emoji_pictures, &this);
         let edited = (m.edited && !sealed).then(|| {
             div()
                 .flex_none()
@@ -3305,6 +3390,61 @@ impl Chat {
                     .children(edited),
             })
             .into_any_element()
+    }
+
+    /// Paragraphs, quotes and code blocks of `m`, the first of them its
+    /// `first`th text ([`text_key`]).
+    #[allow(clippy::too_many_arguments)]
+    fn rich_blocks(
+        &self,
+        m: &Message,
+        first: usize,
+        parts: &[lines::Part],
+        sealed: bool,
+        view: &View,
+        emoji_pictures: &HashMap<String, Option<Arc<RenderImage>>>,
+        this: &WeakEntity<Self>,
+    ) -> Vec<AnyElement> {
+        parts
+            .iter()
+            .enumerate()
+            .map(|(i, part)| {
+                // Each part is a text of its own in the selection, in order.
+                let key = text_key(m.id, first + i);
+                match part {
+                    lines::Part::Inline { quote, runs } => {
+                        let text =
+                            self.inline_text(key, m, runs, sealed, view, emoji_pictures, this);
+                        if *quote {
+                            div()
+                                .relative()
+                                .pl(theme::sp(12.))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .top_0()
+                                        .bottom_0()
+                                        .w(theme::sp(4.))
+                                        .rounded(theme::sp(2.))
+                                        .bg(theme::CONTROL_HOVER),
+                                )
+                                .child(text)
+                                .into_any_element()
+                        } else {
+                            text
+                        }
+                    }
+                    lines::Part::Code { lang, text } => code::CodeBlock {
+                        key,
+                        lang: lang.clone(),
+                        text: text.clone(),
+                        selection: self.selection.clone(),
+                    }
+                    .into_any_element(),
+                }
+            })
+            .collect()
     }
 
     /// The profile card of someone mentioned, on the server on screen.
@@ -3386,6 +3526,11 @@ impl Chat {
             weight: Some(look.weight.map_or(w, |b| if b.0 > w.0 { b } else { w })),
             ..look
         };
+        let linked = |look: Look| Look {
+            colour: Some(theme::colour(theme::ACCENT_TEXT)),
+            underline: true,
+            ..look
+        };
         let mut pictures: Vec<crate::ui::InlinePicture> = Vec::new();
         let mut text = String::new();
         let mut looks: Vec<(Range<usize>, Look)> = Vec::new();
@@ -3394,7 +3539,8 @@ impl Chat {
         const PAD: &str = "\u{2009}";
         let mut hidden: Vec<Range<usize>> = Vec::new();
         let mut tints: Vec<(Range<usize>, gpui::Hsla)> = Vec::new();
-        let mut links: Vec<(Range<usize>, String)> = Vec::new();
+        // Links: where, their address, and whether their text hides it.
+        let mut links: Vec<(Range<usize>, String, bool)> = Vec::new();
         // Spoilers still hidden, by where they are and their number.
         let mut spoilers: Vec<(Range<usize>, usize)> = Vec::new();
         let mention_tint: gpui::Hsla = style::mention_tint().into();
@@ -3413,7 +3559,7 @@ impl Chat {
                 // copies leave it out.
                 for p in pieces {
                     let words = match p {
-                        Piece::Text(t) => t.as_str(),
+                        Piece::Text(t) | Piece::Link { text: t, .. } => t.as_str(),
                         _ => "xxxx",
                     };
                     text.extend(
@@ -3437,12 +3583,22 @@ impl Chat {
             }
             if s.code {
                 for p in pieces {
-                    if let Piece::Text(t) = p {
+                    let (t, url) = match p {
+                        Piece::Text(t) => (t, None),
+                        Piece::Link { text, url } => (text, Some(url)),
+                        _ => continue,
+                    };
+                    {
                         text.push_str(PAD);
                         hidden.push(from..text.len());
                         let start = text.len();
                         text.push_str(t);
+                        let look = match url {
+                            Some(_) => linked(look),
+                            None => look,
+                        };
                         looks.push((start..text.len(), look));
+                        links.extend(url.map(|u| (start..text.len(), u.clone(), true)));
                         let pad = text.len();
                         text.push_str(PAD);
                         hidden.push(pad..text.len());
@@ -3464,19 +3620,21 @@ impl Chat {
                             if r.start > at {
                                 looks.push((start + at..start + r.start, look));
                             }
-                            let link = Look {
-                                colour: Some(theme::colour(theme::ACCENT_TEXT)),
-                                underline: true,
-                                ..look
-                            };
-                            looks.push((start + r.start..start + r.end, link));
-                            links.push((start + r.start..start + r.end, url));
+                            looks.push((start + r.start..start + r.end, linked(look)));
+                            let ask = invid_core::text::markup::hides_something(&url, m.kind);
+                            links.push((start + r.start..start + r.end, url, ask));
                             at = r.end;
                         }
                         if at < t.len() {
                             looks.push((start + at..start + t.len(), look));
                         }
                         text.push_str(t);
+                        continue;
+                    }
+                    Piece::Link { text: t, url } => {
+                        text.push_str(t);
+                        looks.push((start..text.len(), linked(look)));
+                        links.push((start..text.len(), url.clone(), true));
                         continue;
                     }
                     Piece::User(_) | Piece::Role(_) | Piece::Everyone | Piece::Here => {
@@ -3562,7 +3720,7 @@ impl Chat {
             for (r, _) in &mut tints {
                 *r = remap.range(r.clone());
             }
-            for (r, _) in &mut links {
+            for (r, ..) in &mut links {
                 *r = remap.range(r.clone());
             }
             for (r, _) in &mut spoilers {
@@ -3602,8 +3760,8 @@ impl Chat {
         // Hidden spoilers first: a click on one only shows it.
         let mut ranges: Vec<Range<usize>> = spoilers.iter().map(|(r, _)| r.clone()).collect();
         let shows: Vec<usize> = spoilers.iter().map(|(_, n)| *n).collect();
-        ranges.extend(links.iter().map(|(r, _)| r.clone()));
-        let urls: Vec<String> = links.into_iter().map(|(_, u)| u).collect();
+        ranges.extend(links.iter().map(|(r, ..)| r.clone()));
+        let urls: Vec<(String, bool)> = links.into_iter().map(|(_, u, m)| (u, m)).collect();
         let id = m.id;
         let content = if ranges.is_empty() && people.is_empty() {
             styled.into_any_element()
@@ -3618,11 +3776,13 @@ impl Chat {
                             cx.notify();
                         });
                     }
-                    None => {
-                        if let Some(url) = urls.get(n - shows.len()) {
-                            cx.open_url(url);
+                    None => match urls.get(n - shows.len()) {
+                        Some((url, true)) => {
+                            let _ = this.update(cx, |chat, cx| chat.ask_link(url, cx));
                         }
-                    }
+                        Some((url, false)) => cx.open_url(url),
+                        None => {}
+                    },
                 })
                 .into_any_element()
         };
@@ -4266,6 +4426,18 @@ impl Chat {
         cx.notify();
     }
 
+    /// Asks to open a masked link, as a click on one (previews).
+    #[cfg(any(test, feature = "preview"))]
+    pub(super) fn ask_link_for_test(&mut self, url: &str, cx: &mut Context<Self>) {
+        self.ask_link(url, cx);
+    }
+
+    /// Opens a picture of message `id` in the viewer (previews).
+    #[cfg(any(test, feature = "preview"))]
+    pub(super) fn view_picture_for_test(&mut self, id: u64, index: usize) {
+        self.lightbox = Some((vec![(id, index)], 0));
+    }
+
     /// Plays the link in message `id`, as Play on its card (previews).
     #[cfg(any(test, feature = "preview"))]
     pub(super) fn play_for_test(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -4346,10 +4518,10 @@ impl Chat {
                 "reply",
                 format!(
                     "Replying to {}",
-                    self.messages
-                        .iter()
-                        .find(|m| m.id == id)
-                        .map_or("a message", |m| view.author_name(m.author_id, &m.author))
+                    self.messages.iter().find(|m| m.id == id).map_or_else(
+                        || "a message".to_owned(),
+                        |m| tag::spoken(&m.kind.short_name(view.message_author(m)), m.kind),
+                    )
                 ),
             )),
             Write::Edit(_) => Some(("edit", "Editing message".to_string())),
@@ -4864,6 +5036,7 @@ impl Render for Chat {
             .panel
             .map(|p| super::panels::render(self, p, &view, window, cx));
         let poll_dialog = self.poll_dialog(cx);
+        let link_dialog = self.link_dialog(window, cx);
         let lightbox = self.lightbox.clone().and_then(|(keys, at)| {
             let images: Vec<Arc<RenderImage>> = keys
                 .iter()
@@ -4892,8 +5065,13 @@ impl Render for Chat {
                     .messages
                     .iter()
                     .find(|m| m.id == key.0)
-                    .and_then(|m| m.attachments.get(key.1))
-                    .map_or_else(|| "picture".to_owned(), |a| a.name.clone());
+                    .and_then(|m| match m.attachments.get(key.1) {
+                        Some(a) => Some(a.name.clone()),
+                        None => (m.pictures.iter().enumerate())
+                            .find(|(n, _)| picture_index(*n) == key.1)
+                            .map(|(_, p)| p.file_name()),
+                    })
+                    .unwrap_or_else(|| "picture".to_owned());
                 let order: Vec<Key> = ready.iter().map(|(k, _)| *k).collect();
                 let all = keys.clone();
                 let menu_name = name.clone();
@@ -5099,6 +5277,7 @@ impl Render for Chat {
             .children(full_player)
             .children(lightbox)
             .children(poll_dialog)
+            .children(link_dialog)
             .children(self.kept_log_dialog(cx))
             .into_any_element()
     }
@@ -5644,14 +5823,23 @@ fn unread_line_divider() -> impl IntoElement {
         )
 }
 
+/// Whether `m` shows under the same name as the message before it: one
+/// webhook posts under several.
+fn same_author(before: &Message, m: &Message) -> bool {
+    (before.author_id, before.kind, &before.shown_name) == (m.author_id, m.kind, &m.shown_name)
+}
+
+/// The most texts of one message. Its body has at most `MAX_BLOCKS` parts
+/// (the formatter puts the rest in its last), and its embeds, of 6000
+/// characters in all, fewer than 3100: a part takes a line break and more.
+const MESSAGE_PARTS: usize = 4096;
+
 /// The selection key of a message's `part`th paragraph, quote or code
-/// block: in reading order across messages, as message IDs are. A message
-/// has at most `MAX_BLOCKS` parts (the formatter puts the rest in its
-/// last), so each part's key is its own.
+/// block, those of its embeds after its body's: in reading order across
+/// messages, as message IDs are.
 fn text_key(message: u64, part: usize) -> u64 {
-    use invid_core::text::markup::MAX_BLOCKS;
-    debug_assert!(part < MAX_BLOCKS);
-    (message.wrapping_mul(MAX_BLOCKS as u64)).wrapping_add(part.min(MAX_BLOCKS - 1) as u64)
+    debug_assert!(part < MESSAGE_PARTS);
+    (message.wrapping_mul(MESSAGE_PARTS as u64)).wrapping_add(part.min(MESSAGE_PARTS - 1) as u64)
 }
 
 fn watch_command(body: &str) -> Option<&str> {
@@ -7897,6 +8085,299 @@ mod tests {
         set("fixed!", &chat, cx);
         finish(&chat, true, cx);
         assert_eq!(text(&chat, cx), "draft!");
+    }
+
+    #[test]
+    fn one_webhooks_names_are_grouped_apart() {
+        use serde_json::json;
+        let post = |name: &str| {
+            let mut m = super::super::fixtures::message(1, (1 << 52, "Builds"), "x", 0, false);
+            m.set_webhook(&json!({"name": name}), &json!([]), Vec::new());
+            m
+        };
+        assert!(same_author(&post("Deploys"), &post("Deploys")));
+        assert!(!same_author(&post("Deploys"), &post("Uptime")));
+        assert!(!same_author(&post("Deploys"), &post("")));
+        let person = |id| super::super::fixtures::message(1, (id, "ana"), "x", 0, false);
+        assert!(same_author(&person(1), &person(1)));
+        assert!(!same_author(&person(1), &person(2)));
+    }
+
+    /// Clicks the start of the element `selector`.
+    fn click(selector: &'static str, cx: &mut VisualTestContext) {
+        let bounds = (cx.debug_bounds(selector)).unwrap_or_else(|| panic!("no {selector}"));
+        let at = gpui::point(bounds.left() + gpui::px(6.), bounds.center().y);
+        cx.simulate_click(at, gpui::Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn an_embeds_title_shows_its_address_before_it_opens(cx: &mut TestAppContext) {
+        let (chat, cx) = open_in("voice-webhook-embed", cx);
+        frame(cx);
+        let title: &'static str = Box::leak(format!("vembed-title-{}", 81 * 16).into_boxed_str());
+        click(title, cx);
+        let address = "https://github.com/example/overlay/compare/41c0b2a...9f3d1e7";
+        chat.read_with(cx, |c, _| assert_eq!(c.leaving.as_deref(), Some(address)));
+        assert_eq!(cx.opened_url(), None);
+        frame(cx);
+        assert!(cx.debug_bounds("vlink-address").is_some());
+        click("vlink-open", cx);
+        assert_eq!(cx.opened_url().as_deref(), Some(address));
+        chat.read_with(cx, |c, _| assert_eq!(c.leaving, None));
+    }
+
+    /// Clicks along message `id` until a link in it is taken up.
+    fn click_a_link(chat: &Entity<Chat>, id: u64, cx: &mut VisualTestContext) {
+        let row = chat.read_with(cx, |c, _| {
+            let ix = c.messages.iter().position(|m| m.id == id).unwrap();
+            c.list.bounds_for_item(ix + 1).expect("the row is drawn")
+        });
+        let mut x = row.left() + gpui::px(80.);
+        while x < row.right() {
+            // The text is the row's last line.
+            let at = gpui::point(x, row.bottom() - gpui::px(12.));
+            cx.simulate_click(at, gpui::Modifiers::default());
+            cx.run_until_parked();
+            if cx.opened_url().is_some() || chat.read_with(cx, |c, _| c.leaving.is_some()) {
+                return;
+            }
+            x += gpui::px(8.);
+        }
+        panic!("no link in message {id}");
+    }
+
+    #[gpui::test]
+    fn a_masked_link_asks_and_an_address_in_the_text_does_not(cx: &mut TestAppContext) {
+        let (chat, cx) = open_in("voice-webhook", cx);
+        frame(cx);
+        click_a_link(&chat, 81, cx);
+        assert_eq!(cx.opened_url(), None);
+        chat.update(cx, |c, cx| {
+            let asked = c.leaving.take();
+            assert_eq!(
+                asked.as_deref(),
+                Some("https://ci.example.com/runs/412?from=chat")
+            );
+            cx.notify();
+        });
+        frame(cx);
+        // The same marks in a person's message: the address is in sight.
+        click_a_link(&chat, 84, cx);
+        chat.read_with(cx, |c, _| assert_eq!(c.leaving, None));
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://ci.example.com/runs/412")
+        );
+    }
+
+    /// A webhook's message with these embeds and one picture of `size`.
+    fn hooked(
+        body: &str,
+        embeds: serde_json::Value,
+        size: (u32, u32),
+    ) -> invid_core::text::Message {
+        let mut m = super::super::fixtures::message(81, (1 << 52, "Builds"), body, 0, false);
+        let picture = invid_core::text::PictureSlot {
+            name: "p0".into(),
+            id: Some("att_picture".into()),
+            mime: "image/png".into(),
+            size: Some(size),
+        };
+        m.set_webhook(
+            &serde_json::json!({"name": "Builds"}),
+            &embeds,
+            vec![picture],
+        );
+        m
+    }
+
+    #[gpui::test]
+    fn the_header_says_who_reads_a_channel_with_a_webhook(cx: &mut TestAppContext) {
+        let (chat, cx) = open_in("voice-webhook", cx);
+        frame(cx);
+        assert!(cx.debug_bounds("vseal-webhooks").is_some());
+        assert!(cx.debug_bounds("vseal-webhook-key").is_none());
+        change(&chat, cx, |v| v.text.webhook_key_changed = true);
+        frame(cx);
+        assert!(cx.debug_bounds("vseal-webhook-key").is_some());
+        change(&chat, cx, |v| {
+            v.text.webhook_reads = false;
+            v.text.webhook_still_reads = true;
+            v.text.webhook_key_changed = false;
+        });
+        frame(cx);
+        assert!(cx.debug_bounds("vseal-webhooks").is_some());
+        change(&chat, cx, |v| v.text.webhook_still_reads = false);
+        frame(cx);
+        assert!(cx.debug_bounds("vseal-webhooks").is_none());
+        assert!(cx.debug_bounds("vseal-webhook-key").is_none());
+    }
+
+    #[test]
+    fn a_message_of_embeds_alone_has_no_text_to_copy() {
+        let card = serde_json::json!([{"title": "Done"}]);
+        assert!(!has_text(&hooked("", card.clone(), (1, 1))));
+        assert!(has_text(&hooked("hi", card, (1, 1))));
+        assert!(has_text(&hooked("hi", serde_json::json!([]), (1, 1))));
+    }
+
+    #[gpui::test]
+    fn an_address_that_hides_something_asks_first(cx: &mut TestAppContext) {
+        let (chat, cx) = open_in("voice-webhook", cx);
+        let body = "https://evil.example/\u{200b}moc.knab//:sptth";
+        change(&chat, cx, |v| {
+            v.text.messages = Arc::new(vec![hooked(body, serde_json::json!([]), (1, 1))]);
+        });
+        frame(cx);
+        click_a_link(&chat, 81, cx);
+        assert_eq!(cx.opened_url(), None);
+        chat.read_with(cx, |c, _| {
+            assert_eq!(
+                c.leaving.as_deref(),
+                Some("https://evil.example/%E2%80%8Bmoc.knab//:sptth")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn a_picture_that_cant_be_shown_is_a_link_or_nothing(cx: &mut TestAppContext) {
+        let (chat, cx) = open_in("voice-webhook", cx);
+        let embeds = serde_json::json!([{"image": {"url": "https://a.example/p.png", "picture": "p0"},
+            "footer": {"text": "CI", "icon_url": "https://a.example/i.png", "icon_picture": "p0"}}]);
+        change(&chat, cx, |v| {
+            let mut m = hooked("", embeds, (1, 1));
+            m.shown_picture = Some(0);
+            v.text.messages = Arc::new(vec![m]);
+        });
+        chat.update(cx, |c, cx| {
+            c.pictures.insert((81, picture_index(0)), Picture::Failed);
+            cx.notify();
+        });
+        frame(cx);
+        let at = |what: &str| -> &'static str {
+            Box::leak(format!("vembed-image{what}-{}", 81 * 16).into_boxed_str())
+        };
+        assert!(cx.debug_bounds(at("")).is_none());
+        assert!(cx.debug_bounds(at("-link")).is_some());
+        chat.update(cx, |c, cx| {
+            let m = c.messages[0].clone();
+            assert!(c.author_picture(&m, cx).is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn the_thinnest_picture_still_has_a_box_to_click(cx: &mut TestAppContext) {
+        let (chat, cx) = open_in("voice-webhook", cx);
+        let dot = gpui::RenderImage::new([image::Frame::new(image::RgbaImage::new(1, 1))]);
+        chat.update(cx, |c, _| {
+            let slot = invid_core::text::embed::picture_index(0);
+            c.fixture_picture(81, slot, Arc::new(dot));
+        });
+        let at: &'static str = Box::leak(format!("vembed-image-{}", 81 * 16).into_boxed_str());
+        for size in [
+            (100_000, 1),
+            (1, 100_000),
+            (1, 1),
+            (0, 7),
+            (u32::MAX, u32::MAX),
+        ] {
+            change(&chat, cx, |v| {
+                let embeds = serde_json::json!([{"image": {"url": "https://a.example/p.png", "picture": "p0"}}]);
+                v.text.messages = Arc::new(vec![hooked("", embeds, size)]);
+            });
+            frame(cx);
+            let drawn = cx.debug_bounds(at).expect("the picture's box").size;
+            let least = gpui::px(16.);
+            assert!(
+                drawn.width >= least && drawn.height >= least,
+                "{size:?}: {drawn:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn a_long_webhook_name_never_hides_its_tag_or_the_words(cx: &mut TestAppContext) {
+        use super::super::fixtures::{BEN, message};
+        let (chat, cx) = open_in("voice-webhook", cx);
+        let name = format!("ana \u{b7} yes, go ahead and send it {}", "w".repeat(45));
+        for loaded in [false, true] {
+            change(&chat, cx, |v| {
+                let mut original = hooked("all green", serde_json::json!([]), (1, 1));
+                original.shown_name = Some(name.clone());
+                let mut reply = message(90, (BEN, "ben"), "ok", 0, false);
+                reply.reply_to = Some(81);
+                reply.quote = Some(invid_core::text::Quote {
+                    author_id: original.author_id,
+                    kind: original.kind,
+                    author: name.clone(),
+                    words: "all green".into(),
+                });
+                let first = loaded.then_some(original);
+                v.text.messages = Arc::new(first.into_iter().chain([reply]).collect());
+            });
+            frame(cx);
+            let of = |at, cx: &mut VisualTestContext| {
+                cx.debug_bounds(at)
+                    .unwrap_or_else(|| panic!("no {at}, loaded: {loaded}"))
+            };
+            let row = of("vreply-90", cx);
+            let (name, tag, words) = (
+                of("vreply-name-90", cx),
+                of("vreply-tag-90", cx),
+                of("vreply-words-90", cx),
+            );
+            assert!(name.right() <= tag.left() && tag.right() <= words.left());
+            assert!(words.right() <= row.right() && words.size.width > gpui::px(30.));
+        }
+    }
+
+    #[gpui::test]
+    fn the_link_question_answers_the_keyboard(cx: &mut TestAppContext) {
+        let (chat, cx) = open_in("voice-webhook", cx);
+        let ask = |cx: &mut VisualTestContext| {
+            chat.update(cx, |c, cx| c.ask_link("https://a.example/x", cx));
+            frame(cx);
+        };
+        ask(cx);
+        assert!(cx.update(crate::ui::layers::escape));
+        frame(cx);
+        chat.read_with(cx, |c, _| assert_eq!(c.leaving, None));
+        assert_eq!(cx.opened_url(), None);
+        ask(cx);
+        // It takes the keyboard on the next frame, which this window has
+        // none of: Shift+Tab gets to its last button.
+        cx.update(|window, cx| {
+            window.blur(cx);
+            window.focus_prev(cx);
+        });
+        super::super::together::tests::press_enter(cx);
+        assert_eq!(cx.opened_url().as_deref(), Some("https://a.example/x"));
+        chat.read_with(cx, |c, _| assert_eq!(c.leaving, None));
+    }
+
+    #[gpui::test]
+    fn a_picture_that_wasnt_delivered_is_a_link_to_it(cx: &mut TestAppContext) {
+        let (chat, cx) = open_in("voice-webhook-fields", cx);
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(1400.)));
+        frame(cx);
+        let link: &'static str =
+            Box::leak(format!("vembed-image-link-{}", 81 * 16 + 1).into_boxed_str());
+        click(link, cx);
+        chat.read_with(cx, |c, _| {
+            assert_eq!(
+                c.leaving.as_deref(),
+                Some("https://grafana.example.com/render/6.png")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn a_webhook_has_no_profile_card(cx: &mut TestAppContext) {
+        let (_chat, cx) = open_in("voice-webhook", cx);
+        frame(cx);
+        assert!(cx.debug_bounds("channel-author-80").is_some());
+        assert!(cx.debug_bounds("channel-author-81").is_none());
     }
 
     #[test]

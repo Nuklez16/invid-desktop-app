@@ -27,6 +27,9 @@ pub struct Fixture {
     server: String,
     /// Two voice channels.
     pub channels: [String; 2],
+    /// The text channels the check asked for.
+    #[serde(default)]
+    pub texts: Vec<String>,
     /// A role with the permission being tried, which client 1 has.
     pub role: String,
     pub clients: Vec<Client>,
@@ -174,11 +177,16 @@ pub fn member(view: &View, id: u64) -> Option<&Member> {
 /// Tells the script to do something, and waits until it has.
 pub async fn please(what: &str) {
     println!("{what}");
+    answer().await;
+}
+
+/// The script's next line.
+pub async fn answer() -> String {
     tokio::task::spawn_blocking(|| io::stdin().lock().lines().next())
         .await
         .unwrap()
         .expect("an answer")
-        .expect("stdin");
+        .expect("stdin")
 }
 
 /// The fixture is the first line of stdin.

@@ -20,7 +20,8 @@ type Change = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 pub struct Select {
     id: ElementId,
     options: Vec<SharedString>,
-    selected: usize,
+    selected: Option<usize>,
+    unset: SharedString,
     label: SharedString,
     disabled: bool,
     large: bool,
@@ -36,12 +37,20 @@ impl Select {
         Self {
             id: id.into(),
             options: options.into_iter().map(Into::into).collect(),
-            selected,
+            selected: Some(selected),
+            unset: SharedString::default(),
             label: SharedString::default(),
             disabled: false,
             large: false,
             on_change: None,
         }
+    }
+
+    /// Nothing is selected, and `words` are in its place.
+    pub fn unset(mut self, words: impl Into<SharedString>) -> Self {
+        self.selected = None;
+        self.unset = words.into();
+        self
     }
 
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
@@ -84,8 +93,13 @@ impl RenderOnce for Select {
         let open = state.read(cx).open && !self.disabled;
         let active = state.read(cx).active;
         let count = self.options.len();
-        let current = self.options.get(self.selected).cloned().unwrap_or_default();
-        let selected = self.selected;
+        let unset = self.selected.is_none();
+        let current = match self.selected {
+            Some(at) => self.options.get(at).cloned().unwrap_or_default(),
+            None => self.unset.clone(),
+        };
+        let chosen = self.selected;
+        let selected = chosen.unwrap_or(0);
         let change = self.on_change.clone();
         let (toggle, keys, dismiss) = (state.clone(), state.clone(), state.clone());
         let key_change = change.clone();
@@ -127,7 +141,14 @@ impl RenderOnce for Select {
             .text_color(theme::TEXT)
             .when(disabled, |d| d.opacity(0.5))
             .when(!disabled, |d| d.cursor_pointer())
-            .child(div().flex_1().min_w_0().truncate().child(current))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .when(unset, |d| d.text_color(theme::TEXT_3))
+                    .child(current),
+            )
             .child(
                 div()
                     .absolute()
@@ -199,7 +220,7 @@ impl RenderOnce for Select {
                     label,
                 )
                 .small()
-                .checked(index == selected)
+                .checked(Some(index) == chosen)
                 .active(index == active)
                 .on_click(move |_, window, cx| {
                     close.update(cx, |s, _| s.open = false);

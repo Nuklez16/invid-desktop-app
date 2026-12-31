@@ -7,7 +7,7 @@ use invid_shell::{
     theme,
     ui::{
         Alert, Avatar, Busy, Button, Checkbox, Chip, Count, EmptyState, FieldChrome, IconButton,
-        MenuRow, Popover, Presence, Scrollbar, Segmented, Select, Slider, Spinner, Switch,
+        MenuRow, Popover, Presence, Scrollbar, Segmented, Select, Slider, Spinner, Switch, Tag,
         TextField, ToolBadge, alert::AlertKind, chips_box, display_title, menu_rule, overline,
         popover::menu_list, popover_surface,
     },
@@ -286,6 +286,8 @@ impl Render for Gallery {
                     .child(Count::new(1))
                     .child(Count::new(240))
                     .child(Count::new(7).muted(true))
+                    .child(Tag::new("Webhook"))
+                    .child(Tag::new("Bot"))
                     .child(
                         div()
                             .relative()
