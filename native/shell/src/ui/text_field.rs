@@ -553,6 +553,11 @@ impl TextField {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
     pub fn set_placeholder(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.placeholder = text.into();
         cx.notify();

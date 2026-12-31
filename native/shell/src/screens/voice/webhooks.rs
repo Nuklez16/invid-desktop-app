@@ -5,7 +5,7 @@ use super::{
     invites::channel_name,
     model,
     screen::{ConfirmRun, VoiceScreen, field_label},
-    server_settings::{Asked, Section},
+    server_settings::Section,
     session::{VoiceSession, now_ms},
 };
 use crate::theme::{self, sp};
@@ -21,6 +21,7 @@ use invid_core::{
     community::{Kind, Request},
     session::View,
     sidebar::Row,
+    voice::Command,
     webhook::{self, FEATURE, MANAGE, Made, Webhook},
 };
 use std::time::Duration;
@@ -29,6 +30,10 @@ use std::time::Duration;
 /// channel's key: the server doesn't say when it has come.
 const AGAIN: Duration = Duration::from_secs(10);
 
+/// How long an answer is waited for.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+const CHOOSE: &str = "Choose a channel";
 const READS: &str = "This server encrypts the messages a webhook posts, so it can read what is written in a channel that has one.";
 const NO_PORT: &str = "This server doesn't take messages from other programs yet. Whoever runs it has to turn on the integrations port in the web panel.";
 const WAITING: &str = "Waiting for the channel's key";
@@ -62,6 +67,35 @@ fn place(rows: &[Row], id: &str) -> String {
     )
 }
 
+/// Why no webhook can be put in the channel chosen for it.
+fn cant_send(rows: &[Row], id: &str) -> String {
+    match model::find_channel(rows, id) {
+        Some(c) => format!(
+            "You can't send messages in {}. Choose another channel.",
+            channel_name(&c)
+        ),
+        None => "That channel is gone, or hidden from you. Choose another.".into(),
+    }
+}
+
+/// Why programs elsewhere can't post to the address, when it leads to
+/// somewhere on the server's own network.
+fn local_warning(view: &View) -> Option<String> {
+    let host = view
+        .community
+        .invite_address()
+        .filter(|a| a.is_local())?
+        .host;
+    Some(match &view.community.server.address {
+        Some(_) => format!(
+            "This server's owner set its public address to {host}, which only works on the server's own network. Programs elsewhere can't post to it until the owner sets another."
+        ),
+        None => format!(
+            "You're connected as {host}, which only works on your own network. Connect with the server's public address to get an address that programs elsewhere can post to."
+        ),
+    })
+}
+
 /// "Last used 5 minutes ago".
 fn used(webhook: &Webhook, now: u64) -> String {
     match webhook.last_used {
@@ -84,25 +118,43 @@ struct Edit {
     id: u64,
     name: Entity<TextField>,
     channel: String,
+    /// Both as they were when this opened: what differs from them is saved,
+    /// so somebody else's change meanwhile stays.
+    was: (String, String),
+}
+
+/// A request on the way.
+struct Waiting {
+    number: u64,
+    kind: Kind,
+    /// Gives up when no answer comes.
+    _patience: Task<()>,
 }
 
 pub struct WebhookEditor {
     session: Entity<VoiceSession>,
+    /// The address of the server the page is about.
+    server: String,
     name: Entity<TextField>,
+    /// The channel chosen for a new one, if any was.
     channel: Option<String>,
     /// Only the webhooks of this channel are listed, whose menu opened this.
     only: Option<String>,
-    waiting: Option<(Kind, Asked)>,
+    waiting: Option<Waiting>,
+    /// The only copy the app keeps, until Done or until the page is left.
     made: Option<Made>,
     /// The address of `made`, to select and copy.
     address: Entity<TextField>,
     edit: Option<Edit>,
+    /// Channels with webhooks in the list that were gone when it was last
+    /// asked for because of that.
+    missing: Vec<String>,
 }
 
 impl EventEmitter<WebhookEvent> for WebhookEditor {}
 
 impl WebhookEditor {
-    pub fn new(session: Entity<VoiceSession>, cx: &mut Context<Self>) -> Self {
+    pub fn new(session: Entity<VoiceSession>, server: String, cx: &mut Context<Self>) -> Self {
         cx.observe(&session, |this: &mut Self, _, cx| {
             this.follow(cx);
             cx.notify();
@@ -124,6 +176,7 @@ impl WebhookEditor {
         });
         let this = Self {
             session,
+            server,
             name,
             channel: None,
             only: None,
@@ -131,6 +184,7 @@ impl WebhookEditor {
             made: None,
             address,
             edit: None,
+            missing: Vec::new(),
         };
         this.refresh(cx);
         this
@@ -149,7 +203,13 @@ impl WebhookEditor {
 
     /// Asks for the list: nobody is told of other people's changes.
     pub(super) fn refresh(&self, cx: &App) {
-        self.session.read(cx).request(Request::ListWebhooks);
+        let request = Command::Community(Request::ListWebhooks);
+        self.session.read(cx).send_to(&self.server, request);
+    }
+
+    /// The server's view, while connected to it.
+    fn view<'a>(&self, cx: &'a App) -> Option<&'a View> {
+        self.session.read(cx).connection(&self.server)?.now()
     }
 
     /// Lists one channel's webhooks only, and chooses it for a new one.
@@ -164,51 +224,71 @@ impl WebhookEditor {
         cx.notify();
     }
 
-    /// Asks for the list again now and then while one in it isn't ready.
-    pub(super) fn watch(cx: &mut Context<Self>) -> Task<()> {
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(AGAIN).await;
-                let there = this.update(cx, |this, cx| {
-                    let view = this.session.read(cx).connected_view();
-                    let list = view.and_then(|v| v.community.webhooks.as_ref());
-                    if list.is_some_and(|list| list.iter().any(|w| !w.ready)) {
-                        this.refresh(cx);
-                    }
-                });
-                if there.is_err() {
-                    return;
-                }
-            }
-        })
+    /// Asks for the list again if one in it isn't ready, or if it neither
+    /// came nor was refused.
+    fn again(&self, cx: &App) {
+        let Some(c) = self.view(cx).map(|v| &v.community) else {
+            return;
+        };
+        let wanting = match &c.webhooks {
+            Some(list) => list.iter().any(|w| !w.ready),
+            None => c.webhooks_refused.is_none(),
+        };
+        if wanting {
+            self.refresh(cx);
+        }
+    }
+
+    /// The section is left: an address shown goes, and so does one that is
+    /// still to come.
+    pub(super) fn leave(&mut self, cx: &mut Context<Self>) {
+        let server = self.server.clone();
+        (self.session).update(cx, |s, _| s.forget_webhook(&server));
+        if (self.waiting.as_ref()).is_some_and(|w| w.kind != Kind::UpdateWebhook) {
+            self.set_waiting(None, cx);
+        }
+        self.done(cx);
     }
 
     /// Takes the answers, and keeps the address shown at where the server is.
     fn follow(&mut self, cx: &mut Context<Self>) {
-        let view = self.session.read(cx).connected_view();
-        if let Some((kind, asked)) = self.waiting
-            && let Some(ok) = asked.answered(view, kind)
+        let answer = self.view(cx).and_then(|v| v.community.webhook_answer);
+        if let Some(waiting) = &self.waiting
+            && let Some((_, ok)) = answer.filter(|(number, _)| *number == waiting.number)
         {
             // A refusal comes as a toast, in the server's words.
-            let made = view.and_then(|v| v.community.made_webhook.clone());
-            self.waiting = None;
+            let (kind, number) = (waiting.kind, waiting.number);
+            self.set_waiting(None, cx);
+            let server = self.server.clone();
+            let made = (self.session).update(cx, |s, _| s.take_webhook(&server, number));
             match kind {
                 Kind::UpdateWebhook if ok => self.edit = None,
                 Kind::CreateWebhook | Kind::RegenerateWebhook if ok => {
                     if kind == Kind::CreateWebhook {
                         self.name.update(cx, |f, cx| f.clear(cx));
                     }
-                    if let Some(made) = made {
-                        self.show_made(made, cx);
+                    match made {
+                        Some(made) => self.show_made(made, cx),
+                        None => toast::show(
+                            Toast::danger(
+                                "No address came",
+                                "Choose New address beside the webhook to get one.",
+                            ),
+                            cx,
+                        ),
                     }
                 }
                 _ => {}
             }
-            return;
         }
-        let Some(view) = view else {
+        let Some(view) = self.view(cx) else {
             return;
         };
+        let mut missing: Vec<String> = (view.community.webhooks.iter().flatten())
+            .filter(|w| model::find_channel(&view.channels, &w.channel).is_none())
+            .map(|w| w.channel.clone())
+            .collect();
+        missing.dedup();
         let gone = |id: u64| {
             (view.community.webhooks.as_ref()).is_some_and(|list| list.iter().all(|w| w.id != id))
         };
@@ -227,6 +307,13 @@ impl WebhookEditor {
         if only_gone {
             self.only = None;
         }
+        // Webhooks go with their channel, and nothing says so.
+        if missing != self.missing {
+            if !missing.is_empty() {
+                self.refresh(cx);
+            }
+            self.missing = missing;
+        }
         self.show_address(cx);
     }
 
@@ -240,7 +327,7 @@ impl WebhookEditor {
 
     /// The address moves with the server's own, and comes with its port.
     fn show_address(&mut self, cx: &mut Context<Self>) {
-        let view = self.session.read(cx).connected_view();
+        let view = self.view(cx);
         let address = (self.made.as_ref().zip(view)).and_then(|(m, v)| m.address(&v.community));
         let text = address.as_ref().map_or("", |a| a.as_str());
         if self.address.read(cx).value() != text {
@@ -257,38 +344,86 @@ impl WebhookEditor {
         cx.notify();
     }
 
-    fn ask(&mut self, kind: Kind, request: Request, cx: &mut Context<Self>) {
-        let session = self.session.read(cx);
-        let Some(view) = session.connected_view().filter(|_| self.waiting.is_none()) else {
-            return;
-        };
-        self.waiting = Some((kind, Asked::now(view)));
-        session.request(request);
+    /// Sets what is waited for. Its form can't be changed meanwhile, as an
+    /// answer closes or empties it.
+    fn set_waiting(&mut self, waiting: Option<Waiting>, cx: &mut Context<Self>) {
+        let busy = waiting.is_some();
+        self.waiting = waiting;
+        for field in [&self.name]
+            .into_iter()
+            .chain(self.edit.as_ref().map(|e| &e.name))
+        {
+            field.update(cx, |f, cx| f.set_disabled(busy, cx));
+        }
         cx.notify();
     }
 
-    /// The channel chosen for a new webhook, or the first there is.
-    fn chosen(&self, places: &[(String, String)]) -> usize {
-        let at = |id: &String| places.iter().position(|(p, _)| p == id);
-        self.channel.as_ref().and_then(at).unwrap_or(0)
+    fn ask(&mut self, kind: Kind, request: impl FnOnce(u64) -> Request, cx: &mut Context<Self>) {
+        if self.waiting.is_some() || self.view(cx).is_none() {
+            return;
+        }
+        let (server, makes_address) = (self.server.clone(), kind != Kind::UpdateWebhook);
+        let number =
+            (self.session).update(cx, |s, _| s.ask_webhook(&server, makes_address, request));
+        let Some(number) = number else {
+            let words = "The app is still busy with this server. Try again in a moment.";
+            toast::show(Toast::danger("Nothing was sent", words), cx);
+            return;
+        };
+        let patience = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PATIENCE).await;
+            let _ = this.update(cx, |this, cx| this.give_up(number, cx));
+        });
+        let waiting = Waiting {
+            number,
+            kind,
+            _patience: patience,
+        };
+        self.set_waiting(Some(waiting), cx);
+    }
+
+    /// No answer came to this request. It may have been done all the same.
+    fn give_up(&mut self, number: u64, cx: &mut Context<Self>) {
+        if (self.waiting.as_ref()).is_none_or(|w| w.number != number) {
+            return;
+        }
+        let server = self.server.clone();
+        (self.session).update(cx, |s, _| s.forget_webhook(&server));
+        self.set_waiting(None, cx);
+        self.refresh(cx);
+        let words = "It may have been done all the same: look at the list before you try again.";
+        toast::show(Toast::danger("The server didn't answer", words), cx);
+    }
+
+    /// The channel for a new webhook: the one chosen, if messages can be sent
+    /// there, or the first there is when none was.
+    fn chosen(&self, places: &[(String, String)]) -> Option<usize> {
+        match &self.channel {
+            Some(id) => places.iter().position(|(p, _)| p == id),
+            None => (!places.is_empty()).then_some(0),
+        }
     }
 
     fn create(&mut self, cx: &mut Context<Self>) {
-        let session = self.session.read(cx);
-        let places = session.connected_view().map_or_else(Vec::new, places);
+        let places = self.view(cx).map_or_else(Vec::new, places);
         let at = self.chosen(&places);
-        let Some((channel, _)) = places.into_iter().nth(at) else {
+        let Some((channel, _)) = at.and_then(|at| places.into_iter().nth(at)) else {
             return;
         };
         if let Ok(name) = webhook::name(self.name.read(cx).value()) {
-            let request = Request::CreateWebhook { name, channel };
+            let request = |number| Request::CreateWebhook {
+                number,
+                name,
+                channel,
+            };
             self.ask(Kind::CreateWebhook, request, cx);
         }
     }
 
     /// Gives a webhook a new address, once the person agreed.
     pub(super) fn regenerate(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.ask(Kind::RegenerateWebhook, Request::RegenerateWebhook(id), cx);
+        let request = |number| Request::RegenerateWebhook { number, id };
+        self.ask(Kind::RegenerateWebhook, request, cx);
     }
 
     pub(super) fn start_edit(&mut self, webhook: &Webhook, cx: &mut Context<Self>) {
@@ -304,6 +439,7 @@ impl WebhookEditor {
             id: webhook.id,
             name,
             channel: webhook.channel.clone(),
+            was: (webhook.name.clone(), webhook.channel.clone()),
         });
         cx.notify();
     }
@@ -316,35 +452,49 @@ impl WebhookEditor {
         let Ok(name) = webhook::name(edit.name.read(cx).value()) else {
             return;
         };
-        let view = self.session.read(cx).connected_view();
-        let was = (view.and_then(|v| v.community.webhooks.as_ref()))
-            .and_then(|list| list.iter().find(|w| w.id == edit.id));
-        let Some(was) = was else {
+        let (was_name, was_channel) = &edit.was;
+        let name = Some(name).filter(|name| name != was_name);
+        let channel = Some(edit.channel.clone()).filter(|channel| channel != was_channel);
+        if (self.view(cx)).is_none_or(|v| !Self::may_stay(v, edit)) {
             return;
-        };
-        let name = Some(name).filter(|name| *name != was.name);
-        let channel = Some(edit.channel.clone()).filter(|channel| *channel != was.channel);
+        }
         if name.is_none() && channel.is_none() {
             self.edit = None;
             cx.notify();
             return;
         }
-        let request = Request::UpdateWebhook {
-            id: was.id,
+        let id = edit.id;
+        let request = |number| Request::UpdateWebhook {
+            number,
+            id,
             name,
             channel,
         };
         self.ask(Kind::UpdateWebhook, request, cx);
     }
 
+    /// Whether the channel in the form can be saved: one to move to must
+    /// take this person's messages. Staying needs that of nobody, so that a
+    /// webhook can be renamed where its keeper can't write.
+    fn may_stay(view: &View, edit: &Edit) -> bool {
+        model::find_channel(&view.channels, &edit.channel)
+            .is_some_and(|c| writes(&c) || edit.channel == edit.was.1)
+    }
+
     fn doing(&self, kind: Kind) -> bool {
-        self.waiting.is_some_and(|(on, _)| on == kind)
+        (self.waiting.as_ref()).is_some_and(|w| w.kind == kind)
     }
 
     // ---- Drawing --------------------------------------------------------------
 
     /// The name and the channel side by side, unless there is no room.
-    fn fields(name: &Entity<TextField>, channel: Select, cx: &App) -> gpui::Div {
+    /// `blocked`: why the channel chosen won't do.
+    fn fields(
+        name: &Entity<TextField>,
+        channel: Select,
+        blocked: Option<String>,
+        cx: &App,
+    ) -> gpui::Div {
         let field = |label: &'static str, field: AnyElement| {
             div()
                 .flex()
@@ -374,10 +524,22 @@ impl WebhookEditor {
                     )
                 }),
             )
-            .child(field(
-                "Channel",
-                channel.large().label("Channel").into_any_element(),
-            ))
+            .child(
+                field(
+                    "Channel",
+                    channel.large().label("Channel").into_any_element(),
+                )
+                .when_some(blocked, |d, why| {
+                    d.child(
+                        div()
+                            .id("vwebhook-channel-error")
+                            .role(gpui::Role::Alert)
+                            .text_size(theme::TEXT_META)
+                            .text_color(theme::DANGER_TEXT)
+                            .child(why),
+                    )
+                }),
+            )
     }
 
     fn form(&self, view: &View, cx: &mut Context<Self>) -> AnyElement {
@@ -392,12 +554,17 @@ impl WebhookEditor {
         let (ids, names): (Vec<_>, Vec<_>) = places.into_iter().unzip();
         let busy = self.waiting.is_some();
         let this = cx.entity();
-        let channel = Select::new("vwebhook-channel", names, at).on_change(move |i, _, cx| {
-            this.update(cx, |e, cx| {
-                e.channel = ids.get(i).cloned();
-                cx.notify();
-            })
-        });
+        let channel = Select::new("vwebhook-channel", names, at.unwrap_or(0))
+            .when(at.is_none(), |s| s.unset(CHOOSE))
+            .disabled(busy)
+            .on_change(move |i, _, cx| {
+                this.update(cx, |e, cx| {
+                    e.channel = ids.get(i).cloned();
+                    cx.notify();
+                })
+            });
+        let blocked = (self.channel.as_ref().filter(|_| at.is_none()))
+            .map(|id| cant_send(&view.channels, id));
         let ready = webhook::name(self.name.read(cx).value()).is_ok();
         let label = match self.doing(Kind::CreateWebhook) {
             true => "Creating…",
@@ -407,13 +574,13 @@ impl WebhookEditor {
             .flex()
             .flex_col()
             .gap(sp(14.))
-            .child(Self::fields(&self.name, channel, cx))
+            .child(Self::fields(&self.name, channel, blocked, cx))
             .child(
                 div().flex().justify_end().child(
                     Button::new("vwebhook-create", label)
                         .primary()
                         .icon("add")
-                        .disabled(busy || !ready)
+                        .disabled(busy || !ready || at.is_none())
                         .on_click(cx.listener(|this, _, _, cx| this.create(cx))),
                 ),
             )
@@ -446,10 +613,7 @@ impl WebhookEditor {
                 .child(div().flex().child(done))
                 .into_any_element();
         };
-        // Where the server gave its address, that is used and not the one
-        // dialled.
-        let local = (view.community.reached.as_ref())
-            .filter(|r| r.is_local() && view.community.server.address.is_none());
+        let local = local_warning(view);
         body.child(
             div()
                 .flex()
@@ -484,17 +648,8 @@ impl WebhookEditor {
             .id("vwebhook-once")
             .role(gpui::Role::Status),
         )
-        .when_some(local, |d, at| {
-            d.child(
-                Alert::new(
-                    "warning",
-                    format!(
-                        "You're connected as {}, which only works on your own network. Connect with the server's public address to get an address that programs elsewhere can post to.",
-                        at.host
-                    ),
-                )
-                .kind(AlertKind::Info),
-            )
+        .when_some(local, |d, words| {
+            d.child(Alert::new("warning", words).kind(AlertKind::Info))
         })
         .child(div().flex().child(done))
         .into_any_element()
@@ -512,7 +667,25 @@ impl WebhookEditor {
         };
         let now = now_ms();
         let rows = match &view.community.webhooks {
-            None => vec![words("Loading…".into())],
+            None => match &view.community.webhooks_refused {
+                None => vec![words("Loading…".into())],
+                Some(why) => vec![
+                    div()
+                        .id("vwebhooks-failed")
+                        .role(gpui::Role::Alert)
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(sp(8.))
+                        .child(words(format!("The webhooks couldn't be loaded. {why}")))
+                        .child(
+                            Button::new("vwebhooks-retry", "Retry")
+                                .small()
+                                .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                        )
+                        .into_any_element(),
+                ],
+            },
             Some(list) => {
                 let shown: Vec<_> = (list.iter())
                     .filter(|w| only.is_none_or(|id| w.channel == id))
@@ -525,7 +698,7 @@ impl WebhookEditor {
                     ))],
                     _ => (shown.into_iter())
                         .map(|w| match &self.edit {
-                            Some(edit) if edit.id == w.id => self.edit_row(view, w, edit, cx),
+                            Some(edit) if edit.id == w.id => self.edit_row(view, edit, cx),
                             _ => self.row(view, w, now, cx),
                         })
                         .collect(),
@@ -685,30 +858,33 @@ impl WebhookEditor {
             .into_any_element()
     }
 
-    fn edit_row(
-        &self,
-        view: &View,
-        w: &Webhook,
-        edit: &Edit,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn edit_row(&self, view: &View, edit: &Edit, cx: &mut Context<Self>) -> AnyElement {
         let mut places = places(view);
         // Where it is stays a choice, for someone who can't write there.
-        if places.iter().all(|(id, _)| *id != w.channel) {
-            places.insert(0, (w.channel.clone(), place(&view.channels, &w.channel)));
+        let was = &edit.was.1;
+        if places.iter().all(|(id, _)| id != was)
+            && let Some(c) = model::find_channel(&view.channels, was)
+        {
+            places.insert(0, (was.clone(), channel_name(&c)));
         }
-        let at = (places.iter().position(|(id, _)| *id == edit.channel)).unwrap_or(0);
+        let at = places.iter().position(|(id, _)| *id == edit.channel);
         let (ids, names): (Vec<_>, Vec<_>) = places.into_iter().unzip();
-        let this = cx.entity();
-        let channel = Select::new("vwebhook-move", names, at).on_change(move |i, _, cx| {
-            this.update(cx, |e, cx| {
-                if let (Some(edit), Some(id)) = (&mut e.edit, ids.get(i)) {
-                    edit.channel = id.clone();
-                }
-                cx.notify();
-            })
-        });
         let busy = self.waiting.is_some();
+        let this = cx.entity();
+        let channel = Select::new("vwebhook-move", names, at.unwrap_or(0))
+            .when(at.is_none(), |s| s.unset(CHOOSE))
+            .disabled(busy)
+            .on_change(move |i, _, cx| {
+                this.update(cx, |e, cx| {
+                    if let (Some(edit), Some(id)) = (&mut e.edit, ids.get(i)) {
+                        edit.channel = id.clone();
+                    }
+                    cx.notify();
+                })
+            });
+        let blocked = at
+            .is_none()
+            .then(|| cant_send(&view.channels, &edit.channel));
         let ready = webhook::name(edit.name.read(cx).value()).is_ok();
         let label = match self.doing(Kind::UpdateWebhook) {
             true => "Saving…",
@@ -722,7 +898,7 @@ impl WebhookEditor {
             .border_1()
             .border_color(theme::BORDER)
             .rounded(theme::RADIUS_PANEL)
-            .child(Self::fields(&edit.name, channel, cx))
+            .child(Self::fields(&edit.name, channel, blocked, cx))
             .child(
                 div()
                     .flex()
@@ -740,7 +916,7 @@ impl WebhookEditor {
                     .child(
                         Button::new("vwebhook-save", label)
                             .primary()
-                            .disabled(busy || !ready)
+                            .disabled(busy || !ready || !Self::may_stay(view, edit))
                             .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
                     ),
             )
@@ -757,7 +933,7 @@ fn meta(text: impl Into<SharedString>) -> gpui::Div {
 
 impl Render for WebhookEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(view) = self.session.read(cx).connected_view().cloned() else {
+        let Some(view) = self.view(cx).cloned() else {
             return div();
         };
         let port = view.community.integrations_port.is_some();
@@ -782,6 +958,25 @@ impl Render for WebhookEditor {
         .children(form)
         .child(card("Webhooks", self.list(&view, cx)))
     }
+}
+
+/// Asks for the list again now and then, for as long as this is kept, when
+/// the page can be seen.
+pub(super) fn watch(editor: &Entity<WebhookEditor>, cx: &mut Context<VoiceScreen>) -> Task<()> {
+    let editor = editor.downgrade();
+    cx.spawn(async move |screen, cx| {
+        loop {
+            cx.background_executor().timer(AGAIN).await;
+            let there = screen.update(cx, |screen, cx| {
+                if screen.on_top(cx) {
+                    let _ = editor.update(cx, |e, cx| e.again(cx));
+                }
+            });
+            if there.is_err() {
+                return;
+            }
+        }
+    })
 }
 
 impl VoiceScreen {
@@ -849,8 +1044,9 @@ impl VoiceScreen {
 mod tests {
     use super::*;
     use crate::screens::voice::fixtures::{self, COMMS};
+    use crate::state::{AppState, Mode};
     use gpui::{TestAppContext, VisualTestContext};
-    use invid_core::community::Outcome;
+    use invid_core::{invite::PublicAddress, session::Update};
 
     const TOKEN: &str = "Vq3xJ0aWm-7tYbLr_2KdNgVq3xJ0aWm-7tYbLr_2Kd9";
 
@@ -891,18 +1087,102 @@ mod tests {
         cx.run_until_parked();
     }
 
-    fn answer(view: &mut View, kind: Kind, ok: bool) {
-        let c = &mut view.community;
-        let seq = c.result.as_ref().map_or(1, |(seq, _)| seq + 1);
-        c.result = Some((
-            seq,
-            Outcome {
-                kind,
-                ok,
-                message: String::new(),
-                role: None,
+    /// The number of the last webhook request sent.
+    fn last(screen: &Entity<VoiceScreen>, cx: &App) -> Option<u64> {
+        (requests(screen, cx).iter().rev()).find_map(|r| match r {
+            Request::CreateWebhook { number, .. }
+            | Request::UpdateWebhook { number, .. }
+            | Request::RegenerateWebhook { number, .. } => Some(*number),
+            _ => None,
+        })
+    }
+
+    fn requests(screen: &Entity<VoiceScreen>, cx: &App) -> Vec<Request> {
+        let live = screen.read(cx).session.read(cx).connection(COMMS).unwrap();
+        live.requests.borrow().clone()
+    }
+
+    /// The server's view changes, as the connection tells it.
+    fn update(
+        screen: &Entity<VoiceScreen>,
+        cx: &mut VisualTestContext,
+        change: impl FnOnce(&mut View),
+    ) {
+        screen.update(cx, |s, cx| {
+            s.session.update(cx, |s, cx| {
+                let mut view = s.connection(COMMS).unwrap().view.clone().unwrap();
+                change(&mut view);
+                s.apply(COMMS, Some(Update::Ready(view)), cx);
+            })
+        });
+        cx.run_until_parked();
+    }
+
+    fn answer(screen: &Entity<VoiceScreen>, number: u64, ok: bool, cx: &mut VisualTestContext) {
+        update(screen, cx, |v| {
+            v.community.webhook_answer = Some((number, ok))
+        });
+    }
+
+    /// The webhook with the id `n` after the first, with its address.
+    fn hook(view: &View, n: u64) -> Made {
+        let mut hook = view.community.webhooks.as_ref().unwrap()[0].clone();
+        hook.id = (1 << 52) + n;
+        Made::new(hook, TOKEN).unwrap()
+    }
+
+    /// The request of this number made a webhook.
+    fn made(screen: &Entity<VoiceScreen>, number: u64, n: u64, cx: &mut VisualTestContext) {
+        update(screen, cx, |v| {
+            let made = hook(v, n);
+            let list = v.community.webhooks.as_mut().unwrap();
+            if list.iter().all(|w| w.id != made.webhook.id) {
+                list.push(made.webhook.clone());
+            }
+            v.community.webhook_answer = Some((number, true));
+            v.community.made_webhook = Some((number, made));
+        });
+    }
+
+    /// Whether the session still has an address in its view.
+    fn held(screen: &Entity<VoiceScreen>, cx: &App) -> bool {
+        let live = screen.read(cx).session.read(cx).connection(COMMS);
+        live.and_then(|l| l.view.as_ref())
+            .is_some_and(|v| v.community.made_webhook.is_some())
+    }
+
+    fn shown(editor: &Entity<WebhookEditor>, cx: &App) -> String {
+        let e = editor.read(cx);
+        assert_eq!(e.made.is_none(), e.address.read(cx).value().is_empty());
+        e.address.read(cx).value().to_owned()
+    }
+
+    /// The channels after deploys was deleted: alerts and Lobby.
+    fn without_deploys() -> std::sync::Arc<Vec<Row>> {
+        let alerts = Row::Text {
+            id: "alerts".into(),
+            name: "alerts".into(),
+            details: invid_core::sidebar::Details {
+                can_send_text: true,
+                ..Default::default()
             },
-        ));
+            can_send: true,
+        };
+        vec![alerts, fixtures::voice_row("lobby", "Lobby", true)].into()
+    }
+
+    /// Types a name and presses Create; the request's number.
+    fn create(
+        screen: &Entity<VoiceScreen>,
+        editor: &Entity<WebhookEditor>,
+        cx: &mut VisualTestContext,
+    ) -> u64 {
+        editor.update(cx, |e, cx| {
+            e.name.update(cx, |f, cx| f.set_value("Deploys", cx));
+            e.create(cx);
+            assert!(e.waiting.is_some());
+        });
+        cx.update(|_, cx| last(screen, cx)).unwrap()
     }
 
     fn sent(screen: &Entity<VoiceScreen>, what: &str, cx: &mut VisualTestContext) -> usize {
@@ -944,16 +1224,6 @@ mod tests {
     fn an_address_is_shown_once_made_and_follows_the_server(cx: &mut TestAppContext) {
         let (screen, editor, cx) = open("server-settings-webhooks", "alerts", cx);
         assert_eq!(sent(&screen, "list webhooks", cx), 1);
-        let made = |view: &mut View, n: u64, kind| {
-            let mut hook = view.community.webhooks.as_ref().unwrap()[0].clone();
-            hook.id = (1 << 52) + n;
-            let list = view.community.webhooks.as_mut().unwrap();
-            if list.iter().all(|w| w.id != hook.id) {
-                list.push(hook.clone());
-            }
-            view.community.made_webhook = Made::new(hook, TOKEN);
-            answer(view, kind, true);
-        };
         let shown = |cx: &mut VisualTestContext| {
             editor.read_with(cx, |e, cx| e.address.read(cx).value().to_owned())
         };
@@ -966,14 +1236,20 @@ mod tests {
             e.create(cx);
         });
         assert_eq!(sent(&screen, "create webhook", cx), 1);
+        // Nothing can be typed meanwhile, to be thrown away by the answer.
+        editor.read_with(cx, |e, cx| assert!(e.name.read(cx).is_disabled()));
         // Refused: what was typed stays.
-        say(&screen, cx, |v| answer(v, Kind::CreateWebhook, false));
+        let first = cx.update(|_, cx| last(&screen, cx)).unwrap();
+        answer(&screen, first, false, cx);
         editor.update(cx, |e, cx| {
             assert!(e.made.is_none() && e.waiting.is_none());
             assert_eq!(e.name.read(cx).value(), " Deploys ");
+            assert!(!e.name.read(cx).is_disabled());
             e.create(cx);
         });
-        say(&screen, cx, |v| made(v, 9, Kind::CreateWebhook));
+        let second = cx.update(|_, cx| last(&screen, cx)).unwrap();
+        assert_ne!(first, second);
+        made(&screen, second, 9, cx);
         let id = (1_u64 << 52) + 9;
         let at = |host: &str, port: u16| format!("https://{host}:{port}/api/webhooks/{id}/{TOKEN}");
         assert_eq!(shown(cx), at("voice.example.com", 9988));
@@ -1031,28 +1307,294 @@ mod tests {
     #[gpui::test]
     fn only_what_changed_is_saved(cx: &mut TestAppContext) {
         let (screen, editor, cx) = open("server-settings-webhooks", "alerts", cx);
-        editor.update(cx, |e, cx| {
+        let hook = editor.read_with(cx, |e, cx| {
             assert_eq!(e.only.as_deref(), Some("alerts"));
-            let hook = {
-                let view = e.session.read(cx).connected_view().unwrap();
-                view.community.webhooks.as_ref().unwrap()[1].clone()
-            };
+            e.view(cx).unwrap().community.webhooks.as_ref().unwrap()[1].clone()
+        });
+        let id = hook.id;
+        let updates = |cx: &mut VisualTestContext| {
+            let all = cx.update(|_, cx| requests(&screen, cx));
+            (all.into_iter())
+                .filter_map(|r| match r {
+                    Request::UpdateWebhook {
+                        id, name, channel, ..
+                    } => Some((id, name, channel)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        editor.update(cx, |e, cx| {
             e.start_edit(&hook, cx);
             e.save(cx);
             assert!(e.edit.is_none() && e.waiting.is_none());
             e.start_edit(&hook, cx);
             e.edit.as_mut().unwrap().channel = "deploys".into();
-            e.save(cx);
-            assert!(e.edit.is_some());
         });
-        assert_eq!(sent(&screen, "update webhook", cx), 1);
-        say(&screen, cx, |v| answer(v, Kind::UpdateWebhook, false));
+        assert_eq!(updates(cx), []);
+        // Renamed by someone else meanwhile: that stays.
+        update(&screen, cx, |v| {
+            v.community.webhooks.as_mut().unwrap()[1].name = "Theirs".into();
+        });
         editor.update(cx, |e, cx| {
-            assert!(e.edit.is_some());
+            e.save(cx);
+            let edit = e.edit.as_ref().unwrap();
+            assert!(edit.name.read(cx).is_disabled());
+        });
+        let moved = (id, None, Some("deploys".to_owned()));
+        assert_eq!(updates(cx), std::slice::from_ref(&moved));
+        let number = cx.update(|_, cx| last(&screen, cx)).unwrap();
+        answer(&screen, number, false, cx);
+        editor.update(cx, |e, cx| {
             e.save(cx);
         });
-        say(&screen, cx, |v| answer(v, Kind::UpdateWebhook, true));
+        assert_eq!(updates(cx), [moved.clone(), moved]);
+        let number = cx.update(|_, cx| last(&screen, cx)).unwrap();
+        answer(&screen, number, true, cx);
         editor.read_with(cx, |e, _| assert!(e.edit.is_none()));
+        // The other way round, moved by someone else.
+        editor.update(cx, |e, cx| e.start_edit(&hook, cx));
+        update(&screen, cx, |v| {
+            v.community.webhooks.as_mut().unwrap()[1].channel = "deploys".into();
+        });
+        editor.update(cx, |e, cx| {
+            let name = e.edit.as_ref().unwrap().name.clone();
+            name.update(cx, |f, cx| f.set_value("Mine", cx));
+            e.save(cx);
+        });
+        assert_eq!(updates(cx)[2], (id, Some("Mine".into()), None));
+    }
+
+    #[gpui::test]
+    fn an_address_is_kept_no_longer_than_it_is_shown(cx: &mut TestAppContext) {
+        let (screen, editor, cx) = open("server-settings-webhooks", "alerts", cx);
+        let forgotten = |cx: &mut VisualTestContext| {
+            let all = cx.update(|_, cx| requests(&screen, cx));
+            (all.into_iter())
+                .filter_map(|r| match r {
+                    Request::ForgetWebhook(number) => Some(number),
+                    _ => None,
+                })
+                .next_back()
+        };
+        // Handed over at once: only the page has it.
+        let number = create(&screen, &editor, cx);
+        made(&screen, number, 9, cx);
+        assert!(cx.update(|_, cx| !shown(&editor, cx).is_empty() && !held(&screen, cx)));
+        assert_eq!(forgotten(cx), Some(number));
+        // A view from before the connection dropped it too.
+        made(&screen, number, 9, cx);
+        assert!(cx.update(|_, cx| !held(&screen, cx)));
+        // Done.
+        editor.update(cx, |e, cx| e.done(cx));
+        assert_eq!(cx.update(|_, cx| shown(&editor, cx)), "");
+        // Another section, with one shown and with one on the way.
+        let number = create(&screen, &editor, cx);
+        made(&screen, number, 10, cx);
+        assert_ne!(cx.update(|_, cx| shown(&editor, cx)), "");
+        screen.update(cx, |s, cx| s.show_section(Section::Bans, cx));
+        assert_eq!(cx.update(|_, cx| shown(&editor, cx)), "");
+        screen.update(cx, |s, cx| s.show_section(Section::Integrations, cx));
+        let number = create(&screen, &editor, cx);
+        screen.update(cx, |s, cx| s.show_section(Section::Bans, cx));
+        assert_eq!(forgotten(cx), Some(number));
+        made(&screen, number, 11, cx);
+        assert_eq!(cx.update(|_, cx| shown(&editor, cx)), "");
+        assert!(cx.update(|_, cx| !held(&screen, cx)));
+        // The page closed.
+        screen.update(cx, |s, cx| s.show_section(Section::Integrations, cx));
+        let number = create(&screen, &editor, cx);
+        made(&screen, number, 12, cx);
+        assert_ne!(cx.update(|_, cx| shown(&editor, cx)), "");
+        screen.update_in(cx, |s, window, cx| s.close_server_settings(window, cx));
+        assert_eq!(cx.update(|_, cx| shown(&editor, cx)), "");
+    }
+
+    #[gpui::test]
+    fn an_address_goes_with_its_connection_and_its_server(cx: &mut TestAppContext) {
+        let (screen, editor, cx) = open("server-settings-webhooks", "alerts", cx);
+        // Reconnecting keeps the view, without the address on its way.
+        let number = create(&screen, &editor, cx);
+        screen.update(cx, |s, cx| {
+            s.session.update(cx, |s, cx| {
+                let view = s.fixture_view(COMMS).unwrap();
+                view.community.made_webhook = Some((number, hook(view, 9)));
+                s.apply(COMMS, Some(Update::Reconnecting(1)), cx);
+            })
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| !held(&screen, cx)));
+        assert_eq!(cx.update(|_, cx| shown(&editor, cx)), "");
+        screen.read_with(cx, |s, _| assert!(s.server_settings.is_none()));
+        // Another server on screen.
+        update(&screen, cx, |_| {});
+        let editor = screen.update_in(cx, |s, window, cx| {
+            s.open_webhooks("alerts".into(), window, cx);
+            let page = s.server_settings.as_ref().unwrap();
+            page.webhooks.clone().unwrap()
+        });
+        let number = create(&screen, &editor, cx);
+        made(&screen, number, 9, cx);
+        assert_ne!(cx.update(|_, cx| shown(&editor, cx)), "");
+        screen.update(cx, |s, cx| {
+            s.session.update(cx, |s, cx| {
+                let other = (s.saved.iter().map(|s| s.address.clone())).find(|a| a != COMMS);
+                s.view_server(&other.expect("another server"), cx);
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| shown(&editor, cx)), "");
+        assert!(cx.update(|_, cx| !held(&screen, cx)));
+    }
+
+    #[gpui::test]
+    fn an_answer_is_only_its_own_requests(cx: &mut TestAppContext) {
+        let (screen, editor, cx) = open("server-settings-webhooks", "alerts", cx);
+        let first = create(&screen, &editor, cx);
+        let editor = screen.update_in(cx, |s, window, cx| {
+            s.close_server_settings(window, cx);
+            s.open_webhooks("alerts".into(), window, cx);
+            let page = s.server_settings.as_ref().unwrap();
+            page.webhooks.clone().unwrap()
+        });
+        let second = create(&screen, &editor, cx);
+        // The closed page's answer is not this one's.
+        made(&screen, first, 8, cx);
+        editor.read_with(cx, |e, _| assert!(e.made.is_none() && e.waiting.is_some()));
+        made(&screen, second, 9, cx);
+        editor.read_with(cx, |e, _| {
+            assert_eq!(e.made.as_ref().unwrap().webhook.id, (1 << 52) + 9);
+            assert!(e.waiting.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn no_answer_is_not_waited_for_without_end(cx: &mut TestAppContext) {
+        let (screen, editor, cx) = open("server-settings-webhooks", "alerts", cx);
+        let number = create(&screen, &editor, cx);
+        cx.executor().advance_clock(PATIENCE);
+        cx.run_until_parked();
+        editor.read_with(cx, |e, cx| {
+            assert!(e.waiting.is_none());
+            assert!(!e.name.read(cx).is_disabled());
+            assert_eq!(e.name.read(cx).value(), "Deploys");
+        });
+        // Too late.
+        made(&screen, number, 9, cx);
+        editor.read_with(cx, |e, _| assert!(e.made.is_none()));
+        assert!(cx.update(|_, cx| !held(&screen, cx)));
+        // Not sent: nothing is waited for.
+        screen.update(cx, |s, cx| {
+            let session = s.session.read(cx);
+            session.connection(COMMS).unwrap().full.set(true);
+        });
+        editor.update(cx, |e, cx| {
+            e.create(cx);
+            assert!(e.waiting.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn no_other_channel_takes_the_place_of_the_one_chosen(cx: &mut TestAppContext) {
+        // Opened at one this person can see and not write in.
+        let (screen, editor, cx) = open("server-settings-webhooks", "alerts", cx);
+        let lobby = editor.update(cx, |e, cx| {
+            let list = e.view(cx).unwrap().community.webhooks.as_ref().unwrap();
+            let lobby = list.iter().find(|w| w.name == "Server status").unwrap();
+            lobby.channel.clone()
+        });
+        let editor = screen.update_in(cx, |s, window, cx| {
+            s.open_webhooks(lobby.clone(), window, cx);
+            let page = s.server_settings.as_ref().unwrap();
+            page.webhooks.clone().unwrap()
+        });
+        let try_create = |channel: Option<&str>, cx: &mut VisualTestContext| {
+            let before = sent(&screen, "create webhook", cx);
+            editor.update(cx, |e, cx| {
+                e.channel = channel.map(Into::into).or(e.channel.take());
+                e.name.update(cx, |f, cx| f.set_value("Deploys", cx));
+                e.create(cx);
+            });
+            sent(&screen, "create webhook", cx) - before
+        };
+        editor.read_with(cx, |e, cx| {
+            let view = e.view(cx).unwrap();
+            assert_eq!(e.chosen(&places(view)), None);
+            assert_eq!(e.channel.as_ref(), Some(&lobby));
+            let why = cant_send(&view.channels, &lobby);
+            assert!(why.starts_with("You can't send messages in"), "{why}");
+        });
+        assert_eq!(try_create(None, cx), 0);
+        // Chosen, and gone before Create.
+        editor.update(cx, |e, _| e.channel = Some("deploys".into()));
+        update(&screen, cx, |v| {
+            v.channels = without_deploys();
+        });
+        assert_eq!(try_create(None, cx), 0);
+        assert_eq!(try_create(Some("alerts"), cx), 1);
+        let number = cx.update(|_, cx| last(&screen, cx)).unwrap();
+        answer(&screen, number, false, cx);
+
+        // The same when one is moved; staying where it is is no choice.
+        let hook = editor.read_with(cx, |e, cx| {
+            let list = e.view(cx).unwrap().community.webhooks.as_ref().unwrap();
+            list.iter().find(|w| w.channel == "alerts").unwrap().clone()
+        });
+        editor.update(cx, |e, cx| {
+            e.start_edit(&hook, cx);
+            for channel in ["deploys", "lobby"] {
+                e.edit.as_mut().unwrap().channel = channel.into();
+                e.save(cx);
+                assert!(e.edit.is_some() && e.waiting.is_none(), "{channel}");
+            }
+            let mut stays = hook.clone();
+            stays.channel = "lobby".into();
+            e.start_edit(&stays, cx);
+            let name = e.edit.as_ref().unwrap().name.clone();
+            name.update(cx, |f, cx| f.set_value("Renamed", cx));
+            e.save(cx);
+            assert!(e.waiting.is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn the_list_is_asked_for_again_when_a_channel_goes(cx: &mut TestAppContext) {
+        let (screen, _, cx) = open("server-settings-webhooks", "alerts", cx);
+        let before = sent(&screen, "list webhooks", cx);
+        for _ in 0..2 {
+            update(&screen, cx, |v| {
+                v.channels = without_deploys();
+            });
+        }
+        assert_eq!(sent(&screen, "list webhooks", cx), before + 1);
+    }
+
+    #[test]
+    fn an_address_of_no_use_elsewhere_is_said_to_be() {
+        let mut view = fixtures::server_view();
+        view.community.reached = Some(invid_core::invite::Reached {
+            host: "voice.example.com".into(),
+            port: 9987,
+            fingerprint: [0; 32],
+        });
+        assert_eq!(local_warning(&view), None);
+        for host in ["192.168.1.20", "voice.lan"] {
+            view.community.server.address = Some(PublicAddress {
+                host: host.into(),
+                port: 9987,
+            });
+            let words = local_warning(&view).unwrap();
+            assert!(words.contains("owner") && words.contains(host), "{words}");
+        }
+        // Reached at home, with an address for everyone else.
+        view.community.reached.as_mut().unwrap().host = "192.168.1.20".into();
+        view.community.server.address.as_mut().unwrap().host = "voice.example.com".into();
+        assert_eq!(local_warning(&view), None);
+        view.community.server.address = None;
+        assert!(
+            local_warning(&view)
+                .unwrap()
+                .starts_with("You're connected as 192.168.1.20")
+        );
     }
 
     #[gpui::test]
@@ -1064,6 +1606,19 @@ mod tests {
         };
         wait(cx);
         assert_eq!(sent(&screen, "list webhooks", cx), 2);
+        // Nor while Messages covers the page.
+        let app = cx.update(|_, cx| cx.new(|_| AppState::default()));
+        screen.update(cx, |s, cx| s.follow_app(app.clone(), cx));
+        app.update(cx, |a, cx| {
+            a.mode = Mode::Messages;
+            cx.notify();
+        });
+        wait(cx);
+        assert_eq!(sent(&screen, "list webhooks", cx), 2);
+        app.update(cx, |a, cx| {
+            a.mode = Mode::Voice;
+            cx.notify();
+        });
         // Not on another section, nor once every one is ready.
         screen.update(cx, |s, cx| s.show_section(Section::Bans, cx));
         wait(cx);
@@ -1077,5 +1632,14 @@ mod tests {
         });
         wait(cx);
         assert_eq!(sent(&screen, "list webhooks", cx), 3);
+        // One that never came is; one that was refused waits for Retry.
+        say(&screen, cx, |v| v.community.webhooks = None);
+        wait(cx);
+        assert_eq!(sent(&screen, "list webhooks", cx), 4);
+        say(&screen, cx, |v| {
+            v.community.webhooks_refused = Some("Busy.".into());
+        });
+        wait(cx);
+        assert_eq!(sent(&screen, "list webhooks", cx), 4);
     }
 }

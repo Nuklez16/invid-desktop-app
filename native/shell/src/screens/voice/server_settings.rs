@@ -171,6 +171,14 @@ impl VoiceScreen {
             }
             cx.notify();
         });
+        // One opened again at another section, as from a channel's menu.
+        if let Some(editor) = self
+            .server_settings
+            .as_ref()
+            .and_then(|p| p.webhooks.clone())
+        {
+            editor.update(cx, |e, cx| e.leave(cx));
+        }
         self.server_settings = Some(ServerSettings {
             address: address.to_owned(),
             section,
@@ -206,8 +214,11 @@ impl VoiceScreen {
 
     /// Closes the page, leaving the keyboard where it is.
     pub(super) fn leave_server_settings(&mut self, cx: &mut Context<Self>) {
-        if self.server_settings.take().is_none() {
+        let Some(page) = self.server_settings.take() else {
             return;
+        };
+        if let Some(editor) = page.webhooks {
+            editor.update(cx, |e, cx| e.leave(cx));
         }
         self.roles = None;
         // What it was asking about.
@@ -264,6 +275,13 @@ impl VoiceScreen {
         page.section = section;
         page.scroll.set_offset(Default::default());
         page.webhooks_watch = None;
+        if let Some(editor) = page
+            .webhooks
+            .as_ref()
+            .filter(|_| section != Section::Integrations)
+        {
+            editor.update(cx, |e, cx| e.leave(cx));
+        }
         let address = page.address.clone();
         match section {
             Section::Overview => {
@@ -285,11 +303,11 @@ impl VoiceScreen {
             Section::Integrations => {
                 let editor = match &page.webhooks {
                     Some(editor) => {
-                        editor.read(cx).refresh(cx);
+                        editor.update(cx, |e, cx| e.refresh(cx));
                         editor.clone()
                     }
                     None => {
-                        let editor = cx.new(|cx| WebhookEditor::new(session, cx));
+                        let editor = cx.new(|cx| WebhookEditor::new(session, address, cx));
                         cx.subscribe(&editor, |this: &mut Self, _, event: &WebhookEvent, cx| {
                             this.webhook_event(event, cx)
                         })
@@ -298,7 +316,7 @@ impl VoiceScreen {
                         editor
                     }
                 };
-                page.webhooks_watch = Some(editor.update(cx, |_, cx| WebhookEditor::watch(cx)));
+                page.webhooks_watch = Some(webhooks::watch(&editor, cx));
             }
             Section::Bans => self.sync_server_settings(cx),
             Section::Key => {}
@@ -747,7 +765,7 @@ pub(super) struct Asked {
 }
 
 impl Asked {
-    pub(super) fn now(view: &View) -> Self {
+    fn now(view: &View) -> Self {
         Self {
             connection: view.voice.connection,
             after: view.community.result.as_ref().map_or(0, |(seq, _)| *seq),
@@ -756,7 +774,7 @@ impl Asked {
 
     /// Whether it was taken, once answered. A connection that went took the
     /// answer with it.
-    pub(super) fn answered(&self, view: Option<&View>, kind: Kind) -> Option<bool> {
+    fn answered(&self, view: Option<&View>, kind: Kind) -> Option<bool> {
         let Some(view) = view.filter(|v| v.voice.connection == self.connection) else {
             return Some(false);
         };

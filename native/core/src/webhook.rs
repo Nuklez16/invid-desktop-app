@@ -56,7 +56,10 @@ pub(crate) fn webhooks(value: &Value) -> Vec<Webhook> {
 }
 
 /// A webhook just made or given a new address, with the secret part of that
-/// address. The server can't tell it again. Debug leaves the secret out.
+/// address. The server can't tell it again. Debug leaves the secret out, and
+/// each copy is wiped as it is dropped. Whatever the address is written to
+/// (a text field, the clipboard) keeps a copy this can't reach, so keep
+/// `Made` only while the address is shown.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Made {
     pub webhook: Webhook,
@@ -108,7 +111,7 @@ pub fn name(text: &str) -> Result<String, &'static str> {
 }
 
 /// The port that takes posts from outside, from the server's `webhooks`
-/// record. A server that takes none leaves it out.
+/// record. A server that takes none says 0; an older one leaves it out.
 pub(crate) fn integrations_port(record: &Value) -> Option<u16> {
     let port = record["integrationsPort"].as_u64()?;
     u16::try_from(port).ok().filter(|p| *p != 0)
@@ -182,8 +185,17 @@ mod tests {
         assert_eq!(view.webhooks.as_ref().unwrap().len(), 1);
         // Asked for again and again: it doesn't hide another's outcome.
         assert_eq!(view.result, None);
+        let refused = json!({"ok":false,"error":"busy","message":"Busy."});
+        ask(&mut view, Request::ListWebhooks, refused);
+        assert_eq!(view.result, None);
+        assert_eq!(view.webhooks_refused.as_deref(), Some("Busy."));
+        assert_eq!(view.webhooks.as_ref().unwrap().len(), 1);
+        let reply = json!({"ok":true,"webhooks":[one(FIRST, "CI")]});
+        ask(&mut view, Request::ListWebhooks, reply);
+        assert_eq!(view.webhooks_refused, None);
 
         let request = Request::CreateWebhook {
+            number: 1,
             name: "  Deploys ".into(),
             channel: "c1".into(),
         };
@@ -195,7 +207,9 @@ mod tests {
         );
         assert_eq!(follow, Some(Follow::Nothing));
         assert_eq!(kind(&view), (Kind::CreateWebhook, true));
-        let made = view.made_webhook.clone().unwrap();
+        assert_eq!(view.webhook_answer, Some((1, true)));
+        let (number, made) = view.made_webhook.clone().unwrap();
+        assert_eq!(number, 1);
         assert_eq!((made.webhook.id, made.token.as_str()), (LAST, TOKEN));
         assert!(!format!("{made:?}{view:?}").contains(TOKEN));
         let ids = |view: &Community| -> Vec<u64> {
@@ -204,6 +218,7 @@ mod tests {
         assert_eq!(ids(&view), [FIRST, LAST]);
 
         let request = Request::UpdateWebhook {
+            number: 2,
             id: LAST,
             name: Some("Builds".into()),
             channel: None,
@@ -218,11 +233,18 @@ mod tests {
 
         let fresh = TOKEN.replace("Ab", "Zz");
         let reply = json!({"ok":true,"webhook":one(LAST, "Builds"),"token":fresh});
-        let (record, _) = ask(&mut view, Request::RegenerateWebhook(LAST), reply);
+        let (record, _) = ask(
+            &mut view,
+            Request::RegenerateWebhook {
+                number: 3,
+                id: LAST,
+            },
+            reply,
+        );
         assert_eq!(record, json!({"op":"webhook.token","webhookId":LAST}));
         assert_eq!(kind(&view), (Kind::RegenerateWebhook, true));
         assert_eq!(
-            view.made_webhook.as_ref().unwrap().token.as_str(),
+            view.made_webhook.as_ref().unwrap().1.token.as_str(),
             fresh.as_str()
         );
         assert_eq!(ids(&view), [FIRST, LAST]);
@@ -232,13 +254,9 @@ mod tests {
             record,
             json!({"op":"webhook.delete","webhookId":4_503_599_627_370_496_u64})
         );
-        assert_eq!(
-            follow,
-            Some(Follow::Send(
-                json!({"op":"webhook.list"}),
-                Pending::Plain(Kind::ListWebhooks)
-            ))
-        );
+        let list = Follow::Send(json!({"op":"webhook.list"}), Pending::Webhooks);
+        assert_eq!(follow, Some(list));
+        assert_eq!(ids(&view), [LAST]);
 
         // Refused: in plain words, with how long to wait.
         for (error, words) in [
@@ -259,20 +277,79 @@ mod tests {
     }
 
     #[test]
+    fn an_address_is_kept_only_for_who_waits_for_it() {
+        let (mut view, mut asks) = (Community::default(), Tracker::default());
+        let create = |number| Request::CreateWebhook {
+            number,
+            name: "CI".into(),
+            channel: "c1".into(),
+        };
+        let mut re = 0;
+        let mut ask = |view: &mut Community, asks: &mut Tracker, request| {
+            let (_, pending) = asks.prepare(view, request).expect("a record");
+            re += 1;
+            asks.sent(re, pending);
+            re
+        };
+        let made =
+            |re: u64, id: u64| json!({"re":re,"ok":true,"webhook":one(id, "CI"),"token":TOKEN});
+        let kept = |view: &Community| view.made_webhook.as_ref().map(|(n, m)| (*n, m.webhook.id));
+
+        // Two on the way: only the newer one's address is kept.
+        let (first, second) = (
+            ask(&mut view, &mut asks, create(1)),
+            ask(&mut view, &mut asks, create(2)),
+        );
+        asks.reply(&mut view, &made(first, FIRST));
+        assert_eq!(view.webhook_answer, Some((1, true)));
+        assert_eq!(kept(&view), None);
+        asks.reply(&mut view, &made(second, LAST));
+        assert_eq!(view.webhook_answer, Some((2, true)));
+        assert_eq!(kept(&view), Some((2, LAST)));
+        // Taken: gone. Forgetting an older one leaves it.
+        assert_eq!(asks.prepare(&mut view, Request::ForgetWebhook(1)), None);
+        assert_eq!(kept(&view), Some((2, LAST)));
+        assert_eq!(asks.prepare(&mut view, Request::ForgetWebhook(2)), None);
+        assert_eq!(kept(&view), None);
+        // No longer wanted before it came.
+        let re = ask(&mut view, &mut asks, create(3));
+        asks.prepare(&mut view, Request::ForgetWebhook(3));
+        asks.reply(&mut view, &made(re, LAST));
+        assert_eq!(kept(&view), None);
+        // It goes with a newer request, and with its webhook.
+        let renew = |number| Request::RegenerateWebhook { number, id: LAST };
+        let re = ask(&mut view, &mut asks, renew(4));
+        asks.reply(&mut view, &made(re, LAST));
+        assert_eq!(kept(&view), Some((4, LAST)));
+        let re = ask(&mut view, &mut asks, renew(5));
+        assert_eq!(kept(&view), None);
+        asks.reply(&mut view, &made(re, LAST));
+        for (id, left) in [(FIRST, Some((5, LAST))), (LAST, None)] {
+            let re = ask(&mut view, &mut asks, Request::DeleteWebhook(id));
+            asks.reply(&mut view, &json!({"re":re,"ok":true}));
+            assert_eq!(kept(&view), left);
+        }
+    }
+
+    #[test]
     fn a_name_the_server_refuses_never_leaves() {
         let (mut view, mut asks) = (Community::default(), Tracker::default());
         for text in ["", " \u{200b} ", &"🦀".repeat(41)] {
             let request = Request::CreateWebhook {
+                number: 3,
                 name: text.into(),
                 channel: "c1".into(),
             };
             assert_eq!(asks.prepare(&mut view, request), None);
+            assert_eq!(view.webhook_answer.take(), Some((3, false)));
             let request = Request::UpdateWebhook {
+                number: 4,
                 id: FIRST,
                 name: Some(text.into()),
                 channel: None,
             };
             assert_eq!(asks.prepare(&mut view, request), None);
+            assert_eq!(view.webhook_answer.take(), Some((4, false)));
             assert!(!view.result.take().unwrap().1.ok);
         }
         assert_eq!(name(&"🦀".repeat(40)).unwrap().chars().count(), 40);
@@ -311,6 +388,14 @@ mod tests {
             });
             assert_eq!(at(&view), format!("https://{shown}:9988{path}"));
         }
+        // An event that doesn't say leaves it on.
+        let quiet = json!({"event":"webhooks","device":null,"channels":[]});
+        assert!(!asks.event(&mut view, &quiet, &mut false));
+        assert_eq!(view.integrations_port, Some(9988));
+        let mut say = |view: &mut Community, port: Value| {
+            let event = json!({"event":"webhooks","channels":[],"integrationsPort":port});
+            asks.event(view, &event, &mut false)
+        };
         for port in [json!(null), json!(0), json!(70_000), json!("9988")] {
             say(&mut view, 9988.into());
             assert!(say(&mut view, port));
@@ -333,5 +418,13 @@ mod tests {
         crate::session::apply_event(&mut hello, event).unwrap();
         asks.hello(&mut view, &hello);
         assert_eq!(view.integrations_port, Some(9990));
+        for (event, port) in [
+            (json!({"event":"webhooks","channels":[]}), Some(9990)),
+            (json!({"event":"webhooks","integrationsPort":0}), None),
+        ] {
+            crate::session::apply_event(&mut hello, event).unwrap();
+            asks.hello(&mut view, &hello);
+            assert_eq!(view.integrations_port, port);
+        }
     }
 }

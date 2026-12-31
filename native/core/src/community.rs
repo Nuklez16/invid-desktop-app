@@ -499,23 +499,34 @@ pub enum Request {
     OpenInvite(u64, crate::invite::Link),
     /// Load the webhooks of the channels this person can view into
     /// `webhooks` ([`crate::webhook::FEATURE`], [`crate::webhook::MANAGE`]).
+    /// It is asked for again and again, so a refusal is only told in
+    /// `webhooks_refused`.
     ListWebhooks,
-    /// Make a webhook that posts in a channel, answered in `made_webhook`.
+    /// Make a webhook that posts in a channel. The caller's number comes back
+    /// in `webhook_answer`, and with the address in `made_webhook`; one the
+    /// connection ends before is never answered. So it is with the next two.
     CreateWebhook {
+        number: u64,
         name: String,
         channel: String,
     },
     /// Rename a webhook, move it to another channel, or both; None leaves
     /// one as it is.
     UpdateWebhook {
+        number: u64,
         id: u64,
         name: Option<String>,
         channel: Option<String>,
     },
     DeleteWebhook(u64),
-    /// Give a webhook a new address, answered in `made_webhook`; the old one
-    /// stops working at once.
-    RegenerateWebhook(u64),
+    /// Give a webhook a new address; the old one stops working at once.
+    RegenerateWebhook {
+        number: u64,
+        id: u64,
+    },
+    /// Drop the address the request of this number got, or is still to get:
+    /// the caller has it, or no longer wants it.
+    ForgetWebhook(u64),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -569,7 +580,6 @@ pub enum Kind {
     CreateInvite,
     ListInvites,
     RevokeInvite,
-    ListWebhooks,
     CreateWebhook,
     UpdateWebhook,
     DeleteWebhook,
@@ -644,9 +654,14 @@ pub struct Community {
     pub opened_invite: Option<(u64, Result<Option<String>, String>)>,
     /// The webhooks this person may manage, once listed, oldest first.
     pub webhooks: Option<Vec<crate::webhook::Webhook>>,
-    /// The webhook last made or given a new address here, with that address,
-    /// which the server tells only once.
-    pub made_webhook: Option<crate::webhook::Made>,
+    /// Why the list last asked for didn't come, until it is asked for again.
+    pub webhooks_refused: Option<String>,
+    /// The last numbered webhook request answered, and whether it was taken.
+    pub webhook_answer: Option<(u64, bool)>,
+    /// The webhook the request of this number made or gave a new address,
+    /// with that address, which the server tells only once. It is here until
+    /// `Request::ForgetWebhook`, a newer such request, or its deletion.
+    pub made_webhook: Option<(u64, crate::webhook::Made)>,
     /// The port programs outside post to webhooks at, or None while the
     /// server takes no posts.
     pub integrations_port: Option<u16>,
@@ -794,6 +809,13 @@ pub(crate) enum Pending {
     Refresh,
     /// `OpenInvite`, by its number.
     Opened(u64),
+    /// `ListWebhooks`: no outcome either way, as it is asked for again and
+    /// again and could take the place of another's.
+    Webhooks,
+    /// Making or changing a webhook, by the caller's number.
+    Webhook(u64, Kind),
+    /// Deleting the webhook with this id.
+    WebhookGone(u64),
     Page {
         after: Option<u64>,
         page: u32,
@@ -809,6 +831,8 @@ pub(crate) struct Tracker {
     typed: Option<(String, Instant)>,
     /// When to send the status again that a time-out refused.
     status_again: Option<Instant>,
+    /// The webhook request whose address is wanted, by its number.
+    address_for: Option<u64>,
 }
 
 /// The longest wait before a status refused for a time-out is tried again.
@@ -867,11 +891,7 @@ fn done(kind: Kind) -> &'static str {
         Kind::ReorderRoles => "Role order saved.",
         Kind::MemberRoles => "Roles updated.",
         Kind::MemberAdmin => "Admin updated.",
-        Kind::ListMembers
-        | Kind::ListBans
-        | Kind::Info
-        | Kind::ListInvites
-        | Kind::ListWebhooks => "",
+        Kind::ListMembers | Kind::ListBans | Kind::Info | Kind::ListInvites => "",
         Kind::CreateWebhook => "Webhook made.",
         Kind::UpdateWebhook => "Webhook saved.",
         Kind::DeleteWebhook => "Webhook deleted.",
@@ -1120,20 +1140,52 @@ impl Tracker {
                 json!({"op":"invite.open","token":link.token()}),
                 Pending::Opened(number),
             )),
-            Request::ListWebhooks => Ok((json!({"op":"webhook.list"}), plain(Kind::ListWebhooks))),
-            Request::CreateWebhook { name, channel } => crate::webhook::create(&name, &channel)
-                .map(|record| (record, plain(Kind::CreateWebhook)))
-                .map_err(|e| (Kind::CreateWebhook, e)),
-            Request::UpdateWebhook { id, name, channel } => {
+            Request::ListWebhooks => {
+                view.webhooks_refused = None;
+                Ok((json!({"op":"webhook.list"}), Pending::Webhooks))
+            }
+            Request::CreateWebhook {
+                number,
+                name,
+                channel,
+            } => {
+                self.await_address(view, number);
+                let kind = Kind::CreateWebhook;
+                crate::webhook::create(&name, &channel)
+                    .map(|record| (record, Pending::Webhook(number, kind)))
+                    .map_err(|e| {
+                        view.webhook_answer = Some((number, false));
+                        (kind, e)
+                    })
+            }
+            Request::UpdateWebhook {
+                number,
+                id,
+                name,
+                channel,
+            } => {
+                let kind = Kind::UpdateWebhook;
                 crate::webhook::update(id, name.as_deref(), channel.as_deref())
-                    .map(|record| (record, plain(Kind::UpdateWebhook)))
-                    .map_err(|e| (Kind::UpdateWebhook, e))
+                    .map(|record| (record, Pending::Webhook(number, kind)))
+                    .map_err(|e| {
+                        view.webhook_answer = Some((number, false));
+                        (kind, e)
+                    })
             }
             Request::DeleteWebhook(id) => {
-                Ok((json!({"op":"webhook.delete","webhookId":id}), plain(Kind::DeleteWebhook)))
+                Ok((json!({"op":"webhook.delete","webhookId":id}), Pending::WebhookGone(id)))
             }
-            Request::RegenerateWebhook(id) => {
-                Ok((json!({"op":"webhook.token","webhookId":id}), plain(Kind::RegenerateWebhook)))
+            Request::RegenerateWebhook { number, id } => {
+                self.await_address(view, number);
+                Ok((
+                    json!({"op":"webhook.token","webhookId":id}),
+                    Pending::Webhook(number, Kind::RegenerateWebhook),
+                ))
+            }
+            Request::ForgetWebhook(number) => {
+                self.address_for = self.address_for.filter(|n| *n != number);
+                view.made_webhook = view.made_webhook.take().filter(|(n, _)| *n != number);
+                return None;
             }
             // Answered by the session from its pins.
             Request::SecurityCode(_) | Request::ConfirmCode(..) => return None,
@@ -1145,6 +1197,12 @@ impl Tracker {
                 None
             }
         }
+    }
+
+    /// Only the newest request for a webhook's address keeps it.
+    fn await_address(&mut self, view: &mut Community, number: u64) {
+        self.address_for = Some(number);
+        view.made_webhook = None;
     }
 
     pub(crate) fn sent(&mut self, id: u64, pending: Pending) {
@@ -1223,6 +1281,49 @@ impl Tracker {
                 ));
                 Some(Follow::Nothing)
             }
+            Pending::Webhooks => {
+                match ok {
+                    true => view.webhooks = Some(crate::webhook::webhooks(&reply["webhooks"])),
+                    false => view.webhooks_refused = Some(refusal(reply)),
+                }
+                Some(Follow::Nothing)
+            }
+            Pending::Webhook(number, kind) => {
+                view.webhook_answer = Some((number, ok));
+                if !ok {
+                    self.finish(view, kind, false, refusal(reply), None);
+                    return Some(Follow::Nothing);
+                }
+                if self.address_for == Some(number) {
+                    view.made_webhook =
+                        crate::webhook::Made::read(reply).map(|made| (number, made));
+                }
+                let webhook = crate::webhook::Webhook::read(&reply["webhook"]);
+                if let (Some(webhook), Some(list)) = (webhook, &mut view.webhooks) {
+                    match list.iter_mut().find(|w| w.id == webhook.id) {
+                        Some(old) => *old = webhook,
+                        None => list.push(webhook),
+                    }
+                }
+                self.finish(view, kind, true, done(kind).into(), None);
+                Some(Follow::Nothing)
+            }
+            Pending::WebhookGone(id) => {
+                let kind = Kind::DeleteWebhook;
+                if !ok {
+                    self.finish(view, kind, false, refusal(reply), None);
+                    return Some(Follow::Nothing);
+                }
+                if let Some(list) = &mut view.webhooks {
+                    list.retain(|w| w.id != id);
+                }
+                view.made_webhook = (view.made_webhook.take()).filter(|(_, m)| m.webhook.id != id);
+                self.finish(view, kind, true, done(kind).into(), None);
+                Some(Follow::Send(
+                    json!({"op":"webhook.list"}),
+                    Pending::Webhooks,
+                ))
+            }
             Pending::Page { after, page } => {
                 let Some(mut list) = self.paging.take() else {
                     return Some(Follow::Nothing);
@@ -1286,24 +1387,6 @@ impl Tracker {
                     return Some(Follow::Nothing);
                 }
                 match kind {
-                    // Asked for again while one isn't ready: no outcome, which
-                    // could take the place of another's.
-                    Kind::ListWebhooks => {
-                        view.webhooks = Some(crate::webhook::webhooks(&reply["webhooks"]));
-                        return Some(Follow::Nothing);
-                    }
-                    Kind::CreateWebhook | Kind::UpdateWebhook | Kind::RegenerateWebhook => {
-                        if kind != Kind::UpdateWebhook {
-                            view.made_webhook = crate::webhook::Made::read(reply);
-                        }
-                        let webhook = crate::webhook::Webhook::read(&reply["webhook"]);
-                        if let (Some(webhook), Some(list)) = (webhook, &mut view.webhooks) {
-                            match list.iter_mut().find(|w| w.id == webhook.id) {
-                                Some(old) => *old = webhook,
-                                None => list.push(webhook),
-                            }
-                        }
-                    }
                     Kind::ListBans => view.bans = Some(bans(&reply["bans"])),
                     Kind::ListInvites => {
                         view.invites = Some(crate::invite::invites(&reply["invites"]));
@@ -1339,10 +1422,6 @@ impl Tracker {
                         json!({"op":"invite.list"}),
                         Pending::Plain(Kind::ListInvites),
                     ),
-                    Kind::DeleteWebhook => Follow::Send(
-                        json!({"op":"webhook.list"}),
-                        Pending::Plain(Kind::ListWebhooks),
-                    ),
                     _ => Follow::Nothing,
                 })
             }
@@ -1358,6 +1437,11 @@ impl Tracker {
             "bans" => view.bans = Some(bans(&event["bans"])),
             "emojis" => view.emojis = emojis(&event["emojis"]),
             "webhooks" => {
+                // Not said is not changed: a server that takes no posts any
+                // more says 0.
+                if event.get("integrationsPort").is_none() {
+                    return false;
+                }
                 let port = crate::webhook::integrations_port(event);
                 if port == view.integrations_port {
                     return false;

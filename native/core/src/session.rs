@@ -1139,7 +1139,10 @@ pub(crate) fn apply_event(
             return Ok(true);
         }
         Some("webhooks") => {
-            hello["webhooks"] = event;
+            // One that doesn't say the port leaves it as it was.
+            if event.get("integrationsPort").is_some() {
+                hello["webhooks"] = event;
+            }
             return Ok(false);
         }
         Some("hello" | "kick" | "disconnect") => return Err(Error::Identity),
