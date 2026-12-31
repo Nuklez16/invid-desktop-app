@@ -518,6 +518,10 @@ impl Opened {
         &self.plain.uid
     }
 
+    pub(super) fn sent_at(&self) -> u64 {
+        self.plain.sent_at
+    }
+
     /// Puts what it says on `line`, whose author the server named in
     /// `message`.
     pub(super) fn show(self, line: &mut Message, message: &Value) {
@@ -889,6 +893,7 @@ mod tests {
             },
             control,
             text: stream,
+            listener: None,
         });
         text.hello(
             &json!({"roles":[{"id":"everyone","permissions":["channel.view","text.send"]}],

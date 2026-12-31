@@ -17,7 +17,7 @@ use invid_engine::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 use zeroize::Zeroize;
@@ -573,7 +573,85 @@ impl NativeProfile {
         let password = password.as_ref().map(|p| p.as_str());
         let grant = (destination.login(user, id, &pass, password, proof.invite)).await?;
         drop(pass);
-        let mut peer = grant.open().await?;
+        let peer = grant.open().await?;
+        self.register(peer, device, &address, user).await
+    }
+
+    /// Signs a bot in on the server at `index`, which has to be trusted
+    /// already. `known` holds the bot's number once a sign-in has told it, or
+    /// 0; the device it goes on with is the one kept here for that bot.
+    pub(crate) async fn connect_bot(
+        &self,
+        index: usize,
+        token: &crate::bot::Token,
+        known: &AtomicU64,
+    ) -> Result<Connected, Error> {
+        let servers = self.servers();
+        let bookmark = servers.bookmarks().get(index).ok_or(Error::Invalid)?;
+        let address = format!("{}:{}", bookmark.host.to_ascii_lowercase(), bookmark.port);
+        let mut bot = Some(known.load(Ordering::Relaxed)).filter(|id| *id != 0);
+        if bot.is_none() {
+            bot = aside(|| self.kept_bot(&address))?;
+        }
+        // A token doesn't say whose it is. Without a device, or with another
+        // bot's, the first sign-in only tells, and registers nothing.
+        for _ in 0..2 {
+            let device = match bot {
+                Some(bot) => {
+                    let device = aside(|| self.device_for(bookmark, bot))?;
+                    let checked = tokio::task::spawn_blocking(move || {
+                        let id = device.verify()?;
+                        Ok::<_, Error>((device, id))
+                    });
+                    Some(checked.await.map_err(|_| Error::Credential)??)
+                }
+                None => None,
+            };
+            let id = match &device {
+                Some((_, id)) => *id,
+                None => crate::e2ee::random::<16>().map_err(|_| Error::Credential)?,
+            };
+            let destination = servers.verify(index).await.map_err(Error::Discovery)?;
+            let peer = destination.login_bot(token, id).await?.open().await?;
+            let me = peer.hello["me"]["id"].as_u64().ok_or(Error::Invalid)?;
+            known.store(me, Ordering::Relaxed);
+            match device {
+                Some((device, _)) if bot == Some(me) => {
+                    return self.register(peer, device, &address, me).await;
+                }
+                _ => {
+                    peer.transport.shutdown().await;
+                    bot = Some(me);
+                }
+            }
+        }
+        Err(Error::Identity)
+    }
+
+    /// A bot that has a device here for the server at `address`.
+    fn kept_bot(&self, address: &str) -> Result<Option<u64>, Error> {
+        let _guard = self.devices.lock().unwrap_or_else(|p| p.into_inner());
+        let made = self.device_file().map_err(|_| Error::Credential)?;
+        let bot = |slot: &String| {
+            let id = slot
+                .strip_prefix(address)?
+                .strip_prefix('\0')?
+                .parse()
+                .ok()?;
+            crate::bot::is_id(id).then_some(id)
+        };
+        Ok(made.keys().filter_map(bot).max())
+    }
+
+    /// Proves which device this is on a connection just opened, and registers
+    /// it with the server.
+    async fn register(
+        &self,
+        mut peer: Connected,
+        device: Device,
+        address: &str,
+        user: u64,
+    ) -> Result<Connected, Error> {
         let mut input = b"invid-device-proof-v2\n".to_vec();
         serde_json::to_writer(
             &mut input,
@@ -593,8 +671,8 @@ impl NativeProfile {
         // Pins this computer already holds for the server, read before any
         // roster can arrive. A damaged pin file ends the attempt.
         let (pins, epochs) = aside(|| {
-            let pins = crate::pins::Pins::open(self, &address, user, device.bundle.clone())?;
-            Ok::<_, std::io::Error>((pins, crate::text::load(self, &address, user)?))
+            let pins = crate::pins::Pins::open(self, address, user, device.bundle.clone())?;
+            Ok::<_, std::io::Error>((pins, crate::text::load(self, address, user)?))
         })
         .map_err(|_| Error::Credential)?;
         peer.pins = Some(pins);
@@ -616,6 +694,12 @@ impl NativeProfile {
                 let value: Value = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
                 if value["re"] == 1 {
                     if value["ok"] != true {
+                        // A bot has two devices at most, on machines that may
+                        // be long gone: someone has to take one away.
+                        if value["error"] == "full" && crate::bot::is_id(user) {
+                            let message = crate::community::display(&value["message"], 300);
+                            return Err(Error::TooManyDevices(message));
+                        }
                         return Err(Error::Registration);
                     }
                     return Ok(peer);

@@ -2,7 +2,7 @@
 //! for byte as the 1.0.0 client built them (see the voice server's
 //! docs/e2ee.md). Device secrets never enter this module: the
 //! protected identity signs and derives wrapping keys through `DeviceKeys`.
-use crate::device::Bundle;
+use crate::{command::Invocation, device::Bundle};
 use aws_lc_rs::{aead, digest, hmac, rand, signature};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use invid_engine::identity::{self, Protection};
@@ -459,6 +459,10 @@ struct Plain<'a> {
     preview: Option<&'a RawValue>,
     #[serde(rename = "previewSig", skip_serializing_if = "Option::is_none")]
     preview_sig: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<&'a RawValue>,
+    #[serde(rename = "commandSig", skip_serializing_if = "Option::is_none")]
+    command_sig: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -474,6 +478,9 @@ struct Received {
     preview: Option<Box<RawValue>>,
     #[serde(rename = "previewSig")]
     preview_sig: Option<String>,
+    command: Option<Box<RawValue>>,
+    #[serde(rename = "commandSig")]
+    command_sig: Option<String>,
 }
 
 /// The most plaintext a sealed record holds: the archive's 12288 bytes of
@@ -579,15 +586,27 @@ impl SealedPreview {
 
 /// The signed input of a preview: the message's own signature and the
 /// card exactly as serialised in the plaintext.
-fn preview_input(
+fn preview_input(at: (&str, u64, u64), uid: &str, sig: &str, preview: &RawValue) -> Vec<u8> {
+    beside("invid-e2ee-preview-sig-v1", at, uid, sig, preview)
+}
+
+/// The same for a slash command (docs/native/slash-commands.md): the record
+/// exactly as serialised in the plaintext.
+fn command_input(at: (&str, u64, u64), uid: &str, sig: &str, command: &RawValue) -> Vec<u8> {
+    beside("invid-e2ee-command-sig-v1", at, uid, sig, command)
+}
+
+/// What signs a record that came to messages later, beside the fields every
+/// app knows: it is bound to the message by that one's own signature.
+fn beside(
+    label: &str,
     (channel, epoch, author): (&str, u64, u64),
     uid: &str,
     sig: &str,
-    preview: &RawValue,
+    record: &RawValue,
 ) -> Vec<u8> {
-    let mut input =
-        format!("invid-e2ee-preview-sig-v1\0{channel}\0{epoch}\0{author}\0{uid}\0").into_bytes();
-    input.extend(sha256(&json(&(sig, preview))));
+    let mut input = format!("{label}\0{channel}\0{epoch}\0{author}\0{uid}\0").into_bytes();
+    input.extend(sha256(&json(&(sig, record))));
     input
 }
 
@@ -619,6 +638,7 @@ pub(crate) fn draft(
         sent_at,
         Source::Fresh("[]"),
         None,
+        None,
     )
 }
 
@@ -628,7 +648,9 @@ pub(crate) enum Source<'a> {
 }
 
 /// An edit keeps the original UID and the sealed attachment descriptors.
-/// A preview goes in signed, trimmed to fit the archive's limit.
+/// A preview goes in signed, trimmed to fit the archive's limit. A new
+/// message may ask a bot for something; an edit keeps what the message asked
+/// for, as it was, and never asks for anything else.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_draft(
     keys: &dyn DeviceKeys,
@@ -639,6 +661,7 @@ pub(crate) fn write_draft(
     sent_at: u64,
     source: Source<'_>,
     preview: Option<&SealedPreview>,
+    command: Option<&Invocation>,
 ) -> Result<Draft> {
     if !(1..=SAFE).contains(&epoch) || sent_at > SAFE {
         return Err(Invalid);
@@ -652,11 +675,18 @@ pub(crate) fn write_draft(
         .map(serde_json::value::to_raw_value)
         .transpose()
         .map_err(|_| Invalid)?;
-    let (uid, descriptors) = match source {
-        Source::Edit(old) if old.signed => (old.uid.clone(), old.descriptors.as_str()),
+    let (uid, descriptors, command) = match source {
+        Source::Edit(old) if old.signed => (
+            old.uid.clone(),
+            old.descriptors.as_str(),
+            old.command.as_ref(),
+        ),
         Source::Edit(_) => return Err(Invalid),
-        Source::Fresh(files) => (B64.encode(random::<UID_BYTES>()?), files),
+        Source::Fresh(files) => (B64.encode(random::<UID_BYTES>()?), files, command),
     };
+    if command.is_some_and(|c| c.check().is_err()) {
+        return Err(Invalid);
+    }
     let files: &RawValue = serde_json::from_str(descriptors).map_err(|_| Invalid)?;
     let sig = keys.sign(&message_input(
         (channel, epoch, author),
@@ -666,6 +696,13 @@ pub(crate) fn write_draft(
         sent_at,
         tags.as_deref(),
     ))?;
+    let command = command
+        .map(serde_json::value::to_raw_value)
+        .transpose()
+        .map_err(|_| Invalid)?;
+    let command_sig = (command.as_deref())
+        .map(|raw| keys.sign(&command_input((channel, epoch, author), &uid, &sig, raw)))
+        .transpose()?;
     let plain = |preview: Option<&RawValue>, preview_sig: Option<&str>| {
         Zeroizing::new(json(&Plain {
             v: if tags.is_some() { 2 } else { 1 },
@@ -677,6 +714,8 @@ pub(crate) fn write_draft(
             sig: &sig,
             preview,
             preview_sig,
+            command: command.as_deref(),
+            command_sig: command_sig.as_deref(),
         }))
     };
     // Trimmed until the whole plaintext fits, measured with a stand-in
@@ -703,6 +742,10 @@ pub(crate) fn write_draft(
         }
         None => plain(None, None),
     };
+    // The command stays whole or the message isn't sent.
+    if command.is_some() && plaintext.len() > PLAIN_MAX {
+        return Err(Invalid);
+    }
     Ok(Draft {
         plaintext,
         mentions,
@@ -755,6 +798,9 @@ pub(crate) struct Opened {
     /// A link preview signed with the message whose link is in its body;
     /// anything else is left out and the message reads without it.
     pub(crate) preview: Option<SealedPreview>,
+    /// What it asks a bot for, signed with it. It counts for nothing until
+    /// the server's word beside the message agrees (`Invocation::flagged`).
+    pub(crate) command: Option<Invocation>,
 }
 
 /// Decrypt and check a sealed message. `sender` is the pinned bundle of
@@ -824,6 +870,16 @@ pub(crate) fn open(
         }
         _ => None,
     };
+    let command = match (sender, &m.sig, &m.command, &m.command_sig) {
+        (Some(bundle), Some(sig), Some(raw), Some(command_sig)) if signed => {
+            let input = command_input((channel, sealed.epoch, author), &m.uid, sig, raw);
+            verify(bundle, &input, command_sig)
+                .then(|| serde_json::from_str::<Invocation>(raw.get()).ok())
+                .flatten()
+                .filter(|c| c.check().is_ok())
+        }
+        _ => None,
+    };
     Ok(Opened {
         mentions,
         body: m.body,
@@ -834,6 +890,7 @@ pub(crate) fn open(
         signed,
         digest,
         preview,
+        command,
     })
 }
 
@@ -1288,7 +1345,18 @@ pub(crate) mod tests {
         let (bob, _) = Raw::generate(2, 2);
         let key = derive_key(&random::<32>().unwrap(), "text", "ch_1", 1);
         let write = |who: &Raw, body: &str, preview: Option<&SealedPreview>| {
-            write_draft(who, "ch_1", 1, 1, body, 5, Source::Fresh("[]"), preview).unwrap()
+            write_draft(
+                who,
+                "ch_1",
+                1,
+                1,
+                body,
+                5,
+                Source::Fresh("[]"),
+                preview,
+                None,
+            )
+            .unwrap()
         };
         let open_plain = |plain: &[u8]| {
             let sealed = seal(&key, "ch_1", 1, 1, &alice.device, None, plain).unwrap();
@@ -1371,6 +1439,7 @@ pub(crate) mod tests {
             6,
             Source::Edit(&first),
             first.preview.as_ref(),
+            None,
         )
         .unwrap();
         let again = open_plain(&again.plaintext);
@@ -1399,6 +1468,7 @@ pub(crate) mod tests {
             5,
             Source::Fresh("[]"),
             Some(&wide),
+            None,
         )
         .unwrap();
         assert!(d.plaintext.len() <= PLAIN_MAX, "{}", d.plaintext.len());
@@ -1421,6 +1491,7 @@ pub(crate) mod tests {
             5,
             Source::Fresh("[]"),
             Some(&wide),
+            None,
         )
         .unwrap();
         assert!(d.preview.is_none());
@@ -1428,6 +1499,153 @@ pub(crate) mod tests {
             !std::str::from_utf8(&d.plaintext)
                 .unwrap()
                 .contains("previewSig")
+        );
+    }
+
+    #[test]
+    fn a_command_from_the_shared_vector_opens() {
+        let v: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/command-v1.json")).unwrap();
+        let text = |name: &str| v[name].as_str().unwrap();
+        let bundle: Bundle = serde_json::from_value(v["device"]["bundle"].clone()).unwrap();
+        assert!(bundle.valid());
+        let (channel, epoch) = (text("channelId"), v["epoch"].as_u64().unwrap());
+        let author = v["authorId"].as_u64().unwrap();
+        let secret = unb64(text("epochSecret"), Some(32)).unwrap();
+        let key = derive_key(&secret.try_into().unwrap(), "text", channel, epoch);
+        assert_eq!(B64.encode(*key), text("textKey"));
+        let sealed: Sealed = serde_json::from_value(v["sealed"].clone()).unwrap();
+        assert_eq!(
+            B64.encode(archive_aad(channel, author, &sealed).unwrap()),
+            text("aad")
+        );
+        let opened = open(&key, channel, author, &sealed, Some(&bundle)).unwrap();
+        assert!(opened.signed && opened.body.starts_with("/remind "));
+        let command = opened.command.expect("the command");
+        assert!(command.flagged(&serde_json::json!({"command": v["flag"]})));
+        let plain: Received = serde_json::from_str(text("plaintext")).unwrap();
+        let raw = plain.command.unwrap();
+        // Written here it is the same, byte for byte.
+        assert_eq!(serde_json::to_string(&command).unwrap(), raw.get());
+        let sig = plain.sig.unwrap();
+        assert_eq!(
+            json(&(&sig, &raw)),
+            v["commandHashed"].as_str().unwrap().as_bytes()
+        );
+        let input = command_input((channel, epoch, author), &plain.uid, &sig, &raw);
+        assert_eq!(B64.encode(&input), text("commandSigned"));
+        let device = Raw {
+            device: bundle.device_id.clone(),
+            ed25519: unb64(text("ed25519Seed"), Some(32))
+                .unwrap()
+                .try_into()
+                .unwrap(),
+            x25519: [0; 32],
+            mlkem: Vec::new(),
+        };
+        assert_eq!(device.sign(&input).unwrap(), plain.command_sig.unwrap());
+    }
+
+    #[test]
+    fn a_command_counts_only_as_its_sender_signed_it() {
+        let (alice, alice_bundle) = Raw::generate(1, 1);
+        let (bob, _) = Raw::generate(2, 2);
+        let key = derive_key(&random::<32>().unwrap(), "text", "ch_1", 1);
+        let ask = |name: &str| -> Invocation {
+            serde_json::from_value(serde_json::json!({"bot":1u64 << 52,"name":name,
+                "args":[{"name":"sides","type":"integer","value":20}]}))
+            .unwrap()
+        };
+        let write = |body: &str, source: Source<'_>, command: Option<&Invocation>| {
+            write_draft(&alice, "ch_1", 1, 1, body, 5, source, None, command)
+        };
+        let open_plain = |plain: &[u8], sender: Option<&Bundle>| {
+            let sealed = seal(&key, "ch_1", 1, 1, &alice.device, None, plain).unwrap();
+            open(&key, "ch_1", 1, &sealed, sender).unwrap()
+        };
+        let roll = ask("roll");
+        let new = Source::Fresh("[]");
+        let d = write("/roll sides:20", new, Some(&roll)).unwrap();
+        let first = open_plain(&d.plaintext, Some(&alice_bundle));
+        assert!(first.signed);
+        assert_eq!(first.command.as_ref(), Some(&roll));
+        // To older apps it is the message it always was.
+        let mut plain: Value = serde_json::from_slice(&d.plaintext).unwrap();
+        assert_eq!(
+            (&plain["v"], &plain["body"]),
+            (&1.into(), &"/roll sides:20".into())
+        );
+        // Signed again as `Value` orders its fields, for the changes below.
+        let sign = |who: &Raw, how: fn((&str, u64, u64), &str, &str, &RawValue) -> Vec<u8>| {
+            let text = |name: &str| plain[name].as_str().unwrap();
+            let raw = serde_json::value::to_raw_value(&plain["command"]).unwrap();
+            let input = how(("ch_1", 1, 1), text("uid"), text("sig"), &raw);
+            who.sign(&input).unwrap()
+        };
+        let [own, preview, bobs] = [
+            sign(&alice, command_input),
+            sign(&alice, preview_input),
+            sign(&bob, command_input),
+        ];
+        plain["commandSig"] = own.into();
+        let edited = |change: &dyn Fn(&mut Value)| {
+            let mut v = plain.clone();
+            change(&mut v);
+            let opened = open_plain(&serde_json::to_vec(&v).unwrap(), Some(&alice_bundle));
+            assert!(opened.signed && opened.body == "/roll sides:20");
+            opened.command
+        };
+        assert_eq!(edited(&|_| ()).as_ref(), Some(&roll));
+        assert_eq!(
+            edited(&|v| v["command"]["args"][0]["value"] = 6.into()),
+            None
+        );
+        assert_eq!(edited(&|v| v["command"]["name"] = "ban".into()), None);
+        assert_eq!(edited(&|v| v["command"]["bot"] = 7.into()), None);
+        assert_eq!(edited(&|v| v["command"] = 7.into()), None);
+        for field in ["command", "commandSig"] {
+            let gone = edited(&|v| drop(v.as_object_mut().unwrap().remove(field)));
+            assert_eq!(gone, None);
+        }
+        // The preview's signature, or the message's, is no command's; nor is
+        // another member's.
+        assert_eq!(edited(&|v| v["commandSig"] = preview.clone().into()), None);
+        assert_eq!(edited(&|v| v["commandSig"] = bobs.clone().into()), None);
+        assert_eq!(edited(&|v| v["commandSig"] = v["sig"].clone()), None);
+        // Moved onto another of the sender's messages with the same words.
+        let other = write("/roll sides:20", Source::Fresh("[]"), None).unwrap();
+        let mut moved: Value = serde_json::from_slice(&other.plaintext).unwrap();
+        for field in ["command", "commandSig"] {
+            moved[field] = plain[field].clone();
+        }
+        let moved = open_plain(&serde_json::to_vec(&moved).unwrap(), Some(&alice_bundle));
+        assert!(moved.signed && moved.command.is_none());
+        // From a device nobody pinned here.
+        assert_eq!(open_plain(&d.plaintext, None).command, None);
+        // Signed, but past the limits.
+        let mut wide = roll.clone();
+        wide.args = vec![wide.args[0].clone(); 2];
+        assert!(write("/roll", Source::Fresh("[]"), Some(&wide)).is_err());
+        let mut long = roll.clone();
+        long.args = (0..10)
+            .map(|i| {
+                let value = crate::command::ArgumentValue::String("é".repeat(1000));
+                crate::command::Argument {
+                    name: format!("a{i}"),
+                    value,
+                }
+            })
+            .collect();
+        assert!(write("/roll", Source::Fresh("[]"), Some(&long)).is_err());
+        // An edit keeps what was asked, whatever it is given.
+        let again = write("/roll it", Source::Edit(&first), Some(&ask("ban"))).unwrap();
+        let again = open_plain(&again.plaintext, Some(&alice_bundle));
+        assert_eq!((again.uid, again.command), (first.uid.clone(), Some(roll)));
+        let words = open_plain(&other.plaintext, Some(&alice_bundle));
+        let still = write("/ban", Source::Edit(&words), Some(&ask("ban"))).unwrap();
+        assert_eq!(
+            open_plain(&still.plaintext, Some(&alice_bundle)).command,
+            None
         );
     }
 

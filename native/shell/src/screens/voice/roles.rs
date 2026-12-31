@@ -150,6 +150,11 @@ pub const GROUPS: [(&str, &[Permission]); 5] = [
                 "React to messages with emoji.",
             ),
             (
+                "command.use",
+                "Use bot commands",
+                "Ask bots for things with slash commands. Everyone can by default.",
+            ),
+            (
                 "poll.create",
                 "Create polls",
                 "Post polls in the channel's chat.",

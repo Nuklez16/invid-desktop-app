@@ -117,6 +117,12 @@ pub enum Command {
     /// A new message or reply followed by its number, whichever channel is
     /// open meanwhile (`TextView::sends`).
     Post(crate::text::Post),
+    /// Ask a bot for something: a message like `Post`, whose `body` the core
+    /// writes from what was chosen (`Post::body` and what else a message can
+    /// carry are left aside). Refused where it doesn't fit what the bot takes.
+    /// A bot that isn't connected (`session::View::online`) never answers, but
+    /// can be asked.
+    Invoke(crate::text::Post, crate::command::Invocation),
     OlderText(String),
     /// Open a channel or thread at one of its messages.
     ShowText(crate::text::Show),
@@ -687,6 +693,10 @@ impl Session<'_> {
             self.view.text.can_poll = has("poll.create")
                 && has("text.send")
                 && self.view.community.server.has("poll.create");
+            self.view.text.can_command = has(crate::command::USE)
+                && has("text.send")
+                && self.view.community.server.has(crate::command::FEATURE)
+                && !self.view.community.is_bot;
         }
         let watch = self.view.voice.channel.as_ref().map(|channel| {
             let grants = self.hello["channelPermissions"][channel].as_array();
@@ -1412,6 +1422,10 @@ impl Session<'_> {
                 if self.asked.is_some() || self.view.voice.channel.as_deref() == Some(&channel) {
                     return Ok(());
                 }
+                if self.view.community.is_bot {
+                    self.view.voice.notice = Some("A bot can't join voice.".into());
+                    return self.publish();
+                }
                 if !self.device.is_some_and(|d| d.has_voice()) || self.pins.is_none() {
                     self.view.voice.notice = Some("This device cannot join voice.".into());
                     return self.publish();
@@ -1801,6 +1815,24 @@ impl Session<'_> {
                 }
                 return Ok(());
             }
+            Command::Invoke(post, command) => {
+                let refused = self.uninvokable(&command);
+                let post = crate::text::Post {
+                    body: command.words(&self.view),
+                    paths: Vec::new(),
+                    voice: None,
+                    preview: None,
+                    ..post
+                };
+                match (refused, self.text.as_mut()) {
+                    (None, Some(text)) => {
+                        text.request(crate::text::Request::Invoke(post, command));
+                    }
+                    (Some(why), Some(text)) => text.refuse(post.nonce, why),
+                    (_, None) => return self.command(Command::Post(post)),
+                }
+                return Ok(());
+            }
             Command::Poll(channel, poll) => {
                 if let Some(text) = self.text.as_mut() {
                     text.request(crate::text::Request::Poll(channel, poll));
@@ -2007,6 +2039,24 @@ impl Session<'_> {
             }
         }
         self.publish()
+    }
+
+    /// Why a command can't be asked for, as far as this app can tell. That its
+    /// bot isn't connected is no reason: the server takes it all the same.
+    fn uninvokable(&self, asked: &crate::command::Invocation) -> Option<&'static str> {
+        let community = &self.view.community;
+        if !community.server.has(crate::command::FEATURE) {
+            return Some("This server doesn't have bot commands.");
+        }
+        if community.is_bot {
+            return Some("A bot can't use commands.");
+        }
+        let bot = community.commands.iter().find(|b| b.id == asked.bot);
+        let command = bot.and_then(|b| b.commands.iter().find(|c| c.name == asked.name));
+        match command {
+            Some(command) => asked.fits(command).err(),
+            None => Some("That command is gone."),
+        }
     }
 
     /// Send the current settings to the channel this device is in or is
@@ -2532,6 +2582,10 @@ impl Session<'_> {
     fn record(&mut self, data: &str) -> Result<(), Error> {
         let mut event: Value = serde_json::from_str(data).map_err(|_| Error::Invalid)?;
         if event.get("re").is_some() {
+            // Whatever was asked, and whoever the answer goes to below.
+            if (self.community).need_token(&mut self.view.community, &event) {
+                self.publish()?;
+            }
             // Quiet: a refusal only means the share or the channel changed.
             if let Some(id) = event["re"].as_u64()
                 && self.watch_requests.remove(&id)
@@ -2906,6 +2960,11 @@ impl Session<'_> {
             "replaced" => return Err(Error::Replaced),
             "closing" => {
                 self.publish()?;
+                match event["kind"].as_str() {
+                    Some("bot_deleted") => return Err(Error::BotDeleted),
+                    Some("bot_token") => return Err(Error::BotTokenOver),
+                    _ => {}
+                }
                 return Err(Error::Closing(crate::community::display(
                     &event["reason"],
                     300,
@@ -3211,6 +3270,7 @@ impl Connected {
                     kept: std::mem::take(&mut self.epochs),
                     control: control.clone(),
                     text: text_tx,
+                    listener: self.listener.clone(),
                 });
                 (Some(text), Some(view))
             }

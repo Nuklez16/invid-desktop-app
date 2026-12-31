@@ -393,12 +393,8 @@ fn named(body: &str, users: &HashMap<u64, String>, roles: &HashMap<String, Strin
             Some(role) if (1..=64).contains(&role.len()) => {
                 Some(roles.get(role).map_or("unknown", String::as_str))
             }
-            None if (1..=15).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_digit()) => Some(
-                t.parse::<u64>()
-                    .ok()
-                    .and_then(|id| users.get(&id))
-                    .map_or("unknown", String::as_str),
-            ),
+            None => crate::mentions::user_id(t)
+                .map(|id| users.get(&id).map_or("unknown", String::as_str)),
             _ => None,
         });
         match (name, token) {

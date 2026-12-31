@@ -2179,6 +2179,7 @@ mod members_panel_tests {
             role_ids: roles.iter().map(|r| r.to_string()).collect(),
             last_seen: Some(0),
             timeout_until: None,
+            kind: Default::default(),
         }
     }
 

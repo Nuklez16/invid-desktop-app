@@ -304,6 +304,7 @@ pub fn members_view() -> View {
         role_ids: roles.iter().map(|r| r.to_string()).collect(),
         last_seen: seen,
         timeout_until: None,
+        kind: Default::default(),
     };
     let now = super::session::now_ms();
     view.community.known = Some(vec![

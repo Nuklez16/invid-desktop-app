@@ -250,6 +250,7 @@ fn scope(command: &Command) -> Scope {
         | Command::Poll(..)
         | Command::SendVoice(..)
         | Command::Post(_)
+        | Command::Invoke(..)
         | Command::OlderText(_)
         | Command::ShowText(_)
         | Command::TextPins(..)

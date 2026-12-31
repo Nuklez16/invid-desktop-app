@@ -184,10 +184,7 @@ pub fn pieces_at(body: &str, custom: &dyn Fn(&str) -> bool) -> Vec<(Range<usize>
                     i += len;
                     continue;
                 }
-            } else if (1..=15).contains(&token.len())
-                && token.bytes().all(|c| c.is_ascii_digit())
-                && let Ok(id) = token.parse::<u64>()
-            {
+            } else if let Some(id) = invid_core::text::mentioned_user(token) {
                 flush(&mut text, i, &mut out);
                 let len = 2 + end + 1;
                 out.push((i..i + len, Piece::User(id)));

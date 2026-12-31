@@ -8,10 +8,12 @@ mod channel_files;
 pub mod embed;
 pub(crate) mod files;
 pub mod highlight;
+mod listen;
 pub mod markup;
 pub mod search;
 pub(crate) mod webhook;
 use crate::{
+    command::Invocation,
     device::Bundle,
     e2ee::{self, Commit, DeviceKeys, Sealed, Secret},
     migration::NativeProfile,
@@ -20,6 +22,7 @@ use crate::{
 pub use activity::{Alert, Badge};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 pub use embed::{Embed, PictureSlot};
+pub use listen::{Incoming, Listener};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -36,6 +39,11 @@ use tokio::{
     task::JoinSet,
 };
 use zeroize::Zeroizing;
+
+/// The person or bot a `<@...>` token names, from what is between the marks.
+pub fn mentioned_user(token: &str) -> Option<u64> {
+    crate::mentions::user_id(token)
+}
 
 /// Request IDs from here up are text's; lower ones are the session's.
 pub(crate) const IDS: u64 = 1 << 40;
@@ -92,6 +100,9 @@ pub struct TextView {
     pub can_react: bool,
     /// Polls may be posted here (`poll.create`, on a server that has polls).
     pub can_poll: bool,
+    /// Bots may be asked for things here (`command.use`, on a server that has
+    /// slash commands): see `voice::Command::Invoke`.
+    pub can_command: bool,
     /// The last thing that went wrong, in words for the person.
     pub notice: Option<String>,
     /// The server keeps a history device: its operator can read text history.
@@ -157,6 +168,15 @@ pub enum AuthorKind {
 }
 
 impl AuthorKind {
+    /// What the server says an author or a member is. A webhook's is settled
+    /// with its message, which only the server's own device can have sealed.
+    pub(crate) fn of(who: &Value) -> Self {
+        match who["kind"] == "bot" {
+            true => Self::Bot,
+            false => Self::Person,
+        }
+    }
+
     /// What to call one that isn't a person, beside its name.
     pub fn word(self) -> Option<&'static str> {
         match self {
@@ -239,6 +259,9 @@ pub struct Message {
     pub embeds: Vec<Embed>,
     /// The pictures that came with it, for `embeds` and `shown_picture`.
     pub pictures: Vec<PictureSlot>,
+    /// What it asked a bot for, where the server's word and its sender's
+    /// signature agree. An edit doesn't change it.
+    pub command: Option<Invocation>,
 }
 
 /// The `voice::Command::media` index of a message's link preview picture.
@@ -667,6 +690,8 @@ pub enum Request {
     },
     /// A new message or reply followed by its number (`TextView::sends`).
     Post(Post),
+    /// The same, asking a bot for something: `Post::body` is its words.
+    Invoke(Post, Invocation),
 }
 
 /// What a send carries beyond the message itself.
@@ -677,6 +702,8 @@ struct Extra {
     preview: Option<crate::link_preview::Card>,
     /// An edit takes the preview away.
     drop_preview: bool,
+    /// What a new message asks a bot for.
+    command: Option<Invocation>,
 }
 
 #[derive(Debug)]
@@ -973,6 +1000,8 @@ struct State {
     showing: u64,
     /// The server carries link previews' pictures (feature `link.preview`).
     link_previews: bool,
+    /// Channels whose keys are being fetched for what waits to be told.
+    fetching: HashSet<String>,
 }
 
 impl State {
@@ -1123,6 +1152,8 @@ struct Shared {
     profile: Option<Arc<NativeProfile>>,
     control: mpsc::Sender<String>,
     text: mpsc::Sender<String>,
+    /// Who is told each new message, whichever channel is open: a bot.
+    listener: Option<Listener>,
     next: AtomicU64,
     replies: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
     state: Mutex<State>,
@@ -1155,6 +1186,7 @@ pub(crate) struct Setup {
     pub(crate) kept: Kept,
     pub(crate) control: mpsc::Sender<String>,
     pub(crate) text: mpsc::Sender<String>,
+    pub(crate) listener: Option<Listener>,
 }
 
 /// What this computer keeps for an account on a server.
@@ -1208,6 +1240,7 @@ impl Text {
             profile: setup.profile,
             control: setup.control,
             text: setup.text,
+            listener: setup.listener,
             next: AtomicU64::new(IDS),
             replies: Default::default(),
             state: Mutex::new(State {
@@ -1391,6 +1424,12 @@ impl Text {
             }
             _ => {}
         }
+    }
+
+    /// Says that a `Post` isn't sent, and why.
+    pub(crate) fn refuse(&mut self, nonce: u64, why: &str) {
+        (self.shared.lock()).sending(nonce, Sending::Failed(why.into()));
+        self.shared.publish();
     }
 
     pub(crate) fn request(&mut self, request: Request) {
@@ -1878,6 +1917,7 @@ impl Text {
                             nonce: None,
                             preview: None,
                             drop_preview,
+                            command: None,
                         };
                         shared
                             .send(&channel, &body, mode, paths, voice, extra)
@@ -1901,7 +1941,12 @@ impl Text {
                     shared.publish();
                 });
             }
-            Request::Post(post) => {
+            Request::Post(_) | Request::Invoke(..) => {
+                let (post, command) = match request {
+                    Request::Invoke(post, command) => (post, Some(command)),
+                    Request::Post(post) => (post, None),
+                    _ => unreachable!(),
+                };
                 let Post {
                     nonce,
                     channel,
@@ -1938,6 +1983,7 @@ impl Text {
                         nonce: Some(nonce),
                         preview,
                         drop_preview: false,
+                        command,
                     };
                     let result = shared
                         .send(&channel, &body, mode, paths, voice, extra)
@@ -2189,6 +2235,7 @@ impl Shared {
             can_manage: false,
             can_react: false,
             can_poll: false,
+            can_command: false,
             notice: open.notice.clone(),
             operator_reads: state.history.is_some(),
             webhook_reads: state.webhooks.posts_in(&channel),
@@ -2223,7 +2270,7 @@ impl Shared {
                 .unwrap_or("")
                 .to_owned(),
             author_id,
-            kind: AuthorKind::Person,
+            kind: AuthorKind::of(&message["author"]),
             shown_name: None,
             shown_picture: None,
             author_avatar: message["author"]["avatar"]
@@ -2244,6 +2291,7 @@ impl Shared {
             preview: None,
             embeds: Vec::new(),
             pictures: Vec::new(),
+            command: None,
         };
         for r in message["reactions"].as_array().into_iter().flatten() {
             let (Some(ids), Some(emoji)) = (r["userIds"].as_array(), r["emoji"].as_str()) else {
@@ -2363,6 +2411,7 @@ impl Shared {
                 image: card.image.as_ref().map(|i| (i.w, i.h)),
             });
         }
+        line.command = opened.command.filter(|c| c.flagged(message));
         line.content = Content::Text {
             body: opened.body,
             verified: opened.signed,
@@ -3034,6 +3083,7 @@ impl Shared {
             nonce,
             preview,
             drop_preview,
+            command,
         } = extra;
         let original = self.original(channel, mode)?;
         if original.is_some() && (!paths.is_empty() || voice.is_some()) {
@@ -3129,6 +3179,7 @@ impl Shared {
             body.to_owned(),
             self.me,
         );
+        let flag = command.as_ref().map(Invocation::flag);
         let draft = blocking(move || {
             let source = match &original {
                 Some(old) => e2ee::Source::Edit(old),
@@ -3143,9 +3194,14 @@ impl Shared {
                 now_ms(),
                 source,
                 card.as_ref(),
+                command.as_ref(),
             )
         })
-        .await??;
+        .await?
+        .map_err(|e| match &flag {
+            Some(_) => Fail("That is too much text for one command.".into()),
+            None => e.into(),
+        })?;
         let digest = e2ee::sha384(&draft.plaintext);
         let payload = Zeroizing::new(B64.encode(&*draft.plaintext));
         let sealed = (self.groups.lock().unwrap_or_else(|p| p.into_inner())).handle(json!({
@@ -3207,6 +3263,9 @@ impl Shared {
         }
         if let Some(tags) = draft.mentions {
             request["mentions"] = json!(tags);
+        }
+        if let Some(flag) = flag {
+            request["command"] = flag;
         }
         let reply = self.ask(request).await?;
         if reply["ok"] != true {
@@ -3417,7 +3476,8 @@ impl Shared {
             if record["deleted"] == true {
                 state.activity.deleted(channel, id);
             } else if !forged && event["event"] == "message" {
-                self.incoming(&mut state, channel, &record, digest);
+                self.incoming(&mut state, channel, &record, digest, now_ms());
+                self.fetch_for(&mut state, channel, &record);
             }
             let Some(open) = state.open.as_mut().filter(|o| o.channel == channel) else {
                 drop(state);

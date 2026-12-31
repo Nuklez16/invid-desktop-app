@@ -48,14 +48,28 @@ pub enum Error {
     /// As `InviteOver`, for the password saved on this computer: the server
     /// has another one now.
     SavedPasswordOver,
+    /// No bot has this token: it got another one, or was deleted.
+    BadToken,
+    /// The bot was deleted while it was connected. Like the next, this ends
+    /// the feed: its token never works again.
+    BotDeleted,
+    /// The token stopped working while the bot was connected: it got another
+    /// one, or a change to roles took this one away.
+    BotTokenOver,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Login<'a> {
     protocol: u8,
-    pass: &'a str,
-    password: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pass: Option<&'a str>,
+    /// A bot's token, in place of the pass, the password and the invite.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bot: Option<&'a str>,
+    /// For a person always there, if only as null.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    password: Option<Option<&'a str>>,
     /// An invite's token, in place of the password. Left out for servers
     /// that don't know it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -94,7 +108,8 @@ pub struct Pending {
     ticket: Zeroizing<String>,
     token: Zeroizing<String>,
     id: String,
-    account: u64,
+    /// Who signed in; a bot learns its number from the server's hello.
+    account: Option<u64>,
     invite_channel: Option<String>,
 }
 
@@ -122,6 +137,8 @@ pub struct Connected {
     /// In: mute and deafen to keep after a lost connection. Out: as they
     /// were when this session ended. Nobody comes back talking after a drop.
     pub(crate) kept: Option<(bool, bool)>,
+    /// Who is told each new message (`text::Incoming`).
+    pub(crate) listener: Option<crate::text::Listener>,
     /// What text has kept on this computer for the account.
     pub(crate) epochs: crate::text::Kept,
     /// In: the Server log of the last session of this feed, to carry on.
@@ -161,16 +178,36 @@ impl Verified<'_> {
         {
             return Err(Error::Invalid);
         }
-        let body = Zeroizing::new(
-            serde_json::to_vec(&Login {
-                protocol: 2,
-                pass,
-                password,
-                invite,
-                device_id: B64.encode(device),
-            })
-            .map_err(|_| Error::Invalid)?,
-        );
+        let login = Login {
+            protocol: 2,
+            pass: Some(pass),
+            bot: None,
+            password: Some(password),
+            invite,
+            device_id: B64.encode(device),
+        };
+        self.ask(login, Some(account)).await
+    }
+
+    /// The same for a bot, which needs nothing but its token.
+    pub(crate) async fn login_bot(
+        self,
+        token: &crate::bot::Token,
+        device: [u8; 16],
+    ) -> Result<Pending, Error> {
+        let login = Login {
+            protocol: 2,
+            pass: None,
+            bot: Some(token.secret()),
+            password: None,
+            invite: None,
+            device_id: B64.encode(device),
+        };
+        self.ask(login, None).await
+    }
+
+    async fn ask(self, login: Login<'_>, account: Option<u64>) -> Result<Pending, Error> {
+        let body = Zeroizing::new(serde_json::to_vec(&login).map_err(|_| Error::Invalid)?);
         if body.len() > 65536 {
             return Err(Error::Invalid);
         }
@@ -191,6 +228,7 @@ impl Verified<'_> {
                 "password_required" => Error::PasswordRequired,
                 "wrong_password" => Error::WrongPassword,
                 "bad_pass" => Error::BadPass,
+                "bad_token" => Error::BadToken,
                 "banned" => Error::Banned(crate::community::display(&refusal.message, 200)),
                 "full" => Error::Full,
                 "slow_down" => Error::SlowDown,
@@ -245,7 +283,13 @@ impl Pending {
             if hello["event"] != "hello"
                 || hello["protocol"] != 2
                 || hello["server"]["id"] != self.id
-                || hello["me"]["id"] != self.account
+                || !match self.account {
+                    Some(account) => hello["me"]["id"] == account,
+                    None => {
+                        hello["me"]["kind"] == "bot"
+                            && hello["me"]["id"].as_u64().is_some_and(crate::bot::is_id)
+                    }
+                }
                 || !hello["challenge"]
                     .as_str()
                     .is_some_and(|s| B64.decode(s).is_ok_and(|v| v.len() == 32))
@@ -271,6 +315,7 @@ impl Pending {
                 rejoin_password: None,
                 first: true,
                 kept: None,
+                listener: None,
                 epochs: Default::default(),
                 log: None,
                 invite_channel: self.invite_channel,
@@ -319,6 +364,15 @@ fn lenient_caps<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D
 /// A yes or no; anything else is no.
 fn lenient_flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     Ok(serde_json::Value::deserialize(d)? == true)
+}
+
+fn lenient_kind<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<crate::text::AuthorKind, D::Error> {
+    let kind = serde_json::Value::deserialize(d)?;
+    Ok(crate::text::AuthorKind::of(
+        &serde_json::json!({"kind": kind}),
+    ))
 }
 
 fn lenient_time<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
@@ -372,6 +426,9 @@ pub struct Member {
     /// while they are heard.
     #[serde(default, deserialize_with = "lenient_flag")]
     pub priority: bool,
+    /// A person or a bot.
+    #[serde(default, deserialize_with = "lenient_kind")]
+    pub kind: crate::text::AuthorKind,
 }
 
 /// The name shown for a person on a server: their nickname there, else
@@ -408,6 +465,21 @@ impl View {
                 .find(|k| k.user_id == user)
                 .map(crate::community::KnownMember::shown)
         })
+    }
+
+    /// Whether someone is connected. A bot's commands are taken while it isn't
+    /// (`voice::Command::Invoke`), but nothing answers them.
+    pub fn online(&self, user: u64) -> bool {
+        self.members.iter().any(|m| m.id == user)
+    }
+
+    /// Whether a member is a person or a bot. A person when nobody knows.
+    pub fn kind_of(&self, user: u64) -> crate::text::AuthorKind {
+        let known = || self.community.known.iter().flatten();
+        let online = self.members.iter().find(|m| m.id == user).map(|m| m.kind);
+        online
+            .or_else(|| known().find(|k| k.user_id == user).map(|k| k.kind))
+            .unwrap_or_default()
     }
 
     /// The name to show for the author of something kept, such as a message:
@@ -1171,6 +1243,11 @@ pub(crate) fn apply_event(
             hello["webhooks"] = event;
             return Ok(false);
         }
+        // Sent before the reply to `device.register`, the whole list each time.
+        Some("commands") => {
+            hello["commands"] = event;
+            return Ok(false);
+        }
         Some("hello" | "kick" | "disconnect") => return Err(Error::Identity),
         Some(name) if !name.is_empty() && !name.starts_with("native.") => return Ok(false),
         _ => return Err(Error::Invalid),
@@ -1253,6 +1330,50 @@ mod tests {
         message.kind = crate::text::AuthorKind::Webhook;
         assert_eq!(view.message_author(&message), "Builds");
         assert_eq!(view.author_colour(message.kind, 7), None);
+    }
+
+    #[test]
+    fn a_bot_is_a_member_with_its_kind() {
+        let member = |more: Value| {
+            let mut m = json!({"id":1u64 << 52,"username":"Dice","devices":1,"muted":false,
+                "deafened":false,"serverMuted":false,"away":false,"admin":false});
+            if !more.is_null() {
+                m["kind"] = more;
+            }
+            members(&json!([m])).unwrap()[0].kind
+        };
+        use crate::text::AuthorKind::{Bot, Person};
+        assert_eq!(member(json!("bot")), Bot);
+        for other in [Value::Null, json!("robot"), json!(5)] {
+            assert_eq!(member(other), Person);
+        }
+        let mut hello = json!({});
+        let event = json!({"event":"commands","bots":[]});
+        assert_eq!(apply_event(&mut hello, event), Ok(false));
+        assert_eq!(hello["commands"]["bots"], json!([]));
+    }
+
+    #[test]
+    fn a_bot_signs_in_with_nothing_but_its_token() {
+        let login = |pass, bot, password| {
+            json!(Login {
+                protocol: 2,
+                pass,
+                bot,
+                password,
+                invite: None,
+                device_id: "d".into(),
+            })
+        };
+        assert_eq!(
+            login(None, Some("t"), None),
+            json!({"protocol":2,"bot":"t","deviceId":"d"})
+        );
+        // A person's is as it always was.
+        assert_eq!(
+            login(Some("p"), None, Some(None)),
+            json!({"protocol":2,"pass":"p","password":null,"deviceId":"d"})
+        );
     }
 
     fn run(connections: &Connections, address: &str, retry: Retry) -> Run {
@@ -1419,6 +1540,10 @@ mod tests {
             (Error::Replaced, false),
             (Error::Identity, false),
             (Error::WrongPassword, false),
+            (Error::SlowDown, true),
+            (Error::BadToken, false),
+            (Error::BotDeleted, false),
+            (Error::BotTokenOver, false),
             (Error::Discovery(Failure::Changed([0; 32])), false),
         ] {
             assert_eq!(error.retryable(), again, "{error:?}");

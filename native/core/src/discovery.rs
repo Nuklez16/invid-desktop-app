@@ -377,6 +377,48 @@ impl Discovery {
         self.open_feed(opened)
     }
 
+    /// Signs a bot in on the saved server at `address` with its token, on a
+    /// profile of its own (`NativeProfile::open_with`); nobody is signed in to
+    /// the website. The certificate has to be trusted first
+    /// ([`Self::trust`]). The bot's device is made with its first sign-in and
+    /// kept in the profile; the token isn't kept.
+    ///
+    /// The feed is an ordinary one, without voice, and goes on for as long as
+    /// it is wanted. It ends when a person is needed: with
+    /// [`crate::session::Error::BadToken`], `BotDeleted` or `BotTokenOver` the
+    /// token works no more. Beside it come the new messages of every channel
+    /// the bot can see.
+    pub fn open_bot(
+        &self,
+        address: String,
+        token: crate::bot::Token,
+    ) -> (
+        crate::session::Feed,
+        tokio::sync::mpsc::Receiver<crate::text::Incoming>,
+    ) {
+        use crate::session::{Error, Retry, Run};
+        let (listener, messages) = crate::text::Listener::new();
+        let run = Run {
+            place: self.connections.place(Some(&address)),
+            retry: Retry::BACKGROUND,
+            rejoin: None,
+            urgent: Default::default(),
+        };
+        let shared = Arc::new((self.profile.clone(), address, token, listener));
+        let known = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let feed = crate::session::Feed::start(self.runtime.handle(), run, move || {
+            let (shared, known) = (shared.clone(), known.clone());
+            async move {
+                let (profile, address, token, listener) = &*shared;
+                let index = profile.servers().at(address).ok_or(Error::Invalid)?;
+                let mut peer = profile.connect_bot(index, token, &known).await?;
+                peer.listener = Some(listener.clone());
+                Ok(peer.with_profile(profile.clone()))
+            }
+        });
+        (feed, messages)
+    }
+
     /// The servers with a feed now: connected, connecting or reconnecting.
     pub fn connected(&self) -> Vec<String> {
         self.connections.addresses()

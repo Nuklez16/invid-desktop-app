@@ -2450,6 +2450,10 @@ pub fn error_words(error: &Error) -> String {
         Error::InviteInvalid(message) if !message.is_empty() => return message.clone(),
         Error::InviteInvalid(_) => "This invite is no longer valid.",
         Error::Left => "You left this server.",
+        // Only a bot has one, and the app never signs in as a bot.
+        Error::BadToken | Error::BotDeleted | Error::BotTokenOver => {
+            "The bot's token no longer works."
+        }
     }
     .into()
 }

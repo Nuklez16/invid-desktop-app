@@ -4,7 +4,9 @@
 //! As in 1.0.0 (the owner's decision), a notification carries the sender's
 //! name and the opened text (`Alert`), held in memory only and never
 //! logged; what the desktop shows is cut to 140 characters.
-use super::{AuthorKind, Message, NativeProfile, Sealed, Shared, State, e2ee, webhook};
+use super::{
+    AuthorKind, Incoming, Message, NativeProfile, Sealed, Shared, State, e2ee, listen, webhook,
+};
 use crate::mentions::Mentions;
 use serde::Deserialize;
 use serde_json::Value;
@@ -135,6 +137,8 @@ struct Pending {
     channel: String,
     message: Value,
     digest: Option<[u8; 48]>,
+    /// When it came, by this computer's clock.
+    at: u64,
 }
 #[derive(Default)]
 pub(super) struct Activity {
@@ -149,11 +153,12 @@ pub(super) struct Activity {
 }
 
 impl Activity {
-    fn wait(&mut self, id: u64, channel: &str, message: &Value, digest: Option<[u8; 48]>) {
+    fn wait(&mut self, id: u64, channel: &str, message: &Value, digest: Option<[u8; 48]>, at: u64) {
         let pending = Pending {
             channel: channel.to_owned(),
             message: message.clone(),
             digest,
+            at,
         };
         let queue = match webhook::sealed(message) {
             true => &mut self.hooked,
@@ -164,7 +169,7 @@ impl Activity {
             queue.pop_first();
         }
     }
-    #[cfg(test)]
+    /// Whether a message waits for a key.
     pub(super) fn waits(&self, id: u64) -> bool {
         self.pending.contains_key(&id) || self.hooked.contains_key(&id)
     }
@@ -241,19 +246,23 @@ impl Shared {
         channel: &str,
         message: &Value,
         digest: Option<[u8; 48]>,
+        at: u64,
     ) {
         let (Some(id), Some(author)) = (message["id"].as_u64(), message["author"]["id"].as_u64())
         else {
             return;
         };
-        if author == self.me
-            || id <= state.reads.get(channel).copied().unwrap_or_default()
-            || message["deleted"] == true
-        {
+        if author == self.me || message["deleted"] == true {
+            return;
+        }
+        // What was read elsewhere already counts for nothing; a listener is
+        // told all the same.
+        let read = id <= state.reads.get(channel).copied().unwrap_or_default();
+        if read && self.listener.is_none() {
             return;
         }
         if webhook::sealed(message) {
-            return self.webhook_posted(state, channel, message, (id, author));
+            return self.webhook_posted(state, channel, message, (id, author), read, at);
         }
         let Ok(sealed) = Sealed::deserialize(&message["sealed"]) else {
             return;
@@ -262,7 +271,7 @@ impl Shared {
             return;
         }
         let Some(secret) = state.secrets.get(&(channel.into(), sealed.epoch)) else {
-            state.activity.wait(id, channel, message, digest);
+            state.activity.wait(id, channel, message, digest, at);
             return;
         };
         let Some(sender) = state.trust.pinned.get(&sealed.device).filter(|b| {
@@ -289,12 +298,38 @@ impl Shared {
         {
             return;
         }
-        state.uids.insert(opened.uid, id);
+        state.uids.insert(opened.uid.clone(), id);
+        let kind = AuthorKind::of(&message["author"]);
         let roles = state
             .access
             .members
             .get(&self.me)
             .map_or(&[][..], Vec::as_slice);
+        if let Some(listener) = &self.listener {
+            // An old message under a new number passes every check above once
+            // this program was started again. Only the live group rules it
+            // out; without it, one signed long ago isn't new.
+            let recent = digest.is_some() || opened.sent_at.abs_diff(at) <= listen::RECENT_MS;
+            if recent && message["editedAt"].is_null() {
+                listener.tell(&opened.uid, || Incoming {
+                    id,
+                    channel: channel.to_owned(),
+                    author_id: author,
+                    kind,
+                    author: crate::community::display(&message["author"]["username"], 64),
+                    created_at: message["createdAt"].as_u64().unwrap_or(0),
+                    reply_to: message["replyTo"]["id"].as_u64(),
+                    body: opened.body.clone(),
+                    attachments: opened.attachments,
+                    mentioned: (opened.mentions.as_ref())
+                        .is_some_and(|m| m.includes(self.me, roles, false, false)),
+                    command: (opened.command.clone()).filter(|c| c.flagged(message)),
+                });
+            }
+        }
+        if read {
+            return;
+        }
         if let Some(signal) =
             self.policy
                 .classify(channel, self.me, roles, opened.mentions.as_ref())
@@ -304,10 +339,10 @@ impl Shared {
                 channel: channel.to_owned(),
                 message_id: id,
                 author_id: author,
-                kind: AuthorKind::Person,
+                kind,
                 shown_name: None,
                 author: crate::community::display(&message["author"]["username"], 64),
-                text: alert_text(&opened.body, AuthorKind::Person),
+                text: alert_text(&opened.body, kind),
                 attachments: opened.attachments,
                 mentioned: signal.mention,
             };
@@ -324,26 +359,52 @@ impl Shared {
         channel: &str,
         message: &Value,
         (id, author): (u64, u64),
+        read: bool,
+        at: u64,
     ) {
         if !state.webhooks.posts_in(channel) {
-            return state.activity.wait(id, channel, message, None);
+            return state.activity.wait(id, channel, message, None, at);
         }
         let opened = match webhook::read(state, channel, message) {
             webhook::Read::Opened(opened) => opened,
-            webhook::Read::NoKey(_) => return state.activity.wait(id, channel, message, None),
+            webhook::Read::NoKey(_) => {
+                return state.activity.wait(id, channel, message, None, at);
+            }
             webhook::Read::Refused => return,
         };
         if *state.uids.entry(opened.uid().to_owned()).or_insert(id) != id {
             return;
         }
-        let Some(signal) = self.policy.classify(channel, self.me, &[], None) else {
-            return;
-        };
         let mut line = Message {
             author: message["author"]["username"].as_str().unwrap_or("").into(),
             ..Default::default()
         };
+        let (uid, sent_at) = (opened.uid().to_owned(), opened.sent_at());
         opened.show(&mut line, message);
+        if let Some(listener) = &self.listener
+            && let super::Content::Text { body, .. } = &line.content
+            && sent_at.abs_diff(at) <= listen::RECENT_MS
+        {
+            listener.tell(&uid, || Incoming {
+                id,
+                channel: channel.to_owned(),
+                author_id: author,
+                kind: line.kind,
+                author: line.shown_name.clone().unwrap_or(line.author.clone()),
+                created_at: message["createdAt"].as_u64().unwrap_or(0),
+                reply_to: None,
+                body: body.clone(),
+                attachments: 0,
+                mentioned: false,
+                command: None,
+            });
+        }
+        if read {
+            return;
+        }
+        let Some(signal) = self.policy.classify(channel, self.me, &[], None) else {
+            return;
+        };
         let said = line.plain().unwrap_or_default();
         let alert = Alert {
             seq: 0,
@@ -363,7 +424,13 @@ impl Shared {
     /// Webhook messages that came before their channel was listed.
     pub(super) fn retry_webhooks(&self, state: &mut State) {
         for record in std::mem::take(&mut state.activity.hooked).into_values() {
-            self.incoming(state, &record.channel, &record.message, record.digest);
+            let Pending {
+                channel,
+                message,
+                digest,
+                at,
+            } = record;
+            self.incoming(state, &channel, &message, digest, at);
         }
     }
 
@@ -373,11 +440,15 @@ impl Shared {
         for (id, record) in waiting {
             if record.message["channelId"] == channel && record.message["sealed"]["epoch"] == epoch
             {
-                self.incoming(state, channel, &record.message, record.digest);
+                self.incoming(state, channel, &record.message, record.digest, record.at);
             } else {
-                state
-                    .activity
-                    .wait(id, &record.channel, &record.message, record.digest);
+                state.activity.wait(
+                    id,
+                    &record.channel,
+                    &record.message,
+                    record.digest,
+                    record.at,
+                );
             }
         }
     }

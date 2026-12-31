@@ -161,11 +161,12 @@ pub fn permission_feature(key: &str) -> Option<&'static str> {
         "voice.record" => "voice.record",
         "voice.priority" => "voice.priority",
         "voice.whisper" => "voice.whisper",
+        crate::command::USE => crate::command::FEATURE,
         _ => return None,
     })
 }
 
-pub const CHANNEL_PERMISSIONS: [(&str, &str, bool); 15] = [
+pub const CHANNEL_PERMISSIONS: [(&str, &str, bool); 16] = [
     ("channel.view", "View channel", false),
     ("voice.connect", "Connect to voice", true),
     ("voice.speak", "Speak", true),
@@ -177,6 +178,7 @@ pub const CHANNEL_PERMISSIONS: [(&str, &str, bool); 15] = [
     ("text.attach", "Attach and upload files", false),
     ("text.react", "Add reactions", false),
     ("poll.create", "Create polls", false),
+    (crate::command::USE, "Use bot commands", false),
     (
         "text.mentionEveryone",
         "Mention everyone and all roles",
