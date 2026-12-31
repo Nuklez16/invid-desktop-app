@@ -10,7 +10,8 @@ use invid_core::{
     voice::Command,
 };
 use kit::{Fixture, Peer, connect, please};
-use serde_json::json;
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
 
 fn webhooks<'a>(view: &'a View, channel: &str) -> Vec<&'a Message> {
     let here = view.text.channel.as_deref() == Some(channel);
@@ -31,9 +32,18 @@ async fn open(peer: &mut Peer, channel: &str) -> Result<(), Error> {
     .await
 }
 
-fn create(peer: &Peer, channel: &str) {
+/// Asks for something; its answer comes once the connection is read.
+fn request(peer: &Peer, record: Value) -> oneshot::Receiver<Value> {
+    let (to, answer) = oneshot::channel();
+    peer.feed.voice(Command::Request(record, to));
+    answer
+}
+
+/// Makes a webhook: its token, which only this throwaway server takes.
+async fn create(peer: &Peer, channel: &str) -> String {
     let record = json!({"op":"webhook.create","name":"Builds","channelId":channel});
-    peer.feed.voice(Command::Request(record));
+    let made = request(peer, record).await.expect("an answer");
+    made["token"].as_str().expect("a token").to_owned()
 }
 
 async fn run(fixture: Fixture) -> Result<(), Error> {
@@ -60,12 +70,12 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     open(&mut reader, news).await?;
     assert!(!reader.view.text.webhook_reads);
 
-    create(&maker, news);
+    let token = create(&maker, news).await;
     for peer in [&mut maker, &mut reader] {
         peer.until("the notice", 20, |v| v.text.webhook_reads)
             .await?;
     }
-    please("Post to News").await;
+    please(&format!("Post to News {token}")).await;
     reader
         .until("the post", 30, |v| {
             webhooks(v, news).iter().any(|m| says(m, "**Deployed**"))
@@ -81,14 +91,51 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
 
     // Nobody ever wrote here, so nobody made a key until now.
     open(&mut reader, fresh).await?;
-    create(&maker, fresh);
-    please("Post to Fresh").await;
+    let token = create(&maker, fresh).await;
+    please(&format!("Post to Fresh {token}")).await;
     reader
         .until("the first post", 30, |v| {
             webhooks(v, fresh).iter().any(|m| says(m, "first"))
         })
         .await?;
     println!("Started");
+
+    // Its webhook goes: until the next key the server could still read what
+    // is written, so nothing is written under this one.
+    println!("Delete the webhook of Fresh");
+    let id: u64 = kit::answer().await.parse().expect("a webhook's number");
+    let record = json!({"op":"webhook.delete","webhookId":id});
+    request(&maker, record).await.expect("an answer");
+    open(&mut maker, fresh).await?;
+    maker
+        .until("no webhook", 20, |v| !v.text.webhook_reads)
+        .await?;
+    maker.feed.voice(Command::SendText {
+        channel: fresh.clone(),
+        body: "just us".into(),
+    });
+    reader
+        .until("a message after the webhook", 60, |v| {
+            v.text.messages.iter().any(|m| says(m, "just us"))
+        })
+        .await?;
+    reader
+        .until("no notice", 20, |v| {
+            !v.text.webhook_reads && !v.text.webhook_still_reads
+        })
+        .await?;
+    for peer in [&maker, &reader] {
+        let listed = |name: &str| {
+            let line = format!("Webhooks can post in {name},");
+            let log = peer.view.board.log.entries.iter();
+            log.filter(|e| e.text.starts_with(&line)).count()
+        };
+        assert_eq!(
+            (listed("News"), listed("Fresh"), listed("Plain")),
+            (1, 1, 0)
+        );
+    }
+    please("Look at the keys of Fresh").await;
 
     please("Change what is stored").await;
     // The server was started again: its key is the one pinned before.

@@ -24,9 +24,9 @@ const ELSEWHERE_LOCKED: &str =
     "Voice is on your other device. Move it here to change mute or deafen here.";
 
 pub enum Command {
-    /// A control record as it is, for a probe.
+    /// A control record as it is, for a probe, and where its answer goes.
     #[cfg(feature = "test-request")]
-    Request(Value),
+    Request(Value, tokio::sync::oneshot::Sender<Value>),
     ManageChannels {
         snapshot: std::sync::Arc<Vec<Row>>,
         ticket: u64,
@@ -579,6 +579,8 @@ fn scene<'a>(view: &'a View, me: u64, sender: Option<u64>, refusal: Option<Strin
 }
 
 struct Session<'a> {
+    #[cfg(feature = "test-request")]
+    probed: std::collections::HashMap<u64, tokio::sync::oneshot::Sender<Value>>,
     reorder: Option<u64>,
     change: Option<(u64, u64, &'static str, crate::sidebar::Change)>,
     /// The channel whose Files dialog is open.
@@ -1602,8 +1604,9 @@ impl Session<'_> {
                 }
             }
             #[cfg(feature = "test-request")]
-            Command::Request(record) => {
-                self.request(record)?;
+            Command::Request(record, to) => {
+                let id = self.request(record)?;
+                self.probed.insert(id, to);
                 return Ok(());
             }
             #[cfg(feature = "test-audio")]
@@ -2592,6 +2595,10 @@ impl Session<'_> {
             if self.text.as_mut().is_some_and(|text| text.reply(&event)) {
                 return Ok(());
             }
+            #[cfg(feature = "test-request")]
+            if let Some(to) = event["re"].as_u64().and_then(|id| self.probed.remove(&id)) {
+                let _ = to.send(event.clone());
+            }
             // A webhook this person just made, or moved to a channel.
             if event["ok"] == true
                 && let Some(channel) = event["webhook"]["channelId"].as_str()
@@ -3242,6 +3249,8 @@ impl Connected {
         let saver = (self.profile.as_deref())
             .map(|profile| crate::moderation::Saver::new(profile, &server, me));
         let mut session = Session {
+            #[cfg(feature = "test-request")]
+            probed: Default::default(),
             reorder: None,
             change: None,
             away,

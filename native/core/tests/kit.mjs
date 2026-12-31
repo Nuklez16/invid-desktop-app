@@ -81,7 +81,8 @@ export async function oldApp({ peer, id, channel, port, cert, issuer, serverId, 
  *
  * Runs `probe` against `program` (invid-control). Its lines have to be those
  * in `steps`: `[line, note]`, or `[line, async server => {}]` for what the
- * probe asks to be done, answered when that is.
+ * probe asks to be done, answered when that is with what it returns, if anything. It is
+ * given what follows on the line.
  */
 export async function run({ program, probe, permission, steps, clients = [11, 12], texts = [] }) {
   const dir = mkdtempSync(join(tmpdir(), "invid-kit-"));
@@ -156,9 +157,11 @@ export async function run({ program, probe, permission, steps, clients = [11, 12
     };
     asked.stdin.write(JSON.stringify(fixture) + "\n");
     for (const [step, then] of steps) {
-      assert.equal(await word(), step);
+      const said = await word();
+      const more = typeof then !== "string" && said.startsWith(`${step} `) ? said.slice(step.length + 1) : undefined;
+      if (more === undefined) assert.equal(said, step);
       if (typeof then === "string") console.log(then);
-      else { await then(server); asked.stdin.write("done\n"); }
+      else asked.stdin.write(`${await then(server, more) ?? "done"}\n`);
     }
     assert.equal(await word(), "Done");
   } finally {
