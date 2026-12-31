@@ -219,9 +219,8 @@ impl Message {
     /// picture the server has for the webhook.
     pub fn set_webhook(&mut self, webhook: &Value, embeds: &Value, pictures: Vec<PictureSlot>) {
         self.kind = AuthorKind::Webhook;
-        self.shown_name = Some(crate::community::display(&webhook["name"], MAX_NAME))
-            .map(|name| name.trim().to_owned())
-            .filter(|name| !name.is_empty());
+        self.shown_name = name(webhook["name"].as_str().unwrap_or_default());
+        self.author = name(&self.author).unwrap_or_else(|| "Webhook".into());
         self.set_embeds(embeds, pictures);
         self.shown_picture = slot(&webhook["avatar"], self.pictures.len());
         if let Some(path) = (webhook["avatar"].as_str()).and_then(crate::avatars::avatar_path) {
@@ -230,11 +229,15 @@ impl Message {
     }
 
     /// The embeds and pictures of a webhook's or bot's message, as
-    /// [`Self::set_webhook`] takes them. A bot's `kind` is the caller's.
+    /// [`Self::set_webhook`] takes them. A bot's `kind` is the caller's. Its
+    /// body is made fit to show too.
     pub fn set_embeds(&mut self, embeds: &Value, mut pictures: Vec<PictureSlot>) {
         pictures.truncate(MAX_PICTURES);
         self.embeds = parse(embeds, pictures.len());
         self.pictures = pictures;
+        if let Content::Text { body, .. } | Content::Unencrypted(body) = &mut self.content {
+            *body = shown_lines(body);
+        }
     }
 
     /// What it says, without markers and with spoilers hidden; for one with
@@ -288,13 +291,28 @@ fn line(o: &Map<String, Value>, key: &str, max: usize) -> Result<Option<String>,
     Ok(cut(crate::inbox::display_text(raw, usize::MAX), max))
 }
 
-/// A text with its line breaks, fit to show.
-fn text(o: &Map<String, Value>, key: &str, max: usize) -> Result<Option<String>, WrongType> {
-    let raw = string(o, key)?.unwrap_or_default().replace("\r\n", "\n");
+/// `raw` line by line, without what isn't fit to show.
+fn shown_lines(raw: &str) -> String {
+    let raw = raw.replace("\r\n", "\n");
     let lines: Vec<String> = (raw.split('\n'))
         .map(|l| crate::inbox::display_text(l, usize::MAX))
         .collect();
-    Ok(cut(lines.join("\n"), max))
+    lines.join("\n")
+}
+
+/// A webhook's name on one line, with nothing invisible in it; None when
+/// that leaves nothing.
+fn name(raw: &str) -> Option<String> {
+    let clean = crate::community::clean_name(&crate::inbox::display_text(raw, usize::MAX));
+    let name: String = clean.chars().take(MAX_NAME).collect();
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// A text with its line breaks, fit to show.
+fn text(o: &Map<String, Value>, key: &str, max: usize) -> Result<Option<String>, WrongType> {
+    let raw = string(o, key)?.unwrap_or_default();
+    Ok(cut(shown_lines(raw), max))
 }
 
 fn field(value: &Value) -> Result<Option<EmbedField>, WrongType> {
@@ -580,6 +598,49 @@ mod tests {
         m.set_webhook(&json!({"name": "", "avatar": 2}), &Value::Null, Vec::new());
         assert_eq!((m.shown_name, m.shown_picture), (None, None));
         assert!(m.embeds.is_empty() && m.pictures.is_empty());
+    }
+
+    #[test]
+    fn a_webhooks_name_is_never_blank_or_hides_anything() {
+        let named = |name: &str| {
+            let mut m = message("");
+            m.author = "Builds".into();
+            m.set_webhook(&json!({"name": name}), &Value::Null, Vec::new());
+            m.shown_name
+        };
+        for blank in [
+            "\u{200b}",
+            "\u{3164}",
+            "\u{2800}\u{feff} ",
+            "\u{ad}\u{115f}",
+            "\n\u{202e}",
+        ] {
+            assert_eq!(named(blank), None, "{blank:?}");
+        }
+        for ana in [
+            "ana\u{200b}",
+            "a\u{2060}na",
+            "\u{3164}ana",
+            "ana\u{202e}",
+            "ana\u{fe0f}",
+        ] {
+            assert_eq!(named(ana).as_deref(), Some("ana"), "{ana:?}");
+        }
+        assert_eq!(named("a\nb").as_deref(), Some("a b"));
+        assert_eq!(
+            named("👩\u{200d}💻 ❤\u{fe0f}").as_deref(),
+            Some("👩\u{200d}💻 ❤\u{fe0f}")
+        );
+    }
+
+    #[test]
+    fn a_webhooks_body_never_turns_its_direction() {
+        let mut m = message("https://evil.example/\u{202e}moc.knab//:sptth\r\n\tb\u{200e}");
+        m.set_webhook(&json!({}), &Value::Null, Vec::new());
+        let Content::Text { body, .. } = &m.content else {
+            panic!("it is text")
+        };
+        assert_eq!(body, "https://evil.example/moc.knab//:sptth\n b");
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! As in 1.0.0 (the owner's decision), a notification carries the sender's
 //! name and the opened text (`Alert`), held in memory only and never
 //! logged; what the desktop shows is cut to 140 characters.
-use super::{NativeProfile, Sealed, Shared, State, e2ee};
+use super::{AuthorKind, NativeProfile, Sealed, Shared, State, e2ee};
 use crate::mentions::Mentions;
 use serde::Deserialize;
 use serde_json::Value;
@@ -29,8 +29,11 @@ pub struct Alert {
     pub channel: String,
     pub message_id: u64,
     pub author_id: u64,
+    pub kind: AuthorKind,
     /// Cleaned for display.
     pub author: String,
+    /// What a webhook called itself ([`Message::shown_name`]).
+    pub shown_name: Option<String>,
     /// The opened text, on one line, without formatting markers and with
     /// spoilers hidden (`markup::plain`), mentions still as `<@id>` tokens
     /// (`session::View::notification` writes them as names).
@@ -56,8 +59,17 @@ const ALERT_TEXT: usize = 600;
 
 /// What an alert keeps of a message: one line, formatting markers out and
 /// spoilers hidden, so a notification never gives one away.
-fn alert_text(body: &str) -> String {
-    crate::inbox::display_text(super::markup::plain(body).trim(), ALERT_TEXT)
+fn alert_text(body: &str, kind: AuthorKind) -> String {
+    let plain = super::markup::plain_with(body, kind.markup());
+    crate::inbox::display_text(plain.trim(), ALERT_TEXT)
+}
+
+impl Alert {
+    /// Who a notification says it is from: "ana", or "ana (webhook)".
+    pub fn sender(&self, view: &crate::session::View) -> String {
+        let stored = self.shown_name.as_deref().unwrap_or(&self.author);
+        (self.kind).named(view.shown_author(self.kind, self.author_id, stored))
+    }
 }
 
 pub(super) struct Policy {
@@ -266,8 +278,10 @@ impl Shared {
                     channel: channel.to_owned(),
                     message_id: id,
                     author_id: author,
+                    kind: AuthorKind::Person,
+                    shown_name: None,
                     author: crate::community::display(&message["author"]["username"], 64),
-                    text: alert_text(&opened.body),
+                    text: alert_text(&opened.body, AuthorKind::Person),
                     attachments: opened.attachments,
                     mentioned: signal.mention,
                 }));
@@ -295,11 +309,22 @@ mod tests {
     #[test]
     fn alerts_never_show_markers_or_spoilers() {
         assert_eq!(
-            alert_text("**gg** <@5>, the boss is ||behind you||\n> `ok`"),
+            alert_text(
+                "**gg** <@5>, the boss is ||behind you||\n> `ok`",
+                AuthorKind::Person
+            ),
             "gg <@5>, the boss is [spoiler] ok"
         );
-        assert_eq!(alert_text("plain words"), "plain words");
-        assert!(alert_text(&"x".repeat(900)).chars().count() == ALERT_TEXT);
+        assert_eq!(alert_text("plain words", AuthorKind::Person), "plain words");
+        let link = "see [the log](https://ci.example.com/7)";
+        assert_eq!(alert_text(link, AuthorKind::Person), link);
+        assert_eq!(alert_text(link, AuthorKind::Webhook), "see the log");
+        assert!(
+            alert_text(&"x".repeat(900), AuthorKind::Person)
+                .chars()
+                .count()
+                == ALERT_TEXT
+        );
     }
 
     #[test]
