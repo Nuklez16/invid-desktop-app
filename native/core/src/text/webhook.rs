@@ -4,20 +4,31 @@
 //! What a program outside posts reaches the server in plain text, so the
 //! server seals it with the channel's own text key, and signs it with a
 //! device of its own. That device is given the text keys of the channels
-//! that have a webhook, and nothing else: it is never in the device list,
-//! never signs a commit that is taken, and gets no thread's, voice group's,
-//! whisper's or poke's key. [`Webhooks`] is the one place that says when it
-//! gets one; [`open`] the one that reads what it sealed.
-use super::{AuthorKind, Content, Message, PictureSlot, Shared, State, embed};
+//! the server lists as having a webhook. The app can't know that they do, so
+//! a server can list any channel and read it, at the price of a notice in
+//! its header and a line in the Server log. What the app sees to itself: the
+//! device never gets a thread's, voice group's, whisper's or poke's key, or
+//! one more than a day old, or one without a lasting note of it; it is never
+//! in the device list and never signs a commit that is taken. [`Webhooks`]
+//! is the one place that says when it gets one; [`open`] the one that reads
+//! what it sealed.
+use super::{
+    AuthorKind, Content, Message, PictureSlot, ROTATE_MS, Shared, State, blocking, embed, now_ms,
+};
 use crate::{
     device::Bundle,
     e2ee::{self, Invalid, Sealed},
     pins::WebhookPin,
+    sidebar::Row,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::HashSet, sync::Arc, time::Duration};
-use zeroize::Zeroize;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
+use zeroize::{Zeroize, Zeroizing};
 
 /// The server feature, and the capability this app declares for it: it wraps
 /// text keys for the webhook device, so the server asks it for them first.
@@ -33,20 +44,74 @@ const SEALED_MAX: usize = 12_288;
 /// How long the app that made a webhook waits to hear of it.
 const TOLD: Duration = Duration::from_secs(10);
 
+/// What is kept about webhooks lies here, after an account's slot and beside
+/// its epochs: `given\0channel` with the epoch, `listed\0channel` with "1" or
+/// nothing, and `thread\0id`.
+pub(super) const KEPT: &str = "webhook\0";
+
+/// What was kept about webhooks for an account on a server.
+#[derive(Debug, Default)]
+pub(crate) struct Kept {
+    given: HashMap<String, u64>,
+    listed: HashSet<String>,
+    threads: HashSet<String>,
+}
+
+impl<'a> FromIterator<(&'a str, &'a str)> for Kept {
+    fn from_iter<T: IntoIterator<Item = (&'a str, &'a str)>>(slots: T) -> Self {
+        let mut kept = Self::default();
+        for (slot, value) in slots {
+            match slot.split_once('\0') {
+                Some(("given", id)) => {
+                    // One that can't be read was given all the same.
+                    let epoch = value.parse().unwrap_or(USER);
+                    kept.given.insert(id.to_owned(), epoch);
+                }
+                Some(("listed", id)) if !value.is_empty() => {
+                    kept.listed.insert(id.to_owned());
+                }
+                Some(("thread", id)) => {
+                    kept.threads.insert(id.to_owned());
+                }
+                _ => {}
+            }
+        }
+        kept
+    }
+}
+
 /// The server's webhook device and the channels it is for.
 #[derive(Default)]
 pub(super) struct Webhooks {
     pin: WebhookPin,
     /// Listed as having a webhook, among those this person can view.
     channels: HashSet<String>,
-    /// The server's own channel list, which has no threads: only one of these
-    /// can have a webhook here, also when its thread wasn't met yet.
+    /// The text and voice channels of the server's channel list, once it was
+    /// read and found whole. Only one of these can have a webhook here.
     rooms: HashSet<String>,
-    /// Threads met so far. They have keys of their own, which the device
-    /// never gets, whatever the server lists.
+    /// The `webhooks` event came on this connection.
+    told: bool,
+    /// Those of `rooms` with a webhook when last looked, kept so that the
+    /// next connection knows which are new.
+    listed: HashSet<String>,
+    /// New ones, for the Server log.
+    new: Vec<String>,
+    /// Threads met so far, now or before. They have keys of their own, which
+    /// the device never gets, whatever the server lists.
     threads: HashSet<String>,
+    /// The newest epoch of each channel the device was given, by this app or
+    /// by another whose commit says so.
+    given: HashMap<String, u64>,
+    /// To be kept: slots after [`KEPT`], and their values.
+    unsaved: Vec<(String, String)>,
     /// The device is also a person's or the history device: used for nothing.
     shared: bool,
+}
+
+/// The server numbers its threads `th_…` and its channels `ch_…`: `random_id`
+/// in the voice server's native/control/src/messages.rs and structure.rs.
+fn is_thread(id: &str) -> bool {
+    id.starts_with("th_")
 }
 
 fn twin(a: &Bundle, b: &Bundle) -> bool {
@@ -54,6 +119,15 @@ fn twin(a: &Bundle, b: &Bundle) -> bool {
 }
 
 impl Webhooks {
+    pub(super) fn new(kept: Kept) -> Self {
+        Self {
+            given: kept.given,
+            listed: kept.listed,
+            threads: kept.threads,
+            ..Default::default()
+        }
+    }
+
     /// The device messages are checked against: the one pinned here.
     fn signer(&self) -> Option<&Bundle> {
         self.pin.device.as_ref().filter(|_| !self.shared)
@@ -64,6 +138,7 @@ impl Webhooks {
         self.channels.contains(channel)
             && self.rooms.contains(channel)
             && !self.threads.contains(channel)
+            && !is_thread(channel)
     }
 
     /// The device, where it may be given `channel`'s text key now.
@@ -84,14 +159,62 @@ impl Webhooks {
         self.pin.changed
     }
 
-    pub(super) fn rooms(&mut self, channels: &Value) {
-        self.rooms = (channels.as_array().into_iter().flatten())
-            .filter_map(|c| c["id"].as_str().map(str::to_owned))
+    /// Notes which channels have a webhook now, and which of them are new.
+    /// A connection knows nothing of it until it is told.
+    fn settle(&mut self) {
+        if !self.told {
+            return;
+        }
+        let now: HashSet<String> = (self.channels.iter())
+            .filter(|id| self.posts_in(id))
+            .cloned()
             .collect();
+        let mut new: Vec<String> = now.difference(&self.listed).cloned().collect();
+        new.sort();
+        for id in &new {
+            self.unsaved.push((format!("listed\0{id}"), "1".into()));
+        }
+        for id in self.listed.difference(&now) {
+            self.unsaved.push((format!("listed\0{id}"), String::new()));
+        }
+        self.new.append(&mut new);
+        self.listed = now;
     }
 
+    /// A thread was met. One the server numbers as such needs no note.
     pub(super) fn thread(&mut self, id: &str) {
-        self.threads.insert(id.to_owned());
+        if !is_thread(id) && self.threads.insert(id.to_owned()) {
+            self.unsaved.push((format!("thread\0{id}"), String::new()));
+            self.settle();
+        }
+    }
+
+    /// The thread `message` started, if it did.
+    pub(super) fn learn(&mut self, message: &Value) {
+        if let Some(id) = message["thread"]["id"].as_str() {
+            self.thread(id);
+        }
+    }
+
+    /// The device was, or is about to be, given this key.
+    /// Says whether that is news.
+    pub(super) fn give(&mut self, channel: &str, epoch: u64) -> bool {
+        let newest = self.given.entry(channel.to_owned()).or_default();
+        let news = epoch > *newest;
+        if news {
+            *newest = epoch;
+            self.unsaved
+                .push((format!("given\0{channel}"), epoch.to_string()));
+        }
+        news
+    }
+
+    /// Looks for the device in the signed list of a commit's receivers: the
+    /// one the server presents, also if it isn't the one pinned here.
+    pub(super) fn named(&mut self, channel: &str, epoch: u64, pairs: &[(String, String)]) -> bool {
+        let shown = self.pin.shown.as_deref();
+        (pairs.iter()).any(|(d, _)| self.is_id(d) || Some(d.as_str()) == shown)
+            && self.give(channel, epoch)
     }
 }
 
@@ -113,23 +236,42 @@ impl State {
         self.webhooks.recipient(channel).cloned()
     }
 
-    /// The webhook device, for text key `epoch` of `channel`: the newest one
-    /// only. It has no business with what was said before the webhook came,
-    /// so an older one is refused, whoever asks.
-    pub(super) fn webhook_need(&self, channel: &str, epoch: u64) -> Option<Bundle> {
-        let newest = (self.secrets.keys())
+    /// The newest text key of `channel` known here, 0 for none: the server's
+    /// word for it, or one this computer has kept.
+    fn newest(&self, channel: &str) -> u64 {
+        (self.secrets.keys())
             .filter(|(c, _)| c == channel)
             .map(|(_, e)| *e)
             .chain(self.latest.get(channel).copied())
-            .max();
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Whether a text key was made within the last day, as whoever made it
+    /// or gave it to this device signed. Unknown is no.
+    fn recent(&self, channel: &str, epoch: u64) -> bool {
+        (self.born.get(&(channel.to_owned(), epoch)))
+            .is_some_and(|at| now_ms().saturating_sub(*at) <= ROTATE_MS)
+    }
+
+    /// The webhook device, for text key `epoch` of `channel`: the newest one
+    /// only, and no older than a day. It has no business with what was said
+    /// before the webhook came, so another is refused, whoever asks.
+    pub(super) fn webhook_need(&self, channel: &str, epoch: u64) -> Option<Bundle> {
         self.webhook_recipient(channel)
-            .filter(|_| newest == Some(epoch))
+            .filter(|_| self.newest(channel) == epoch && self.recent(channel, epoch))
+    }
+
+    /// The server holds the key `channel` is written with now, though it
+    /// lists no webhook there.
+    pub(super) fn lingers(&self, channel: &str) -> bool {
+        !self.webhooks.posts_in(channel)
+            && (self.webhooks.given.get(channel)).is_some_and(|e| *e >= self.newest(channel))
     }
 
     /// Any text key of `channel` is known here: it isn't without one.
     fn has_epoch(&self, channel: &str) -> bool {
-        self.latest.get(channel).is_some_and(|n| *n > 0)
-            || self.secrets.keys().any(|(c, _)| c == channel)
+        self.newest(channel) > 0
     }
 }
 
@@ -363,6 +505,8 @@ impl super::Text {
             let mut state = self.shared.lock();
             let old = std::mem::replace(&mut state.webhooks.channels, listed);
             state.webhooks.pin = pin;
+            state.webhooks.told = true;
+            state.webhooks.settle();
             state.part_devices();
             self.shared.relisted(&mut state);
             (state.webhooks.channels.iter())
@@ -370,8 +514,7 @@ impl super::Text {
                 .cloned()
                 .collect()
         };
-        self.shared.changed();
-        self.shared.publish();
+        self.settled();
         if !fresh.is_empty() {
             // Whoever made the webhook makes the key. This is for when that
             // app can't, so everyone else waits, each a while of their own.
@@ -385,6 +528,40 @@ impl super::Text {
                 }
             });
         }
+    }
+
+    fn settled(&mut self) {
+        self.shared.changed();
+        self.shared.publish();
+        let shared = self.shared.clone();
+        self.spawn(async move {
+            shared.keep().await;
+        });
+    }
+
+    /// The server's channels, from a list that was read and found whole.
+    pub(crate) fn rooms(&mut self, rows: &[Row]) {
+        {
+            let mut state = self.shared.lock();
+            let rooms = (rows.iter())
+                .filter_map(|row| match row {
+                    Row::Text { id, .. } | Row::Voice { id, .. } => Some(id.clone()),
+                    Row::Category { .. } => None,
+                })
+                .collect();
+            if state.webhooks.rooms == rooms {
+                return;
+            }
+            state.webhooks.rooms = rooms;
+            state.webhooks.settle();
+            self.shared.relisted(&mut state);
+        }
+        self.settled();
+    }
+
+    /// Channels listed as having a webhook since this was last asked.
+    pub(crate) fn listed(&self) -> Vec<String> {
+        std::mem::take(&mut self.shared.lock().webhooks.new)
     }
 
     /// This person made a webhook in `channel` or moved one there. Where
@@ -418,6 +595,61 @@ impl Shared {
         self.retry_webhooks(state);
     }
 
+    /// Keeps what was noted about webhooks on this computer. False if it
+    /// couldn't be, which the next call tries again.
+    pub(super) async fn keep(&self) -> bool {
+        let Some(profile) = self.profile.clone() else {
+            return true;
+        };
+        let _one = self.keeping.lock().await;
+        let unsaved = std::mem::take(&mut self.lock().webhooks.unsaved);
+        if unsaved.is_empty() {
+            return true;
+        }
+        let changes = (unsaved.iter())
+            .map(|(slot, value)| {
+                let slot = format!("{}\0{KEPT}{slot}", self.slot);
+                (slot, Zeroizing::new(value.clone()))
+            })
+            .collect();
+        let saved = blocking(move || profile.save_epochs(changes)).await;
+        if matches!(saved, Ok(Ok(()))) {
+            return true;
+        }
+        let mut state = self.lock();
+        let later = std::mem::replace(&mut state.webhooks.unsaved, unsaved);
+        state.webhooks.unsaved.extend(later);
+        false
+    }
+
+    /// Whether the webhook device may get text key `epoch` of `channel`,
+    /// which the server asks for. Where that key is too old to give, this
+    /// device makes the next one instead: only writing would otherwise, and
+    /// where just webhooks post nobody writes.
+    pub(super) async fn webhook_ready(self: &Arc<Self>, channel: &str, epoch: u64) -> bool {
+        let asked = |s: &State| {
+            s.webhook_recipient(channel).is_some() && epoch > 0 && s.newest(channel) == epoch
+        };
+        if !asked(&self.lock()) {
+            return false;
+        }
+        // Its age may not be known yet on this connection.
+        if !self.lock().recent(channel, epoch) {
+            let _ = self.sync(channel, true).await;
+        }
+        let (asked, recent, may) = {
+            let state = self.lock();
+            let may = state.latest.get(channel) == Some(&epoch)
+                && state.access.may(channel, self.me, "text.send", true);
+            (asked(&state), state.recent(channel, epoch), may)
+        };
+        if asked && !recent && may {
+            let recipients = self.recipients(channel, false);
+            let _ = (self.new_epoch(channel, epoch + 1, recipients, true)).await;
+        }
+        asked && recent
+    }
+
     /// Makes text epoch 1 of a channel with a webhook, unless it has a key
     /// already or this person may not write there.
     async fn first_key(self: &Arc<Self>, channel: &str) {
@@ -437,7 +669,7 @@ impl Shared {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Setup, Text, TextView, files, page};
+    use super::super::{Setup, Text, TextView, files, page, search};
     use super::*;
     use crate::{
         e2ee::{Commit, DeviceKeys, Secret, tests::Raw},
@@ -486,17 +718,29 @@ mod tests {
         view: watch::Receiver<TextView>,
         hook: Raw,
         bundle: Bundle,
+        /// The colleague's device.
+        sam: Raw,
         sent: mpsc::Receiver<String>,
-        _text: mpsc::Receiver<String>,
+        texts: mpsc::Receiver<String>,
     }
 
     /// Someone with a colleague (6) who holds epochs 1 and 2 of channels
     /// "news" and "plain", where only the first has a webhook.
     fn bench() -> Bench {
+        let mut bench = started(Kept::default());
+        bench.rooms(&["news", "plain", "closed", "fresh"]);
+        bench.list(&["news"]);
+        bench
+    }
+
+    /// The same with what an earlier run kept, before the server said
+    /// anything of channels.
+    fn started(kept: Kept) -> Bench {
         let device = |user, n| Raw::generate(user, n);
         let (me, own) = device(ME, 1);
         let (hook, bundle) = device(USER, 3);
-        let devices: HashMap = [own.clone(), device(6, 2).1]
+        let (sam, sams) = device(6, 2);
+        let devices: HashMap = [own.clone(), sams]
             .into_iter()
             .map(|b| (b.device_id.clone(), b))
             .collect();
@@ -506,41 +750,61 @@ mod tests {
             pinned: devices.clone(),
             devices,
         };
-        let secrets = ["news", "plain", "thread"]
+        let secrets = ["news", "plain", "th_talk", "talk"]
             .iter()
             .flat_map(|c| [1, 2].map(|e| ((c.to_string(), e), Secret::new(SECRET))))
             .collect();
         let (control, sent) = mpsc::channel(64);
-        let (stream, _text) = mpsc::channel(64);
+        let (stream, texts) = mpsc::channel(64);
         let token = Zeroizing::new(String::new());
         let (mut text, view) = Text::start(Setup {
             media: files::Endpoint::new("127.0.0.1".into(), 1, [0; 32], token),
-            device: me.device.clone(),
+            keys: Arc::new(me),
             credential: Default::default(),
             me: ME,
             server: "s".into(),
             address: "127.0.0.1:1".into(),
             profile: None,
             trust,
-            secrets,
+            kept: super::super::Kept {
+                secrets,
+                webhooks: kept,
+            },
             control,
             text: stream,
         });
         text.hello(
             &json!({"roles":[{"id":"everyone","permissions":["channel.view","text.send"]}],
-            "members":[{"id":ME},{"id":6}],
-                "channels":[{"id":"news"},{"id":"plain"},{"id":"closed"},{"id":"fresh"}]}),
+            "members":[{"id":ME},{"id":6}]}),
         );
-        let mut bench = Bench {
+        {
+            let mut state = text.shared.lock();
+            for channel in ["news", "plain", "th_talk", "talk"] {
+                state.note(channel, 2, Some(now_ms()));
+            }
+        }
+        Bench {
             text,
             view,
             hook,
             bundle,
+            sam,
             sent,
-            _text,
-        };
-        bench.list(&["news"]);
-        bench
+            texts,
+        }
+    }
+
+    /// The channel list as the server sends it, read as the session does.
+    fn rows(channels: Value) -> Result<Vec<Row>, crate::session::Error> {
+        let grants: serde_json::Map<String, Value> = (channels.as_array().into_iter().flatten())
+            .filter_map(|c| Some((c["id"].as_str()?.to_owned(), json!(["channel.view"]))))
+            .collect();
+        let hello = json!({"channels":channels,"categories":[],"channelPermissions":grants});
+        crate::sidebar::snapshot(&hello, &[])
+    }
+
+    fn room(id: &str) -> Value {
+        json!({"id":id,"name":id,"kind":"text","position":0})
     }
 
     type HashMap = std::collections::HashMap<String, Bundle>;
@@ -549,9 +813,54 @@ mod tests {
         fn pin(&self) -> WebhookPin {
             WebhookPin {
                 device: Some(self.bundle.clone()),
+                shown: Some(self.bundle.device_id.clone()),
                 current: true,
                 changed: false,
             }
+        }
+        fn rooms(&mut self, ids: &[&str]) {
+            let channels = ids.iter().map(|id| room(id)).collect();
+            self.text.rooms(&rows(channels).unwrap());
+        }
+        /// What the next run of the app starts with.
+        fn kept(&self) -> Kept {
+            let state = self.text.shared.lock();
+            (state.webhooks.unsaved.iter())
+                .map(|(slot, value)| (slot.as_str(), value.as_str()))
+                .collect()
+        }
+        fn lingers(&self, channel: &str) -> bool {
+            self.text.shared.lock().lingers(channel)
+        }
+        /// The next request, which has to be an `op`.
+        async fn asked(&mut self, op: &str) -> Value {
+            let asked: Value = {
+                let next = tokio::time::timeout(Duration::from_secs(20), self.sent.recv());
+                serde_json::from_str(&next.await.expect(op).unwrap()).unwrap()
+            };
+            assert_eq!(asked["op"], op, "{asked}");
+            asked
+        }
+        fn answer(&mut self, asked: &Value, mut with: Value) {
+            with["re"] = asked["id"].clone();
+            assert!(self.text.reply(&with));
+        }
+        /// `e2ee.need` for the webhook device, handled in the background.
+        fn need(&self, channel: &str, epoch: u64) -> tokio::task::JoinHandle<()> {
+            let shared = self.text.shared.clone();
+            let event =
+                json!({"channelId":channel,"device":self.bundle.device_id,"epochs":[epoch]});
+            tokio::spawn(async move { shared.need(&event).await })
+        }
+        /// The secret of a commit for the webhook device, if it has one.
+        fn stolen(&self, commit: &Value) -> Option<[u8; 32]> {
+            let mut commit = commit.clone();
+            commit["wraps"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|w| w["device"] == self.bundle.device_id.as_str());
+            let commit = Commit::deserialize(&commit).unwrap();
+            commit.open(&self.hook).ok().map(|s| *s)
         }
         fn list(&mut self, channels: &[&str]) {
             self.text.webhooks(self.pin(), &json!(channels));
@@ -834,16 +1143,14 @@ mod tests {
         b.text.shared.lock().note("news", 3, None);
         assert!(!need(&b, "news", 2));
 
-        // A thread, whatever the server lists.
-        b.list(&["news", "thread"]);
-        assert!(!b.receivers("thread") && !need(&b, "thread", 2));
-        let rooms = json!([{"id":"news"},{"id":"plain"},{"id":"thread"}]);
-        b.text.event(json!({"event":"channels","channels":rooms}));
-        // One the server passes off as a channel, but met as a thread.
-        (b.text.shared.lock().webhooks).thread("thread");
+        // A thread the server passes off as a channel, though it was never
+        // met on this connection.
+        b.rooms(&["news", "plain", "th_talk"]);
+        b.list(&["news", "th_talk"]);
         assert!(b.receivers("news"));
-        assert!(!b.receivers("thread") && !need(&b, "thread", 2));
-        assert!(!b.text.shared.lock().webhooks.posts_in("thread"));
+        assert!(!b.receivers("th_talk") && !need(&b, "th_talk", 2));
+        assert!(!b.text.shared.lock().webhooks.posts_in("th_talk"));
+        assert_eq!(b.text.listed(), ["news"]);
 
         // The server presents another device: neither gets any.
         let changed = WebhookPin {
@@ -859,6 +1166,234 @@ mod tests {
         // No webhook there any more.
         b.list(&[]);
         assert!(!b.receivers("news"));
+    }
+
+    #[tokio::test]
+    async fn a_thread_met_before_is_never_taken_for_a_channel() {
+        // Whatever its number, met as a message's or in a list.
+        let b = bench();
+        b.open("news");
+        let mut message = post(&b.hook, 10, ("news", 1), json!({}));
+        message["thread"] = json!({"id":"talk","name":"Talk","count":1});
+        b.live(&message).await;
+        // The next run holds its keys, and hasn't met it.
+        let mut b = started(b.kept());
+        b.rooms(&["news", "talk"]);
+        b.list(&["news", "talk"]);
+        assert!(b.receivers("news") && !b.receivers("talk"));
+        assert!(b.text.shared.lock().webhook_need("talk", 2).is_none());
+        b.need("talk", 2).await.unwrap();
+        assert!(b.sent.try_recv().is_err());
+        assert!(!b.lingers("talk"));
+    }
+
+    #[tokio::test]
+    async fn a_channel_list_that_isnt_whole_gives_the_device_nothing() {
+        let mut b = bench();
+        // One without a name or kind, and one whose kind is a thread's.
+        for bad in [
+            json!([room("plain"), {"id":"x"}]),
+            json!([room("news"), {"id":"talk","name":"Talk","kind":"thread","position":0}]),
+        ] {
+            assert!(rows(bad.clone()).is_err());
+            // The record itself says nothing to the text side.
+            b.text.event(json!({"event":"channels","channels":bad}));
+        }
+        b.list(&["news", "talk"]);
+        assert!(!b.receivers("talk"));
+        let mut early = started(Kept::default());
+        early
+            .text
+            .event(json!({"event":"channels","channels":[room("news")]}));
+        early.list(&["news"]);
+        assert!(!early.receivers("news"));
+    }
+
+    #[tokio::test]
+    async fn a_channel_listed_for_a_moment_leaves_a_lasting_notice() {
+        let mut b = bench();
+        assert_eq!(b.text.listed(), ["news"]);
+        b.open("plain");
+        b.list(&["news", "plain"]);
+        // For the Server log, once.
+        assert_eq!(b.text.listed(), ["plain"]);
+        assert!(b.text.listed().is_empty());
+        assert!(!b.lingers("plain"));
+
+        let need = b.need("plain", 2);
+        let asked = b.asked("e2ee.commit").await;
+        assert_eq!(b.stolen(&asked["commit"]), Some(SECRET));
+        b.answer(&asked, json!({"ok":true}));
+        need.await.unwrap();
+        b.list(&["news"]);
+        // The header still tells, and does after a restart.
+        let view = b.view.borrow().clone();
+        assert!(!view.webhook_reads && view.webhook_still_reads);
+        assert_eq!(b.kept().given["plain"], 2);
+        let mut next = started(b.kept());
+        next.rooms(&["news", "plain"]);
+        next.list(&["news"]);
+        assert!(next.lingers("plain") && !next.lingers("news"));
+        // What was listed before is nothing new; what is listed again is.
+        assert!(next.text.listed().is_empty());
+        next.list(&["news", "plain"]);
+        assert_eq!(next.text.listed(), ["plain"]);
+
+        // Nothing more is written under that key.
+        b.text.shared.lock().synced.insert("plain".into());
+        let shared = b.text.shared.clone();
+        let sending = tokio::spawn(async move { shared.sending_epoch("plain").await });
+        let asked = b.asked("e2ee.commit").await;
+        assert_eq!(asked["commit"]["epoch"], 3);
+        assert_eq!(b.stolen(&asked["commit"]), None);
+        b.answer(&asked, json!({"ok":true,"created":true}));
+        assert_eq!(sending.await.unwrap().ok(), Some(3));
+        assert!(!b.lingers("plain") && !b.view.borrow().webhook_still_reads);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_sealed_where_the_servers_key_cant_be_replaced() {
+        let mut b = bench();
+        {
+            let mut state = b.text.shared.lock();
+            state.webhooks.give("plain", 2);
+            state.synced.insert("plain".into());
+        }
+        let shared = b.text.shared.clone();
+        let sending = tokio::spawn(async move { shared.sending_epoch("plain").await });
+        let asked = b.asked("e2ee.commit").await;
+        b.answer(&asked, json!({"ok":false,"error":"forbidden"}));
+        assert!(sending.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_key_another_member_gave_the_server_shows_too() {
+        let b = bench();
+        b.open("plain");
+        let own = b.text.shared.lock().trust.own.clone();
+        let own = b.text.shared.lock().trust.devices[&own].clone();
+        let commit = |to: &[&Bundle], epoch| {
+            let at = now_ms();
+            json!(Commit::create(&b.sam, e2ee::TEXT, "plain", epoch, &[4; 32], to, at).unwrap())
+        };
+        // As delivered here: without the others' wraps, whose hashes stay.
+        let mut whole = commit(&[&own, &b.bundle], 3);
+        (whole["wraps"].as_array_mut().unwrap()).retain(|w| w["device"] == own.device_id.as_str());
+        b.text.shared.accept(whole).await.map_err(|e| e.0).unwrap();
+        assert!(b.lingers("plain"));
+        assert!(b.view.borrow().webhook_still_reads);
+        // Until the next key, which leaves it out.
+        let next = commit(&[&own], 4);
+        b.text.shared.accept(next).await.map_err(|e| e.0).unwrap();
+        assert!(!b.lingers("plain"));
+        // Also a device that is presented but not the one pinned here.
+        let (_, other) = Raw::generate(USER, 9);
+        b.text.shared.lock().webhooks.pin.shown = Some(other.device_id.clone());
+        let named = commit(&[&own, &other], 5);
+        b.text.shared.accept(named).await.map_err(|e| e.0).unwrap();
+        assert!(b.lingers("plain"));
+    }
+
+    #[tokio::test]
+    async fn a_retry_without_the_device_has_another_secret() {
+        let mut b = bench();
+        let shared = b.text.shared.clone();
+        let to = shared.recipients("news", false);
+        let made = tokio::spawn(async move { shared.new_epoch("news", 3, to, true).await });
+        let mut seen = Vec::new();
+        for left in [true, true, false] {
+            // Refused for whom it is for, then for the device.
+            let asked = b.asked("e2ee.commit").await;
+            let secret = b.stolen(&asked["commit"]);
+            assert_eq!(secret.is_some(), left);
+            seen.extend(secret);
+            if left {
+                b.answer(&asked, json!({"ok":false,"error":"invalid"}));
+            } else {
+                b.answer(&asked, json!({"ok":true,"created":true}));
+            }
+        }
+        assert!(made.await.unwrap().is_ok());
+        let state = b.text.shared.lock();
+        let kept = *state.secrets[&("news".to_owned(), 3)];
+        assert!(seen[0] != seen[1] && !seen.contains(&kept));
+        assert!(!state.webhooks.given.contains_key("news"));
+    }
+
+    #[tokio::test]
+    async fn an_old_key_is_replaced_and_never_given() {
+        let mut b = bench();
+        // The newest here is 2, whatever the server says of 1.
+        b.need("news", 1).await.unwrap();
+        assert!(b.sent.try_recv().is_err());
+        let key = ("news".to_owned(), 2);
+        let old = now_ms() - ROTATE_MS - 60_000;
+        b.text.shared.lock().born.insert(key.clone(), old);
+        let need = b.need("news", 2);
+        let asked = b.asked("e2ee.keys").await;
+        b.answer(&asked, json!({"ok":true,"latest":2,"epochs":[]}));
+        // The next one goes to the device in its place.
+        let asked = b.asked("e2ee.commit").await;
+        assert_eq!(asked["commit"]["epoch"], 3);
+        assert!(b.stolen(&asked["commit"]).is_some_and(|s| s != SECRET));
+        b.answer(&asked, json!({"ok":true,"created":true}));
+        need.await.unwrap();
+        assert!(b.sent.try_recv().is_err());
+        assert_eq!(b.text.shared.lock().webhooks.given["news"], 3);
+        // One whose age nobody said is as old, and one that isn't the
+        // server's newest is nobody's to replace.
+        let mut b = bench();
+        b.text.shared.lock().born.remove(&key);
+        let need = b.need("news", 2);
+        let asked = b.asked("e2ee.keys").await;
+        b.answer(&asked, json!({"ok":true,"latest":5,"epochs":[]}));
+        need.await.unwrap();
+        assert!(b.sent.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn posts_that_wait_never_push_out_what_people_said() {
+        let b = bench();
+        let sealed = json!({"epoch":7,"device":"d","iv":"","ct":""});
+        let said = json!({"id":1,"channelId":"news","author":{"id":6,"username":"sam"},
+            "sealed":sealed});
+        b.live(&said).await;
+        for id in 2..80 {
+            b.live(&post(&b.hook, id, ("news", 7), json!({}))).await;
+        }
+        let waits = |b: &Bench, id| b.text.shared.lock().activity.waits(id);
+        assert!(waits(&b, 1) && waits(&b, 79) && !waits(&b, 2));
+        // Nor when another channel's key comes.
+        b.text.shared.hold("plain", 9, Secret::new(SECRET)).await;
+        assert!(waits(&b, 1) && waits(&b, 79));
+    }
+
+    #[tokio::test]
+    async fn search_finds_no_mention_in_a_webhooks_text() {
+        let mut b = bench();
+        b.text.shared.lock().synced.insert("news".into());
+        for (words, found) in [("done", 1), ("mentions:sam", 0)] {
+            let scope = search::Scope {
+                channels: vec![("news".into(), "News".into())],
+                users: [(6, "sam".to_owned())].into(),
+                accounts: Default::default(),
+                roles: Default::default(),
+            };
+            let run = b.text.shared.lock().search_run;
+            let searching = tokio::spawn(b.text.shared.clone().search(words.into(), scope, run));
+            for _ in 0..2 {
+                let asked = b.asked("threads.list").await;
+                b.answer(&asked, json!({"ok":true,"threads":[]}));
+            }
+            let asked = b.texts.recv().await.unwrap();
+            let asked: Value = serde_json::from_str(&asked).unwrap();
+            let said = json!({"body":"<@6> done"});
+            let page = [post(&b.hook, 10, ("news", 1), said)];
+            b.answer(&asked, json!({"ok":true,"hasBefore":false,"messages":page}));
+            searching.await.unwrap();
+            let results = b.text.shared.lock().search.results.len();
+            assert_eq!(results, found, "{words}");
+        }
     }
 
     #[tokio::test]
@@ -896,7 +1431,7 @@ mod tests {
                 );
             }
             // Not even to say that there is such an epoch.
-            assert_eq!(b.text.shared.lock().latest.get("news"), None);
+            assert_eq!(b.text.shared.lock().latest.get("news"), Some(&2));
         };
         accept(&b).await;
         // Nor where the server says it is a person's or the history device.

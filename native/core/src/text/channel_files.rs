@@ -1,9 +1,6 @@
 //! Channel file records use the history epoch's files key and a pinned device signature.
 use super::{B64, Fail, Result, Shared, Text, blocking, e2ee, fail, files};
-use crate::{
-    e2ee::DeviceKeys,
-    sidebar::{ChannelFile, FileTransfer},
-};
+use crate::sidebar::{ChannelFile, FileTransfer};
 use base64::Engine;
 use hyper::{Request, body::Bytes};
 use serde::{Deserialize, Serialize};

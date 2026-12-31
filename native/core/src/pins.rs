@@ -33,7 +33,10 @@ pub(crate) struct Pins {
 pub(crate) struct WebhookPin {
     /// The one pinned, which every webhook message is checked against.
     pub(crate) device: Option<Bundle>,
-    /// The server presents that one now, so it may be given keys.
+    /// The one the server presents, by its number, pinned here or not:
+    /// others may have pinned it, and give it keys.
+    pub(crate) shown: Option<String>,
+    /// The server presents the one pinned now, so it may be given keys.
     pub(crate) current: bool,
     /// The server presents another. It is never made for a second time, so
     /// nothing takes the pinned one's place.
@@ -241,6 +244,7 @@ impl Pins {
         let current = pinned.zip(shown.as_ref()).is_some_and(|(a, b)| same(a, b));
         let pin = WebhookPin {
             device: pinned.cloned(),
+            shown: shown.map(|b| b.device_id),
             current,
             changed: pinned.is_some() && !device.is_null() && !current,
         };

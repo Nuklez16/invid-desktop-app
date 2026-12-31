@@ -696,7 +696,8 @@ impl Shared {
                         .collect(),
                     created_at: line.created_at,
                     pinned: line.pinned,
-                    mentioned: if readable {
+                    // A webhook mentions nobody, whatever its text says.
+                    mentioned: if readable && line.kind != super::AuthorKind::Webhook {
                         let mut names = mentioned(&raw, &scope.users, &scope.roles);
                         names.extend(mentioned(&raw, &scope.accounts, &HashMap::new()));
                         names

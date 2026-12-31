@@ -139,6 +139,9 @@ struct Pending {
 #[derive(Default)]
 pub(super) struct Activity {
     pending: BTreeMap<u64, Pending>,
+    /// The same for what webhooks posted, apart from it: programs post fast,
+    /// and would push out what people said.
+    hooked: BTreeMap<u64, Pending>,
     unseen: HashMap<String, BTreeMap<u64, Signal>>,
     markers: HashMap<String, usize>,
     pub(super) badges: Arc<HashMap<String, Badge>>,
@@ -152,10 +155,18 @@ impl Activity {
             message: message.clone(),
             digest,
         };
-        self.pending.insert(id, pending);
-        while self.pending.len() > 32 {
-            self.pending.pop_first();
+        let queue = match webhook::sealed(message) {
+            true => &mut self.hooked,
+            false => &mut self.pending,
+        };
+        queue.insert(id, pending);
+        while queue.len() > 32 {
+            queue.pop_first();
         }
+    }
+    #[cfg(test)]
+    pub(super) fn waits(&self, id: u64) -> bool {
+        self.pending.contains_key(&id) || self.hooked.contains_key(&id)
     }
     /// Counts a verified message, and raises `alert` if it may notify.
     fn count(&mut self, channel: &str, signal: Signal, alert: Alert) {
@@ -213,6 +224,7 @@ impl Activity {
     }
     pub(super) fn deleted(&mut self, channel: &str, id: u64) {
         self.pending.remove(&id);
+        self.hooked.remove(&id);
         if let Some(rows) = self.unseen.get_mut(channel) {
             rows.remove(&id);
         }
@@ -350,24 +362,22 @@ impl Shared {
 
     /// Webhook messages that came before their channel was listed.
     pub(super) fn retry_webhooks(&self, state: &mut State) {
-        let waiting = std::mem::take(&mut state.activity.pending);
-        for (id, record) in waiting {
-            if webhook::sealed(&record.message) {
-                self.incoming(state, &record.channel, &record.message, record.digest);
-            } else {
-                state.activity.pending.insert(id, record);
-            }
+        for record in std::mem::take(&mut state.activity.hooked).into_values() {
+            self.incoming(state, &record.channel, &record.message, record.digest);
         }
     }
 
     pub(super) fn retry_incoming(&self, state: &mut State, channel: &str, epoch: u64) {
-        let waiting = std::mem::take(&mut state.activity.pending);
+        let mut waiting = std::mem::take(&mut state.activity.pending);
+        waiting.append(&mut state.activity.hooked);
         for (id, record) in waiting {
             if record.message["channelId"] == channel && record.message["sealed"]["epoch"] == epoch
             {
                 self.incoming(state, channel, &record.message, record.digest);
             } else {
-                state.activity.pending.insert(id, record);
+                state
+                    .activity
+                    .wait(id, &record.channel, &record.message, record.digest);
             }
         }
     }
