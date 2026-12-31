@@ -244,6 +244,21 @@ address opened through `Chat::ask_link`, never `cx.open_url`. An embed's
 title, author, field names and footer are drawn as they came; its
 description and field values have formatting.
 
+Bots: `voice-bots` (the tag in chat, replies and Members, commands that were
+sent, and a person's words that only look like one), `voice-bot-card` and
+`voice-bot-menu`, and `voice-bots-need-token` (the notice that a change ended
+some bots' tokens, over whatever page is open; `VoiceScreen::token_notice`).
+A bot's card is `profile_card::Person` with its `bot` set, and is never looked
+up. A server's own numbers for bots and webhooks start at 2^52.
+
+Slash commands (`voice::chat::command`): `voice-slash` (all, those of a bot
+that is offline dimmed), `voice-slash-filter`, `voice-slash-form` (each kind of
+option), `-wrong` (what is missing or can't be read), `-find` (someone to pick)
+and `-offline`. A message with `Message::command` is drawn from that record,
+never from its body, which a changed app can make say something else: use
+`command::plain(view, m)` wherever a message is put in words, and
+`command::editable(m)` before offering Edit.
+
 Server icons: `rail-icons` (icons and initials with every mark over them),
 `browse-icons`, `voice-bookmarks-icons`, and changing one in `server-icon`,
 `server-icon-empty`, `server-icon-chosen` and `server-icon-error`. A server's
@@ -266,6 +281,14 @@ Webhooks in Server settings (`voice::webhooks`): `server-settings-webhooks`
 `-made-off`, `-made-local` and `-made-owner` (the address, shown once, the last
 two of no use elsewhere), `-blocked` (opened at a channel this person can't
 write in), `-failed` (the list was refused), `-empty` and `-regenerate`. Open it at a channel with `VoiceScreen::open_webhooks(channel, …)`.
+
+Bots in Server settings (`voice::bots`), under the webhooks:
+`server-settings-bots` (one running, one that needs a new token, one never
+started), `-empty`, `-failed`, `-rename`, `-token` and `-token-shown` (the
+token, shown once, hidden and revealed) and `-renew` (New token's question);
+`server-settings-webhooks-bots` has both parts, opened at the bots with
+`VoiceScreen::open_bots`. A secret shown once is a `.secret()` field with
+`webhooks::reveal_button` beside it.
 
 Server passwords: `voice-connect-password` (the connect dialog asked for one,
 with saving it ticked), `voice-bookmarks-password` (one saved) and

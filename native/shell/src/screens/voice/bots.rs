@@ -1246,6 +1246,50 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_token_goes_with_its_connection_and_its_server(cx: &mut TestAppContext) {
+        let (screen, editor, cx) = open("server-settings-bots", cx);
+        let gone = |editor: &Entity<BotEditor>, cx: &mut VisualTestContext| {
+            editor.read_with(cx, |e, cx| {
+                e.made.is_none() && e.token.read(cx).value().is_empty()
+            })
+        };
+        create(&editor, cx);
+        let number = last(&screen, cx);
+        made(&screen, number, cx);
+        assert!(!gone(&editor, cx));
+        // Reconnecting keeps the view, without a token on its way.
+        screen.update(cx, |s, cx| {
+            s.session.update(cx, |s, cx| {
+                let view = s.fixture_view(COMMS).unwrap();
+                let bot = view.community.bots.as_ref().unwrap()[0].clone();
+                let token = Token::new(TOKEN).unwrap();
+                view.community.made_bot = Some((number + 1, Made { bot, token }));
+                s.apply(COMMS, Some(Update::Reconnecting(1)), cx);
+            })
+        });
+        cx.run_until_parked();
+        assert!(!held(&screen, cx) && gone(&editor, cx));
+        // Another server on screen.
+        update(&screen, cx, |_| {});
+        let editor = screen.update_in(cx, |s, window, cx| {
+            s.open_bots(window, cx);
+            s.server_settings.as_ref().unwrap().bots.clone().unwrap()
+        });
+        create(&editor, cx);
+        let number = last(&screen, cx);
+        made(&screen, number, cx);
+        assert!(!gone(&editor, cx));
+        screen.update(cx, |s, cx| {
+            s.session.update(cx, |s, cx| {
+                let other = (s.saved.iter().map(|s| s.address.clone())).find(|a| a != COMMS);
+                s.view_server(&other.expect("another server"), cx);
+            })
+        });
+        cx.run_until_parked();
+        assert!(gone(&editor, cx));
+    }
+
+    #[gpui::test]
     fn a_new_token_is_asked_about_and_can_take_the_devices(cx: &mut TestAppContext) {
         let (screen, editor, cx) = open("server-settings-bots", cx);
         let bot = editor.read_with(cx, |e, cx| {

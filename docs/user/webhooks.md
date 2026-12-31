@@ -8,7 +8,7 @@ It needs Voice Server 1.13.0 or later; on an older one the app doesn't offer web
 
 1. Open **Server settings** and choose **Integrations**, or right-click a text or voice channel and choose **Webhooks**, which picks that channel for you.
 2. Type a name, such as "Deploys", and choose the channel. Messages show under this name unless the program gives another.
-3. Press **Create webhook**, then **Copy**.
+3. Press **Create webhook**, then **Copy**. The address is hidden until you choose the eye beside it, in case someone can see your screen.
 4. Paste the address where the other program asks for a webhook URL. If it offers several kinds, choose Discord.
 
 The address is shown only once, because the server doesn't keep it: it goes when you press **Done**, open another section, close the page or open it again, go to another server, or lose the connection, even if the app reconnects by itself. If you copied it, it stays in your clipboard until you copy something else. Anyone who has it can post in the channel, so keep it as safe as a password. If you lose it, or someone has it who shouldn't, press **New address** beside the webhook. The old address stops working at once.

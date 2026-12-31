@@ -32,7 +32,10 @@ For people with **Create invites** or **Manage the server**, if they have Server
 
 ## Integrations
 
-For people with **Manage webhooks**, if the server has webhooks. Make addresses that other programs can post messages to, and change or delete the ones made: see [Webhooks](webhooks.md).
+Other programs that work with the server. The section shows if you may manage at least one of the two parts.
+
+- **Webhooks**, for people with **Manage webhooks**: make addresses that other programs can post messages to, and change or delete the ones made. See [Webhooks](webhooks.md).
+- **Bots**, for people with **Manage the server**, on Voice Server 1.14.0 or later: make bots, give them new tokens, remove their devices and delete them. See [Bots and their commands](bot-commands.md).
 
 ## Bans
 
