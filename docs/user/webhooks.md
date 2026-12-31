@@ -11,7 +11,7 @@ The voice server needs a version that has webhooks; on an older one the app does
 3. Press **Create webhook**, then **Copy**.
 4. Paste the address where the other program asks for a webhook URL. If it offers several kinds, choose Discord.
 
-The address is shown only once, because the server doesn't keep it. Anyone who has it can post in the channel, so keep it as safe as a password. If you lose it, or someone has it who shouldn't, press **New address** beside the webhook. The old address stops working at once.
+The address is shown only once, because the server doesn't keep it: it goes when you press **Done**, open another section or close the page. If you copied it, it stays in your clipboard until you copy something else. Anyone who has it can post in the channel, so keep it as safe as a password. If you lose it, or someone has it who shouldn't, press **New address** beside the webhook. The old address stops working at once.
 
 A channel can have 15 webhooks and a server 500.
 
@@ -19,7 +19,7 @@ A channel can have 15 webhooks and a server 500.
 
 Webhooks use a port of their own, the integrations port, which is off until whoever runs the server turns it on in the web panel. Until then the app makes the webhook but has no address to show. Once the port is on, press **New address** to get one.
 
-The address uses the server's public address if its owner has set one, and otherwise the address you're connected with. If that only works on your own network, the app says so: programs elsewhere can't post to it.
+The address uses the server's public address if its owner has set one, and otherwise the address you're connected with. If that address only works on the server's own network, whichever of the two it is, the app says so: programs elsewhere can't post to it.
 
 A server that makes its own certificate is refused by most services, GitHub among them. They need one from a public authority, such as Let's Encrypt.
 

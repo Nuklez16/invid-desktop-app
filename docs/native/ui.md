@@ -75,7 +75,7 @@ Call `ui::init(cx)` once, after `Application::with_assets(Assets)`.
 | `spelling::attach(&field, cx)` | checks the spelling in a `TextField` of prose: underlines, suggestions, Add to dictionary and Ignore, following the one Check spelling switch. Every box shares one speller, loaded once off the UI thread. Never attach it to names, passwords, searches or addresses |
 | `Switch`, `Checkbox` | `::new(id, checked, label).on_change(\|bool, w, cx\|)` |
 | `Slider::new(id, value, min, max)` | `.step`, `.label`, `.on_change(\|f32, ..\|)`; drag, click and keys |
-| `Select::new(id, options, selected)` | a dropdown list in a popover |
+| `Select::new(id, options, selected)` | a dropdown list in a popover; `.unset(words)` shows words in place of a selection |
 | `Segmented::new(id, options, selected)` | `.compact()` for the share popover's size |
 | `chips_box(focused)` with `Chip` | the New message recipient box; put a `Bare` field inside |
 | `Tag::new(text)`, `Tag::for_author(kind)` | the pill beside a name that isn't a person's: WEBHOOK, BOT. `for_author` gives none for a person. It isn't read out: name the author with `tag::spoken(name, kind)` ("Deploys, webhook") in the label |
@@ -258,8 +258,9 @@ section is `server_settings::sections(view)`. A name colour is chosen with
 Webhooks in Server settings (`voice::webhooks`): `server-settings-webhooks`
 (several, one waiting for its key), `-off` (a server that takes no posts),
 `-channel` (opened from a channel's menu, which is `-menu`), `-edit`, `-made`,
-`-made-off` and `-made-local` (the address, shown once), `-empty` and
-`-regenerate`. Open it at a channel with `VoiceScreen::open_webhooks(channel, …)`.
+`-made-off`, `-made-local` and `-made-owner` (the address, shown once, the last
+two of no use elsewhere), `-blocked` (opened at a channel this person can't
+write in), `-failed` (the list was refused), `-empty` and `-regenerate`. Open it at a channel with `VoiceScreen::open_webhooks(channel, …)`.
 
 Server passwords: `voice-connect-password` (the connect dialog asked for one,
 with saving it ticked), `voice-bookmarks-password` (one saved) and
