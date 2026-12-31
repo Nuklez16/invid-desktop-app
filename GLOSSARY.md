@@ -88,6 +88,22 @@ _Avoid_: Hidden text, blur
 A card under a channel message that has a link: the linked page's site, title, a few lines of its description and its picture. The sender's app makes it as they type, fetching the page itself, and it goes sealed with the message, so the people who read the message never contact the linked site. The sender can send without it, or remove it later; anyone can turn **Link previews** off in Settings, which also hides other people's. On a link a provider's player can play, it has **Play**, which plays it there in the **Personal player**; only pressing that contacts the site. Needs the `link.preview` **Feature** to send one.
 _Avoid_: Embed, unfurl, link card
 
+**Webhook**:
+A secret address on a **Voice server** that an outside service, such as GitHub or Grafana, posts to, so that its messages appear in one **Channel**'s chat. It belongs to that channel. It isn't a person: it can't read anything, has no profile, and isn't among the **Members**. Each message may give itself another name and picture, so one webhook can show under several names. Needs the `webhook` **Feature**.
+_Avoid_: Integration (the part of **Server settings** they are made in), hook, bot (that reads and answers)
+
+**Bot**:
+A program that takes part in one **Voice server** as a member of its own, reading and posting messages with keys it holds itself. Made for that server by someone who may manage it. Unlike a **Webhook** it can read the channels its roles let it view.
+_Avoid_: App, integration, user, robot
+
+**Embed**:
+The card a **Webhook**'s or **Bot**'s message carries: a coloured bar, an author, a title, a description, fields, pictures and a footer, written by whoever posts it, as Discord's embeds are. A message has up to ten. A person's message never has one: the card under a link they send is a **Link preview**, and a provider's player in a message is the **Personal player**.
+_Avoid_: Link preview, attachment, rich message
+
+**Tag**:
+The small label in capitals beside a name that says it isn't a person's: WEBHOOK or BOT. The app sets it from who really wrote the message, so nobody can give it to themselves or leave it off.
+_Avoid_: Badge (that is a count), role, flair
+
 **Unread line**:
 The accent line labelled New above the first message in a **Channel**'s chat that the person hadn't read when they opened it, never above their own. It stays where it was drawn as they read on, and goes when they leave the channel, send a message there, mark it read or press Escape; a reconnect never brings it back.
 _Avoid_: New line, new messages bar, read marker (that is the server's record of how far each person has read)

@@ -78,6 +78,7 @@ Call `ui::init(cx)` once, after `Application::with_assets(Assets)`.
 | `Select::new(id, options, selected)` | a dropdown list in a popover |
 | `Segmented::new(id, options, selected)` | `.compact()` for the share popover's size |
 | `chips_box(focused)` with `Chip` | the New message recipient box; put a `Bare` field inside |
+| `Tag::new(text)`, `Tag::for_author(kind)` | the pill beside a name that isn't a person's: WEBHOOK, BOT. `for_author` gives none for a person. It isn't read out: name the author with `tag::spoken(name, kind)` ("Deploys, webhook") in the label |
 | `Avatar::new(name)` | `.picture(src)`, `.size`, `.round(true)`, `.icon(name)`, `.presence(Some(Presence::Online))`, `.surface(colour under the dot)` |
 | `Count::new(n)`, `ToolBadge::new(n)`, `RailBadge(n)` | pill counts; the corner badge on a title bar tool and on a rail button |
 | `tooltip(text)` | for `.tooltip(..)` on any stateful element |
@@ -225,6 +226,18 @@ code in more languages, one block pointed at so that its copy button and the
 raised toolbar show. `voice-composer-formatting` is the message box with a
 draft that has every kind, and `voice-composer-formatting-off` the same draft
 with the setting off.
+
+Webhooks: `voice-webhook` (the tag beside a name, a reply to one, a masked
+link and the same marks in a person's message), `voice-webhook-embed` and
+`voice-webhook-fields` (embed cards, one with a picture that wasn't
+delivered), `voice-webhook-names` (one webhook posting under several names),
+`voice-webhook-link` (the question before a masked link opens) and
+`voice-webhook-pins`. A message's author is always named with
+`View::message_author`, its text read with `lines::formatted_with(body,
+m.kind.markup(), …)` or `Message::plain`, and a link whose text hides its
+address opened through `Chat::ask_link`, never `cx.open_url`. An embed's
+title, author, field names and footer are drawn as they came; its
+description and field values have formatting.
 
 Server icons: `rail-icons` (icons and initials with every mark over them),
 `browse-icons`, `voice-bookmarks-icons`, and changing one in `server-icon`,
