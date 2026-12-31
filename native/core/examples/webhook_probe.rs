@@ -1,13 +1,15 @@
 //! Integration fixture for webhook messages against the sibling server: the
 //! server's webhook device is given the text keys of the channels with a
-//! webhook, what is posted to the address Integrations shows and it seals is opened and verified by another member, a
-//! channel nobody wrote in gets its first key by itself, and messages
-//! changed in the server's database are refused.
+//! webhook, what is posted to the address Integrations shows and it seals is
+//! opened and verified by another member, with its pictures, a channel nobody
+//! wrote in gets its first key by itself, and messages changed in the server's
+//! database are refused.
 mod kit;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use invid_core::{
     community::Request,
     session::{Error, Update, View},
-    text::{AuthorKind, Content, Message},
+    text::{AuthorKind, Content, Message, embed::picture_index},
     voice::Command,
     webhook::{Made, Webhook},
 };
@@ -76,6 +78,59 @@ fn address(peer: &Peer, made: &Made) -> String {
     address.to_string()
 }
 
+/// Fetches the pictures of the post that has some as the chat does. `originals`
+/// are the avatar and the image as the host has them.
+async fn pictures(reader: &mut Peer, news: &str, originals: &str) -> Result<(), Error> {
+    let found = |v: &View| {
+        (webhooks(v, news).into_iter())
+            .find(|m| says(m, "pictures"))
+            .cloned()
+    };
+    reader
+        .until("the pictures", 30, |v| found(v).is_some())
+        .await?;
+    let m = found(&reader.view).expect("the pictures");
+    let [whole, damaged] = &m.embeds[..] else {
+        panic!("two embeds");
+    };
+    // One that redirects isn't followed, and leaves its address alone.
+    let moved = whole.thumbnail.as_ref().expect("a thumbnail");
+    assert!(moved.slot.is_none() && moved.url.is_some());
+    let slot = |e: &invid_core::text::Embed| e.image.as_ref().and_then(|p| p.slot);
+    let shown = [m.shown_picture, slot(whole)];
+    for (n, original) in shown.into_iter().zip(originals.split(' ')) {
+        let n = n.expect("a picture");
+        let (command, reply) = Command::media(news.into(), m.id, picture_index(n));
+        reader.feed.voice(command);
+        let media = reply.await.expect("an answer").expect("a picture");
+        assert!(
+            B64.encode(media.bytes.as_slice()) == original,
+            "other bytes"
+        );
+        assert_eq!(media.mime, m.pictures[n].mime);
+        invid_core::avatars::picture(&media.bytes).expect("a picture that decodes");
+    }
+    // Saved as the viewer saves it.
+    let n = slot(whole).expect("the image");
+    let folder = tempfile::tempdir().expect("a folder");
+    let path = folder.path().join(m.pictures[n].file_name());
+    let save = Command::SaveAttachment(news.into(), m.id, picture_index(n), path.clone());
+    reader.feed.voice(save);
+    reader
+        .until("the saved picture", 20, |_| path.exists())
+        .await?;
+    let saved = B64.encode(std::fs::read(&path).expect("the saved picture"));
+    assert_eq!(Some(saved.as_str()), originals.split(' ').nth(1));
+    // It came as it was signed, and isn't a picture.
+    let n = slot(damaged).expect("the damaged picture");
+    assert!(m.pictures[n].id.is_some());
+    let (command, reply) = Command::media(news.into(), m.id, picture_index(n));
+    reader.feed.voice(command);
+    let refused = reply.await.expect("an answer").expect_err("no picture");
+    assert_eq!(refused, "This picture cannot be shown.");
+    Ok(())
+}
+
 async fn run(fixture: Fixture) -> Result<(), Error> {
     let [news, fresh, plain] = &fixture.texts[..] else {
         return Err(Error::Invalid);
@@ -139,6 +194,18 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     assert!(!reader.view.text.webhook_key_changed);
     println!("Opened");
 
+    please("Give the server an address").await;
+    println!("Post pictures");
+    let originals = kit::answer().await;
+    pictures(&mut reader, news, &originals).await?;
+    println!("Pictured");
+    please("Take the address away").await;
+    maker
+        .until("the address it was reached at", 20, |v| {
+            (v.community.invite_address()).is_some_and(|a| a.host == "127.0.0.1")
+        })
+        .await?;
+
     // Nobody ever wrote here, so nobody made a key until now.
     open(&mut reader, fresh).await?;
     let gone = create(&mut maker, 2, fresh).await?;
@@ -200,7 +267,7 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     .await?;
     let all = webhooks(&late.view, news);
     // Changed text, another device's name on it, and one posted twice.
-    assert_eq!(all.len(), 4);
+    assert_eq!(all.len(), 5);
     let refused = (all.iter()).filter(|m| m.content == Content::Unreadable);
     assert_eq!(refused.count(), 3);
     assert!((all.iter()).all(|m| m.content != Content::Unreadable || m.embeds.is_empty()));

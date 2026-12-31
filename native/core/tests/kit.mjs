@@ -96,9 +96,10 @@ export async function oldApp({ peer, id, channel, port, cert, issuer, serverId, 
  * may say more after the step's own words, which the step is given.
  *
  * With `whole`, `program` is the server as people run it (invid-voice), with
- * its settings and its webhook port, in place of the staged one.
+ * its settings and its webhook port, in place of the staged one, with `env`
+ * added to its environment.
  */
-export async function run({ program, probe, permission, steps, clients = [11, 12], texts = [], whole = false }) {
+export async function run({ program, probe, permission, steps, clients = [11, 12], texts = [], whole = false, env = {} }) {
   const dir = mkdtempSync(join(tmpdir(), "invid-kit-"));
   const issuer = makeIssuer();
   const children = [];
@@ -140,9 +141,9 @@ export async function run({ program, probe, permission, steps, clients = [11, 12
       assert(result && !result.done, "the server said nothing");
       return result.value;
     };
-    const serve = async env => {
+    const serve = async staged => {
       if (whole) {
-        child = spawn(program, ["--data", dir, "--keys", keys], { stdio: ["ignore", "pipe", "inherit"] });
+        child = spawn(program, ["--data", dir, "--keys", keys], { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, ...env } });
         output = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
         while (!(await line()).includes("Web panel: "));
         // Its log is read on, so that it never waits for a reader.
@@ -150,7 +151,7 @@ export async function run({ program, probe, permission, steps, clients = [11, 12
         return own.client;
       }
       child = spawn(program, ["serve-staged-admission", db, cert, key, issuer.keysFile],
-        { stdio: ["pipe", "pipe", "inherit"], env: { ...process.env, ...env } });
+        { stdio: ["pipe", "pipe", "inherit"], env: { ...process.env, ...staged } });
       output = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
       return Number((await line()).split(":")[1]);
     };
