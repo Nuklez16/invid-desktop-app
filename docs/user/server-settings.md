@@ -2,7 +2,7 @@
 
 The people who run a voice server manage it from one page in the app. Right-click the server in the rail, or open the menu at the top of its channel list, and choose **Server settings**. The server has to be connected.
 
-The menu has the item if you may do at least one of these: **Manage the server**, **Manage roles** or **Ban people**. Admins may do all of them.
+The menu has the item if you may do at least one of these: **Manage the server**, **Manage roles**, **Ban people** or, on a server that has webhooks, **Manage webhooks**. Admins may do all of them.
 
 The page opens over the server's channels, with its sections on the left. You only see the sections you can use. Press the cross at the top right or Esc to go back. The page also closes if you lose the connection to the server or the permissions for it. Anything you typed and didn't save is dropped when it closes.
 
@@ -29,6 +29,10 @@ To give someone a role, right-click them and choose their roles there.
 For people with **Create invites** or **Manage the server**, if they have Server settings and the server has invites. Make links and manage the ones made: see [Invite links](invite-links.md). With **Manage the server** you see everyone's, otherwise your own.
 
 **Invite people…** in the server's menu is the quick way to make a link.
+
+## Integrations
+
+For people with **Manage webhooks**, if the server has webhooks. Make addresses that other programs can post messages to, and change or delete the ones made: see [Webhooks](webhooks.md).
 
 ## Bans
 
