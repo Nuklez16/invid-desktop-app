@@ -446,6 +446,16 @@ fn webhooks_made(state: &str, view: &mut View) {
     {
         reached.host = "192.168.1.20".into();
     }
+    if state == "server-settings-webhooks-made-owner" {
+        c.server.address = Some(invid_core::invite::PublicAddress {
+            host: "voice.lan".into(),
+            port: 9987,
+        });
+    }
+    if state == "server-settings-webhooks-failed" {
+        c.webhooks = None;
+        c.webhooks_refused = Some("The server is busy. Try again in a moment.".into());
+    }
 }
 
 /// Live, used-up, paused, expired and revoked invites, as the server orders them.
@@ -3417,7 +3427,12 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             crate::ui::context_menu::open(point(px(120.), px(200.)), items, window, cx);
         }
         name if name.starts_with("server-settings-webhooks") => {
-            s.open_webhooks("alerts".into(), window, cx);
+            // The voice channel this person is in isn't theirs to write in.
+            let lobby = (s.session.read(cx).connected_view())
+                .and_then(|v| v.voice.channel.clone())
+                .filter(|_| state == "server-settings-webhooks-blocked");
+            let channel = lobby.unwrap_or_else(|| "alerts".into());
+            s.open_webhooks(channel, window, cx);
             let Some(editor) = s.server_settings.as_ref().and_then(|p| p.webhooks.clone()) else {
                 return;
             };
