@@ -29,6 +29,14 @@ use std::{
 const GOODBYE: Duration = Duration::from_secs(5);
 
 pub fn run(settings: Settings) -> Result<(), End> {
+    // Before anything in there is used, if it is there.
+    let there = settings.state.exists();
+    let token = settings.token_file.as_deref();
+    crate::access::warn(
+        &(token.into_iter())
+            .chain(there.then_some(&*settings.state))
+            .collect::<Vec<_>>(),
+    );
     let profile = NativeProfile::open_with(&settings.state, KeyStore::File)
         .map_err(|e| unusable(&settings.state, &e))?;
     let profile = Arc::new(profile);
@@ -39,6 +47,10 @@ pub fn run(settings: Settings) -> Result<(), End> {
             format!("Can't use the API key in {}: {e}.", at.display()),
         )
     })?;
+    match there {
+        true => crate::access::warn(&[&at]),
+        false => crate::access::warn(&[&settings.state, &at]),
+    }
     let failed = |e: std::io::Error| End(Exit::Failed, format!("Can't start: {e}."));
     let discovery = Arc::new(profile.discovery().map_err(failed)?);
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -104,6 +116,7 @@ async fn serve(
         guard: Guard {
             key,
             remote: !settings.listen.ip().is_loopback(),
+            name: settings.host.clone(),
         },
     });
     let server = tokio::spawn(http::serve(listener, api.clone()));

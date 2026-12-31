@@ -6,11 +6,13 @@
 //! configuration, network or state folder:
 //! - `invid-bot --version` prints exactly `invid-bot X.Y.Z` and succeeds.
 //! - `invid-bot --about` succeeds, and its first line is `invid-bot X.Y.Z helper`.
+mod access;
 mod config;
 mod guard;
 mod http;
 mod hub;
 mod key;
+mod mention;
 mod ops;
 mod run;
 mod shape;
@@ -19,9 +21,13 @@ mod ws;
 use std::process::ExitCode;
 
 /// One line for whoever runs the helper. Never a token, a key or what a
-/// message says.
+/// message says. The bot goes on where nobody takes them any more, such as a
+/// pipe whose reader ended.
 macro_rules! say {
-    ($($part:tt)*) => { eprintln!("invid-bot: {}", format_args!($($part)*)) };
+    ($($part:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "invid-bot: {}", format_args!($($part)*));
+    }};
 }
 pub(crate) use say;
 

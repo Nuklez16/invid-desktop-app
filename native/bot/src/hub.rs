@@ -19,6 +19,10 @@ use tokio::sync::{broadcast, watch};
 /// How many events a client may be behind before it is let go.
 pub const BEHIND: usize = 1024;
 
+/// How many changes of members or channels are told one by one. More at once,
+/// as after a reconnection on a large server, would push clients out.
+const SINGLY: usize = 100;
+
 /// The session as it is now.
 #[derive(Clone, Default)]
 pub struct Now {
@@ -127,7 +131,12 @@ impl Hub {
                     &mut told,
                     &old,
                     &next,
-                    ["CHANNEL_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE"],
+                    [
+                        "channels",
+                        "CHANNEL_CREATE",
+                        "CHANNEL_UPDATE",
+                        "CHANNEL_DELETE",
+                    ],
                 );
             }
         }
@@ -144,7 +153,7 @@ impl Hub {
                 &mut told,
                 &old,
                 &next,
-                ["MEMBER_JOIN", "MEMBER_UPDATE", "MEMBER_LEAVE"],
+                ["members", "MEMBER_JOIN", "MEMBER_UPDATE", "MEMBER_LEAVE"],
             );
         }
     }
@@ -154,8 +163,13 @@ impl Hub {
         told: &mut Told,
         old: &BTreeMap<K, Value>,
         new: &BTreeMap<K, Value>,
-        [made, changed, gone]: [&str; 3],
+        [what, made, changed, gone]: [&str; 4],
     ) {
+        let count = (new.iter().filter(|(id, v)| old.get(id) != Some(*v))).count()
+            + old.keys().filter(|id| !new.contains_key(id)).count();
+        if count > SINGLY {
+            return self.tell(told, "RESYNC", json!({"what":what,"count":count}));
+        }
         for (id, value) in new {
             match old.get(id) {
                 None => self.tell(told, made, value.clone()),
@@ -338,6 +352,21 @@ pub mod tests {
             ["MEMBER_UPDATE 5", "MEMBER_JOIN 7", "MEMBER_LEAVE 6"]
         );
         assert_eq!(hub.now.borrow().session, 1);
+    }
+
+    #[test]
+    fn many_changes_at_once_are_one_event() {
+        let hub = Hub::new(false);
+        let people = |n: u64| Some((1..=n).map(|id| known(id, "someone")).collect());
+        hub.view(mine(vec![], people(1)));
+        let (_, mut events) = hub.join().unwrap();
+        hub.view(mine(vec![], people(3000)));
+        let (_, kind, data) = next(&mut events).unwrap();
+        assert_eq!(kind, "RESYNC");
+        assert_eq!(data, json!({"what":"members","count":2999}));
+        assert!(next(&mut events).is_none());
+        hub.view(mine(vec![], people(3001)));
+        assert_eq!(kinds(&mut events), ["MEMBER_JOIN 3001"]);
     }
 
     #[test]

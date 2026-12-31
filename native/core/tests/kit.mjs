@@ -159,6 +159,8 @@ export async function run({ program, probe, permission, steps, clients = [11, 12
     const server = {
       channels,
       texts: written,
+      /** The id of the role the second client has. */
+      role: role.id,
       db,
       /** The file with the server's self-signed certificate. */
       cert,

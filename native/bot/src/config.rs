@@ -24,6 +24,7 @@ Usage: invid-bot --server <address> --state <folder> [options]
   --port <port>            Local port for programs (7087)
   --listen <ip>            Local address (127.0.0.1)
   --allow-remote           Let --listen be an address other computers can reach
+  --allow-host <name>      Let programs use this name for this computer too
   --config <file>          Read settings from a JSON file
   --verbose                Also log each request and event, never what they say
   --version, --about, --help
@@ -41,6 +42,10 @@ pub struct Settings {
     pub token: Token,
     pub state: PathBuf,
     pub listen: SocketAddr,
+    /// A name programs may use for this computer, beside localhost.
+    pub host: Option<String>,
+    /// The file the token came from.
+    pub token_file: Option<PathBuf>,
     pub verbose: bool,
 }
 
@@ -55,6 +60,7 @@ struct Layer {
     listen: Option<IpAddr>,
     port: Option<u16>,
     allow_remote: Option<bool>,
+    allow_host: Option<String>,
     verbose: Option<bool>,
 }
 
@@ -62,13 +68,14 @@ fn usage<T>(why: impl Into<String>) -> Result<T, End> {
     Err(End(Exit::Usage, why.into()))
 }
 
-const NAMES: [&str; 6] = [
+const NAMES: [&str; 7] = [
     "server",
     "fingerprint",
     "token-file",
     "state",
     "listen",
     "port",
+    "allow-host",
 ];
 const SWITCHES: [&str; 3] = ["trust-first-use", "allow-remote", "verbose"];
 
@@ -97,6 +104,7 @@ impl Layer {
         match name {
             "server" => self.server = Some(text.into()),
             "fingerprint" => self.fingerprint = Some(text.into()),
+            "allow-host" => self.allow_host = Some(text.into()),
             "listen" => match text.parse() {
                 Ok(ip) => self.listen = Some(ip),
                 Err(_) => return usage("listen is an IP address, such as 127.0.0.1."),
@@ -123,6 +131,7 @@ impl Layer {
             listen: self.listen.or(less.listen),
             port: self.port.or(less.port),
             allow_remote: self.allow_remote.or(less.allow_remote),
+            allow_host: self.allow_host.or(less.allow_host),
             verbose: self.verbose.or(less.verbose),
         }
     }
@@ -207,6 +216,7 @@ pub fn private(
         )),
     }
 }
+/// Windows has no mode: `access` looks at the permissions there.
 #[cfg(not(unix))]
 pub fn private(_: &std::fs::Metadata, _: &Path, _: Option<&Path>) -> Result<(), String> {
     Ok(())
@@ -279,6 +289,11 @@ pub fn load(args: Vec<OsString>, get: impl Fn(&str) -> Option<OsString>) -> Resu
              whoever has the API key can act as the bot. Add --allow-remote if you want that."
         ));
     }
+    let called = layer.allow_host.filter(|name| !name.is_empty());
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_');
+    if called.as_ref().is_some_and(|name| !name.bytes().all(plain)) {
+        return usage("allow-host is one name without a port, such as bot.");
+    }
     let secret = token(layer.token_file.as_deref(), &get)?;
     let Some(token) = Token::new(&secret) else {
         return usage("That isn't a bot token: one is 43 letters, digits, - and _.");
@@ -291,6 +306,8 @@ pub fn load(args: Vec<OsString>, get: impl Fn(&str) -> Option<OsString>) -> Resu
         token,
         state,
         listen: SocketAddr::new(listen, layer.port.unwrap_or(PORT)),
+        host: called,
+        token_file: layer.token_file,
         verbose: layer.verbose == Some(true),
     })
 }
@@ -301,7 +318,8 @@ fn parse(text: &str) -> Result<Layer, String> {
     serde_json::from_str(text).map_err(|e| {
         format!(
             "line {}, column {} isn't a setting. The names are server, fingerprint, \
-             trust_first_use, token_file, state, listen, port, allow_remote and verbose.",
+             trust_first_use, token_file, state, listen, port, allow_remote, \
+             allow_host and verbose.",
             e.line(),
             e.column()
         )
@@ -387,6 +405,9 @@ mod tests {
         assert!(refused(&["--listen", "0.0.0.0"], &env).contains("--allow-remote"));
         with(&["--listen", "0.0.0.0", "--allow-remote"], &env).unwrap();
         with(&["--listen", "::1"], &env).unwrap();
+        let named = with(&["--allow-host", "bot"], &env).unwrap();
+        assert_eq!(named.host.as_deref(), Some("bot"));
+        refused(&["--allow-host", "bot:7087"], &env);
         for bad in [
             &["--listen", "here"][..],
             &["--port", "70000"],

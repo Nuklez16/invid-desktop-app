@@ -7,6 +7,8 @@ pub struct Guard {
     pub key: ApiKey,
     /// Other computers were let in (`--allow-remote`).
     pub remote: bool,
+    /// A name for this computer to take (`--allow-host`).
+    pub name: Option<String>,
 }
 
 impl Guard {
@@ -25,7 +27,7 @@ impl Guard {
             return Err(Refusal::new(
                 StatusCode::FORBIDDEN,
                 "host",
-                "Use this API at its IP address or localhost.",
+                "Use this API at its IP address or localhost, or start invid-bot with --allow-host.",
             ));
         }
         let mut shown = headers.get_all(header::AUTHORIZATION).iter();
@@ -57,7 +59,9 @@ impl Guard {
                 None => host,
             },
         };
-        name.eq_ignore_ascii_case("localhost")
+        let named = |known: &str| name.eq_ignore_ascii_case(known);
+        named("localhost")
+            || self.name.as_deref().is_some_and(named)
             || (name.parse::<IpAddr>()).is_ok_and(|ip| ip.is_loopback() || self.remote)
     }
 }
@@ -83,6 +87,7 @@ mod tests {
         let mut guard = Guard {
             key: ApiKey::make().unwrap(),
             remote: false,
+            name: None,
         };
         let right = format!("Bearer {}", guard.key.text());
         let wrong = format!("Bearer {}", ApiKey::make().unwrap().text());
@@ -134,5 +139,8 @@ mod tests {
         guard.remote = true;
         assert_eq!(at(&guard, "192.168.1.4:7087"), Ok(()));
         assert_eq!(at(&guard, "evil.example:7087"), Err("host"));
+        guard.name = Some("bot".into());
+        assert_eq!(at(&guard, "Bot:7087"), Ok(()));
+        assert_eq!(at(&guard, "bot.evil.example"), Err("host"));
     }
 }

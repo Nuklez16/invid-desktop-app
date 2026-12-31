@@ -30,6 +30,10 @@ pub fn incoming(view: Option<&View>, m: &Incoming) -> Value {
         "id": m.id,
         "channel": m.channel,
         "author": author(m.author_id, name, m.kind),
+        "state": match m.kind {
+            AuthorKind::Webhook => "webhook",
+            _ => "ok",
+        },
         "content": m.body,
         "created_at": m.created_at,
         "reply_to": m.reply_to,
@@ -75,6 +79,13 @@ fn fits(c: &Invocation, known: &[SlashCommand]) -> bool {
 /// A message from a channel's history, or one that changed.
 pub fn message(view: Option<&View>, channel: &str, m: &Message) -> Value {
     let (state, content) = match &m.content {
+        // Sealed by the server for whoever has the webhook's address: no
+        // member signed it.
+        Content::Text {
+            body,
+            verified: true,
+            ..
+        } if m.kind == AuthorKind::Webhook => ("webhook", Some(body.as_str())),
         Content::Text {
             body,
             verified: true,
@@ -350,6 +361,22 @@ pub mod tests {
         };
         assert_eq!(shown(text(true)), (json!("ok"), json!("hi")));
         assert_eq!(shown(text(false)), (json!("unverified"), json!("hi")));
+        let hook = |verified| {
+            let m = Message {
+                kind: AuthorKind::Webhook,
+                content: text(verified),
+                ..Default::default()
+            };
+            message(None, "c", &m)["state"].clone()
+        };
+        assert_eq!(
+            (hook(true), hook(false)),
+            (json!("webhook"), json!("unverified"))
+        );
+        let mut told = said(None);
+        assert_eq!(incoming(None, &told)["state"], "ok");
+        told.kind = AuthorKind::Webhook;
+        assert_eq!(incoming(None, &told)["state"], "webhook");
         assert_eq!(shown(Content::Waiting), (json!("waiting"), Value::Null));
         assert_eq!(
             shown(Content::Unreadable),

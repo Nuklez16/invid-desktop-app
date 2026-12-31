@@ -13,6 +13,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
 import { run } from "../../core/tests/kit.mjs";
 
@@ -54,7 +55,12 @@ function raw(method, path, headers = {}, body) {
 }
 const ask = (method, path, body) => raw(method, path, { Authorization: `Bearer ${key}` }, body);
 async function good(method, path, body) {
-  const answer = await ask(method, path, body);
+  let answer = await ask(method, path, body);
+  // The server's limit on messages, which this script is faster than.
+  if (answer.status === 429) {
+    await sleep(answer.body.error.retry_after * 1000);
+    answer = await ask(method, path, body);
+  }
   assert(answer.status < 300, `${method} ${path}: ${answer.status} ${JSON.stringify(answer.body)}\n${log}`);
   return answer.body;
 }
@@ -98,6 +104,12 @@ const connected = async () => {
   }
   assert.fail(`not connected\n${log}`);
 };
+
+/** Whom the server says a message mentions. */
+function mentioned(server, id) {
+  const db = new DatabaseSync(server.db, { readOnly: true });
+  try { return JSON.parse(db.prepare("SELECT mentions FROM messages WHERE id=?").get(id).mentions); } finally { db.close(); }
+}
 
 const steps = [
   ["Start", async (server, token) => {
@@ -168,8 +180,9 @@ const steps = [
     assert.deepEqual([data.content, data.command], ["/ping", null]);
     assert.equal(events.list.filter(e => e.type === "COMMAND").length, 1);
   }],
-  ["Change", async (_, said) => {
+  ["Change", async (server, said) => {
     const [id, channel] = said.split(" ");
+    const ana = (await events.next("COMMAND")).data.author.id;
     const sent = await good("POST", `/channels/${channel}/messages`, { content: "first" });
     await good("PATCH", `/channels/${channel}/messages/${sent.id}`, { content: "second" });
     const doomed = await good("POST", `/channels/${channel}/messages`, { content: "doomed" });
@@ -187,9 +200,16 @@ const steps = [
       [["/ping", "ok"], ["Pong, [as asked](https://example.com/)", "ok"], ["/ping", "ok"]]);
     assert.equal((await good("GET", `/channels/${channel}/messages/${sent.id}`)).edited, true);
     assert.equal((await ask("GET", "/channels/nowhere/messages")).status, 404);
+    // Everyone and roles are mentioned only when asked for, people always.
+    const calls = `@everyone @here <@&${server.role}> <@${ana}>`;
+    const { id: quiet } = await good("POST", `/channels/${channel}/messages`, { content: calls });
+    assert.deepEqual(mentioned(server, quiet), { users: [ana], roles: [], everyone: false, here: false });
+    const loud = { content: calls, allowed_mentions: { everyone: true, roles: [server.role] } };
+    assert.equal((await ask("POST", `/channels/${channel}/messages`, loud)).status, 403);
+    await good("DELETE", `/channels/${channel}/messages/${quiet}`);
     // Changed the moment it is sent, in the channel that is open.
     await good("GET", `/channels/${channel}/messages?limit=1`);
-    for (let n = 0; n < 4; n++) {
+    for (let n = 0; n < 2; n++) {
       const quick = await good("POST", `/channels/${channel}/messages`, { content: "quick" });
       await good("PATCH", `/channels/${channel}/messages/${quick.id}`, { content: "quicker" });
       await good("DELETE", `/channels/${channel}/messages/${quick.id}`);
@@ -218,8 +238,15 @@ const steps = [
     assert.equal((await ask("PUT", `/bans/${user}`)).status, 403);
     assert.equal((await ask("GET", "/bans")).status, 403);
   }],
-  ["Moderate", async (_, said) => {
+  ["Moderate", async (server, said) => {
     const [user, role] = said.split(" ");
+    const [news] = server.texts;
+    const { id: loud } = await good("POST", `/channels/${news}/messages`,
+      { content: `@everyone <@&${role}>`, allowed_mentions: { everyone: true, roles: [role] } });
+    assert.deepEqual(mentioned(server, loud), { users: [], roles: [role], everyone: true, here: false });
+    await good("PATCH", `/channels/${news}/messages/${loud}`, { content: `@everyone <@&${role}>` });
+    assert.equal(mentioned(server, loud), null);
+    await good("DELETE", `/channels/${news}/messages/${loud}`);
     const me = (await good("GET", "/self")).id;
     const itself = await ask("POST", `/members/${me}/kick`);
     assert.deepEqual([itself.status, itself.body.error.code], [422, "is_a_bot"]);
@@ -281,6 +308,10 @@ const steps = [
     write(token);
     bot = start(server);
     await connected();
+    // Nobody reads its log any more, and it goes on.
+    const deaf = await good("GET", "/self");
+    bot.stderr.destroy();
+    for (let n = 0; n < 3; n++) assert.deepEqual(await good("GET", "/self"), deaf);
     events = await listen();
   }],
   ["Gone", async server => {

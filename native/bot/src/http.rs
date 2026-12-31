@@ -1,6 +1,7 @@
 //! The HTTP side of the API, under `/v1`.
 use crate::{
     guard::Guard,
+    mention::{self, Allowed},
     ops::{Desk, PAGE, Refusal, Roles},
     say, shape, ws,
 };
@@ -17,14 +18,23 @@ use invid_core::{command::SlashCommand, moderation::Action, text};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     convert::Infallible,
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, atomic::Ordering},
     time::Duration,
 };
-use tokio::{net::TcpListener, sync::Semaphore, time::timeout};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::Semaphore,
+    task::AbortHandle,
+    time::timeout,
+};
 
-/// Connections at once, those of WebSockets too.
+/// Connections at once that have shown the key, those of WebSockets too.
 const CONNECTIONS: usize = 128;
+/// And that haven't yet, and how long one may take to.
+const STRANGERS: usize = 32;
+const HURRY: Duration = Duration::from_secs(3);
 /// A whole list of commands is at most 32 KB.
 const BODY: usize = 64 * 1024;
 /// How long a client may take to send its headers, and then its body.
@@ -38,10 +48,56 @@ pub struct Api {
 type Answer = Response<Full<Bytes>>;
 type Result<T> = std::result::Result<T, Refusal>;
 
+/// Connections come in here. Each has a place among [`CONNECTIONS`] only
+/// once it has shown the key; until then it is a stranger, of whom the one
+/// that has waited longest makes way for the next.
+struct Door {
+    room: Arc<Semaphore>,
+    strangers: Mutex<VecDeque<(u64, AbortHandle)>>,
+}
+
+impl Door {
+    fn strangers(&self) -> MutexGuard<'_, VecDeque<(u64, AbortHandle)>> {
+        self.strangers.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// One connection, a stranger until `place` is set.
+struct Visitor {
+    door: Arc<Door>,
+    id: u64,
+    place: OnceLock<ws::Place>,
+}
+
+impl Visitor {
+    /// It has shown the key. A WebSocket holds the place while it is open.
+    fn enter(&self) -> Result<ws::Place> {
+        if let Some(place) = self.place.get() {
+            return Ok(place.clone());
+        }
+        let place = self.door.room.clone().try_acquire_owned().map_err(|_| {
+            let why = "There are 128 connections already.";
+            Refusal::new(StatusCode::SERVICE_UNAVAILABLE, "full", why)
+        })?;
+        self.door.strangers().retain(|(id, _)| *id != self.id);
+        Ok(self.place.get_or_init(|| Arc::new(place)).clone())
+    }
+}
+impl Drop for Visitor {
+    fn drop(&mut self) {
+        self.door.strangers().retain(|(id, _)| *id != self.id);
+    }
+}
+
 /// Serves until it is dropped.
 pub async fn serve(listener: TcpListener, api: Arc<Api>) {
-    let room = Arc::new(Semaphore::new(CONNECTIONS));
+    let door = Arc::new(Door {
+        room: Arc::new(Semaphore::new(CONNECTIONS)),
+        strangers: Default::default(),
+    });
+    let mut id = 0;
     loop {
+        id += 1;
         let stream = match listener.accept().await {
             Ok((stream, _)) => stream,
             // Out of files, most likely: some may be closed in a moment.
@@ -50,26 +106,45 @@ pub async fn serve(listener: TcpListener, api: Arc<Api>) {
                 continue;
             }
         };
-        let Ok(place) = room.clone().try_acquire_owned() else {
-            continue;
-        };
         let _ = stream.set_nodelay(true);
-        let place = Arc::new(place);
-        let api = api.clone();
-        tokio::spawn(async move {
-            let service = service_fn(|request| {
-                // Held by a WebSocket for as long as it is open.
-                let (api, place) = (api.clone(), place.clone());
-                async move { Ok::<_, Infallible>(answer(api, request, place).await) }
-            });
-            let _ = http1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(PATIENCE)
-                .max_buf_size(16 * 1024)
-                .serve_connection(TokioIo::new(stream), service)
-                .with_upgrades()
-                .await;
+        let visitor = Arc::new(Visitor {
+            door: door.clone(),
+            id,
+            place: OnceLock::new(),
         });
+        let longest = {
+            // Held, so that it can't enter before it is on the list.
+            let mut strangers = door.strangers();
+            let task = tokio::spawn(visit(stream, api.clone(), visitor));
+            strangers.push_back((id, task.abort_handle()));
+            (strangers.len() > STRANGERS).then(|| strangers.pop_front())
+        };
+        if let Some((_, task)) = longest.flatten() {
+            task.abort();
+        }
+    }
+}
+
+async fn visit(stream: TcpStream, api: Arc<Api>, visitor: Arc<Visitor>) {
+    let service = service_fn(|request| {
+        let (api, visitor) = (api.clone(), visitor.clone());
+        async move { Ok::<_, Infallible>(answer(api, request, &visitor).await) }
+    });
+    let connection = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(PATIENCE)
+        .max_buf_size(16 * 1024)
+        .serve_connection(TokioIo::new(stream), service)
+        .with_upgrades();
+    let too_long = async {
+        tokio::time::sleep(HURRY).await;
+        if visitor.place.get().is_some() {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        _ = connection => {}
+        _ = too_long => {}
     }
 }
 
@@ -104,15 +179,21 @@ impl From<Refusal> for Answer {
     }
 }
 
-async fn answer<B>(api: Arc<Api>, request: Request<B>, place: ws::Place) -> Answer
+async fn answer<B>(api: Arc<Api>, request: Request<B>, visitor: &Visitor) -> Answer
 where
     B: Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     // Before anything else is looked at.
-    if let Err(refusal) = api.guard.check(request.headers()) {
-        return refusal.into();
-    }
+    let place = match (api.guard.check(request.headers())).and_then(|()| visitor.enter()) {
+        Ok(place) => place,
+        Err(refusal) => {
+            let mut out = Answer::from(refusal);
+            let close = header::HeaderValue::from_static("close");
+            out.headers_mut().insert(header::CONNECTION, close);
+            return out;
+        }
+    };
     let line =
         (api.desk.hub.verbose).then(|| format!("{} {:?}", request.method(), request.uri().path()));
     let out = route(&api, request, place).await.unwrap_or_else(Into::into);
@@ -127,11 +208,15 @@ where
 struct NewMessage {
     content: String,
     reply_to: Option<u64>,
+    #[serde(default)]
+    allowed_mentions: Allowed,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Edit {
     content: String,
+    #[serde(default)]
+    allowed_mentions: Allowed,
 }
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -277,7 +362,8 @@ where
         }
         ["channels", id, "messages"] if is(&post) => {
             let new: NewMessage = read(request.into_body()).await?;
-            let sent = desk.post((*id).into(), new.content, new.reply_to).await?;
+            let content = mention::only(&new.content, &new.allowed_mentions);
+            let sent = desk.post((*id).into(), content, new.reply_to).await?;
             Ok(reply(
                 StatusCode::CREATED,
                 Some(json!({"id":sent,"channel":id})),
@@ -289,7 +375,8 @@ where
         }
         ["channels", id, "messages", m] if is(&patch) => {
             let edit: Edit = read(request.into_body()).await?;
-            desk.edit(id, number(m)?, edit.content).await.map(done)
+            let content = mention::only(&edit.content, &edit.allowed_mentions);
+            desk.edit(id, number(m)?, content).await.map(done)
         }
         ["channels", _, "messages", m] if is(&delete) => {
             desk.act(number(m)?, text::Action::Delete).await.map(done)
@@ -416,7 +503,11 @@ pub mod tests {
         let shown = key.text().to_owned();
         let api = Arc::new(Api {
             desk: Desk::new(Arc::new(Hub::new(false))),
-            guard: Guard { key, remote: false },
+            guard: Guard {
+                key,
+                remote: false,
+                name: None,
+            },
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -472,6 +563,49 @@ pub mod tests {
             (status, &body["error"]["code"]),
             (503, &json!("not_connected"))
         );
+    }
+
+    #[tokio::test]
+    async fn strangers_take_no_places() {
+        let (_api, address, key) = api().await;
+        let right = format!("Authorization: Bearer {key}\r\n");
+        let mut silent = Vec::new();
+        for _ in 0..CONNECTIONS * 2 {
+            silent.push(TcpStream::connect(address).await.unwrap());
+        }
+        let started = std::time::Instant::now();
+        assert_eq!(ask(address, "GET /v1/health", &right, "").await.0, 503);
+        assert!(started.elapsed() < HURRY, "it had to wait");
+        // The first made way for others, and the last has had its time.
+        let mut byte = [0];
+        for which in [0, CONNECTIONS * 2 - 1] {
+            let stream = &mut silent[which];
+            let end = timeout(HURRY * 2, stream.read(&mut byte)).await.unwrap();
+            assert!(!matches!(end, Ok(1)));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_with_the_key_stays_and_one_without_ends() {
+        let (_api, address, key) = api().await;
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let line = |key: &str| {
+            format!(
+                "GET /v1/self HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {key}\r\n\r\n"
+            )
+        };
+        let mut room = [0; 1024];
+        for wait in [HURRY + Duration::from_secs(1), Duration::ZERO] {
+            stream.write_all(line(&key).as_bytes()).await.unwrap();
+            let n = stream.read(&mut room).await.unwrap();
+            assert!(room[..n].starts_with(b"HTTP/1.1 503"));
+            tokio::time::sleep(wait).await;
+        }
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream.write_all(line("wrong").as_bytes()).await.unwrap();
+        let mut text = String::new();
+        stream.read_to_string(&mut text).await.unwrap();
+        assert!(text.starts_with("HTTP/1.1 401"));
     }
 
     #[tokio::test]
