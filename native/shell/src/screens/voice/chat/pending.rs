@@ -425,6 +425,7 @@ impl Chat {
             },
             poll: None,
             preview: None,
+            ..Message::default()
         };
         let custom: Vec<String> = view
             .community
@@ -523,11 +524,12 @@ impl Chat {
             });
         let replying = draft.reply.and_then(|rid| {
             let original = self.messages.iter().find(|m| m.id == rid)?;
-            let words = match &original.content {
-                Content::Text { body, .. } => markup::plain(body).chars().take(160).collect(),
+            let words: String = match &original.content {
+                Content::Text { .. } => original.plain().unwrap_or_default(),
                 _ => String::new(),
             };
-            let author = view.author_name(original.author_id, &original.author);
+            let words: String = words.chars().take(160).collect();
+            let author = crate::ui::tag::spoken(view.message_author(original), original.kind);
             Some(format!("Replying to {author}: {words}"))
         });
         let picture = (!grouped)

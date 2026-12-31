@@ -10,7 +10,7 @@ use super::{
 use crate::ui::Keyboard as _;
 use crate::{
     theme,
-    ui::{Avatar, EmptyState, Icon, IconButton, Presence, overline},
+    ui::{Avatar, EmptyState, Icon, IconButton, Presence, Tag, overline},
 };
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, SharedString, Window, div, prelude::*, relative,
@@ -18,7 +18,7 @@ use gpui::{
 use invid_core::{
     moderation::{LogEntry, LogKind},
     session::View,
-    text::{Content, Message},
+    text::{AuthorKind, Content, Message},
     voice::Command,
 };
 
@@ -248,7 +248,7 @@ fn card(
     can_manage: bool,
     cx: &mut Context<Chat>,
 ) -> AnyElement {
-    let author = view.author_name(m.author_id, &m.author).to_owned();
+    let author = view.message_author(m).to_owned();
     let channel = channel.to_owned();
     let id = m.id;
     let body = match &m.content {
@@ -262,9 +262,7 @@ fn card(
             }
         }
         // Shown plainly: no formatting markers, spoilers hidden.
-        Content::Text { body, .. } | Content::Unencrypted(body) => {
-            invid_core::text::markup::plain(body)
-        }
+        Content::Text { .. } | Content::Unencrypted(_) => m.plain().unwrap_or_default(),
         Content::Waiting => super::lines::WAITING_TEXT.into(),
         Content::Unreadable => super::lines::FAILED_TEXT.into(),
         Content::Deleted => "This message was deleted.".into(),
@@ -284,12 +282,16 @@ fn card(
                 .child(Avatar::new(author.clone()).size(theme::sp(20.)).round(true))
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(theme::TEXT_CONTROL)
                         .child(author),
                 )
+                .children(Tag::for_author(m.kind))
                 .child(
                     div()
+                        .flex_none()
                         .text_size(theme::TEXT_META)
                         .text_color(theme::TEXT_3)
                         .child(invid_core::local_time::message_time(
@@ -454,10 +456,16 @@ fn search(view: &View, cx: &mut Context<Chat>) -> AnyElement {
                         .text_color(theme::TEXT_3)
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::TEXT_2)
-                                .child(view.author_name(hit.author_id, &hit.author).to_owned()),
+                                .child(match hit.kind {
+                                    AuthorKind::Webhook => hit.author.clone(),
+                                    _ => view.author_name(hit.author_id, &hit.author).to_owned(),
+                                }),
                         )
+                        .children(Tag::for_author(hit.kind))
                         .child(where_)
                         .child(invid_core::local_time::message_time(
                             (hit.created_at / 1000) as i64,

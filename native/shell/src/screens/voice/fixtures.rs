@@ -94,6 +94,7 @@ pub fn message(
         },
         poll: None,
         preview: None,
+        ..Message::default()
     }
 }
 

@@ -123,6 +123,12 @@ pub enum Piece {
         name: String,
         glyph: Option<&'static str>,
     },
+    /// The text of a masked link, and the address it hides: shown before it
+    /// is opened. Only in webhooks' and bots' texts.
+    Link {
+        text: String,
+        url: String,
+    },
 }
 
 fn word(c: char) -> bool {
@@ -257,11 +263,30 @@ pub enum Part {
 /// The body's formatting, with mentions and emoji read inside each styled
 /// stretch except code.
 pub fn formatted(body: &str, custom: &dyn Fn(&str) -> bool) -> Vec<Part> {
+    formatted_with(body, markup::Options::default(), custom)
+}
+
+/// The same, reading what `options` adds: `AuthorKind::markup` for a
+/// message.
+pub fn formatted_with(
+    body: &str,
+    options: markup::Options,
+    custom: &dyn Fn(&str) -> bool,
+) -> Vec<Part> {
     let runs = |spans: Vec<markup::Span>| {
         spans
             .into_iter()
             .map(|s| {
-                let pieces = if s.style.code {
+                let pieces = if let Some(url) = s.link {
+                    // One piece, so that all of it is the link: emoji in it
+                    // are drawn, and mentions stay as typed.
+                    let text = if s.style.code {
+                        s.text
+                    } else {
+                        with_emoji(&s.text)
+                    };
+                    vec![Piece::Link { text, url }]
+                } else if s.style.code {
                     vec![Piece::Text(s.text)]
                 } else {
                     pieces(&s.text, custom)
@@ -270,7 +295,7 @@ pub fn formatted(body: &str, custom: &dyn Fn(&str) -> bool) -> Vec<Part> {
             })
             .collect()
     };
-    markup::parse(body)
+    markup::parse_with(body, options)
         .into_iter()
         .map(|block| match block {
             markup::Block::Text(spans) => Part::Inline {
@@ -284,6 +309,19 @@ pub fn formatted(body: &str, custom: &dyn Fn(&str) -> bool) -> Vec<Part> {
             markup::Block::Code { lang, text } => Part::Code { lang, text },
         })
         .collect()
+}
+
+/// `text` with the standard emoji its shortcuts name.
+fn with_emoji(text: &str) -> String {
+    let none = |_: &str| false;
+    let mut out = String::with_capacity(text.len());
+    for (range, piece) in pieces_at(text, &none) {
+        match piece {
+            Piece::Emoji { glyph: Some(g), .. } => out.push_str(g),
+            _ => out.push_str(&text[range]),
+        }
+    }
+    out
 }
 
 /// The pieces of `parts` outside code, where mentions and emoji count.
@@ -468,6 +506,32 @@ mod tests {
 
     fn none(_: &str) -> bool {
         false
+    }
+
+    #[test]
+    fn a_masked_link_is_one_piece_and_only_where_asked_for() {
+        let body = "[:fire: *hot* <@12>](https://example.com) @here";
+        let on = invid_core::text::AuthorKind::Webhook.markup();
+        let parts = formatted_with(body, on, &|_| true);
+        let link = |text: &str| Piece::Link {
+            text: text.into(),
+            url: "https://example.com".into(),
+        };
+        let pieces: Vec<Piece> = read_pieces(&parts).cloned().collect();
+        assert_eq!(
+            pieces,
+            vec![
+                link("🔥 "),
+                link("hot"),
+                link(" <@12>"),
+                Piece::Text(" ".into()),
+                Piece::Here
+            ]
+        );
+        // A person's is as typed.
+        let parts = formatted(body, &none);
+        assert!(!read_pieces(&parts).any(|p| matches!(p, Piece::Link { .. })));
+        assert!(read_pieces(&parts).any(|p| *p == Piece::User(12)));
     }
 
     #[test]
