@@ -5,9 +5,12 @@
 #![allow(dead_code)]
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use invid_core::{
+    bot::Token,
     community::{Outcome, Request},
+    discovery::Discovery,
     migration::NativeProfile,
     session::{Error, Feed, Member, Update, View},
+    text::Incoming,
     vault::KeyStore,
     voice::Command,
 };
@@ -16,6 +19,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{
     io::{self, BufRead},
+    path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -56,24 +60,7 @@ impl Peer {
         seconds: u64,
         done: impl Fn(&View) -> bool,
     ) -> Result<(), Error> {
-        let wait = async {
-            while !done(&self.view) {
-                match self.feed.next().await {
-                    Some(Update::Ready(view)) => self.view = view,
-                    Some(Update::Synchronising | Update::Reconnecting(_)) => {}
-                    Some(Update::Ended(error)) => return Err(error),
-                    None => return Err(Error::Transport),
-                }
-            }
-            Ok(())
-        };
-        match tokio::time::timeout(Duration::from_secs(seconds), wait).await {
-            Ok(result) => result,
-            Err(_) => {
-                eprintln!("timed out waiting for {what}");
-                Err(Error::Timeout)
-            }
-        }
+        until(&mut self.feed, &mut self.view, what, seconds, done).await
     }
 
     /// Someone as this client sees them.
@@ -99,6 +86,33 @@ impl Peer {
         })
         .await?;
         Ok(self.view.community.result.clone().unwrap().1)
+    }
+}
+
+async fn until(
+    feed: &mut Feed,
+    view: &mut View,
+    what: &str,
+    seconds: u64,
+    done: impl Fn(&View) -> bool,
+) -> Result<(), Error> {
+    let wait = async {
+        while !done(view) {
+            match feed.next().await {
+                Some(Update::Ready(next)) => *view = next,
+                Some(Update::Synchronising | Update::Reconnecting(_)) => {}
+                Some(Update::Ended(error)) => return Err(error),
+                None => return Err(Error::Transport),
+            }
+        }
+        Ok(())
+    };
+    match tokio::time::timeout(Duration::from_secs(seconds), wait).await {
+        Ok(result) => result,
+        Err(_) => {
+            eprintln!("timed out waiting for {what}");
+            Err(Error::Timeout)
+        }
     }
 }
 
@@ -153,7 +167,13 @@ pub async fn connect_headless(
     used: usize,
     root: tempfile::TempDir,
 ) -> Result<Peer, Error> {
-    let profile = NativeProfile::open_with(root.path(), KeyStore::File);
+    let profile = headless_profile(fixture, root.path()).await?;
+    open(fixture, index, used, profile, root).await
+}
+
+/// A profile sealed with a key file that has the server saved and trusted.
+async fn headless_profile(fixture: &Fixture, root: &Path) -> Result<Arc<NativeProfile>, Error> {
+    let profile = NativeProfile::open_with(root, KeyStore::File);
     let profile = Arc::new(profile.expect("a profile with a key file"));
     if profile.server_names().is_empty() {
         profile
@@ -173,7 +193,86 @@ pub async fn connect_headless(
         .unwrap()
         .map_err(Error::Discovery)?;
     }
-    open(fixture, index, used, profile, root).await
+    Ok(profile)
+}
+
+/// A bot's own program: a profile sealed with a key file, and a token.
+pub struct Bot {
+    pub feed: Feed,
+    pub view: View,
+    pub messages: tokio::sync::mpsc::Receiver<Incoming>,
+    /// Where a check fails, it is left for the end of the process: dropping
+    /// it there would panic in place of the reason.
+    discovery: std::mem::ManuallyDrop<Discovery>,
+}
+
+impl Bot {
+    /// Signs in as `invid-bot` does, on the device kept in `root`, if any.
+    pub async fn sign_in(fixture: &Fixture, root: &Path, token: &Token) -> Result<Self, Error> {
+        let profile = headless_profile(fixture, root).await?;
+        let discovery = profile.discovery().expect("discovery");
+        drop(profile);
+        let address = format!("127.0.0.1:{}", fixture.port);
+        let (mut feed, messages) = discovery.open_bot(address, token.clone());
+        let view = tokio::time::timeout(Duration::from_secs(40), async {
+            loop {
+                match feed.next().await {
+                    Some(Update::Ready(view)) => return Ok(view),
+                    Some(Update::Ended(error)) => return Err(error),
+                    None => return Err(Error::Transport),
+                    Some(Update::Synchronising | Update::Reconnecting(_)) => {}
+                }
+            }
+        });
+        match view.await.map_err(|_| Error::Timeout).flatten() {
+            Ok(view) => Ok(Self {
+                feed,
+                view,
+                messages,
+                discovery: std::mem::ManuallyDrop::new(discovery),
+            }),
+            Err(error) => {
+                drop(feed);
+                close(discovery).await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Ends the program, so that the next can have its folder.
+    pub async fn quit(self) -> Result<(), Error> {
+        let ended = self.feed.disconnect().await;
+        close(std::mem::ManuallyDrop::into_inner(self.discovery)).await;
+        ended
+    }
+
+    pub async fn until(&mut self, what: &str, done: impl Fn(&View) -> bool) -> Result<(), Error> {
+        until(&mut self.feed, &mut self.view, what, 30, done).await
+    }
+
+    /// The next message it is told of.
+    pub async fn told(&mut self) -> Incoming {
+        let next = tokio::time::timeout(Duration::from_secs(60), self.messages.recv());
+        next.await.expect("a message in time").expect("a message")
+    }
+
+    /// How the feed ended by itself, which has to be soon.
+    pub async fn ended(&mut self) -> Error {
+        let end = async {
+            loop {
+                match self.feed.next().await {
+                    Some(Update::Ended(error)) => return error,
+                    Some(Update::Reconnecting(_)) => panic!("it tried again"),
+                    None => panic!("no reason"),
+                    _ => {}
+                }
+            }
+        };
+        let end = tokio::time::timeout(Duration::from_secs(20), end);
+        let error = end.await.expect("an end");
+        assert!(self.feed.next().await.is_none());
+        error
+    }
 }
 
 /// Opens the feed of a client whose profile has the server saved first,
@@ -215,6 +314,13 @@ async fn open(
         me: account,
         root,
     })
+}
+
+/// Discovery has a runtime of its own, which can't end within another.
+async fn close(discovery: Discovery) {
+    tokio::task::spawn_blocking(move || drop(discovery))
+        .await
+        .expect("an end");
 }
 
 pub fn member(view: &View, id: u64) -> Option<&Member> {

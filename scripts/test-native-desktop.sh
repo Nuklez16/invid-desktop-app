@@ -146,6 +146,13 @@ if grep -q '"webhook"' "$server/native/control/src/discovery.rs"; then
 else
   echo 'Skipping webhooks: the server checkout predates them.'
 fi
+# Bots and their commands need Voice Server 1.14.0 or later.
+if grep -q '"command"' "$server/native/control/src/discovery.rs"; then
+  node native/core/tests/bot.mjs "$server/native/target/debug/invid-voice" "$probes/bot_probe"
+  check_keyring
+else
+  echo 'Skipping bots: the server checkout predates them.'
+fi
 # And whispers, judged by the sound each engine plays.
 if grep -q '"voice.whisper"' "$server/native/control/src/permissions.rs"; then
   node native/core/tests/whisper.mjs "$control" "$probes/whisper_probe"

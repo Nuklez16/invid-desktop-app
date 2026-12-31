@@ -1166,6 +1166,9 @@ impl Tracker {
                 // Sent by the session, with how it is muted.
                 return None;
             }
+            Request::Nickname(user, _) if crate::bot::is_id(user) => {
+                Err((Kind::Nickname, "A bot goes by its own name."))
+            }
             Request::Nickname(user, name) => nickname(name.as_deref().unwrap_or_default())
                 .map(|name| (json!({"op":"nickname.set","userId":user,"name":name}), plain(Kind::Nickname)))
                 .map_err(|e| (Kind::Nickname, e)),
