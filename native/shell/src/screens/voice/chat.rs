@@ -364,7 +364,7 @@ fn has_text(m: &Message) -> bool {
 const WEBHOOK_NOTICE: &str =
     "Webhooks can post here, so this server can read this channel's messages.";
 /// What it says once it has none, while the server still holds its key.
-const WEBHOOK_STILL_NOTICE: &str = "This server was given this channel's key for a webhook, and can read its messages until the key changes.";
+const WEBHOOK_STILL_NOTICE: &str = "This server was given this channel's key for a webhook, so it can read this channel's messages until the key changes.";
 /// What it says when the server's webhook device isn't the one first seen.
 const WEBHOOK_KEY_NOTICE: &str = "This server's webhook key changed. Webhook messages it signs with the new key can't be verified here.";
 

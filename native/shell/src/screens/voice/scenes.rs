@@ -167,6 +167,8 @@ pub const SCENES: &[&str] = &[
     "voice-webhook-link",
     "voice-webhook-pins",
     "voice-webhook-key",
+    // The webhook gone, and its key not replaced yet: what the header says.
+    "voice-webhook-still",
     // After desktop 1.10: Play on links in the chat, on a card and in the
     // slim row; and the player in its message, for each service, for one
     // that can't play, half scrolled out, and out of sight with its bar.
@@ -749,7 +751,8 @@ fn webhook_view(state: &str) -> View {
         view.text.pins = Some(Arc::new(vec![messages[1].clone(), card]));
     }
     view.text.messages = Arc::new(messages);
-    view.text.webhook_reads = true;
+    let still = state == "voice-webhook-still";
+    (view.text.webhook_reads, view.text.webhook_still_reads) = (!still, still);
     view.text.webhook_key_changed = state == "voice-webhook-key";
     as_me(&mut view, BEN);
     view
