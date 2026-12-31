@@ -1635,6 +1635,12 @@ mod tests {
         longer["size"] = json!(whole.len() + 1);
         grown["size"] = json!(whole.len() + 17);
         assert!(shown(&stored, &longer, &grown).is_none());
+        // More bits than are shown take twice the room.
+        let mut deep = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb16(8, 4)
+            .write_to(&mut deep, image::ImageFormat::Png)
+            .unwrap();
+        let deep = deep.into_inner();
         // Encrypted as signed, but something else, cut short, too wide or
         // unpacking to too much.
         for (mime, plain) in [
@@ -1648,6 +1654,7 @@ mod tests {
             ("image/webp", b"RIFF\x10\0\0\0WEBPVP8 ".to_vec()),
             ("image/png", png(8193, 1)),
             ("image/png", png(5000, 4001)),
+            ("image/png", deep),
         ] {
             let (stored, sealed, row) = kept_picture("att_one", mime, &plain);
             assert!(

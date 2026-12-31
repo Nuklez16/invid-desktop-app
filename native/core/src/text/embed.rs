@@ -46,7 +46,7 @@ pub const fn picture_index(n: usize) -> usize {
 
 /// The picture that an index of [`picture_index`] is of; None for the index
 /// of an attachment or the link preview.
-pub(super) fn picture_at(index: usize) -> Option<usize> {
+pub fn picture_at(index: usize) -> Option<usize> {
     (super::PREVIEW - 1)
         .checked_sub(index)
         .filter(|n| *n < MAX_PICTURES)

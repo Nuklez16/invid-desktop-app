@@ -35,7 +35,11 @@ use gpui::{
 use invid_core::{
     session::View,
     sounds::Playback,
-    text::{Action, AuthorKind, Content, MediaKind, Message, Write, embed::picture_index, markup},
+    text::{
+        Action, AuthorKind, Content, MediaKind, Message, Write,
+        embed::{picture_at, picture_index},
+        markup,
+    },
     voice::Command,
 };
 use std::{
@@ -2011,9 +2015,16 @@ impl Chat {
             let media = reply.await.ok().and_then(Result::ok);
             let image = match media {
                 Some(m) => {
-                    cx.background_executor()
-                        .spawn(async move { decode(&m.bytes, &mime) })
-                        .await
+                    // Those a webhook's post brought wait for one another.
+                    let turn = match picture_at(key.1) {
+                        Some(_) => Some(invid_core::avatars::decode_turn().await),
+                        None => None,
+                    };
+                    let decodes = async move {
+                        let _turn = turn;
+                        decode(&m.bytes, &mime)
+                    };
+                    cx.background_executor().spawn(decodes).await
                 }
                 None => None,
             };

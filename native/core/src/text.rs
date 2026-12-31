@@ -1767,8 +1767,12 @@ impl Text {
                         let bytes = Arc::new(bytes);
                         let picture = if embed::picture_at(index).is_some() {
                             let data = bytes.clone();
-                            blocking(move || crate::avatars::fetched(&data))
-                                .await?
+                            let turn = crate::avatars::decode_turn().await;
+                            let decodes = move || {
+                                let _turn = turn;
+                                crate::avatars::fetched(&data)
+                            };
+                            (blocking(decodes).await?)
                                 .map_err(|_| Fail("This picture cannot be shown.".into()))?;
                             None
                         } else if kind == MediaKind::Image {
