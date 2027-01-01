@@ -715,7 +715,8 @@ fn bots_view(state: &str) -> View {
     });
     let mut thanks = message(94, (BEN, "ben"), "thanks!", 7, false);
     thanks.reply_to = Some(92);
-    let typed = message(95, (ANA, "ana"), "/roll sides:6", 5, false);
+    // A command edited in an older app: words again, and no command.
+    let typed = message(95, (ANA, "ana"), "/roll sides:6", 5, true);
     view.text.messages = Arc::new(vec![asked, answer, again, thanks, typed, sly, coin]);
     as_me(&mut view, BEN);
     if state == "voice-bots-need-token" {

@@ -261,10 +261,10 @@ impl Invocation {
     /// written something else in its text. People and roles are `<@...>`
     /// tokens as in any text, for who shows it to name; `channel` names one.
     pub(crate) fn plain(&self, channel: impl Fn(&str) -> Option<String>) -> String {
-        self.spelt(|value| match value {
-            ArgumentValue::String(s) => crate::text::markup::plain_with(s, Default::default()),
+        self.as_read(|value| match value {
+            ArgumentValue::String(s) => s.clone(),
             ArgumentValue::Integer(n) => n.to_string(),
-            ArgumentValue::Boolean(b) => b.to_string(),
+            ArgumentValue::Boolean(yes) => yes_no(*yes).into(),
             ArgumentValue::User(id) => format!("<@{id}>"),
             ArgumentValue::Role(id) => format!("<@&{id}>"),
             ArgumentValue::Channel(id) => channel(id).map_or_else(
@@ -274,6 +274,23 @@ impl Invocation {
         })
     }
 
+    /// A command as a person reads it: `/say text: “for luck” loud: yes`, with
+    /// what `shown` makes of each value. Every place that shows one as plain
+    /// words goes through here, so that they all read the same and no value
+    /// can pass for another option.
+    pub fn as_read(&self, shown: impl Fn(&ArgumentValue) -> String) -> String {
+        let mut out = format!("/{}", self.name);
+        for Argument { name, value } in &self.args {
+            let said = clean(&shown(value));
+            let said = match value {
+                ArgumentValue::String(_) => quoted(&said),
+                _ => said,
+            };
+            out.push_str(&format!(" {name}: {said}"));
+        }
+        out
+    }
+
     fn spelt(&self, shown: impl Fn(&ArgumentValue) -> String) -> String {
         let mut out = format!("/{}", self.name);
         for Argument { name, value } in &self.args {
@@ -281,6 +298,42 @@ impl Invocation {
         }
         out
     }
+}
+
+/// A value's text on one line, without what a changed app could put in it to
+/// look like more than one: breaks become a space, and characters that turn
+/// the direction of text or can't be seen go. The joiners stay: emoji and
+/// some scripts need them.
+pub fn clean(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\u{061C}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' => {}
+            '\u{2060}'..='\u{206F}' | '\u{FEFF}' => {}
+            '\u{2028}' | '\u{2029}' => out.push(' '),
+            c if c.is_control() => {
+                if !out.ends_with(' ') {
+                    out.push(' ');
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// A text in quotes that it can't seem to end: double quotes inside it
+/// become single ones.
+fn quoted(text: &str) -> String {
+    const DOUBLE: [char; 6] = [
+        '"', '\u{201C}', '\u{201D}', '\u{201E}', '\u{201F}', '\u{FF02}',
+    ];
+    format!("\u{201C}{}\u{201D}", text.replace(DOUBLE, "'"))
+}
+
+/// How a yes/no option reads.
+pub fn yes_no(yes: bool) -> &'static str {
+    if yes { "yes" } else { "no" }
 }
 
 /// A name with its mark, or the id where that would mention someone.
@@ -526,5 +579,42 @@ mod tests {
             words(json!([{"name":"who","type":"user","value":6}])),
             "/roll who:6"
         );
+    }
+
+    #[test]
+    fn what_is_read_cannot_pass_for_another_option() {
+        let read = |args: Value| {
+            ask(args).plain(|id| (id == "c1").then(|| "gen\u{202E}eral\nwho: x".into()))
+        };
+        let text = |s: &str| read(json!([{"name":"text","type":"string","value":s}]));
+        assert_eq!(
+            text("spam who: @eve"),
+            "/roll text: \u{201C}spam who: @eve\u{201D}"
+        );
+        // Neither its quotes, its line nor its direction end early.
+        assert_eq!(
+            text("a\u{201D} who: \"x\r\n\u{202E}b\u{2067}\u{2028}c\u{200B}\u{FF02}\u{201E}"),
+            "/roll text: \u{201C}a' who: 'x b c''\u{201D}"
+        );
+        // As typed otherwise: its marks, its mentions and a joined emoji.
+        assert_eq!(
+            text("**a** <@7> \u{1F469}\u{200D}\u{1F680}\u{200C}"),
+            "/roll text: \u{201C}**a** <@7> \u{1F469}\u{200D}\u{1F680}\u{200C}\u{201D}"
+        );
+        assert_eq!(
+            read(json!([
+                {"name":"n","type":"integer","value":-2},
+                {"name":"loud","type":"boolean","value":true},
+                {"name":"quick","type":"boolean","value":false},
+                {"name":"who","type":"user","value":5},
+                {"name":"where","type":"channel","value":"c1"},
+                {"name":"to","type":"channel","value":"c2"},
+                {"name":"as","type":"role","value":"r9"}])),
+            "/roll n: -2 loud: yes quick: no who: <@5> where: #general who: x \
+             to: unknown channel as: <@&r9>"
+        );
+        // What is sent stays as older apps know it.
+        let sent = ask(json!([{"name":"text","type":"string","value":"a \"b\""}]));
+        assert_eq!(sent.spelt(|_| "a \"b\"".into()), "/roll text:a \"b\"");
     }
 }

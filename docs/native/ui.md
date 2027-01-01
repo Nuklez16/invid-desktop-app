@@ -258,7 +258,7 @@ and `-offline`. A message with `Message::command` is drawn from that record,
 never from its body, which a changed app can make say something else: use
 `command::plain(view, m)` wherever a message is put in words, and
 `command::editable(m)` before offering Edit. Texts in it are in quotes and
-cleaned of line breaks and direction marks, so that none looks like another
+cleaned (`invid_core::command::clean`, and `Invocation::as_read` for plain words) of line breaks and direction marks, so that none looks like another
 option. `voice-command-again` is one whose connection dropped, with Send
 again (`PendingStatus::twice`).
 

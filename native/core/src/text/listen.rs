@@ -382,8 +382,9 @@ mod tests {
         let flagged = message(1, &sealed, json!({"bot":BOT,"name":"ban"}));
         let plain = message(1, &sealed, Value::Null);
         let shared = b.text.shared.clone();
-        let said = format!("/ban who:<@{SAM}> from:#general as:<@&r> why:spam [spoiler] <@7>");
-        let named = "/ban who:@Sammy from:#general as:@Staff why:spam [spoiler] @ana";
+        let said =
+            format!("/ban who: <@{SAM}> from: #general as: <@&r> why: “**spam** ||x|| <@7>”");
+        let named = "/ban who: @Sammy from: #general as: @Staff why: “**spam** ||x|| @ana”";
         let scope = search::Scope {
             channels: vec![("c".into(), "general".into())],
             users: [(SAM, "Sammy".into()), (7, "ana".into())].into(),

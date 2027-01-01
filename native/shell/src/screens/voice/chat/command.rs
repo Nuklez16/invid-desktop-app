@@ -9,6 +9,7 @@ use crate::ui::{Scrollbar, segmented::Segmented};
 use gpui::{EventEmitter, FocusHandle, KeyDownEvent, ScrollHandle};
 use invid_core::command::{
     Argument, ArgumentValue, BotCommands, CommandOption, Invocation, OptionKind, SlashCommand,
+    clean, yes_no,
 };
 use invid_core::sidebar::Row;
 use std::cell::Cell;
@@ -26,7 +27,7 @@ fn named(view: &View, value: &ArgumentValue) -> String {
     match value {
         ArgumentValue::String(s) => s.clone(),
         ArgumentValue::Integer(n) => n.to_string(),
-        ArgumentValue::Boolean(yes) => if *yes { "yes" } else { "no" }.into(),
+        ArgumentValue::Boolean(yes) => yes_no(*yes).into(),
         ArgumentValue::User(id) => match view.name_of(*id) {
             Some(name) => format!("@{name}"),
             None => format!("unknown person ({id})"),
@@ -40,28 +41,6 @@ fn named(view: &View, value: &ArgumentValue) -> String {
             None => "unknown role".into(),
         },
     }
-}
-
-/// An argument's text on one line, without what a changed app could put in
-/// it to look like more than one: breaks become a space, and characters that
-/// turn the direction of text or can't be seen go. The joiners stay: emoji
-/// and some scripts need them.
-fn clean(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '\u{061C}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' => {}
-            '\u{2060}'..='\u{206F}' | '\u{FEFF}' => {}
-            '\u{2028}' | '\u{2029}' => out.push(' '),
-            c if c.is_control() => {
-                if !out.ends_with(' ') {
-                    out.push(' ');
-                }
-            }
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// A command's record, to draw in place of the message's text. The names of
@@ -95,31 +74,18 @@ pub(super) fn parts(
     vec![lines::Part::Inline { quote: false, runs }]
 }
 
-/// The same as plain words, for a reply's quote, a pin and Copy text. With
-/// nothing bold here, double quotes inside a text become single ones: it
-/// can't seem to end early.
+/// The same as plain words, for a reply's quote, a pin and Copy text.
 pub(in crate::screens::voice) fn words(view: &View, command: &Invocation) -> String {
-    let mut out = format!("/{}", command.name);
-    for Argument { name, value } in &command.args {
-        let shown = match value {
-            ArgumentValue::String(s) => {
-                let said: String = (lines::pieces(&clean(s), &|_| false).iter())
-                    .map(|piece| match piece {
-                        Piece::Text(text) | Piece::Link { text, .. } => text.clone(),
-                        Piece::Emoji { name, .. } => format!(":{name}:"),
-                        mention => model::mention_text(view, mention).unwrap_or_default(),
-                    })
-                    .collect();
-                let double = [
-                    '"', '\u{201C}', '\u{201D}', '\u{201E}', '\u{201F}', '\u{FF02}',
-                ];
-                format!("\u{201C}{}\u{201D}", clean(&said).replace(double, "'"))
-            }
-            other => clean(&named(view, other)),
-        };
-        out.push_str(&format!(" {name}: {shown}"));
-    }
-    out
+    command.as_read(|value| match value {
+        ArgumentValue::String(s) => (lines::pieces(&clean(s), &|_| false).iter())
+            .map(|piece| match piece {
+                Piece::Text(text) | Piece::Link { text, .. } => text.clone(),
+                Piece::Emoji { name, .. } => format!(":{name}:"),
+                mention => model::mention_text(view, mention).unwrap_or_default(),
+            })
+            .collect(),
+        other => named(view, other),
+    })
 }
 
 /// A message's text as plain words: a command's from its record.
@@ -2003,5 +1969,51 @@ mod tests {
         cx.simulate_input("e");
         let list = cx.debug_bounds("vcommand-choices").unwrap();
         assert!(!hides(cx) && covers(cx).contains(&list), "{list:?}");
+    }
+
+    /// Someone edits a command from elsewhere: it has no record any more,
+    /// so it is text like any other, here as in every app.
+    #[gpui::test]
+    fn a_command_edited_elsewhere_is_ordinary_text(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        let coin = |v: &View| v.text.messages.iter().rposition(|m| m.mine).unwrap();
+        let used = |cx: &mut VisualTestContext| cx.debug_bounds("vcommand-used").is_some();
+        // Only the last of them stays a command until it is edited too.
+        view(&chat, cx, |v| {
+            let last = coin(v);
+            for (i, m) in Arc::make_mut(&mut v.text.messages).iter_mut().enumerate() {
+                if i != last {
+                    m.command = None;
+                }
+            }
+        });
+        assert!(used(cx));
+        let id = chat.read_with(cx, |c, _| {
+            let m = c.messages.iter().rev().find(|m| m.mine).unwrap();
+            assert!(!editable(m));
+            m.id
+        });
+        view(&chat, cx, |v| {
+            let last = coin(v);
+            let m = &mut Arc::make_mut(&mut v.text.messages)[last];
+            m.command = None;
+            m.edited = true;
+            if let Content::Text { body, .. } = &mut m.content {
+                *body = "/coin twice".into();
+            }
+        });
+        assert!(!used(cx));
+        chat.read_with(cx, |c, cx| {
+            let view = c.session.read(cx).connected_view().unwrap();
+            let m = c.messages.iter().find(|m| m.id == id).unwrap();
+            assert!(m.edited && editable(m));
+            assert_eq!(plain(view, m), "/coin twice");
+        });
+        // Up edits it, as the last message of one's own.
+        press("up", cx);
+        chat.read_with(cx, |c, cx| {
+            assert_eq!(c.write, Write::Edit(id));
+            assert_eq!(c.composer.read(cx).value(), "/coin twice");
+        });
     }
 }

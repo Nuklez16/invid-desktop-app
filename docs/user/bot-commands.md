@@ -29,7 +29,7 @@ A command shows as a message with its options and, under it, "Used /roll from Di
 
 - Everyone who can read the channel can read the command.
 - A text option can mention people, as a message can, if you may mention them. Picking someone for an option doesn't mention them.
-- A command can't be edited. Delete it and send another.
+- A command can't be edited in this app. Delete it and send another. Older apps can edit one, as they take it for ordinary text: it then is ordinary text everywhere, without the "Used" line, and no bot acts on the change.
 - If the connection drops while a command is on its way, the app can't tell whether it arrived. **Send again** then warns that the bot may get it twice.
 - Older versions of the app and the phone app show a command as its plain words, and a bot as an ordinary member.
 
