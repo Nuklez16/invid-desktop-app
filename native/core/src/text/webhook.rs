@@ -518,6 +518,10 @@ impl Opened {
         &self.plain.uid
     }
 
+    pub(super) fn sent_at(&self) -> u64 {
+        self.plain.sent_at
+    }
+
     /// Puts what it says on `line`, whose author the server named in
     /// `message`.
     pub(super) fn show(self, line: &mut Message, message: &Value) {
@@ -865,6 +869,7 @@ mod tests {
             listed: devices.keys().cloned().collect(),
             pinned: devices.clone(),
             devices,
+            seen: Default::default(),
         };
         let secrets = ["news", "plain", "th_talk", "talk"]
             .iter()
@@ -877,6 +882,7 @@ mod tests {
             media: files::Endpoint::new("127.0.0.1".into(), 1, [0; 32], token),
             keys: Arc::new(me),
             credential: Default::default(),
+            protection: invid_engine::identity::Protection::System,
             me: ME,
             server: "s".into(),
             address: "127.0.0.1:1".into(),
@@ -888,6 +894,7 @@ mod tests {
             },
             control,
             text: stream,
+            listener: None,
         });
         text.hello(
             &json!({"roles":[{"id":"everyone","permissions":["channel.view","text.send"]}],
@@ -1775,7 +1782,7 @@ mod tests {
                 let taken = b.text.shared.accept(commit).await;
                 assert_eq!(
                     taken.unwrap_err().0,
-                    "A key from an unknown device was ignored."
+                    "A key from an unknown device was ignored.".into()
                 );
             }
             // Not even to say that there is such an epoch.

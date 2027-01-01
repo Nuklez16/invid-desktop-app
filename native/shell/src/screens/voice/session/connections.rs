@@ -57,12 +57,19 @@ pub struct Live {
     pub(in crate::screens::voice) sequence: super::super::sounds::Sequence,
     /// The number of the webhook request whose address a page waits for.
     pub(super) awaits_address: Option<u64>,
+    /// The bots were asked for on this connection, for who made them.
+    pub(super) listed_bots: bool,
+    /// The number of the bot request whose token a page waits for.
+    pub(super) awaits_token: Option<u64>,
     /// What was sent to it, for tests.
     #[cfg(test)]
     pub sent: std::cell::RefCell<Vec<&'static str>>,
     /// The requests among it, whole.
     #[cfg(test)]
     pub requests: std::cell::RefCell<Vec<Request>>,
+    /// The commands asked of bots among it, whole.
+    #[cfg(test)]
+    pub invoked: std::cell::RefCell<Vec<(invid_core::text::Post, invid_core::command::Invocation)>>,
     /// Refuses what is sent, as a connection with a full queue does.
     #[cfg(test)]
     pub full: std::cell::Cell<bool>,
@@ -119,21 +126,42 @@ impl Live {
             if let Command::Community(request) = &command {
                 self.requests.borrow_mut().push(request.clone());
             }
+            if let Command::Invoke(post, command) = &command {
+                (self.invoked.borrow_mut()).push((post.clone(), command.clone()));
+            }
         }
         (self.remote.as_ref()).is_none_or(|remote| remote.try_voice(command))
     }
 
-    /// Drops a webhook's address nobody waits for from the view, and has the
-    /// connection drop it too.
-    pub(super) fn forget_unwanted_address(&mut self) {
-        let wanted = self.awaits_address;
+    /// Asks once for who made the bots here, for their cards, when this
+    /// person may know.
+    pub(super) fn list_bots(&mut self) {
+        let Some(view) = self.view.as_ref().filter(|_| !self.listed_bots) else {
+            return;
+        };
+        let bot = |kind| kind == invid_core::text::AuthorKind::Bot;
+        let any = view.members.iter().any(|m| bot(m.kind))
+            || (view.community.known.iter().flatten()).any(|k| bot(k.kind));
+        if any && view.community.bots.is_none() && super::super::bots::may_manage(view) {
+            // Asked again later when the connection couldn't take it.
+            self.listed_bots = self.send(Command::Community(Request::ListBots));
+        }
+    }
+
+    /// Drops a webhook's address or a bot's token nobody waits for from the
+    /// view, and has the connection drop it too.
+    pub(super) fn forget_unwanted_secrets(&mut self) {
+        let (address, token) = (self.awaits_address, self.awaits_token);
         let Some(view) = &mut self.view else {
             return;
         };
-        if let Some((number, _)) =
-            (view.community.made_webhook).take_if(|(number, _)| Some(*number) != wanted)
-        {
+        let hook = (view.community.made_webhook).take_if(|(number, _)| Some(*number) != address);
+        let bot = (view.community.made_bot).take_if(|(number, _)| Some(*number) != token);
+        if let Some((number, _)) = hook {
             self.send(Command::Community(Request::ForgetWebhook(number)));
+        }
+        if let Some((number, _)) = bot {
+            self.send(Command::Community(Request::ForgetBotToken(number)));
         }
     }
 
@@ -247,9 +275,11 @@ fn scope(command: &Command) -> Scope {
         | Command::ServerIcon(..)
         | Command::Media(..)
         | Command::ActText(..)
+        | Command::Asked(_)
         | Command::Poll(..)
         | Command::SendVoice(..)
         | Command::Post(_)
+        | Command::Invoke(..)
         | Command::OlderText(_)
         | Command::ShowText(_)
         | Command::TextPins(..)
@@ -297,6 +327,14 @@ fn kind(command: &Command) -> &'static str {
         Command::Community(Request::RegenerateWebhook { .. }) => "regenerate webhook",
         Command::Community(Request::DeleteWebhook(_)) => "delete webhook",
         Command::Community(Request::ForgetWebhook(_)) => "forget webhook",
+        Command::Community(Request::ListBots) => "list bots",
+        Command::Community(Request::CreateBot { .. }) => "create bot",
+        Command::Community(Request::UpdateBot { .. }) => "update bot",
+        Command::Community(Request::RegenerateBot { .. }) => "regenerate bot",
+        Command::Community(Request::DeleteBot(_)) => "delete bot",
+        Command::Community(Request::ForgetBotToken(_)) => "forget bot token",
+        Command::Community(Request::RemoveDevice(_)) => "remove device",
+        Command::Invoke(..) => "invoke",
         Command::Join(..) => "join",
         Command::Leave => "leave",
         Command::Post(_) => "post",
@@ -639,6 +677,54 @@ impl VoiceSession {
         }
         if let Some(view) = &mut live.view {
             view.community.made_webhook = None;
+        }
+    }
+
+    /// Sends a numbered bot request to the server at `address`, and gives its
+    /// number; None when it couldn't be sent. `makes_token`: its answer has a
+    /// token, to be fetched with `take_token`.
+    pub(in crate::screens::voice) fn ask_bot(
+        &mut self,
+        address: &str,
+        makes_token: bool,
+        request: impl FnOnce(u64) -> Request,
+    ) -> Option<u64> {
+        self.bot_requests += 1;
+        let number = self.bot_requests;
+        let live = self.connections.get_mut(address)?;
+        if live.phase.is_some() || !live.send(Command::Community(request(number))) {
+            return None;
+        }
+        if makes_token {
+            live.awaits_token = Some(number);
+        }
+        Some(number)
+    }
+
+    /// The bot the request of this number made or gave a new token, with that
+    /// token, which is then kept nowhere else.
+    pub(in crate::screens::voice) fn take_token(
+        &mut self,
+        address: &str,
+        number: u64,
+    ) -> Option<invid_core::bot::Made> {
+        let live = self.connections.get_mut(address)?;
+        live.awaits_token = live.awaits_token.filter(|n| *n != number);
+        let (_, made) = (live.view.as_mut()?.community.made_bot).take_if(|(n, _)| *n == number)?;
+        live.send(Command::Community(Request::ForgetBotToken(number)));
+        Some(made)
+    }
+
+    /// Nobody waits for a bot's token from this server any more.
+    pub(in crate::screens::voice) fn forget_token(&mut self, address: &str) {
+        let Some(live) = self.connections.get_mut(address) else {
+            return;
+        };
+        if let Some(number) = live.awaits_token.take() {
+            live.send(Command::Community(Request::ForgetBotToken(number)));
+        }
+        if let Some(view) = &mut live.view {
+            view.community.made_bot = None;
         }
     }
 

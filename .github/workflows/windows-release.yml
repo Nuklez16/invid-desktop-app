@@ -112,6 +112,13 @@ jobs:
           cargo build --locked --profile setup --target x86_64-pc-windows-msvc -p invid-setup
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --locked --target x86_64-pc-windows-msvc -p invid-core --example seed_profile
+      # Alone, so no other package's features reach it. Its C runtime is linked
+      # in: a server may not have the Visual C++ redistributable.
+      - name: Build the bot helper
+        working-directory: native
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc -p invid-bot --bin invid-bot
       - name: Build the installer and ZIP
         shell: pwsh
         run: >-
@@ -124,6 +131,8 @@ jobs:
           ./native/packaging/windows/test-installed.ps1
           -Binary native/target/x86_64-pc-windows-msvc/release/invid-shell.exe
           -Seed native/target/x86_64-pc-windows-msvc/debug/examples/seed_profile.exe
+      - name: Check the bot helper and add it to the release files
+        run: python scripts/release/bot.py windows native/target/x86_64-pc-windows-msvc/release/invid-bot.exe windows-artifact
       - name: Record unsigned candidate provenance
         run: python scripts/release/provenance.py create windows
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -195,7 +204,7 @@ jobs:
         with:
           name: invid-desktop-windows-x64-unsigned
           path: windows-artifact
-      - name: Sign and verify the tested installer
+      - name: Sign and verify the tested installer and bot helper
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: native/packaging/sign-release.sh windows windows-artifact

@@ -134,8 +134,11 @@ fn people(view: &View, chosen: &[u64]) -> Vec<(u64, String, bool)> {
     let known = view.community.known.as_deref();
     let [online, away, offline] = model::group_users(known, &view.members, &[]);
     let mut all: Vec<(u64, String, bool)> = (online.into_iter().chain(away))
-        .map(|e| (e.id, e.name, true))
-        .chain(offline.into_iter().map(|e| (e.id, e.name, false)))
+        .map(|e| (e, true))
+        .chain(offline.into_iter().map(|e| (e, false)))
+        // Bots are never in voice.
+        .filter(|(e, _)| e.kind == invid_core::text::AuthorKind::Person)
+        .map(|(e, on)| (e.id, e.name, on))
         .collect();
     for id in chosen {
         if all.iter().all(|(known, ..)| known != id) {

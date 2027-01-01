@@ -165,6 +165,8 @@ pub struct VoiceSession {
     backend: Option<Backend>,
     /// The number of the last numbered webhook request, on any server.
     webhook_requests: u64,
+    /// The same for bots.
+    bot_requests: u64,
     pub saved: Vec<Saved>,
     pub bookmarks: Bookmarks,
     /// The channels last recorded for the default-channel picker, by server.
@@ -369,6 +371,7 @@ impl VoiceSession {
             kept_passwords: Default::default(),
             links: Default::default(),
             webhook_requests: 0,
+            bot_requests: 0,
             drafts: HashMap::new(),
             pictures,
             icons: Default::default(),
@@ -1034,7 +1037,8 @@ impl VoiceSession {
                 let went =
                     view.voice.channel.is_some() && live.channel() != view.voice.channel.as_deref();
                 let old = live.view.replace(view);
-                live.forget_unwanted_address();
+                live.forget_unwanted_secrets();
+                live.list_bots();
                 if went {
                     self.voice_on(address);
                 }
@@ -1070,10 +1074,12 @@ impl VoiceSession {
             Some(Update::Synchronising) => true,
             Some(Update::Reconnecting(attempt)) => {
                 self.links.unasked(address);
-                // The view stays on screen, without a webhook's address.
-                live.awaits_address = None;
+                // The view stays on screen, without a webhook's address or
+                // a bot's token.
+                (live.awaits_address, live.awaits_token) = (None, None);
+                live.listed_bots = false;
                 if let Some(view) = &mut live.view {
-                    view.community.made_webhook = None;
+                    (view.community.made_webhook, view.community.made_bot) = (None, None);
                 }
                 let rejoin = live
                     .view
@@ -2450,6 +2456,10 @@ pub fn error_words(error: &Error) -> String {
         Error::InviteInvalid(message) if !message.is_empty() => return message.clone(),
         Error::InviteInvalid(_) => "This invite is no longer valid.",
         Error::Left => "You left this server.",
+        // Only a bot has one, and the app never signs in as a bot.
+        Error::BadToken | Error::BotDeleted | Error::BotTokenOver => {
+            "The bot's token no longer works."
+        }
     }
     .into()
 }

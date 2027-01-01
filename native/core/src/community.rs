@@ -7,7 +7,7 @@
 //! A malformed entry is left out or shown plainly; it never ends the
 //! session. Permissions are still decided by the server and by
 //! `moderation::Standing`, which reads the raw state as before.
-use crate::client_info;
+use crate::{client_info, text::AuthorKind};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -134,6 +134,8 @@ pub struct KnownMember {
     pub last_seen: Option<u64>,
     /// When a time-out ends (ms), carried from the live member who left.
     pub timeout_until: Option<u64>,
+    /// A person or a bot.
+    pub kind: AuthorKind,
 }
 
 impl KnownMember {
@@ -145,6 +147,7 @@ impl KnownMember {
             role_ids: strings(&v["roleIds"], MAX_ROLES, 64),
             last_seen: v["lastSeen"].as_u64(),
             timeout_until: None,
+            kind: AuthorKind::of(v),
         })
     }
 
@@ -189,6 +192,11 @@ pub struct Ban {
     pub banned_by: String,
     /// Milliseconds since the Unix epoch.
     pub created_at: u64,
+}
+
+/// Those in the server's reply to `Request::ListBans`.
+pub fn bans_in(reply: &Value) -> Vec<Ban> {
+    bans(&reply["bans"])
 }
 
 fn bans(value: &Value) -> Vec<Ban> {
@@ -527,6 +535,37 @@ pub enum Request {
     /// Drop the address the request of this number got, or is still to get:
     /// the caller has it, or no longer wants it.
     ForgetWebhook(u64),
+    /// Load the bots into `bots` ([`crate::bot::FEATURE`],
+    /// [`crate::bot::MANAGE`]). As with webhooks, a refusal is only told in
+    /// `bots_refused`.
+    ListBots,
+    /// Make a bot. The caller's number comes back in `bot_answer`, and with
+    /// the token in `made_bot`; one the connection ends before is never
+    /// answered. So it is with the next two.
+    CreateBot {
+        number: u64,
+        name: String,
+    },
+    /// Rename a bot.
+    UpdateBot {
+        number: u64,
+        id: u64,
+        name: String,
+    },
+    DeleteBot(u64),
+    /// Give a bot a new token; the old one stops working at once, and the bot
+    /// is disconnected. `remove_devices` also takes its devices away, for a
+    /// token someone else may have used.
+    RegenerateBot {
+        number: u64,
+        id: u64,
+        remove_devices: bool,
+    },
+    /// Drop the token the request of this number got, or is still to get.
+    ForgetBotToken(u64),
+    /// For a bot's own session: everything it can be asked for, in place of
+    /// what it said before ([`crate::command::FEATURE`]).
+    SetCommands(Vec<crate::command::SlashCommand>),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -584,6 +623,11 @@ pub enum Kind {
     UpdateWebhook,
     DeleteWebhook,
     RegenerateWebhook,
+    CreateBot,
+    UpdateBot,
+    DeleteBot,
+    RegenerateBot,
+    SetCommands,
 }
 
 /// The answer to one request, in words for the person.
@@ -665,6 +709,23 @@ pub struct Community {
     /// The port programs outside post to webhooks at, or None while the
     /// server takes no posts.
     pub integrations_port: Option<u16>,
+    /// This session is a bot's (`Discovery::open_bot`).
+    pub is_bot: bool,
+    /// The bots, once listed, oldest first.
+    pub bots: Option<Vec<crate::bot::Bot>>,
+    /// Why the list last asked for didn't come, until it is asked for again.
+    pub bots_refused: Option<String>,
+    /// The last numbered bot request answered, and whether it was taken.
+    pub bot_answer: Option<(u64, bool)>,
+    /// The bot the request of this number made or gave a new token, with that
+    /// token, which the server tells only once. It is here until
+    /// `Request::ForgetBotToken`, a newer such request, or its deletion.
+    pub made_bot: Option<(u64, crate::bot::Made)>,
+    /// Bots that a change made here shut out until they get a new token.
+    pub bots_need_token: Option<crate::bot::NeedToken>,
+    /// What each bot can be asked for, whether or not it is connected or can
+    /// see a channel: oldest bot first, those without commands left out.
+    pub commands: std::sync::Arc<Vec<crate::command::BotCommands>>,
     /// This person's notification settings for the server, as the unread
     /// counts follow them.
     pub notify: std::sync::Arc<crate::voice_settings::ServerNotify>,
@@ -816,6 +877,10 @@ pub(crate) enum Pending {
     Webhook(u64, Kind),
     /// Deleting the webhook with this id.
     WebhookGone(u64),
+    /// `ListBots`, making or changing a bot, and deleting one: as webhooks.
+    Bots,
+    Bot(u64, Kind),
+    BotGone(u64),
     Page {
         after: Option<u64>,
         page: u32,
@@ -833,6 +898,10 @@ pub(crate) struct Tracker {
     status_again: Option<Instant>,
     /// The webhook request whose address is wanted, by its number.
     address_for: Option<u64>,
+    /// The bot request whose token is wanted, by its number.
+    token_for: Option<u64>,
+    /// Counts `Community::bots_need_token`.
+    need_seq: u64,
 }
 
 /// The longest wait before a status refused for a time-out is tried again.
@@ -858,7 +927,7 @@ pub(crate) fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-fn refusal(reply: &Value) -> String {
+pub(crate) fn refusal(reply: &Value) -> String {
     let message = display(&reply["message"], 300);
     if !message.trim().is_empty() {
         // How long to wait, when it says (ms).
@@ -896,6 +965,11 @@ fn done(kind: Kind) -> &'static str {
         Kind::UpdateWebhook => "Webhook saved.",
         Kind::DeleteWebhook => "Webhook deleted.",
         Kind::RegenerateWebhook => "Webhook address changed.",
+        Kind::CreateBot => "Bot made.",
+        Kind::UpdateBot => "Bot saved.",
+        Kind::DeleteBot => "Bot deleted.",
+        Kind::RegenerateBot => "Bot token changed.",
+        Kind::SetCommands => "Commands set.",
         Kind::CreateInvite => "Invite link made.",
         Kind::RevokeInvite => "Invite revoked.",
         Kind::Unban => "Unbanned.",
@@ -1097,6 +1171,9 @@ impl Tracker {
                 // Sent by the session, with how it is muted.
                 return None;
             }
+            Request::Nickname(user, _) if crate::bot::is_id(user) => {
+                Err((Kind::Nickname, "A bot goes by its own name."))
+            }
             Request::Nickname(user, name) => nickname(name.as_deref().unwrap_or_default())
                 .map(|name| (json!({"op":"nickname.set","userId":user,"name":name}), plain(Kind::Nickname)))
                 .map_err(|e| (Kind::Nickname, e)),
@@ -1190,6 +1267,39 @@ impl Tracker {
                 view.made_webhook = view.made_webhook.take().filter(|(n, _)| *n != number);
                 return None;
             }
+            Request::ListBots => {
+                view.bots_refused = None;
+                Ok((json!({"op":"bot.list"}), Pending::Bots))
+            }
+            Request::CreateBot { number, name } => {
+                self.await_token(view, number);
+                self.bot(view, number, Kind::CreateBot, crate::bot::create(&name))
+            }
+            Request::UpdateBot { number, id, name } => {
+                self.bot(view, number, Kind::UpdateBot, crate::bot::update(id, &name))
+            }
+            Request::DeleteBot(id) => {
+                Ok((json!({"op":"bot.delete","botId":id}), Pending::BotGone(id)))
+            }
+            Request::RegenerateBot {
+                number,
+                id,
+                remove_devices,
+            } => {
+                self.await_token(view, number);
+                let record = crate::bot::token(id, remove_devices);
+                self.bot(view, number, Kind::RegenerateBot, Ok(record))
+            }
+            Request::ForgetBotToken(number) => {
+                self.token_for = self.token_for.filter(|n| *n != number);
+                view.made_bot = view.made_bot.take().filter(|(n, _)| *n != number);
+                return None;
+            }
+            Request::SetCommands(commands) => match view.is_bot {
+                true => crate::command::set(commands).map(|r| (r, plain(Kind::SetCommands))),
+                false => Err("Only a bot has commands."),
+            }
+            .map_err(|e| (Kind::SetCommands, e)),
             // Answered by the session from its pins.
             Request::SecurityCode(_) | Request::ConfirmCode(..) => return None,
         };
@@ -1200,6 +1310,53 @@ impl Tracker {
                 None
             }
         }
+    }
+
+    fn bot(
+        &self,
+        view: &mut Community,
+        number: u64,
+        kind: Kind,
+        record: Result<Value, &'static str>,
+    ) -> Result<(Value, Pending), (Kind, &'static str)> {
+        record
+            .map(|record| (record, Pending::Bot(number, kind)))
+            .map_err(|e| {
+                view.bot_answer = Some((number, false));
+                (kind, e)
+            })
+    }
+
+    /// Only the newest request for a bot's token keeps it.
+    fn await_token(&mut self, view: &mut Community, number: u64) {
+        self.token_for = Some(number);
+        view.made_bot = None;
+    }
+
+    /// The bots a reply, to whatever request, says were shut out by it. True
+    /// when it named any.
+    pub(crate) fn need_token(&mut self, view: &mut Community, reply: &Value) -> bool {
+        let bots = crate::bot::need_token(reply);
+        if bots.is_empty() {
+            return false;
+        }
+        for bot in view.bots.iter_mut().flatten() {
+            bot.needs_token |= bots.iter().any(|b| b.id == bot.id);
+        }
+        self.need_seq += 1;
+        view.bots_need_token = Some(crate::bot::NeedToken {
+            seq: self.need_seq,
+            bots,
+        });
+        true
+    }
+
+    /// A bot that has a new token, or is gone, needs none.
+    fn token_settled(view: &mut Community, id: u64) {
+        if let Some(need) = &mut view.bots_need_token {
+            need.bots.retain(|b| b.id != id);
+        }
+        view.bots_need_token = (view.bots_need_token.take()).filter(|n| !n.bots.is_empty());
     }
 
     /// Only the newest request for a webhook's address keeps it.
@@ -1327,6 +1484,50 @@ impl Tracker {
                     Pending::Webhooks,
                 ))
             }
+            Pending::Bots => {
+                match ok {
+                    true => view.bots = Some(crate::bot::bots(&reply["bots"])),
+                    false => view.bots_refused = Some(refusal(reply)),
+                }
+                Some(Follow::Nothing)
+            }
+            Pending::Bot(number, kind) => {
+                view.bot_answer = Some((number, ok));
+                if !ok {
+                    self.finish(view, kind, false, refusal(reply), None);
+                    return Some(Follow::Nothing);
+                }
+                if self.token_for == Some(number) {
+                    view.made_bot = crate::bot::Made::read(reply).map(|made| (number, made));
+                }
+                if let Some(bot) = crate::bot::Bot::read(&reply["bot"]) {
+                    if !bot.needs_token {
+                        Self::token_settled(view, bot.id);
+                    }
+                    if let Some(list) = &mut view.bots {
+                        match list.iter_mut().find(|b| b.id == bot.id) {
+                            Some(old) => *old = bot,
+                            None => list.push(bot),
+                        }
+                    }
+                }
+                self.finish(view, kind, true, done(kind).into(), None);
+                Some(Follow::Nothing)
+            }
+            Pending::BotGone(id) => {
+                let kind = Kind::DeleteBot;
+                if !ok {
+                    self.finish(view, kind, false, refusal(reply), None);
+                    return Some(Follow::Nothing);
+                }
+                if let Some(list) = &mut view.bots {
+                    list.retain(|b| b.id != id);
+                }
+                view.made_bot = (view.made_bot.take()).filter(|(_, m)| m.bot.id != id);
+                Self::token_settled(view, id);
+                self.finish(view, kind, true, done(kind).into(), None);
+                Some(Follow::Send(json!({"op":"bot.list"}), Pending::Bots))
+            }
             Pending::Page { after, page } => {
                 let Some(mut list) = self.paging.take() else {
                     return Some(Follow::Nothing);
@@ -1451,6 +1652,13 @@ impl Tracker {
                 }
                 view.integrations_port = port;
             }
+            "commands" => {
+                let commands = crate::command::listed(event);
+                if *view.commands == commands {
+                    return false;
+                }
+                view.commands = commands.into();
+            }
             // The sidebar reads the rest of this event too.
             "categories" => {
                 view.category_images = category_images(&event["categories"]);
@@ -1560,6 +1768,8 @@ impl Tracker {
         view.emojis = emojis(&hello["emojis"]);
         view.category_images = category_images(&hello["categories"]);
         view.integrations_port = crate::webhook::integrations_port(&hello["webhooks"]);
+        view.is_bot = AuthorKind::of(&hello["me"]) == AuthorKind::Bot;
+        view.commands = crate::command::listed(&hello["commands"]).into();
     }
 
     /// People who left since the last presence were last seen now; their

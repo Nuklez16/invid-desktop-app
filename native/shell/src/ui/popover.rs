@@ -4,7 +4,7 @@
 //! a press anywhere outside it and that control.
 use crate::theme::sp;
 use crate::theme::{self, Z};
-use crate::ui::{focus, icon::Icon, layers::Layer};
+use crate::ui::{cover::cover, focus, icon::Icon, layers::Layer};
 use gpui::{
     Anchor, AnyElement, App, Bounds, ClickEvent, Div, ElementId, FontWeight, IntoElement,
     MouseDownEvent, Pixels, Rems, RenderOnce, Rgba, SharedString, Window, anchored, canvas,
@@ -64,6 +64,7 @@ pub struct Popover {
     gap: Rems,
     shift: Rems,
     z: Z,
+    beside_players: bool,
     block: bool,
     on_dismiss: Dismiss,
 }
@@ -82,6 +83,7 @@ impl Popover {
             open,
             trigger: trigger.into_any_element(),
             content: None,
+            beside_players: false,
             placement: Placement::BelowStart,
             gap: sp(6.),
             shift: sp(0.),
@@ -121,6 +123,14 @@ impl Popover {
         self
     }
 
+    /// A list that comes and goes while typing: a link's player stays, cut
+    /// out where the list is ([`crate::ui::cover`]), as for the `@` picker.
+    /// The content is a `popover_surface`.
+    pub fn beside_players(mut self) -> Self {
+        self.beside_players = true;
+        self
+    }
+
     /// `Z::Floating` for a picker that may reach over the title bar.
     pub fn z(mut self, z: Z) -> Self {
         self.z = z;
@@ -141,6 +151,9 @@ impl RenderOnce for Popover {
             let under = crate::ui::layers::highest(window, cx);
             let priority = under.map_or(0, |z| z.priority() + 1).max(self.z.priority());
             let layer = Layer::open(self.z, None, window, cx, move |w, cx| dismiss(w, cx));
+            if self.beside_players {
+                layer.beside_players(cx);
+            }
             state.update(cx, |s, _| {
                 s.layer = Some(layer);
                 s.priority = priority;
@@ -208,7 +221,18 @@ impl RenderOnce for Popover {
                                                     }
                                                 },
                                             )
-                                            .child(content),
+                                            .relative()
+                                            .child(content)
+                                            .when(self.beside_players, |d| {
+                                                // The surface's border is
+                                                // what a cover is placed in.
+                                                d.child(
+                                                    div()
+                                                        .absolute()
+                                                        .inset(gpui::px(1.))
+                                                        .child(cover(theme::RADIUS_PANEL)),
+                                                )
+                                            }),
                                     ),
                             )
                             .priority(priority),

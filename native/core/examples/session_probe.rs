@@ -101,7 +101,14 @@ async fn run(mut fixture: Fixture) -> Result<(), Error> {
                         })
                     },
                 )
-                .await?;
+                .await
+                // The server ends the connection of a device it won't take,
+                // without a word. Its test calls that by the name it had
+                // before it was told as a lost connection.
+                .map_err(|error| match error {
+                    Error::Transport => Error::Registration,
+                    other => other,
+                })?;
             if let Some(expected) = &fixture.sidebar {
                 let rows = peer.sidebar()?;
                 assert_eq!(

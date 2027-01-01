@@ -16,6 +16,7 @@ import tempfile
 import time
 
 sys.dont_write_bytecode = True
+from bot import BOTS
 from matrix import combinations
 from provenance import ci_tree_matches
 from fixture import ORIGIN, PACKAGES, PREVIOUS, PREVIOUS_DIGESTS, VERSION, candidate, digest
@@ -214,7 +215,24 @@ def validate_desktop(files):
         prefix = entry["url"].split("/")[3]
         feeds.setdefault(prefix, {"version": VERSION, "platforms": {}})["platforms"][platform] = entry
         assets.extend([path, Path(str(path) + ".sig"), Path(str(path) + ".sha256")])
+    assets.extend(validate_bots(files))
+    require({p.name for p in files.iterdir()} == {p.name for p in assets}, "Unexpected release file set")
     return feeds, assets
+
+
+def validate_bots(files):
+    """The bot helpers are release downloads only: they return no feed entry."""
+    assets = []
+    for platform, name in BOTS.items():
+        path = files / name.format(VERSION)
+        signature, checksum = (Path(str(path) + suffix) for suffix in (".sig", ".sha256"))
+        for file in (path, signature, checksum):
+            require(file.is_file() and file.stat().st_size, "Missing bot helper file " + file.name)
+        require(checksum.read_text().split() == [digest(path), path.name],
+                "Bot helper checksum mismatch: " + path.name)
+        cmd(DESKTOP, "native/target/release/invid-update", "bot-" + platform, VERSION, str(path), capture=False)
+        assets.extend([path, signature, checksum])
+    return assets
 
 
 def tag(repo, sha):

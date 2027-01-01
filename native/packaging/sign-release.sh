@@ -13,8 +13,8 @@ artifact=$(realpath -e "$2")
 signer=$PWD/node_modules/.bin/tauri
 verifier=$PWD/native/target/release/invid-update
 case "$1" in
-    windows) types=(windows) ;;
-    linux) types=(deb rpm appimage) ;;
+    windows) types=(windows bot-windows) ;;
+    linux) types=(deb rpm appimage bot-linux) ;;
     *) exit 2 ;;
 esac
 
@@ -24,6 +24,9 @@ for kind in "${types[@]}"; do
         deb) file="Invid.Desktop_${version}_amd64.deb" ;;
         rpm) file="Invid.Desktop-${version}-1.x86_64.rpm" ;;
         appimage) file="Invid.Desktop_${version}_amd64.AppImage" ;;
+        # The bot helper: a release download, never an update package.
+        bot-windows) file="invid-bot_${version}_windows-x64.exe" ;;
+        bot-linux) file="invid-bot_${version}_linux-x64" ;;
     esac
     (
         cd "$artifact"

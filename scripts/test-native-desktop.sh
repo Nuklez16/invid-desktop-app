@@ -26,7 +26,7 @@ export INVID_OPENH264="$codec"
 (cd "$server/native" && cargo build --workspace --all-targets --locked)
 cd "$desktop/native"
 export RUSTFLAGS="-L $PWD/target/local-lib" LD_LIBRARY_PATH="$PWD/target/local-lib"
-cargo fmt -p invid-core -p invid-shell --check
+cargo fmt -p invid-core -p invid-shell -p invid-bot --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo build --locked -p invid-core --examples
@@ -35,6 +35,19 @@ node watch/tests/player.mjs
 cargo build --locked -p invid-core --example share_probe --features test-source
 # With tones for a microphone; the other probes keep the engine the app has.
 cargo build --locked -p invid-core --example whisper_probe --features test-audio
+
+# The core without a desktop, last: its probe replaces the one built above.
+cargo clippy --locked -p invid-core --no-default-features --lib --tests --example headless_probe --example bot_probe --example helper_probe -- -D warnings
+cargo test --locked -p invid-core --no-default-features --lib
+cargo test --locked --manifest-path engine/devices/Cargo.toml --no-default-features --lib
+bash ../scripts/check-headless.sh
+env -u DBUS_SESSION_BUS_ADDRESS node core/tests/headless.mjs \
+  "$server/native/target/debug/invid-control" "${CARGO_TARGET_DIR:-target}/debug/examples/headless_probe"
+
+# On its own: built with the shell, it would get the libraries the shell needs.
+cargo clippy --locked -p invid-bot --all-targets -- -D warnings
+cargo test --locked -p invid-bot
+cargo build --locked -p invid-bot
 
 # Keep secrets and test identities out of the running desktop session.
 umask 077
@@ -137,6 +150,15 @@ if grep -q '"webhook"' "$server/native/control/src/discovery.rs"; then
   check_keyring
 else
   echo 'Skipping webhooks: the server checkout predates them.'
+fi
+# Bots and their commands need Voice Server 1.14.0 or later.
+if grep -q '"command"' "$server/native/control/src/discovery.rs"; then
+  node native/core/tests/bot.mjs "$server/native/target/debug/invid-voice" "$probes/bot_probe"
+  check_keyring
+  node native/bot/tests/helper.mjs "$server/native/target/debug/invid-voice" "$probes/helper_probe" "$desktop/native/target/debug/invid-bot"
+  check_keyring
+else
+  echo 'Skipping bots: the server checkout predates them.'
 fi
 # And whispers, judged by the sound each engine plays.
 if grep -q '"voice.whisper"' "$server/native/control/src/permissions.rs"; then

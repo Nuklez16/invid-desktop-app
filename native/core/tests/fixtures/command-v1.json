@@ -1,0 +1,35 @@
+{
+  "about": "One message that asks a bot for something (docs/native/slash-commands.md). Binary values are base64url without padding. Opening sealed with epochSecret gives plaintext; textKey, aad, commandHashed (whose SHA-256 ends commandSigned) and commandSigned are the steps between. The keys are for this file only.",
+  "device": {
+    "bundle": {
+      "v": 1,
+      "userId": 5,
+      "deviceId": "MDEyMzQ1Njc4OTo7PD0-Pw",
+      "x25519": "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw",
+      "mlkem": "_XVnLnGbYRDMtcp4vWKpATySW5lIjVS4FGy7KhRXTly9fnNhkcZNsKNfKFEghCMyEYBZD0ai8uqK2NldyloojAoCThFIcEQFTaBfZDdfC2BjuhtmJmhaH1NYvdYLP6RY2hofUFY1noODMNpZfKgk73G6d9B18FhLEHI3W7t9ZsRs85zMquKV7VKBDRaKx_Gb5SA3xReGvDSYZrospzSFTGu_wvQkIEhR5JZUd0MUDUwFDFgzbGOgH7kl5hxUH3e2KWyd8MHMpcwNSdgRqNZ1IeFnaPE4uKpVeAu-5dsXxDSf5PJ03qazeiMiu3MG1ht-bfHIyqyht7l3gpJ0PQIpVhqv7Zq-n-q8AMmC5dylrCxYO0IbxPGz2WG_qzgEvmUTcql_IjsfwFzGI5E539ZhixqC4sy7ywxFWYKL_SAQfECSr4C31Jdf5kZXpSG8naau2uunpnxlybUgwOk8AmuvKcpKhddswZRMZCMvlZJagEFQHua6ojYag_SdZOgAcDBNHOBaU4HCrzqZlOGuQGQkzQuHGWEzmkF8KFbJLaeRs3WTzxFh1NNxwux61cdfzTCNn3UvZ0VfOLVurOBr_aZnw8h_lMtbqVyk8rtrz9l8uqt0bIqV5EMSPIDBeNaV6UqaPAd9oYMA48m77aFUZmxx5QrDGDFaGoAqY0rJuBeCLziMk6dU4sKtqmWosTeY8URT45up3FXDcOZAhHNe89eYDQGS6exSXqQlCSSHV1h4mgta1ZYE-lkmpkrDWatoMWwzu9tnEhoXYXyiBHesCNqRinCdmRwX3YkpBjjJLJsbuOm7hvCO_FFj_DU2xwt7d5mV8eXBgjweHZwnWgafoWZ9pZx76ywEPeO_NOyjpAkWJGqHQZZRsWcVnStvy9t4ivYOMGgh0ZZ3fJtS7VqwXcPI3NUVjcG1qEgrhRKWsIMlTVRkerq5cAeA_DsOurw2Glc29mdkIUO2TNdamDcBeotwLrAUM2QmEBLGXTVOesqrELWA0tOB-zRRclY5bfjAhpRQoWIBMOFDWXpeeLBMBaA7dqdXsNMfUxhcnGAE3JhLlrZZ2FZ87UnFhXklYTYIJUZPUqYQydsXISCoAcS_qwgwQpEX9qFZh4NqqeQ_z5MeI5lt95dIsPpXfaipchG_hIkmYXBAVFnAmyIhS6BNf6QobyQQ2NR7iLmrqLhvpCNT7oeMzkiR3EnGUjE48viq3cklp3Q7PDUzBLIckOlrWOFPSBUC6LdipIYx28V14FlkoHjHDDdPEYSHDonNhLnIsiW_70urbvp549NxbmAeDCarvghPcuEngRk1FzchGHImTHegRqNk65pMWtY0VwUjRru1TlW1tHhexvUB5wtDSkWsvrAPlscV3tYmyTJFwRadYnyqxGNJVOg6ZgGkRHyAcmMPbWZh8lF-HlwICwKZtsoMrUqcDwPHmhlYh4sBeoMXceavPZG9WMYg7xlsO6YhRwTA-KgyfUqlH0wB5NhvZiUnCeJUU-Mh-bFVf0iOyForCnRmTziv8lSsSMcm74IpILlrpptxSU1O4IP_FSvd-LxlMUp7jNHeTsHM0viPRbh6Yc8",
+      "ed25519": "jrN9FWL-Wxnf2YLaGlqLkaP5Wu9riMkUwHjnFpGjCkc",
+      "createdAt": 1798700000000,
+      "sig": "z3H-uJChjHZ9-LzU2yRLH6Y1l_57VNRO0mb7yU1dat-O4AaqWkxTeD2aor2amfpQuU6RTUWSqnIYDryWE9g_AQ"
+    }
+  },
+  "ed25519Seed": "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXphYmNkZWY",
+  "epochSecret": "ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0A",
+  "channelId": "ch_Commands_01",
+  "epoch": 3,
+  "authorId": 5,
+  "flag": {
+    "bot": 4503599627370501,
+    "name": "remind"
+  },
+  "textKey": "liEmH-2ETo8W9UJAP_CvQRmPEibfoI9GrbswUkmMEHw",
+  "aad": "aW52aWQtZTJlZS1tc2ctdjEAY2hfQ29tbWFuZHNfMDEAMwA1AE1ERXlNelExTmpjNE9UbzdQRDAtUHc",
+  "commandHashed": "[\"-hlFJSrjLz6vPJAPtEL2RvxVAXP3fh0zYz-rwtDGMB_vZ0O0q2hmGrUxMX9RpwV563LX8LO_giELehA0eQ0EDg\",{\"bot\":4503599627370501,\"name\":\"remind\",\"args\":[{\"name\":\"text\",\"type\":\"string\",\"value\":\"Tea – “5 o’clock” 🍵\"},{\"name\":\"in\",\"type\":\"integer\",\"value\":-90},{\"name\":\"loud\",\"type\":\"boolean\",\"value\":true},{\"name\":\"who\",\"type\":\"user\",\"value\":7},{\"name\":\"where\",\"type\":\"channel\",\"value\":\"ch_General\"},{\"name\":\"as\",\"type\":\"role\",\"value\":\"role_mods\"}]}]",
+  "commandSigned": "aW52aWQtZTJlZS1jb21tYW5kLXNpZy12MQBjaF9Db21tYW5kc18wMQAzADUARVJJVEZCVVdGeGdaR2hzY0hSNGZJQQAla2a2SmYIrovHZrn6TtfQzMy40HBVfkx58LQUio6pag",
+  "plaintext": "{\"v\":1,\"uid\":\"ERITFBUWFxgZGhscHR4fIA\",\"body\":\"/remind text:Tea – “5 o’clock” 🍵 in:-90 loud:true who:@Ana where:#general as:Mods\",\"sentAt\":1798700123456,\"attachments\":[],\"sig\":\"-hlFJSrjLz6vPJAPtEL2RvxVAXP3fh0zYz-rwtDGMB_vZ0O0q2hmGrUxMX9RpwV563LX8LO_giELehA0eQ0EDg\",\"command\":{\"bot\":4503599627370501,\"name\":\"remind\",\"args\":[{\"name\":\"text\",\"type\":\"string\",\"value\":\"Tea – “5 o’clock” 🍵\"},{\"name\":\"in\",\"type\":\"integer\",\"value\":-90},{\"name\":\"loud\",\"type\":\"boolean\",\"value\":true},{\"name\":\"who\",\"type\":\"user\",\"value\":7},{\"name\":\"where\",\"type\":\"channel\",\"value\":\"ch_General\"},{\"name\":\"as\",\"type\":\"role\",\"value\":\"role_mods\"}]},\"commandSig\":\"WTUqP5blc59bEdJ-rRM7ayIWodWiHK5Yekxqv6oeapVk9uAPwsX-TdiTEo4pOmYkaym1Gc1yLtU_W16WZcIsBA\"}",
+  "sealed": {
+    "epoch": 3,
+    "device": "MDEyMzQ1Njc4OTo7PD0-Pw",
+    "iv": "YWJjZGVmZ2hpamts",
+    "ct": "XbLtxtMiJsZCE2nFFD2mW9Gbur-OMjg2zF4CspGbIoIxVduWXSldJ8yFfiUFtLOQGtXBw1r_J1eSvpkjVUYht5p1DzaToifAdu-zi2Uno_vzfVpnnGaD-aZdPTnAGzu3947JAbGb-B7CFds3nUPtfHGr3wgXXxQigzGtyALnF9tpqv0Oi-qA2ymNrvC88Q166TeIaBvMRyADBUQkMy2R8HOl2yoz2kD_dLltRH6ufrLl6SZMAvZArKtwLw1E7HYggab1ZjwwKLTrgC6Yiik7jIveznk1-u4Y922L2509kQuxcKjRuk2e9XQy_cgyXBu-iaLLWTADLLv6KWrxgI0vFp-7m3Tj3u7A86FmEjJ1WVirh97DamQTefcEaxotQcAmZWrzWufxhpNGZ2oq1Z-LcYkSinriL6ER79Gway1gAlWE3d4B5aq0aIoFRzaj_7WpX5OJ_k2lAtV3YiX48Vnnn0xh-Y9eU4rAV4KDYpCL9QGXjGLh1ndF0uf4anU6XQave4X9d3jtpKn9cppHk2jFRm4-VqsMKR1iVpndiFQRKARq0PjmtFrZpFifsCOg48rfi-nHpR6UzLC7UoC0k2sDLgBBQkv6N7i9kp-TVg8CYDV9WaFVlocUFw4uJouElS-5D9vJh_RnXWjCfDoG51F7CUwRWnlokIECmY3bMqrn-MCrxvZxybr2sGz8e8x94ovZHx_rLdU20let0CklWXIOgUWR78sHwg2GmYj-5kW9jucTxlbXp9zA2FlZmjeWy9bN4aAjXdMhISaN-kAyX5t6bLQ-IGca9fPdd8pHFBKc-XTJxk0l6D-hDfDXMrTOH7F47F8g8LrmIizmbMILRCnyZzxzxfG7tL4pEBL5uMXRS_2Rjg2RtWpN_r0Pe1Dx6Ob6VjGC-gw-rgny_7Yb8xIAPe4cC9_7W1DFiRaUpBUlJ5tDPDAFYGTyOgMqYGP14Q-zgdiBtDRl2GyeSzDrvr6c2OpNVpX8qbG0r62Jcr3KJyH34ZMLBw"
+  }
+}

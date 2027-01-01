@@ -63,7 +63,7 @@ impl Peer {
                 if let Some(old) = self.task.take() {
                     old.abort();
                 }
-                self.groups = Groups::default();
+                self.groups = Groups::new(identity::Protection::System);
             }
             "capture_stop" => {
                 if let Some(old) = self.sharing.take() {
@@ -83,7 +83,7 @@ impl Peer {
                 if let Some(task) = self.task.take() {
                     task.abort();
                 }
-                self.groups = Groups::default();
+                self.groups = Groups::new(identity::Protection::System);
                 let (local, local_rx) = mpsc::channel(1024);
                 let (control, control_rx) = mpsc::channel(256);
                 let (text, text_rx) = mpsc::channel(256);
@@ -183,7 +183,7 @@ fn main() -> Result<()> {
         local: mpsc::channel(1).0,
         control: mpsc::channel(1).0,
         text: mpsc::channel(1).0,
-        groups: Groups::default(),
+        groups: Groups::new(identity::Protection::System),
         task: None,
     };
     let mut input = io::stdin().lock();

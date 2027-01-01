@@ -151,6 +151,8 @@ pub struct VoiceScreen {
     pub manager: super::bookmarks::Manager,
     /// Server settings, in place of the sidebar and main pane while open.
     pub(super) server_settings: Option<super::server_settings::ServerSettings>,
+    /// The notices about bots without a token that were dismissed.
+    pub(super) bots_dismissed: super::bots::Dismissed,
     /// A privilege key on its way: to which server, and when.
     pub(super) redeeming: Option<(String, super::server_settings::Asked)>,
     pub(super) collapsed: Vec<String>,
@@ -374,6 +376,7 @@ impl VoiceScreen {
             app: None,
             browse,
             server_settings: None,
+            bots_dismissed: Default::default(),
             redeeming: None,
             collapsed: Vec::new(),
             collapsed_for: String::new(),
@@ -1867,6 +1870,20 @@ impl Render for VoiceScreen {
             ]
         };
         let dialogs = self.dialogs(window, cx);
+        // Above whatever is open, as it's about what was just done there.
+        let content: Vec<AnyElement> = match self.token_notice(cx) {
+            None => content,
+            Some(notice) => vec![
+                div()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .min_w_0()
+                    .child(notice)
+                    .child(div().flex().flex_1().min_h_0().children(content))
+                    .into_any_element(),
+            ],
+        };
         div()
             .id("voice-screen")
             .track_focus(&self.focus)

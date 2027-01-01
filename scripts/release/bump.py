@@ -9,6 +9,9 @@ import subprocess
 from fixture import ORIGIN, PACKAGES
 
 ROOT = Path(__file__).resolve().parents[2]
+# The crates that carry the release version.
+CRATES = ("shell", "setup", "bot")
+LOCKED = {"invid-" + crate for crate in CRATES}
 
 
 def version(value):
@@ -64,12 +67,12 @@ def lock_versions(text, value=None):
     def replace(match):
         block = match[0]
         name = re.search(r'(?m)^name = "([^"]+)"', block)
-        if name and name[1] in {"invid-shell", "invid-setup"}:
+        if name and name[1] in LOCKED:
             found[name[1]] = crate_version(block)
             return crate_version(block, value) if value else block
         return block
     result = re.sub(r'\[\[package\]\][\s\S]*?(?=\[\[package\]\]|\Z)', replace, text)
-    if set(found) != {"invid-shell", "invid-setup"}:
+    if set(found) != LOCKED:
         raise ValueError("Missing native release crates in Cargo.lock")
     return result if value else found
 
@@ -81,7 +84,7 @@ def check(root, expected=None):
     lock = json.loads((root / "package-lock.json").read_text())
     values = {"package.json": package["version"], "package-lock.json": lock["version"],
               "package-lock.json packages root": lock["packages"][""]["version"]}
-    for crate in ("shell", "setup"):
+    for crate in CRATES:
         values[f"native/{crate}/Cargo.toml"] = crate_version((root / f"native/{crate}/Cargo.toml").read_text())
     values.update({"Cargo.lock " + k: v for k, v in lock_versions((root / "native/Cargo.lock").read_text()).items()})
     fixture = fixture_values((root / "scripts/release/fixture.py").read_text())
@@ -118,7 +121,7 @@ def bump(root, new, fetch=None):
         if name == "package-lock.json":
             data["packages"][""]["version"] = new
         updates[path] = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-    for crate in ("shell", "setup"):
+    for crate in CRATES:
         path = root / f"native/{crate}/Cargo.toml"
         updates[path] = crate_version(path.read_text(), new)
     path = root / "native/Cargo.lock"

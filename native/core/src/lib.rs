@@ -2,12 +2,15 @@
 #![forbid(unsafe_code)]
 pub mod account;
 pub mod account_devices;
+pub mod asked;
 pub mod audio_profile;
 pub mod avatars;
 pub mod away;
 pub mod bookmark_layout;
 pub mod bookmarks_sync;
+pub mod bot;
 pub mod client_info;
+pub mod command;
 pub mod community;
 pub mod connections;
 mod device;
@@ -38,7 +41,9 @@ pub mod sidebar;
 pub mod sounds;
 pub mod status;
 pub mod text;
+pub mod vault;
 pub mod video;
+#[cfg_attr(not(feature = "desktop"), path = "video_codec/headless.rs")]
 mod video_codec;
 pub mod voice;
 pub mod voice_note;

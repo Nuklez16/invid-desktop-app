@@ -16,6 +16,7 @@ pub struct Segmented {
     selected: usize,
     height: gpui::Rems,
     text_size: gpui::Rems,
+    label: Option<SharedString>,
     on_change: Option<Change>,
 }
 
@@ -31,8 +32,15 @@ impl Segmented {
             selected,
             height: sp(28.),
             text_size: theme::TEXT_CONTROL,
+            label: None,
             on_change: None,
         }
+    }
+
+    /// What the choice is about, for a screen reader.
+    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = Some(label.into());
+        self
     }
 
     /// The share popover's smaller version: 24px buttons, 12px text.
@@ -94,6 +102,7 @@ impl RenderOnce for Segmented {
         div()
             .id(self.id)
             .role(gpui::Role::RadioGroup)
+            .when_some(self.label, |d, label| d.aria_label(label))
             .flex()
             .gap(sp(2.))
             .p(sp(3.))
