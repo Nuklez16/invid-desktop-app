@@ -595,7 +595,7 @@ impl Shared {
         if let Err(Fail(e)) = self.search_run_inner(&query, &scope, run).await {
             self.search_set(run, |s| {
                 s.running = false;
-                s.error = Some(e);
+                s.error = Some(e.message);
             });
         }
     }

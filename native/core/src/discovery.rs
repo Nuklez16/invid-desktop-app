@@ -284,6 +284,8 @@ pub struct BotSession {
     pub feed: crate::session::Feed,
     /// Each new message in a channel it can see, once.
     pub messages: tokio::sync::mpsc::Receiver<crate::text::Incoming>,
+    /// Each message that was edited, deleted, pinned or reacted to there.
+    pub changes: tokio::sync::mpsc::Receiver<crate::text::Changed>,
     /// Counts those it wasn't told of, over every reconnection.
     pub missed: crate::text::Missed,
 }
@@ -412,7 +414,7 @@ impl Discovery {
     /// The same, with a count of the messages the bot wasn't told of.
     pub fn open_bot_session(&self, address: String, token: crate::bot::Token) -> BotSession {
         use crate::session::{Error, Retry, Run};
-        let (listener, messages) = crate::text::Listener::new();
+        let (listener, messages, changes) = crate::text::Listener::with_changes();
         let missed = listener.missed();
         let run = Run {
             place: self.connections.place(Some(&address)),
@@ -435,6 +437,7 @@ impl Discovery {
         BotSession {
             feed,
             messages,
+            changes,
             missed,
         }
     }

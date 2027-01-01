@@ -1782,7 +1782,7 @@ mod tests {
                 let taken = b.text.shared.accept(commit).await;
                 assert_eq!(
                     taken.unwrap_err().0,
-                    "A key from an unknown device was ignored."
+                    "A key from an unknown device was ignored.".into()
                 );
             }
             // Not even to say that there is such an epoch.

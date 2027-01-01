@@ -218,6 +218,7 @@ impl Bot {
             mut feed,
             messages,
             missed,
+            ..
         } = discovery.open_bot_session(address, token.clone());
         let view = tokio::time::timeout(Duration::from_secs(40), async {
             loop {
