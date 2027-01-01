@@ -12,10 +12,13 @@ pub use log::{Happened, LogEntry, LogKind, LogPreferences, LogWho, ServerLog};
 use crate::{
     e2ee::{POKE_TEXT_MAX, SealedPoke},
     session::{Member, View},
+    text::AuthorKind,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
+const FORBIDDEN: &str = "You don't have permission to do that.";
+const GONE: &str = "They are no longer connected.";
 /// Longest reason for a kick or ban, in characters (as the 1.0.0 prompt).
 pub const NOTE_MAX: usize = POKE_TEXT_MAX;
 pub const REASON_MAX: usize = 200;
@@ -139,6 +142,9 @@ pub struct Allowed {
     pub timeout: bool,
     pub kick: bool,
     pub ban: bool,
+    /// Only lifting a time-out: the anti-spam limits can give a bot one, but
+    /// nobody else can.
+    pub lift_timeout: bool,
 }
 
 impl Allowed {
@@ -230,6 +236,17 @@ impl Standing {
         let own = target.id == self.me;
         let over = self.outranks(target);
         let can_mute = self.has("member.mute");
+        // The server refuses these for a bot, which is moderated by its roles
+        // and its token.
+        if target.kind == AuthorKind::Bot {
+            return Allowed {
+                info: true,
+                lift_timeout: over
+                    && can_mute
+                    && target.timeout_until.is_some_and(|until| until > now_ms),
+                ..Default::default()
+            };
+        }
         Allowed {
             poke: !own && self.has("member.poke") && !self.timed_out(now_ms),
             info: true,
@@ -242,6 +259,7 @@ impl Standing {
             timeout: !own && over && can_mute,
             kick: !own && over && self.has("member.kick"),
             ban: !own && over && self.has("member.ban"),
+            lift_timeout: false,
         }
     }
 }
@@ -251,7 +269,7 @@ impl Standing {
 pub fn refusal(code: &str, retry: Option<u64>, action: &Action) -> String {
     let wait = |ms: u64| ms.div_ceil(1000).max(1);
     match code {
-        "forbidden" => "You don't have permission to do that.".into(),
+        "forbidden" => FORBIDDEN.into(),
         "slow_down" => match retry {
             Some(ms) => format!("Wait {} s.", wait(ms)),
             None => "Wait a moment.".into(),
@@ -264,7 +282,7 @@ pub fn refusal(code: &str, retry: Option<u64>, action: &Action) -> String {
             Some(ms) => format!("You're timed out. Wait {} s.", wait(ms)),
             None => "You're timed out.".into(),
         },
-        "not_found" => "They are no longer connected.".into(),
+        "not_found" => GONE.into(),
         "too_large" => "That note is too long.".into(),
         "invalid" => match action {
             Action::Poke(_) => "You can't poke them.".into(),
@@ -329,7 +347,7 @@ impl Moderation {
             None
         };
         let Some(target) = view.members.iter().find(|m| m.id == user).cloned() else {
-            return refuse(self, view, "They are no longer connected.");
+            return refuse(self, view, GONE);
         };
         let here = view.voice.channel.clone();
         let allowed = view
@@ -343,11 +361,12 @@ impl Moderation {
             Action::Move(None) => allowed.remove,
             Action::Kick(_) => allowed.kick,
             Action::Ban(_) => allowed.ban,
+            Action::Timeout(0) => allowed.timeout || allowed.lift_timeout,
             Action::Timeout(_) => allowed.timeout,
             Action::Info => allowed.info,
         };
         if !permitted {
-            return refuse(self, view, "You don't have permission to do that.");
+            return refuse(self, view, FORBIDDEN);
         }
         let record = match &action {
             Action::Poke(note) => {
@@ -396,6 +415,17 @@ impl Moderation {
             Action::Info => json!({"op":"member.info","userId":user}),
         };
         Some((record, target.shown().to_owned(), action))
+    }
+
+    /// Why [`Self::prepare`] refused the last request.
+    pub(crate) fn denied(&self, view: &View) -> crate::asked::Denied {
+        use crate::asked::Denied;
+        match view.board.result.as_ref().map(|(_, outcome)| outcome) {
+            Some(Outcome::Refused(why)) if why == FORBIDDEN => Denied::as_server("forbidden", why),
+            Some(Outcome::Refused(why)) if why == GONE => Denied::as_server("not_found", why),
+            Some(Outcome::Refused(why)) => why.as_str().into(),
+            _ => "That can't be done.".into(),
+        }
     }
 
     pub(crate) fn sent(&mut self, id: u64, name: String, action: Action) {
@@ -549,6 +579,37 @@ mod tests {
         assert!(!s.allowed(&lower, None, 0).poke);
         assert!(s.allowed(&lower, None, 0).timeout);
         assert!(s.allowed(&lower, None, 0).info);
+    }
+
+    #[test]
+    fn a_bot_is_offered_only_what_the_server_does_to_bots() {
+        let s = standing(&["*"], &["admin"], true);
+        let mut bot = member(1 << 52, &[], false, None);
+        bot.kind = AuthorKind::Bot;
+        let info = Allowed {
+            info: true,
+            ..Default::default()
+        };
+        assert_eq!(s.allowed(&bot, Some("v1"), 100), info);
+        bot.timeout_until = Some(500);
+        let lift = Allowed {
+            lift_timeout: true,
+            ..info
+        };
+        assert_eq!(s.allowed(&bot, Some("v1"), 100), lift);
+        assert_eq!(s.allowed(&bot, Some("v1"), 500), info);
+        // By rank, as for people.
+        let below = standing(&["member.mute"], &[], false);
+        assert_eq!(below.allowed(&bot, None, 100), info);
+        bot.timeout_until = Some(u64::MAX);
+        let id = bot.id;
+        let mut v = view(s, vec![bot]);
+        let mut m = Moderation::default();
+        let mut ask = |action| m.prepare(&mut v, id, action, 100, |_, _| None);
+        assert!(ask(Action::Kick(String::new())).is_none());
+        assert!(ask(Action::Timeout(5)).is_none());
+        let (record, ..) = ask(Action::Timeout(0)).unwrap();
+        assert_eq!(record["minutes"], 0);
     }
 
     #[test]

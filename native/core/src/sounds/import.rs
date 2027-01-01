@@ -7,7 +7,7 @@ use super::{
     B64, EVENTS, Engine, MAX, NativeProfile, decode,
     pack::{self, Choice, Info, Value},
 };
-use invid_devices::protection::protect;
+use crate::vault::Vault;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -392,7 +392,7 @@ fn fingerprint(data: &[u8]) -> String {
     }
     key
 }
-fn load(root: &Path, key: &str) -> Option<Stored> {
+fn load(root: &Vault, key: &str) -> Option<Stored> {
     if !valid(key) {
         return None;
     }
@@ -406,16 +406,16 @@ fn load(root: &Path, key: &str) -> Option<Stored> {
         .take((MAX * 2) as u64)
         .read_to_end(&mut sealed)
         .ok()?;
-    let data = protect(&mut sealed, &mut DOMAIN.to_vec(), false).ok()?;
+    let data = root.unseal(&mut sealed, DOMAIN).ok()?;
     if fingerprint(&data) != key {
         return None;
     }
     Stored::from_json(&data)
 }
-fn persist(root: &Path, pack: &Stored) -> io::Result<String> {
+fn persist(root: &Vault, pack: &Stored) -> io::Result<String> {
     let mut data = pack.to_json()?;
     let key = fingerprint(&data);
-    let sealed = protect(&mut data, &mut DOMAIN.to_vec(), true)?;
+    let sealed = root.seal(&mut data, DOMAIN)?;
     let mut tmp = tempfile::NamedTempFile::new_in(root)?;
     tmp.write_all(&sealed)?;
     tmp.as_file().sync_all()?;
@@ -471,7 +471,7 @@ pub(super) fn local(root: &Path) -> Vec<(String, String)> {
     packs.sort();
     packs
 }
-fn remove(root: &Path, id: &str) -> Result<(), Failure> {
+fn remove(root: &Vault, id: &str) -> Result<(), Failure> {
     let key = id
         .strip_prefix("local:")
         .filter(|k| valid(k))
@@ -484,14 +484,14 @@ fn remove(root: &Path, id: &str) -> Result<(), Failure> {
 }
 impl NativeProfile {
     pub fn remove_sound_pack(&self, id: &str) -> Result<(), Failure> {
-        remove(self.folder(), id)
+        remove(&self.root, id)
     }
 
     /// Adds the pack in a folder: by its `pack.ini`, TeamSpeak's
     /// `settings.ini`, or files named after the events.
     pub fn import_sound_folder(&self, folder: &Path) -> Result<Imported, String> {
         let (stored, mut summary) = read_folder(folder)?;
-        summary.id = persist(self.folder(), &stored).map_err(|_| {
+        summary.id = persist(&self.root, &stored).map_err(|_| {
             "Cannot protect the new sound pack. Unlock your keyring and retry.".to_owned()
         })?;
         Ok(summary)
@@ -508,7 +508,7 @@ pub(super) enum Lookup<'a> {
 #[derive(Default)]
 pub(super) struct Cache(Option<(String, Stored)>);
 impl Cache {
-    pub(super) fn lookup(&mut self, root: &Path, key: &str, event: &str) -> Lookup<'_> {
+    pub(super) fn lookup(&mut self, root: &Vault, key: &str, event: &str) -> Lookup<'_> {
         if self.0.as_ref().is_none_or(|(id, _)| id != key) {
             self.0 = load(root, key).map(|pack| (key.into(), pack));
         }
@@ -859,33 +859,31 @@ mod tests {
     #[ignore = "requires disposable OS keyring"]
     fn private_pack_round_trip() {
         let dir = tempfile::tempdir().unwrap();
+        let root = &Vault::system(dir.path()).unwrap();
         let file = dir.path().join("Mic Muted.WAV");
         let wav=b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\xc0\x5d\0\0\x80\xbb\0\0\x02\0\x10\0data\x04\0\0\0\0\0\0\x40";
         std::fs::write(&file, wav).unwrap();
         let pack = read_pack(vec![file.clone()]).unwrap();
         assert!(read_pack(vec![file.clone(), file.clone()]).is_err());
-        let id = persist(dir.path(), &pack).unwrap();
-        assert_eq!(persist(dir.path(), &pack).unwrap(), id);
+        let id = persist(root, &pack).unwrap();
+        assert_eq!(persist(root, &pack).unwrap(), id);
         assert_eq!(local(dir.path()).len(), 1);
         let key = id.strip_prefix("local:").unwrap();
         let mut cache = Cache::default();
         assert!(matches!(
-            cache.lookup(dir.path(), key, "mic_muted"),
+            cache.lookup(root, key, "mic_muted"),
             Lookup::Clip(_)
         ));
-        assert!(matches!(
-            cache.lookup(dir.path(), key, "poke"),
-            Lookup::Unset
-        ));
-        assert!(remove(dir.path(), "custom:bridge").is_err());
-        assert!(remove(dir.path(), "local:../handoff-v1").is_err());
-        remove(dir.path(), &id).unwrap();
+        assert!(matches!(cache.lookup(root, key, "poke"), Lookup::Unset));
+        assert!(remove(root, "custom:bridge").is_err());
+        assert!(remove(root, "local:../handoff-v1").is_err());
+        remove(root, &id).unwrap();
         assert!(local(dir.path()).is_empty());
-        assert_eq!(persist(dir.path(), &pack).unwrap(), id);
+        assert_eq!(persist(root, &pack).unwrap(), id);
         let path = dir.path().join(format!("{PREFIX}{key}.sealed"));
         std::fs::write(&path, b"corrupt").unwrap();
-        assert!(remove(dir.path(), &id).is_err());
-        assert!(persist(dir.path(), &pack).is_err());
+        assert!(remove(root, &id).is_err());
+        assert!(persist(root, &pack).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"corrupt");
         assert_eq!(std::fs::read(file).unwrap(), wav);
         // A described pack: named in the list, silent events kept.
@@ -897,15 +895,15 @@ mod tests {
             silent: ["user_left".to_owned()].into(),
             ..pack
         };
-        let id = persist(dir.path(), &described).unwrap();
+        let id = persist(root, &described).unwrap();
         let key = id.strip_prefix("local:").unwrap();
         assert!(local(dir.path()).contains(&(id.clone(), "Named".into())));
         assert_eq!(info(dir.path(), key).unwrap().name, "Named");
         assert!(matches!(
-            Cache::default().lookup(dir.path(), key, "user_left"),
+            Cache::default().lookup(root, key, "user_left"),
             Lookup::Silent
         ));
-        remove(dir.path(), &id).unwrap();
+        remove(root, &id).unwrap();
         assert!(info(dir.path(), key).is_none());
     }
 }

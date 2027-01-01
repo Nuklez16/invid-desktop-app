@@ -256,11 +256,20 @@ impl Message {
     }
 
     /// What it says, without markers and with spoilers hidden; for one with
-    /// embeds alone, what the first is about. None when it can't be read.
+    /// embeds alone, what the first is about. A command's words are made from
+    /// its record, never taken from its text. None when it can't be read.
     pub fn plain(&self) -> Option<String> {
+        self.plain_naming(|_| None)
+    }
+
+    /// The same, with the names `channel` has for the channels in a command.
+    pub(crate) fn plain_naming(&self, channel: impl Fn(&str) -> Option<String>) -> Option<String> {
         let (Content::Text { body, .. } | Content::Unencrypted(body)) = &self.content else {
             return None;
         };
+        if let Some(command) = &self.command {
+            return Some(command.plain(channel));
+        }
         let said = markup::plain_with(body, self.kind.markup());
         match self.embeds.first() {
             Some(embed) if said.trim().is_empty() => Some(embed.headline()),

@@ -104,7 +104,7 @@ impl Text {
                 result = work => result,
                 () = reply.closed() => return,
             };
-            let _ = reply.send(result.map_err(|Fail(message)| message));
+            let _ = reply.send(result.map_err(|Fail(message)| message.message));
         });
     }
 }

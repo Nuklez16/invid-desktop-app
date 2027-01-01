@@ -6,10 +6,12 @@
 //! Entries are keyed by a bookmark's address (`host:port`). An address
 //! without an entry is a loose bookmark at the end; an entry whose address
 //! is no longer saved is dropped when the layout is next arranged.
-use crate::migration::{NativeProfile, exists, read};
-use invid_devices::protection::protect;
+use crate::{
+    migration::{NativeProfile, exists, read},
+    vault::Vault,
+};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, io::Write, path::Path};
+use std::{collections::HashMap, io::Write};
 
 const FILE: &str = "native-bookmark-layout-v1.sealed";
 const DOMAIN: &[u8] = b"au.invid.desktop:native-bookmark-layout:v1";
@@ -375,20 +377,20 @@ impl Layout {
     }
 }
 
-fn load(root: &Path) -> std::io::Result<Layout> {
+fn load(root: &Vault) -> std::io::Result<Layout> {
     let path = root.join(FILE);
     if !exists(&path)? {
         return Ok(Layout::default());
     }
     let mut sealed = read(&path)?;
-    let plain = protect(&mut sealed, &mut DOMAIN.to_vec(), false)?;
+    let plain = root.unseal(&mut sealed, DOMAIN)?;
     serde_json::from_slice(&plain).map_err(|_| std::io::ErrorKind::InvalidData.into())
 }
 
-fn save(root: &Path, layout: &Layout) -> std::io::Result<()> {
+fn save(root: &Vault, layout: &Layout) -> std::io::Result<()> {
     let mut plain = serde_json::to_vec(layout)
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
-    let sealed = protect(&mut plain, &mut DOMAIN.to_vec(), true)?;
+    let sealed = root.seal(&mut plain, DOMAIN)?;
     let mut temp = tempfile::NamedTempFile::new_in(root)?;
     temp.write_all(&sealed)?;
     temp.as_file().sync_all()?;

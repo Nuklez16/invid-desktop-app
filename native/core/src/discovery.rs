@@ -279,6 +279,17 @@ impl Opened {
 /// How long a change to one server waits for its session to close.
 const CLOSING: Duration = Duration::from_secs(3);
 
+/// A bot signed in (`Discovery::open_bot_session`).
+pub struct BotSession {
+    pub feed: crate::session::Feed,
+    /// Each new message in a channel it can see, once.
+    pub messages: tokio::sync::mpsc::Receiver<crate::text::Incoming>,
+    /// Each message that was edited, deleted, pinned or reacted to there.
+    pub changes: tokio::sync::mpsc::Receiver<crate::text::Changed>,
+    /// Counts those it wasn't told of, over every reconnection.
+    pub missed: crate::text::Missed,
+}
+
 /// A single background runtime for user-initiated checks. Dropping the caller's
 /// future cancels both the request and its connection driver.
 pub struct Discovery {
@@ -375,6 +386,60 @@ impl Discovery {
             }
         }
         self.open_feed(opened)
+    }
+
+    /// Signs a bot in on the saved server at `address` with its token, on a
+    /// profile of its own (`NativeProfile::open_with`); nobody is signed in to
+    /// the website. The certificate has to be trusted first
+    /// ([`Self::trust`]). The bot's device is made with its first sign-in and
+    /// kept in the profile; the token isn't kept.
+    ///
+    /// The feed is an ordinary one, without voice, and goes on for as long as
+    /// it is wanted. It ends when a person is needed: with
+    /// [`crate::session::Error::BadToken`], `BotDeleted` or `BotTokenOver` the
+    /// token works no more. Beside it come the new messages of every channel
+    /// the bot can see.
+    pub fn open_bot(
+        &self,
+        address: String,
+        token: crate::bot::Token,
+    ) -> (
+        crate::session::Feed,
+        tokio::sync::mpsc::Receiver<crate::text::Incoming>,
+    ) {
+        let BotSession { feed, messages, .. } = self.open_bot_session(address, token);
+        (feed, messages)
+    }
+
+    /// The same, with a count of the messages the bot wasn't told of.
+    pub fn open_bot_session(&self, address: String, token: crate::bot::Token) -> BotSession {
+        use crate::session::{Error, Retry, Run};
+        let (listener, messages, changes) = crate::text::Listener::with_changes();
+        let missed = listener.missed();
+        let run = Run {
+            place: self.connections.place(Some(&address)),
+            retry: Retry::BACKGROUND,
+            rejoin: None,
+            urgent: Default::default(),
+        };
+        let shared = Arc::new((self.profile.clone(), address, token, listener));
+        let known = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let feed = crate::session::Feed::start(self.runtime.handle(), run, move || {
+            let (shared, known) = (shared.clone(), known.clone());
+            async move {
+                let (profile, address, token, listener) = &*shared;
+                let index = profile.servers().at(address).ok_or(Error::Invalid)?;
+                let mut peer = profile.connect_bot(index, token, &known).await?;
+                peer.listener = Some(listener.clone());
+                Ok(peer.with_profile(profile.clone()))
+            }
+        });
+        BotSession {
+            feed,
+            messages,
+            changes,
+            missed,
+        }
     }
 
     /// The servers with a feed now: connected, connecting or reconnecting.

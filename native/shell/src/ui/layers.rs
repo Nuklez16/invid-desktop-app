@@ -19,6 +19,8 @@ struct Entry {
     close: Close,
     return_to: Option<FocusHandle>,
     region: Option<FocusHandle>,
+    /// It leaves its place in [`super::cover`], so a player needn't go.
+    beside_players: bool,
     alive: Weak<()>,
 }
 
@@ -60,9 +62,19 @@ impl Layer {
             close: Rc::new(close),
             return_to,
             region: region.cloned(),
+            beside_players: false,
             alive: Rc::downgrade(&alive),
         });
         Layer { id, _alive: alive }
+    }
+
+    /// This layer says where it is drawn ([`super::cover::cover`]):
+    /// [`others_open`] leaves it out.
+    pub fn beside_players(&self, cx: &mut App) {
+        let stack = cx.default_global::<Stack>();
+        if let Some(entry) = stack.entries.iter_mut().find(|e| e.id == self.id) {
+            entry.beside_players = true;
+        }
     }
 
     /// Removes the layer and gives focus back.
@@ -161,7 +173,8 @@ pub fn highest(window: &Window, cx: &App) -> Option<Z> {
 }
 
 /// Whether `window` has a live layer open other than `own` (the right-click
-/// menu left out, as in [`highest`]): something that may be drawn where a
+/// menu left out, as in [`highest`], and those that say where they are
+/// drawn): something that may be drawn where a
 /// view that registered `own` shows.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub fn others_open(window: &Window, cx: &App, own: Option<&Layer>) -> bool {
@@ -171,6 +184,7 @@ pub fn others_open(window: &Window, cx: &App, own: Option<&Layer>) -> bool {
             e.window == id
                 && e.alive.strong_count() > 0
                 && e.kind != Z::Menu
+                && !e.beside_players
                 && own.is_none_or(|own| own.id != e.id)
         })
     })

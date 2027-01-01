@@ -8,10 +8,13 @@ mod channel_files;
 pub mod embed;
 pub(crate) mod files;
 pub mod highlight;
+mod listen;
 pub mod markup;
 pub mod search;
 pub(crate) mod webhook;
+use crate::asked::{Asked, Denied, Page, Why};
 use crate::{
+    command::Invocation,
     device::Bundle,
     e2ee::{self, Commit, DeviceKeys, Sealed, Secret},
     migration::NativeProfile,
@@ -20,6 +23,7 @@ use crate::{
 pub use activity::{Alert, Badge};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 pub use embed::{Embed, PictureSlot};
+pub use listen::{Changed, Incoming, Listener, Missed, MissedCounts};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -36,6 +40,11 @@ use tokio::{
     task::JoinSet,
 };
 use zeroize::Zeroizing;
+
+/// The person or bot a `<@...>` token names, from what is between the marks.
+pub fn mentioned_user(token: &str) -> Option<u64> {
+    crate::mentions::user_id(token)
+}
 
 /// Request IDs from here up are text's; lower ones are the session's.
 pub(crate) const IDS: u64 = 1 << 40;
@@ -92,6 +101,9 @@ pub struct TextView {
     pub can_react: bool,
     /// Polls may be posted here (`poll.create`, on a server that has polls).
     pub can_poll: bool,
+    /// Bots may be asked for things here (`command.use`, on a server that has
+    /// slash commands): see `voice::Command::Invoke`.
+    pub can_command: bool,
     /// The last thing that went wrong, in words for the person.
     pub notice: Option<String>,
     /// The server keeps a history device: its operator can read text history.
@@ -157,6 +169,17 @@ pub enum AuthorKind {
 }
 
 impl AuthorKind {
+    /// What the server says an author or a member is, by its `kind` or its
+    /// number, which no person has. A webhook's is settled with its message,
+    /// which only the server's own device can have sealed.
+    pub(crate) fn of(who: &Value) -> Self {
+        let id = who["id"].as_u64().or_else(|| who["userId"].as_u64());
+        match who["kind"] == "bot" || id.is_some_and(crate::bot::is_id) {
+            true => Self::Bot,
+            false => Self::Person,
+        }
+    }
+
     /// What to call one that isn't a person, beside its name.
     pub fn word(self) -> Option<&'static str> {
         match self {
@@ -239,6 +262,9 @@ pub struct Message {
     pub embeds: Vec<Embed>,
     /// The pictures that came with it, for `embeds` and `shown_picture`.
     pub pictures: Vec<PictureSlot>,
+    /// What it asked a bot for, where the server's word and its sender's
+    /// signature agree. A message that was edited has none: it is plain text.
+    pub command: Option<Invocation>,
 }
 
 /// The `voice::Command::media` index of a message's link preview picture.
@@ -540,8 +566,9 @@ pub enum Sending {
     Confirming,
     /// The server took it as this message.
     Sent(u64),
-    /// Refused or lost, in words for the person.
-    Failed(String),
+    /// Why it wasn't sent, in words for the person; or, as `Why::Unknown`,
+    /// that it may have been all the same.
+    Failed(Denied),
 }
 
 impl Sending {
@@ -647,6 +674,8 @@ pub enum Request {
     Threads(String, Threads),
     Pins(String, bool),
     Act(String, u64, Action),
+    /// What has an answer of its own, but for `Asked::{Moderate, Community}`.
+    Asked(Asked),
     /// Post a poll in a channel.
     Poll(String, NewPoll),
     Open(String, Option<String>),
@@ -667,6 +696,8 @@ pub enum Request {
     },
     /// A new message or reply followed by its number (`TextView::sends`).
     Post(Post),
+    /// The same, asking a bot for something: `Post::body` is its words.
+    Invoke(Post, Invocation),
 }
 
 /// What a send carries beyond the message itself.
@@ -677,10 +708,14 @@ struct Extra {
     preview: Option<crate::link_preview::Card>,
     /// An edit takes the preview away.
     drop_preview: bool,
+    /// What a new message asks a bot for.
+    command: Option<Invocation>,
+    /// What an edit changes, where the open channel needn't hold it.
+    original: Option<Value>,
 }
 
 #[derive(Debug)]
-struct Fail(String);
+struct Fail(Denied);
 impl From<e2ee::Invalid> for Fail {
     fn from(_: e2ee::Invalid) -> Self {
         Fail("The message could not be encrypted.".into())
@@ -689,6 +724,10 @@ impl From<e2ee::Invalid> for Fail {
 type Result<T> = std::result::Result<T, Fail>;
 fn fail<T>(text: &str) -> Result<T> {
     Err(Fail(text.into()))
+}
+
+fn not_yet<T>(text: &str) -> Result<T> {
+    Err(Fail(Denied::not_yet(text)))
 }
 
 /// How much of a message's attachments has gone, in percent: the one at
@@ -729,6 +768,24 @@ struct Access {
     roles: HashMap<String, Vec<String>>,
     overrides: HashMap<String, Vec<Override>>,
     members: HashMap<u64, Vec<String>>,
+    names: Names,
+}
+
+/// What a command's words call those in it, as far as is known here.
+#[derive(Default)]
+struct Names {
+    channels: HashMap<String, String>,
+    /// Those seen online.
+    people: HashMap<u64, String>,
+    roles: HashMap<String, String>,
+}
+
+/// The names in a list of the server's, by id.
+fn listed(list: &Value) -> impl Iterator<Item = (String, String)> + '_ {
+    (list.as_array().into_iter().flatten()).filter_map(|one| {
+        let id = one["id"].as_str()?.to_owned();
+        Some((id, crate::community::display(&one["name"], 100)))
+    })
 }
 
 #[derive(Deserialize)]
@@ -757,9 +814,26 @@ impl Access {
     fn roles(&mut self, list: &Value) {
         if let Ok(roles) = Vec::<Role>::deserialize(list) {
             self.roles = roles.into_iter().map(|r| (r.id, r.permissions)).collect();
+            self.names.roles = listed(list).collect();
+        }
+    }
+    fn channels(&mut self, list: &Value) {
+        if list.is_array() {
+            self.names.channels = listed(list).collect();
         }
     }
     fn members(&mut self, list: &Value) {
+        for one in list.as_array().into_iter().flatten() {
+            let nickname = one["nickname"].as_str().filter(|n| !n.is_empty());
+            let account = one["username"].as_str().unwrap_or_default();
+            let name = crate::session::shown_name(nickname, account);
+            if let Some(id) = crate::community::user_id(&one["id"])
+                && !name.is_empty()
+            {
+                let name = crate::community::display(&json!(name), 64);
+                self.names.people.insert(id, name);
+            }
+        }
         if let Ok(online) = Vec::<Online>::deserialize(list) {
             self.members = online.into_iter().map(|m| (m.id, m.roles)).collect();
         }
@@ -919,20 +993,25 @@ fn action_record(open: &Open, id: u64, action: Action) -> Option<Value> {
     if message["deleted"] == true {
         return None;
     }
+    if matches!(action, Action::Vote(_) | Action::EndPoll) && message["poll"].is_null() {
+        return None;
+    }
+    Some(act(id, action))
+}
+
+/// The request for an action on a message.
+fn act(id: u64, action: Action) -> Value {
     match action {
         // Someone else's needs `text.manage`, which the server checks.
-        Action::Delete => Some(json!({"op":"text.delete","messageId":id})),
+        Action::Delete => json!({"op":"text.delete","messageId":id}),
         Action::Pin(on) => {
-            Some(json!({"op":if on {"message.pin"} else {"message.unpin"},"messageId":id}))
+            json!({"op":if on {"message.pin"} else {"message.unpin"},"messageId":id})
         }
-        Action::Reaction { emoji, add } => Some(
-            json!({"op":if add {"reaction.add"} else {"reaction.remove"},"messageId":id,"emoji":emoji}),
-        ),
-        Action::Vote(answers) => (!message["poll"].is_null())
-            .then(|| json!({"op":"poll.vote","messageId":id,"answers":answers})),
-        Action::EndPoll => {
-            (!message["poll"].is_null()).then(|| json!({"op":"poll.end","messageId":id}))
+        Action::Reaction { emoji, add } => {
+            json!({"op":if add {"reaction.add"} else {"reaction.remove"},"messageId":id,"emoji":emoji})
         }
+        Action::Vote(answers) => json!({"op":"poll.vote","messageId":id,"answers":answers}),
+        Action::EndPoll => json!({"op":"poll.end","messageId":id}),
     }
 }
 
@@ -973,9 +1052,26 @@ struct State {
     showing: u64,
     /// The server carries link previews' pictures (feature `link.preview`).
     link_previews: bool,
+    /// Channels whose keys are being fetched for what waits to be told.
+    fetching: HashSet<String>,
 }
 
+/// Signed numbers of messages remembered for one session.
+const UIDS_MAX: usize = 50_000;
+
 impl State {
+    /// The first message seen with this signed number, `id` if none was. A
+    /// long session forgets those of its oldest messages.
+    fn first(&mut self, uid: &str, id: u64) -> u64 {
+        if self.uids.len() >= UIDS_MAX && !self.uids.contains_key(uid) {
+            let mut ids: Vec<_> = self.uids.values().copied().collect();
+            let (_, middle, _) = ids.select_nth_unstable(UIDS_MAX / 2);
+            let middle = *middle;
+            self.uids.retain(|_, id| *id > middle);
+        }
+        *self.uids.entry(uid.to_owned()).or_insert(id)
+    }
+
     /// Makes `channel` the open one, empty, unless a thread is already
     /// known to belong to another channel.
     fn start(
@@ -1123,6 +1219,8 @@ struct Shared {
     profile: Option<Arc<NativeProfile>>,
     control: mpsc::Sender<String>,
     text: mpsc::Sender<String>,
+    /// Who is told each new message, whichever channel is open: a bot.
+    listener: Option<Listener>,
     next: AtomicU64,
     replies: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
     state: Mutex<State>,
@@ -1145,6 +1243,8 @@ pub(crate) struct Setup {
     pub(crate) media: files::Endpoint,
     pub(crate) keys: Arc<dyn DeviceKeys>,
     pub(crate) credential: Zeroizing<String>,
+    /// What the credential is sealed with.
+    pub(crate) protection: invid_engine::identity::Protection,
     pub(crate) me: u64,
     pub(crate) server: String,
     pub(crate) address: String,
@@ -1153,6 +1253,7 @@ pub(crate) struct Setup {
     pub(crate) kept: Kept,
     pub(crate) control: mpsc::Sender<String>,
     pub(crate) text: mpsc::Sender<String>,
+    pub(crate) listener: Option<Listener>,
 }
 
 /// What this computer keeps for an account on a server.
@@ -1193,6 +1294,7 @@ pub(crate) fn load(profile: &NativeProfile, address: &str, me: u64) -> std::io::
 impl Text {
     pub(crate) fn start(setup: Setup) -> (Self, watch::Receiver<TextView>) {
         let (view, view_rx) = watch::channel(TextView::default());
+        let activity = activity::Activity::heard_by(setup.listener.as_ref());
         let shared = Arc::new(Shared {
             policy: activity::Policy::for_server(setup.profile.as_deref(), &setup.server),
             media: setup.media,
@@ -1206,15 +1308,19 @@ impl Text {
             profile: setup.profile,
             control: setup.control,
             text: setup.text,
+            listener: setup.listener,
             next: AtomicU64::new(IDS),
             replies: Default::default(),
             state: Mutex::new(State {
+                activity,
                 trust: Arc::new(setup.trust),
                 webhooks: webhook::Webhooks::new(setup.kept.webhooks, &setup.kept.secrets),
                 secrets: setup.kept.secrets,
                 ..Default::default()
             }),
-            groups: Default::default(),
+            groups: Arc::new(Mutex::new(invid_engine::text::Groups::new(
+                setup.protection,
+            ))),
             cache: Default::default(),
             pictures: Default::default(),
             revision: watch::channel(0).0,
@@ -1251,6 +1357,7 @@ impl Text {
         state.access.roles(&hello["roles"]);
         state.access.overrides(&hello["overrides"], None);
         state.access.members(&hello["members"]);
+        state.access.channels(&hello["channels"]);
         state.link_previews =
             (hello["features"].as_array()).is_some_and(|f| f.iter().any(|f| f == "link.preview"));
         drop(state);
@@ -1380,6 +1487,7 @@ impl Text {
             }
             "history" => self.history(&event["history"]),
             "roles" => self.shared.lock().access.roles(&event["roles"]),
+            "channels" => self.shared.lock().access.channels(&event["channels"]),
             "presence" => self.shared.lock().access.members(&event["members"]),
             "overrides" => {
                 let channel = event["channelId"].as_str();
@@ -1387,6 +1495,12 @@ impl Text {
             }
             _ => {}
         }
+    }
+
+    /// Says that a `Post` isn't sent, and why.
+    pub(crate) fn refuse(&mut self, nonce: u64, why: &str) {
+        (self.shared.lock()).sending(nonce, Sending::Failed(why.into()));
+        self.shared.publish();
     }
 
     pub(crate) fn request(&mut self, request: Request) {
@@ -1464,7 +1578,7 @@ impl Text {
                             open.archived = archived;
                             open.notice = None;
                         }
-                        Err(Fail(e)) => open.notice = Some(e),
+                        Err(Fail(e)) => open.notice = Some(e.message),
                     }
                     drop(state);
                     shared.publish();
@@ -1658,7 +1772,7 @@ impl Text {
                                 .unwrap_or("Message action refused.")
                                 .to_owned(),
                         ),
-                        Err(Fail(text)) => Some(text),
+                        Err(Fail(e)) => Some(e.message),
                     };
                     if let Some(open) = shared.lock().open.as_mut().filter(|o| o.channel == channel)
                     {
@@ -1667,6 +1781,7 @@ impl Text {
                     shared.publish();
                 });
             }
+            Request::Asked(asked) => self.spawn(shared.asked(asked)),
             Request::Poll(channel, poll) => {
                 let record = poll.record(&channel);
                 self.spawn(async move {
@@ -1678,7 +1793,7 @@ impl Text {
                                 .unwrap_or("The poll wasn't posted.")
                                 .to_owned(),
                         ),
-                        Err(Fail(text)) => Some(text),
+                        Err(Fail(e)) => Some(e.message),
                     };
                     if let Some(open) = shared.lock().open.as_mut().filter(|o| o.channel == channel)
                     {
@@ -1742,12 +1857,12 @@ impl Text {
                         }
                         pictures.insert(picture, found.clone());
                     }
-                    let _ = answer.send(result.map_err(|Fail(e)| e));
+                    let _ = answer.send(result.map_err(|Fail(e)| e.message));
                 });
             }
             Request::ServerIcon(picked, answer) => self.spawn(async move {
                 let result = shared.media.server_icon(picked).await;
-                let _ = answer.send(result.map_err(|Fail(e)| e));
+                let _ = answer.send(result.map_err(|Fail(e)| e.message));
             }),
             Request::Media(channel, id, index, answer) => {
                 let key = (channel.clone(), id, index);
@@ -1797,7 +1912,7 @@ impl Text {
                         (shared.cache.lock().unwrap_or_else(|p| p.into_inner()))
                             .put(key, media.clone());
                     }
-                    let _ = answer.send(result.map_err(|Fail(e)| e));
+                    let _ = answer.send(result.map_err(|Fail(e)| e.message));
                 });
             }
             Request::Save(channel, id, index, path) => {
@@ -1828,7 +1943,7 @@ impl Text {
                         open.saving = false;
                         open.notice = Some(match result {
                             Ok(()) => "Attachment saved.".into(),
-                            Err(Fail(e)) => e,
+                            Err(Fail(e)) => e.message,
                         });
                     }
                     shared.publish();
@@ -1874,6 +1989,8 @@ impl Text {
                             nonce: None,
                             preview: None,
                             drop_preview,
+                            command: None,
+                            original: None,
                         };
                         shared
                             .send(&channel, &body, mode, paths, voice, extra)
@@ -1891,13 +2008,18 @@ impl Text {
                         }
                         open.sending = false;
                         open.completed = open.completed.wrapping_add(1);
-                        open.notice = result.err().map(|Fail(text)| text);
+                        open.notice = result.err().map(|Fail(text)| text.message);
                     }
                     drop(state);
                     shared.publish();
                 });
             }
-            Request::Post(post) => {
+            Request::Post(_) | Request::Invoke(..) => {
+                let (post, command) = match request {
+                    Request::Invoke(post, command) => (post, Some(command)),
+                    Request::Post(post) => (post, None),
+                    _ => unreachable!(),
+                };
                 let Post {
                     nonce,
                     channel,
@@ -1934,6 +2056,8 @@ impl Text {
                         nonce: Some(nonce),
                         preview,
                         drop_preview: false,
+                        command,
+                        original: None,
                     };
                     let result = shared
                         .send(&channel, &body, mode, paths, voice, extra)
@@ -2010,8 +2134,18 @@ impl Shared {
         self.revision.send_modify(|n| *n += 1);
     }
 
-    /// Send a request on its stream and wait for the answer.
-    async fn ask(&self, mut record: Value) -> Result<Value> {
+    /// Asks something that changes nothing by itself: whatever became of it,
+    /// it can be asked again.
+    async fn ask(&self, record: Value) -> Result<Value> {
+        self.put(record).await.map_err(|Fail(e)| match e.why {
+            Why::Unknown => Fail(Denied::not_yet(&e.message)),
+            _ => Fail(e),
+        })
+    }
+
+    /// Sends a request on its stream and waits for the answer. With none, what
+    /// it asked for may have been done.
+    async fn put(&self, mut record: Value) -> Result<Value> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         record["id"] = json!(id);
         let text = record["op"]
@@ -2020,11 +2154,11 @@ impl Shared {
         let (tx, rx) = oneshot::channel();
         (self.replies.lock().unwrap_or_else(|p| p.into_inner())).insert(id, tx);
         let stream = if text { &self.text } else { &self.control };
-        let lost = || Fail("The connection was lost.".into());
         if stream.try_send(record.to_string()).is_err() {
             (self.replies.lock().unwrap_or_else(|p| p.into_inner())).remove(&id);
-            return Err(lost());
+            return Err(Fail(Denied::not_yet("The connection was lost.")));
         }
+        let lost = || Fail(Denied::unknown());
         let reply = tokio::time::timeout(REPLY, rx).await;
         (self.replies.lock().unwrap_or_else(|p| p.into_inner())).remove(&id);
         reply.map_err(|_| lost())?.map_err(|_| lost())
@@ -2117,14 +2251,13 @@ impl Shared {
                 let original = raw.get(&id).unwrap_or(&message["replyTo"]);
                 let (quoted, waiting) = self.render(&channel, original, true);
                 refetch |= waiting;
-                let words = quoted.plain();
+                let words = self.quoted(&quoted);
                 line.quote = Some(match quoted.content {
                     Content::Text { verified: true, .. } => Quote {
                         author_id: quoted.author_id,
                         kind: quoted.kind,
                         author: quoted.shown_name.unwrap_or(quoted.author),
                         words: words
-                            .unwrap_or_default()
                             .chars()
                             .take(44)
                             .collect::<String>()
@@ -2185,6 +2318,7 @@ impl Shared {
             can_manage: false,
             can_react: false,
             can_poll: false,
+            can_command: false,
             notice: open.notice.clone(),
             operator_reads: state.history.is_some(),
             webhook_reads: state.webhooks.posts_in(&channel),
@@ -2208,8 +2342,32 @@ impl Shared {
         }
     }
 
+    /// The words of a message for a quote. A command's have its names: a
+    /// quote is cut short, and nobody names those in it later.
+    fn quoted(&self, line: &Message) -> String {
+        let state = self.lock();
+        let names = &state.access.names;
+        let words = (line.plain_naming(|id| names.channels.get(id).cloned())).unwrap_or_default();
+        match line.command {
+            Some(_) => search::names(&words, &names.people, &names.roles),
+            None => words,
+        }
+    }
+
     /// One message as the person sees it, and whether its key is missing.
     fn render(&self, channel: &str, message: &Value, quote: bool) -> (Message, bool) {
+        self.render_live(channel, message, quote, None)
+    }
+
+    /// [`Self::render`] for one whose live record had this digest, where the
+    /// open channel doesn't hold it.
+    fn render_live(
+        &self,
+        channel: &str,
+        message: &Value,
+        quote: bool,
+        digest: Option<[u8; 48]>,
+    ) -> (Message, bool) {
         let id = message["id"].as_u64().unwrap_or(0);
         let author_id = message["author"]["id"].as_u64().unwrap_or(0);
         let mut line = Message {
@@ -2219,7 +2377,7 @@ impl Shared {
                 .unwrap_or("")
                 .to_owned(),
             author_id,
-            kind: AuthorKind::Person,
+            kind: AuthorKind::of(&message["author"]),
             shown_name: None,
             shown_picture: None,
             author_avatar: message["author"]["avatar"]
@@ -2240,6 +2398,7 @@ impl Shared {
             preview: None,
             embeds: Vec::new(),
             pictures: Vec::new(),
+            command: None,
         };
         for r in message["reactions"].as_array().into_iter().flatten() {
             let (Some(ids), Some(emoji)) = (r["userIds"].as_array(), r["emoji"].as_str()) else {
@@ -2296,7 +2455,7 @@ impl Shared {
             return (line, true);
         };
         let key = e2ee::derive_key(secret, "text", channel, sealed.epoch);
-        let live = (state.open.as_ref()).and_then(|o| o.live.get(&id).copied());
+        let live = digest.or_else(|| (state.open.as_ref()).and_then(|o| o.live.get(&id).copied()));
         let sender = (state.trust.pinned.get(&sealed.device)).filter(|b| b.user_id == author_id);
         let current = (state.trust.devices.get(&sealed.device))
             .is_some_and(|b| sender.is_some_and(|s| s.ed25519 == b.ed25519));
@@ -2323,7 +2482,7 @@ impl Shared {
         let first = if quote {
             state.uids.get(&opened.uid).copied().unwrap_or(id)
         } else {
-            *state.uids.entry(opened.uid.clone()).or_insert(id)
+            state.first(&opened.uid, id)
         };
         if first != id {
             return (line, false);
@@ -2359,6 +2518,7 @@ impl Shared {
                 image: card.image.as_ref().map(|i| (i.w, i.h)),
             });
         }
+        line.command = opened.command.filter(|c| c.flagged(message));
         line.content = Content::Text {
             body: opened.body,
             verified: opened.signed,
@@ -2392,7 +2552,7 @@ impl Shared {
         let first = if quote {
             state.uids.get(opened.uid()).copied().unwrap_or(line.id)
         } else {
-            *(state.uids.entry(opened.uid().to_owned())).or_insert(line.id)
+            state.first(opened.uid(), line.id)
         };
         if first == line.id {
             opened.show(&mut line, message);
@@ -2461,7 +2621,7 @@ impl Shared {
                         }
                         None
                     }
-                    Err(Fail(text)) => Some(text),
+                    Err(Fail(e)) => Some(e.message),
                 },
                 Ok(reply) => Some(
                     reply["message"]
@@ -2469,7 +2629,7 @@ impl Shared {
                         .unwrap_or("The channel's history could not be loaded.")
                         .to_owned(),
                 ),
-                Err(Fail(text)) => Some(text),
+                Err(Fail(e)) => Some(e.message),
             };
             if problem.is_none()
                 && open.raw.len() < REACH_MAX
@@ -2504,6 +2664,158 @@ impl Shared {
             tokio::time::sleep(Duration::from_secs(wait)).await;
         }
         self.ask(query).await
+    }
+
+    /// `Request::Asked`: does it, and says what became of it.
+    async fn asked(self: Arc<Self>, asked: Asked) {
+        fn plain<T>(result: Result<T>) -> std::result::Result<T, Denied> {
+            result.map_err(|Fail(denied)| denied)
+        }
+        match asked {
+            Asked::Act(id, action, answer) => {
+                let result = match self.put(act(id, action)).await {
+                    Ok(reply) if reply["ok"] == true => Ok(()),
+                    Ok(reply) => Err(Denied::refused(&reply, refusal(&reply))),
+                    Err(Fail(denied)) => Err(denied),
+                };
+                let _ = answer.send(result);
+            }
+            Asked::Post(post, answer) => {
+                let _ = answer.send(plain(self.post(post).await));
+            }
+            Asked::Edit {
+                channel,
+                id,
+                body,
+                answer,
+            } => {
+                let _ = answer.send(plain(self.edit(&channel, id, &body).await));
+            }
+            Asked::History {
+                channel,
+                before,
+                limit,
+                answer,
+            } => {
+                let past = self.past(&channel, before, limit).await;
+                let _ = answer.send(plain(past.map(|(page, _)| page)));
+                self.keep().await;
+            }
+            // Never told here: the session asks for these itself.
+            Asked::Moderate { .. } | Asked::Community(..) => {}
+        }
+    }
+
+    /// `Asked::Post`, words alone.
+    async fn post(self: &Arc<Self>, post: Post) -> Result<u64> {
+        let body = post.body.trim();
+        if body.is_empty() {
+            return fail("There is nothing to send.");
+        }
+        if body.chars().count() > MAX_BODY {
+            return fail("The message is too long.");
+        }
+        let extra = Extra {
+            nonce: Some(post.nonce),
+            preview: None,
+            drop_preview: false,
+            command: None,
+            original: None,
+        };
+        let mode = post.reply.map_or(Write::New, Write::Reply);
+        let sent = (self.send(&post.channel, body, mode, Vec::new(), None, extra)).await;
+        // The live record may have come without the reply.
+        let taken = match self.lock().sends.get(&post.nonce) {
+            Some(Sending::Sent(id)) => Some(*id),
+            _ => None,
+        };
+        let sent = match (sent, taken) {
+            (Err(_), Some(id)) => Ok(id),
+            (sent, _) => sent,
+        };
+        match &sent {
+            Ok(id) => self.lock().taken(post.nonce, &post.channel, *id),
+            Err(Fail(denied)) => {
+                let failed = Sending::Failed(denied.clone());
+                self.lock().sending(post.nonce, failed);
+            }
+        }
+        self.publish();
+        sent
+    }
+
+    /// `Asked::Edit`: reads the message first, which needn't be one that was
+    /// seen before.
+    async fn edit(self: &Arc<Self>, channel: &str, id: u64, body: &str) -> Result<()> {
+        let body = body.trim();
+        if body.chars().count() > MAX_BODY {
+            return fail("The message is too long.");
+        }
+        let (_, raw) = (self.past(channel, Some(id.saturating_add(1)), 1)).await?;
+        let original = (raw.into_iter().next_back())
+            .filter(|m| m["id"] == id && m["deleted"] != true)
+            .ok_or_else(|| {
+                let why = "There is no such message in this channel.";
+                Fail(Denied::as_server("not_found", why))
+            })?;
+        if original["author"]["id"] != self.me {
+            let why = "You can only edit your own messages.";
+            return Err(Fail(Denied::as_server("forbidden", why)));
+        }
+        let extra = Extra {
+            nonce: None,
+            preview: None,
+            drop_preview: false,
+            command: None,
+            original: Some(original),
+        };
+        let mode = Write::Edit(id);
+        (self.send(channel, body, mode, Vec::new(), None, extra)).await?;
+        Ok(())
+    }
+
+    /// A page of a channel's history, which nothing here keeps, and the same
+    /// as the server gave it.
+    async fn past(
+        self: &Arc<Self>,
+        channel: &str,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<(Page, Vec<Value>)> {
+        let _ = self.sync(channel, false).await;
+        let mut query =
+            json!({"op":"text.history","channelId":channel,"limit":limit.clamp(1, PAGE_MAX)});
+        if let Some(before) = before {
+            query["before"] = json!(before);
+        }
+        let reply = self.ask(query).await?;
+        if reply["ok"] != true {
+            return Err(Fail(Denied::refused(&reply, refusal(&reply))));
+        }
+        let (rows, cursor) = page(&reply, channel, before)?;
+        let rows: Vec<Value> = rows.into_iter().map(|(_, m)| m.clone()).collect();
+        let shown = || -> Vec<(Message, bool)> {
+            (rows.iter())
+                .map(|m| self.render(channel, m, false))
+                .collect()
+        };
+        let mut lines = shown();
+        // A key may be on its way, but one that never came isn't waited for.
+        let lacking: Vec<u64> = (lines.iter().zip(&rows))
+            .filter(|((line, waiting), _)| *waiting && line.content == Content::Waiting)
+            .filter_map(|(_, m)| m["sealed"]["epoch"].as_u64())
+            .collect();
+        if !lacking.is_empty() {
+            let _ = self.sync(channel, true).await;
+            let all = |s: &State| lacking.iter().all(|e| s.held(channel, *e));
+            self.until(SHARE_WAIT, all).await;
+            lines = shown();
+        }
+        let page = Page {
+            messages: lines.into_iter().map(|(line, _)| line).collect(),
+            more: cursor.is_some(),
+        };
+        Ok((page, rows))
     }
 
     /// `Request::Show`: opens the place, then loads back to the message.
@@ -2596,7 +2908,7 @@ impl Shared {
             Ok(reply) if reply["ok"] == true => reply,
             _ => {
                 self.lock().synced.remove(channel);
-                return fail("The channel's keys could not be fetched.");
+                return not_yet("The channel's keys could not be fetched.");
             }
         };
         self.lock()
@@ -2818,7 +3130,7 @@ impl Shared {
             self.new_epoch(channel, latest + 1, recipients, true)
                 .await?;
         }
-        fail("This channel's keys haven't reached you yet. Try again in a moment.")
+        not_yet("This channel's keys haven't reached you yet. Try again in a moment.")
     }
 
     /// `e2ee.need`: share the epochs held here with a device that lacks them.
@@ -2907,11 +3219,9 @@ impl Shared {
             .ask(json!({"op":"text.prepare","channelId":channel}))
             .await?;
         let Some(generation) = reply["generation"].as_str().filter(|_| reply["ok"] == true) else {
-            return fail(
-                reply["message"]
-                    .as_str()
-                    .unwrap_or("Encrypted text is unavailable in this channel."),
-            );
+            let words = (reply["message"].as_str())
+                .unwrap_or("Encrypted text is unavailable in this channel.");
+            return Err(Fail(Denied::refused(&reply, words.into())));
         };
         let negotiation = Negotiation::start(&self.lock(), channel, generation);
         self.until(Duration::from_secs(55), |s| {
@@ -2922,9 +3232,9 @@ impl Shared {
         let generation = match negotiation.outcome(&state) {
             Some(Some(generation)) => generation,
             Some(None) => {
-                return fail("Encryption could not be confirmed. Try again in a moment.");
+                return not_yet("Encryption could not be confirmed. Try again in a moment.");
             }
-            None => return fail("The channel's devices haven't confirmed encryption yet."),
+            None => return not_yet("The channel's devices haven't confirmed encryption yet."),
         };
         let roster = state.rosters.get(channel).cloned().unwrap_or_default();
         if state.trust.approves(&roster) != Verdict::Approved {
@@ -2960,7 +3270,12 @@ impl Shared {
             .ok_or_else(|| Fail("Attachment unavailable.".into()))
     }
 
-    fn original(&self, channel: &str, mode: Write) -> Result<Option<e2ee::Opened>> {
+    fn original(
+        &self,
+        channel: &str,
+        mode: Write,
+        given: Option<&Value>,
+    ) -> Result<Option<e2ee::Opened>> {
         // A reply needs nothing of the original here: the server checks it
         // is in the channel, which need not be open any more.
         let id = match mode {
@@ -2968,11 +3283,12 @@ impl Shared {
             Write::Edit(id) => id,
         };
         let state = self.lock();
-        let m = state
-            .open
-            .as_ref()
-            .filter(|o| o.channel == channel)
-            .and_then(|o| o.raw.get(&id))
+        let held = || {
+            (state.open.as_ref().filter(|o| o.channel == channel))?
+                .raw
+                .get(&id)
+        };
+        let m = (given.or_else(held))
             .filter(|m| m["deleted"] != true)
             .ok_or_else(|| Fail("The original message is unavailable.".into()))?;
         if m["author"]["id"] != self.me {
@@ -3030,8 +3346,10 @@ impl Shared {
             nonce,
             preview,
             drop_preview,
+            command,
+            original: edited,
         } = extra;
-        let original = self.original(channel, mode)?;
+        let original = self.original(channel, mode, edited.as_ref())?;
         if original.is_some() && (!paths.is_empty() || voice.is_some()) {
             return fail("Cannot add attachments to an edit.");
         }
@@ -3068,8 +3386,8 @@ impl Shared {
         let (supported, had_preview) = {
             let state = self.lock();
             let had = match mode {
-                Write::Edit(id) => (state.open.as_ref())
-                    .and_then(|o| o.raw.get(&id))
+                Write::Edit(id) => (edited.as_ref())
+                    .or_else(|| state.open.as_ref()?.raw.get(&id))
                     .and_then(|m| m["previews"].as_array())
                     .is_some_and(|rows| !rows.is_empty()),
                 _ => false,
@@ -3125,6 +3443,7 @@ impl Shared {
             body.to_owned(),
             self.me,
         );
+        let flag = command.as_ref().map(Invocation::flag);
         let draft = blocking(move || {
             let source = match &original {
                 Some(old) => e2ee::Source::Edit(old),
@@ -3139,9 +3458,14 @@ impl Shared {
                 now_ms(),
                 source,
                 card.as_ref(),
+                command.as_ref(),
             )
         })
-        .await??;
+        .await?
+        .map_err(|e| match &flag {
+            Some(_) => Fail("That is too much text for one command.".into()),
+            None => e.into(),
+        })?;
         let digest = e2ee::sha384(&draft.plaintext);
         let payload = Zeroizing::new(B64.encode(&*draft.plaintext));
         let sealed = (self.groups.lock().unwrap_or_else(|p| p.into_inner())).handle(json!({
@@ -3150,12 +3474,12 @@ impl Shared {
             .ok()
             .and_then(|v| v["mls"].as_str().map(String::from))
         else {
-            return fail("The channel's encryption changed. Send again.");
+            return not_yet("The channel's encryption changed. Send again.");
         };
         {
             let mut state = self.lock();
             if state.ready.get(channel) != Some(&generation) {
-                return fail("The channel's encryption changed. Send again.");
+                return not_yet("The channel's encryption changed. Send again.");
             }
             if state.sent.len() >= 64 {
                 let oldest = state.sent.keys().next().cloned();
@@ -3204,9 +3528,12 @@ impl Shared {
         if let Some(tags) = draft.mentions {
             request["mentions"] = json!(tags);
         }
-        let reply = self.ask(request).await?;
+        if let Some(flag) = flag {
+            request["command"] = flag;
+        }
+        let reply = self.put(request).await?;
         if reply["ok"] != true {
-            return Err(Fail(refusal(&reply)));
+            return Err(Fail(Denied::refused(&reply, refusal(&reply))));
         }
         Ok(reply["message"]["id"].as_u64().unwrap_or(0))
     }
@@ -3393,6 +3720,7 @@ impl Shared {
             // Keep it shown, as unreadable: never as its archive's text.
             record["sealed"] = json!({"forged":true});
         }
+        let changed;
         {
             let mut state = self.lock();
             state.webhooks.learn(&record);
@@ -3408,12 +3736,15 @@ impl Shared {
                 forged = true;
                 record["sealed"] = json!({"forged":true});
             }
+            changed = (event["event"] == "message.updated" && self.listener.is_some())
+                .then(|| record.clone());
             let unlisted =
                 hooked && event["event"] == "message" && !state.webhooks.posts_in(channel);
             if record["deleted"] == true {
                 state.activity.deleted(channel, id);
             } else if !forged && event["event"] == "message" {
-                self.incoming(&mut state, channel, &record, digest);
+                self.incoming(&mut state, channel, &record, digest, now_ms());
+                self.fetch_for(&mut state, channel, &record);
             }
             let Some(open) = state.open.as_mut().filter(|o| o.channel == channel) else {
                 drop(state);
@@ -3432,6 +3763,7 @@ impl Shared {
                     (v.badges, v.alert) = (badges, alert);
                     true
                 });
+                self.tell_changed(channel, changed, digest);
                 return;
             };
             match digest {
@@ -3454,6 +3786,7 @@ impl Shared {
             }
             open.raw.insert(id, record);
         }
+        self.tell_changed(channel, changed, digest);
         self.publish();
         self.keep().await;
     }
@@ -3461,8 +3794,8 @@ impl Shared {
 
 /// Only a validated history page advances the cursor. An update for an
 /// older, unloaded message must not skip the intervening history.
-type Page<'a> = (Vec<(u64, &'a Value)>, Option<u64>);
-fn page<'a>(reply: &'a Value, channel: &str, before: Option<u64>) -> Result<Page<'a>> {
+type Rows<'a> = (Vec<(u64, &'a Value)>, Option<u64>);
+fn page<'a>(reply: &'a Value, channel: &str, before: Option<u64>) -> Result<Rows<'a>> {
     let invalid = || Fail("The server returned an invalid history page.".into());
     let messages = reply["messages"]
         .as_array()

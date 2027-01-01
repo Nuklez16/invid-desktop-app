@@ -3,13 +3,13 @@
 use crate::{
     migration::{NativeProfile, exists, read},
     session::Connected,
+    vault::Vault,
 };
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, body::Bytes};
-use invid_devices::protection::protect;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{io::Write, path::Path, sync::Arc, time::Duration};
+use std::{io::Write, sync::Arc, time::Duration};
 use tokio::time::timeout;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -762,12 +762,13 @@ fn valid(saved: &Remembered) -> bool {
         && saved.refresh_token.len() <= 32768
 }
 
-fn load(root: &Path, legacy: Option<&str>) -> Result<Option<Remembered>, Error> {
+fn load(root: &Vault, legacy: Option<&str>) -> Result<Option<Remembered>, Error> {
     let path = root.join(ACCOUNT);
     let data: Option<Remembered> = if exists(&path).map_err(|_| Error::Storage)? {
         let mut sealed = read(&path).map_err(|_| Error::Storage)?;
-        let plain =
-            protect(&mut sealed, &mut DOMAIN.to_vec(), false).map_err(|_| Error::Storage)?;
+        let plain = root
+            .unseal(&mut sealed, DOMAIN)
+            .map_err(|_| Error::Storage)?;
         serde_json::from_slice(&plain).map_err(|_| Error::Storage)?
     } else if let Some(raw) = legacy {
         serde_json::from_str(raw).map_err(|_| Error::Invalid)?
@@ -780,9 +781,9 @@ fn load(root: &Path, legacy: Option<&str>) -> Result<Option<Remembered>, Error> 
     Ok(data)
 }
 
-fn save(root: &Path, saved: Option<&Remembered>) -> Result<(), Error> {
+fn save(root: &Vault, saved: Option<&Remembered>) -> Result<(), Error> {
     let mut plain = Zeroizing::new(serde_json::to_vec(&saved).map_err(|_| Error::Invalid)?);
-    let sealed = protect(&mut plain, &mut DOMAIN.to_vec(), true).map_err(|_| Error::Storage)?;
+    let sealed = root.seal(&mut plain, DOMAIN).map_err(|_| Error::Storage)?;
     let mut temp = tempfile::NamedTempFile::new_in(root).map_err(|_| Error::Storage)?;
     temp.write_all(&sealed).map_err(|_| Error::Storage)?;
     temp.as_file().sync_all().map_err(|_| Error::Storage)?;
@@ -1707,7 +1708,10 @@ mod tests {
                 .any(|w| w == b"fixture-" || w == b"access-1")
         );
         assert_eq!(
-            load(path, None).unwrap().unwrap().refresh_token,
+            load(&Vault::system(path).unwrap(), None)
+                .unwrap()
+                .unwrap()
+                .refresh_token,
             "fixture-2"
         );
         for (failure, expected) in [
@@ -1813,7 +1817,10 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(user.id, 7);
-            assert_eq!(load(root, None).unwrap().is_some(), remember);
+            assert_eq!(
+                load(&Vault::system(root).unwrap(), None).unwrap().is_some(),
+                remember
+            );
             let before = OFFLINE.load(Ordering::SeqCst);
             profile.logout_with(Auth).await.unwrap();
             assert_eq!(OFFLINE.load(Ordering::SeqCst), before + 1);

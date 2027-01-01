@@ -93,8 +93,12 @@ A secret address on a **Voice server** that an outside service, such as GitHub o
 _Avoid_: Integration (the part of **Server settings** they are made in), hook, bot (that reads and answers)
 
 **Bot**:
-A program that takes part in one **Voice server** as a member of its own, reading and posting messages with keys it holds itself. Made for that server by someone who may manage it. Unlike a **Webhook** it can read the channels its roles let it view.
+A program that takes part in one **Voice server** as a member of its own, reading and posting messages with keys it holds itself. Made for that server by someone who may manage it. Unlike a **Webhook** it can read the channels its roles let it view. It is among the **Members** and can have roles and be mentioned, but it has no Invid account, signs in with a token, and never joins voice. Needs the `bot` **Feature**.
 _Avoid_: App, integration, user, robot
+
+**Command**:
+Something a **Bot** can be asked for by name, such as `/roll`, with options that each take one kind of value. Using one sends a message everyone in the **Channel** sees, whose signed record tells the bot what was chosen. The same words typed by hand are not a command. Needs the `command` **Feature** and, in that channel, the permission to use bot commands.
+_Avoid_: Slash command (except where the name needs explaining), order, action
 
 **Embed**:
 The card a **Webhook**'s or **Bot**'s message carries: a coloured bar, an author, a title, a description, fields, pictures and a footer, written by whoever posts it, as Discord's embeds are. A message has up to ten. A person's message never has one: the card under a link they send is a **Link preview**, and a provider's player in a message is the **Personal player**.

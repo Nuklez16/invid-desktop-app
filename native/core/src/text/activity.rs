@@ -4,7 +4,9 @@
 //! As in 1.0.0 (the owner's decision), a notification carries the sender's
 //! name and the opened text (`Alert`), held in memory only and never
 //! logged; what the desktop shows is cut to 140 characters.
-use super::{AuthorKind, Message, NativeProfile, Sealed, Shared, State, e2ee, webhook};
+use super::{
+    AuthorKind, Incoming, Message, NativeProfile, Sealed, Shared, State, e2ee, listen, webhook,
+};
 use crate::mentions::Mentions;
 use serde::Deserialize;
 use serde_json::Value;
@@ -60,7 +62,10 @@ const ALERT_TEXT: usize = 600;
 /// What an alert keeps of a message: one line, formatting markers out and
 /// spoilers hidden, so a notification never gives one away.
 fn alert_text(body: &str, kind: AuthorKind) -> String {
-    let plain = super::markup::plain_with(body, kind.markup());
+    cut(&super::markup::plain_with(body, kind.markup()))
+}
+
+fn cut(plain: &str) -> String {
     crate::inbox::display_text(plain.trim(), ALERT_TEXT)
 }
 
@@ -135,9 +140,19 @@ struct Pending {
     channel: String,
     message: Value,
     digest: Option<[u8; 48]>,
+    /// When it came, by this computer's clock.
+    at: u64,
 }
+/// The most messages that wait for a key, in all, for a person.
+const WAITING: usize = 32;
+/// The same for a listener: in one channel, and in all.
+const HEARD: usize = 256;
+const HEARD_ALL: usize = 4096;
+
 #[derive(Default)]
 pub(super) struct Activity {
+    /// Where a listener reads what it wasn't told.
+    missed: Option<listen::Missed>,
     pending: BTreeMap<u64, Pending>,
     /// The same for what webhooks posted, apart from it: programs post fast,
     /// and would push out what people said.
@@ -148,23 +163,52 @@ pub(super) struct Activity {
     pub(super) alert: Option<Arc<Alert>>,
 }
 
+/// What still waits when a session ends is never told.
+impl Drop for Activity {
+    fn drop(&mut self) {
+        if let Some(missed) = &self.missed {
+            missed.keys(self.pending.len() + self.hooked.len());
+        }
+    }
+}
+
 impl Activity {
-    fn wait(&mut self, id: u64, channel: &str, message: &Value, digest: Option<[u8; 48]>) {
+    pub(super) fn heard_by(listener: Option<&listen::Listener>) -> Self {
+        let mut activity = Self::default();
+        activity.missed = listener.map(|l| l.missed());
+        activity
+    }
+    fn wait(&mut self, id: u64, channel: &str, message: &Value, digest: Option<[u8; 48]>, at: u64) {
         let pending = Pending {
             channel: channel.to_owned(),
             message: message.clone(),
             digest,
+            at,
         };
         let queue = match webhook::sealed(message) {
             true => &mut self.hooked,
             false => &mut self.pending,
         };
         queue.insert(id, pending);
-        while queue.len() > 32 {
-            queue.pop_first();
+        let Some(missed) = &self.missed else {
+            while queue.len() > WAITING {
+                queue.pop_first();
+            }
+            return;
+        };
+        let mut here = (queue.iter()).filter(|(_, p)| p.channel == channel);
+        let oldest = here.next().map(|(id, _)| *id);
+        let crowded = here.count() >= HEARD;
+        let dropped = match crowded {
+            true => oldest.and_then(|id| queue.remove(&id)),
+            false if queue.len() > HEARD_ALL => queue.pop_first().map(|(_, p)| p),
+            false => None,
+        };
+        if dropped.is_some() {
+            missed.keys(1);
         }
     }
-    #[cfg(test)]
+    /// Whether a message waits for a key.
     pub(super) fn waits(&self, id: u64) -> bool {
         self.pending.contains_key(&id) || self.hooked.contains_key(&id)
     }
@@ -241,19 +285,23 @@ impl Shared {
         channel: &str,
         message: &Value,
         digest: Option<[u8; 48]>,
+        at: u64,
     ) {
         let (Some(id), Some(author)) = (message["id"].as_u64(), message["author"]["id"].as_u64())
         else {
             return;
         };
-        if author == self.me
-            || id <= state.reads.get(channel).copied().unwrap_or_default()
-            || message["deleted"] == true
-        {
+        if author == self.me || message["deleted"] == true {
+            return;
+        }
+        // What was read elsewhere already counts for nothing; a listener is
+        // told all the same.
+        let read = id <= state.reads.get(channel).copied().unwrap_or_default();
+        if read && self.listener.is_none() {
             return;
         }
         if webhook::sealed(message) {
-            return self.webhook_posted(state, channel, message, (id, author));
+            return self.webhook_posted(state, channel, message, (id, author), read, at);
         }
         let Ok(sealed) = Sealed::deserialize(&message["sealed"]) else {
             return;
@@ -262,7 +310,7 @@ impl Shared {
             return;
         }
         let Some(secret) = state.secrets.get(&(channel.into(), sealed.epoch)) else {
-            state.activity.wait(id, channel, message, digest);
+            state.activity.wait(id, channel, message, digest, at);
             return;
         };
         let Some(sender) = state.trust.pinned.get(&sealed.device).filter(|b| {
@@ -289,25 +337,75 @@ impl Shared {
         {
             return;
         }
-        state.uids.insert(opened.uid, id);
+        state.first(&opened.uid, id);
+        let kind = AuthorKind::of(&message["author"]);
         let roles = state
             .access
             .members
             .get(&self.me)
             .map_or(&[][..], Vec::as_slice);
+        if let Some(listener) = &self.listener {
+            // An old message under a new number passes every check above once
+            // this program was started again. The live group rules that out,
+            // and otherwise the time it was signed. A command has to be recent
+            // now, however it came: the server can hold back a live record,
+            // or the key to one.
+            let asks = opened.command.is_some();
+            let recent = |now: u64| opened.sent_at.abs_diff(now) <= listen::RECENT_MS;
+            let new = match asks {
+                true => recent(super::now_ms()),
+                false => digest.is_some() || recent(at),
+            };
+            if !new && message["editedAt"].is_null() {
+                listener.missed().late();
+            }
+            if new && message["editedAt"].is_null() {
+                let seen = state.trust.seen.get(&sealed.device);
+                listener.tell((author, &opened.uid), || Incoming {
+                    id,
+                    channel: channel.to_owned(),
+                    author_id: author,
+                    kind,
+                    author: crate::community::display(&message["author"]["username"], 64),
+                    created_at: message["createdAt"].as_u64().unwrap_or(0),
+                    sent_at: opened.sent_at,
+                    live: digest.is_some(),
+                    device: sealed.device.clone(),
+                    device_first_seen: seen.map(|s| s.at),
+                    device_added: seen.is_some_and(|s| s.added),
+                    reply_to: message["replyTo"]["id"].as_u64(),
+                    body: opened.body.clone(),
+                    attachments: opened.attachments,
+                    mentioned: (opened.mentions.as_ref())
+                        .is_some_and(|m| m.includes(self.me, roles, false, false)),
+                    command: (opened.command.clone())
+                        .filter(|c| c.flagged(message) && kind == AuthorKind::Person),
+                });
+            }
+        }
+        if read {
+            return;
+        }
         if let Some(signal) =
             self.policy
                 .classify(channel, self.me, roles, opened.mentions.as_ref())
         {
+            // A command's words come from its record, not from its text.
+            let asked = (opened.command.as_ref()).filter(|c| c.flagged(message));
+            let channels = &state.access.names.channels;
+            let text = match asked {
+                Some(command) => cut(&command.plain(|id| channels.get(id).cloned())),
+                None => alert_text(&opened.body, kind),
+            };
             let alert = Alert {
                 seq: 0,
                 channel: channel.to_owned(),
                 message_id: id,
                 author_id: author,
-                kind: AuthorKind::Person,
+                kind,
                 shown_name: None,
                 author: crate::community::display(&message["author"]["username"], 64),
-                text: alert_text(&opened.body, AuthorKind::Person),
+                text,
                 attachments: opened.attachments,
                 mentioned: signal.mention,
             };
@@ -324,26 +422,61 @@ impl Shared {
         channel: &str,
         message: &Value,
         (id, author): (u64, u64),
+        read: bool,
+        at: u64,
     ) {
         if !state.webhooks.posts_in(channel) {
-            return state.activity.wait(id, channel, message, None);
+            return state.activity.wait(id, channel, message, None, at);
         }
         let opened = match webhook::read(state, channel, message) {
             webhook::Read::Opened(opened) => opened,
-            webhook::Read::NoKey(_) => return state.activity.wait(id, channel, message, None),
+            webhook::Read::NoKey(_) => {
+                return state.activity.wait(id, channel, message, None, at);
+            }
             webhook::Read::Refused => return,
         };
-        if *state.uids.entry(opened.uid().to_owned()).or_insert(id) != id {
+        if state.first(opened.uid(), id) != id {
+            return;
+        }
+        let mut line = Message {
+            author: message["author"]["username"].as_str().unwrap_or("").into(),
+            ..Default::default()
+        };
+        let (uid, sent_at) = (opened.uid().to_owned(), opened.sent_at());
+        opened.show(&mut line, message);
+        if let Some(listener) = &self.listener
+            && let super::Content::Text { body, .. } = &line.content
+        {
+            if sent_at.abs_diff(at) > listen::RECENT_MS {
+                listener.missed().late();
+                return;
+            }
+            let device = message["sealed"]["device"].as_str().unwrap_or_default();
+            listener.tell((author, &uid), || Incoming {
+                id,
+                channel: channel.to_owned(),
+                author_id: author,
+                kind: line.kind,
+                author: line.shown_name.clone().unwrap_or(line.author.clone()),
+                created_at: message["createdAt"].as_u64().unwrap_or(0),
+                sent_at,
+                live: false,
+                device: device.to_owned(),
+                device_first_seen: None,
+                device_added: false,
+                reply_to: None,
+                body: body.clone(),
+                attachments: 0,
+                mentioned: false,
+                command: None,
+            });
+        }
+        if read {
             return;
         }
         let Some(signal) = self.policy.classify(channel, self.me, &[], None) else {
             return;
         };
-        let mut line = Message {
-            author: message["author"]["username"].as_str().unwrap_or("").into(),
-            ..Default::default()
-        };
-        opened.show(&mut line, message);
         let said = line.plain().unwrap_or_default();
         let alert = Alert {
             seq: 0,
@@ -363,7 +496,13 @@ impl Shared {
     /// Webhook messages that came before their channel was listed.
     pub(super) fn retry_webhooks(&self, state: &mut State) {
         for record in std::mem::take(&mut state.activity.hooked).into_values() {
-            self.incoming(state, &record.channel, &record.message, record.digest);
+            let Pending {
+                channel,
+                message,
+                digest,
+                at,
+            } = record;
+            self.incoming(state, &channel, &message, digest, at);
         }
     }
 
@@ -373,11 +512,15 @@ impl Shared {
         for (id, record) in waiting {
             if record.message["channelId"] == channel && record.message["sealed"]["epoch"] == epoch
             {
-                self.incoming(state, channel, &record.message, record.digest);
+                self.incoming(state, channel, &record.message, record.digest, record.at);
             } else {
-                state
-                    .activity
-                    .wait(id, &record.channel, &record.message, record.digest);
+                state.activity.wait(
+                    id,
+                    &record.channel,
+                    &record.message,
+                    record.digest,
+                    record.at,
+                );
             }
         }
     }

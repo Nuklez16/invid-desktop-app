@@ -203,18 +203,18 @@ fn authenticated_mono_and_stereo_play_through_the_same_voice_stream() -> Result<
 #[cfg(windows)]
 #[test]
 fn protected_device_opens_only_with_matching_id() -> Result<()> {
-    use invid_engine::identity::{handle, signing_seed};
+    use invid_engine::identity::{Protection::System, handle, signing_seed};
     use serde_json::json;
     let device = B64.encode([1; 16]);
     let created = handle(json!({"op":"create","device":device}))?;
     let mut req = json!({"device":device,"credential":created["credential"]});
-    let key = SigningKey::from_bytes(signing_seed(&req)?.as_slice().try_into()?);
+    let key = SigningKey::from_bytes(signing_seed(&System, &req)?.as_slice().try_into()?);
     assert_eq!(
         created["ed25519"],
         B64.encode(key.verifying_key().as_bytes())
     );
     req["device"] = json!(B64.encode([2; 16]));
-    assert!(signing_seed(&req).is_err());
+    assert!(signing_seed(&System, &req).is_err());
     Ok(())
 }
 

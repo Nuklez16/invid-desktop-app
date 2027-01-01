@@ -14,6 +14,13 @@ fn word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+/// The person a `<@...>` token names. A bot's number has 16 digits; apps from
+/// before bots take 15 at most, and show the token as it is.
+pub(crate) fn user_id(token: &str) -> Option<u64> {
+    let whole = (1..=16).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_digit());
+    (whole.then(|| token.parse().ok())?).filter(|id| (1..1 << 53).contains(id))
+}
+
 impl Mentions {
     pub(crate) fn includes(
         &self,
@@ -43,11 +50,7 @@ impl Mentions {
                     }
                     continue;
                 }
-                if (1..=15).contains(&token.len())
-                    && token.bytes().all(|b| b.is_ascii_digit())
-                    && let Ok(user) = token.parse::<u64>()
-                    && user != 0
-                {
+                if let Some(user) = user_id(token) {
                     if !out.users.contains(&user) {
                         out.users.push(user);
                     }
@@ -82,6 +85,15 @@ impl Mentions {
             && self.users.iter().all(|u| other.users.contains(u))
             && self.roles.iter().all(|r| other.roles.contains(r))
     }
+}
+
+#[test]
+fn a_bots_number_is_mentioned_like_a_persons() {
+    let bot = 1u64 << 52;
+    let tags = Mentions::extract(&format!(
+        "<@{bot}> <@9007199254740992> <@01234567890123456>"
+    ));
+    assert_eq!(tags.unwrap().users, [bot]);
 }
 
 #[test]

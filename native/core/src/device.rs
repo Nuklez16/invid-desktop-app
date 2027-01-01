@@ -9,11 +9,15 @@ use crate::{
 };
 use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use invid_engine::{handoff::Store, identity, transport::Transport};
+use invid_engine::{
+    handoff::Store,
+    identity::{self, Protection},
+    transport::Transport,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 use zeroize::Zeroize;
@@ -23,6 +27,13 @@ use zeroize::Zeroize;
 pub(crate) struct Device {
     pub(crate) credential: String,
     pub(crate) bundle: Bundle,
+    /// What the credential is sealed with: the profile's own. Not kept.
+    #[serde(skip, default = "unread")]
+    pub(crate) protection: Protection,
+}
+/// Until `NativeProfile::device_for` says which.
+fn unread() -> Protection {
+    Protection::System
 }
 impl Drop for Device {
     fn drop(&mut self) {
@@ -97,11 +108,11 @@ impl Bundle {
 impl Device {
     /// New protected keys for `user`, with a bundle signed by them, as 1.0.0
     /// makes them (`protectedDevice`).
-    fn create(user: u64, created_at: u64) -> Result<Self, Error> {
+    fn create(user: u64, created_at: u64, protection: &Protection) -> Result<Self, Error> {
         let mut id = [0u8; 16];
         aws_lc_rs::rand::fill(&mut id).map_err(|_| Error::Credential)?;
         let device_id = B64.encode(id);
-        let made = identity::handle(json!({"op":"create","device":device_id}))
+        let made = identity::handle_with(protection, json!({"op":"create","device":device_id}))
             .map_err(|_| Error::Credential)?;
         let field = |name: &str| {
             made[name]
@@ -121,6 +132,7 @@ impl Device {
                 created_at,
                 sig: String::new(),
             },
+            protection: protection.clone(),
         };
         let input = device.bundle.signed().ok_or(Error::Credential)?;
         device.bundle.sig = device.sign(&input)?;
@@ -131,13 +143,20 @@ impl Device {
     }
 
     fn sign(&self, input: &[u8]) -> Result<String, Error> {
-        let signature = identity::handle(json!({"op":"sign","credential":self.credential,
-            "device":self.bundle.device_id,"data":B64.encode(input)}))
-        .map_err(|_| Error::Credential)?;
+        let request = json!({"op":"sign","credential":self.credential,
+            "device":self.bundle.device_id,"data":B64.encode(input)});
+        let signature =
+            identity::handle_with(&self.protection, request).map_err(|_| Error::Credential)?;
         signature
             .as_str()
             .map(String::from)
             .ok_or(Error::Credential)
+    }
+
+    /// Whether it can join voice: only the app's can. A headless build has no
+    /// sound, and the engine's voice opens no key file.
+    pub(crate) fn has_voice(&self) -> bool {
+        cfg!(feature = "desktop") && matches!(self.protection, Protection::System)
     }
 
     pub(crate) fn verify(&self) -> Result<[u8; 16], Error> {
@@ -217,7 +236,9 @@ impl NativeProfile {
         // written again, and one made here replaces no imported device.
         let mut made = self.device_file().map_err(|_| Error::Credential)?;
         if let Some(value) = made.remove(&slot) {
-            let device: Device = serde_json::from_value(value).map_err(|_| Error::Credential)?;
+            let mut device: Device =
+                serde_json::from_value(value).map_err(|_| Error::Credential)?;
+            device.protection = self.root.protection().clone();
             if device.bundle.user_id != user {
                 return Err(Error::Credential);
             }
@@ -237,7 +258,9 @@ impl NativeProfile {
         {
             // An imported identity that fails stops here; it is never replaced.
             let data = record.decode().map_err(|_| Error::Credential)?;
-            let device: Device = serde_json::from_slice(&data).map_err(|_| Error::Credential)?;
+            let mut device: Device =
+                serde_json::from_slice(&data).map_err(|_| Error::Credential)?;
+            device.protection = self.root.protection().clone();
             if device.bundle.user_id != user {
                 return Err(Error::Credential);
             }
@@ -248,7 +271,7 @@ impl NativeProfile {
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| Error::Credential)?
             .as_millis() as u64;
-        let device = Device::create(user, now)?;
+        let device = Device::create(user, now, self.root.protection())?;
         let value = serde_json::to_value(&device).map_err(|_| Error::Credential)?;
         self.save_device(slot, value)
             .map_err(|_| Error::Credential)?;
@@ -550,7 +573,85 @@ impl NativeProfile {
         let password = password.as_ref().map(|p| p.as_str());
         let grant = (destination.login(user, id, &pass, password, proof.invite)).await?;
         drop(pass);
-        let mut peer = grant.open().await?;
+        let peer = grant.open().await?;
+        self.register(peer, device, &address, user).await
+    }
+
+    /// Signs a bot in on the server at `index`, which has to be trusted
+    /// already. `known` holds the bot's number once a sign-in has told it, or
+    /// 0; the device it goes on with is the one kept here for that bot.
+    pub(crate) async fn connect_bot(
+        &self,
+        index: usize,
+        token: &crate::bot::Token,
+        known: &AtomicU64,
+    ) -> Result<Connected, Error> {
+        let servers = self.servers();
+        let bookmark = servers.bookmarks().get(index).ok_or(Error::Invalid)?;
+        let address = format!("{}:{}", bookmark.host.to_ascii_lowercase(), bookmark.port);
+        let mut bot = Some(known.load(Ordering::Relaxed)).filter(|id| *id != 0);
+        if bot.is_none() {
+            bot = aside(|| self.kept_bot(&address))?;
+        }
+        // A token doesn't say whose it is. Without a device, or with another
+        // bot's, the first sign-in only tells, and registers nothing.
+        for _ in 0..2 {
+            let device = match bot {
+                Some(bot) => {
+                    let device = aside(|| self.device_for(bookmark, bot))?;
+                    let checked = tokio::task::spawn_blocking(move || {
+                        let id = device.verify()?;
+                        Ok::<_, Error>((device, id))
+                    });
+                    Some(checked.await.map_err(|_| Error::Credential)??)
+                }
+                None => None,
+            };
+            let id = match &device {
+                Some((_, id)) => *id,
+                None => crate::e2ee::random::<16>().map_err(|_| Error::Credential)?,
+            };
+            let destination = servers.verify(index).await.map_err(Error::Discovery)?;
+            let peer = destination.login_bot(token, id).await?.open().await?;
+            let me = peer.hello["me"]["id"].as_u64().ok_or(Error::Invalid)?;
+            known.store(me, Ordering::Relaxed);
+            match device {
+                Some((device, _)) if bot == Some(me) => {
+                    return self.register(peer, device, &address, me).await;
+                }
+                _ => {
+                    peer.transport.shutdown().await;
+                    bot = Some(me);
+                }
+            }
+        }
+        Err(Error::Identity)
+    }
+
+    /// A bot that has a device here for the server at `address`.
+    fn kept_bot(&self, address: &str) -> Result<Option<u64>, Error> {
+        let _guard = self.devices.lock().unwrap_or_else(|p| p.into_inner());
+        let made = self.device_file().map_err(|_| Error::Credential)?;
+        let bot = |slot: &String| {
+            let id = slot
+                .strip_prefix(address)?
+                .strip_prefix('\0')?
+                .parse()
+                .ok()?;
+            crate::bot::is_id(id).then_some(id)
+        };
+        Ok(made.keys().filter_map(bot).max())
+    }
+
+    /// Proves which device this is on a connection just opened, and registers
+    /// it with the server.
+    async fn register(
+        &self,
+        mut peer: Connected,
+        device: Device,
+        address: &str,
+        user: u64,
+    ) -> Result<Connected, Error> {
         let mut input = b"invid-device-proof-v2\n".to_vec();
         serde_json::to_writer(
             &mut input,
@@ -570,8 +671,8 @@ impl NativeProfile {
         // Pins this computer already holds for the server, read before any
         // roster can arrive. A damaged pin file ends the attempt.
         let (pins, epochs) = aside(|| {
-            let pins = crate::pins::Pins::open(self, &address, user, device.bundle.clone())?;
-            Ok::<_, std::io::Error>((pins, crate::text::load(self, &address, user)?))
+            let pins = crate::pins::Pins::open(self, address, user, device.bundle.clone())?;
+            Ok::<_, std::io::Error>((pins, crate::text::load(self, address, user)?))
         })
         .map_err(|_| Error::Credential)?;
         peer.pins = Some(pins);
@@ -584,30 +685,102 @@ impl NativeProfile {
             // The released server may send presence and quality before the
             // acknowledgement. Retain these in order for the session owner.
             let mut budget = 4 * 1024 * 1024usize;
-            // Up to 200 channel override records plus registration events.
-            while peer.initial_events.len() < 264 {
-                let bytes = Transport::read(&mut peer.transport.recv)
-                    .await
-                    .map_err(|_| Error::Registration)?;
-                budget = budget.checked_sub(bytes.len()).ok_or(Error::Invalid)?;
-                let value: Value = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
-                if value["re"] == 1 {
-                    if value["ok"] != true {
-                        return Err(Error::Registration);
-                    }
-                    return Ok(peer);
+            loop {
+                let bytes = Transport::read(&mut peer.transport.recv).await.ok();
+                if registered(user, &mut budget, &mut peer.initial_events, bytes)? {
+                    return Ok::<_, Error>(());
                 }
-                if !value["event"]
-                    .as_str()
-                    .is_some_and(|e| !e.starts_with("native."))
-                {
-                    return Err(Error::Invalid);
-                }
-                peer.initial_events.push(value);
             }
-            Err(Error::Registration)
         })
         .await
-        .map_err(|_| Error::Timeout)?
+        .map_err(|_| Error::Timeout)??;
+        Ok(peer)
+    }
+}
+/// Takes a record that comes after `device.register`: true for the server's
+/// yes, false for an event, which is kept. `bytes` is None once the
+/// connection is lost, as when a server stops, or has no room for the answer.
+fn registered(
+    user: u64,
+    budget: &mut usize,
+    events: &mut Vec<Value>,
+    bytes: Option<Vec<u8>>,
+) -> Result<bool, Error> {
+    let bytes = bytes.ok_or(Error::Transport)?;
+    *budget = budget.checked_sub(bytes.len()).ok_or(Error::Invalid)?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+    if value["re"] == 1 {
+        if value["ok"] == true {
+            return Ok(true);
+        }
+        let message = || crate::community::display(&value["message"], 300);
+        return Err(match value["error"].as_str() {
+            Some("busy" | "unavailable") => Error::Unavailable,
+            Some("bad_token") => Error::BadToken,
+            // A bot has two devices at most, on machines that may be long
+            // gone: someone has to take one away.
+            Some("full") if crate::bot::is_id(user) => Error::TooManyDevices(message()),
+            Some("too_many_devices") => Error::TooManyDevices(message()),
+            _ => Error::Registration,
+        });
+    }
+    match value["event"].as_str() {
+        Some("closing") => return Err(crate::session::closing(&value)),
+        Some(name) if !name.starts_with("native.") => events.push(value),
+        _ => return Err(Error::Invalid),
+    }
+    // Up to 200 channel override records plus registration events.
+    match events.len() < 264 {
+        true => Ok(false),
+        false => Err(Error::Registration),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What registering gives after these records, and then nothing more.
+    fn after(user: u64, records: &[Value]) -> (Result<(), Error>, usize) {
+        let mut left = records.iter();
+        let (mut budget, mut events) = (1 << 20, Vec::new());
+        let result = loop {
+            let next = left.next().map(|r| serde_json::to_vec(r).unwrap());
+            match registered(user, &mut budget, &mut events, next) {
+                Ok(false) => {}
+                done => break done.map(drop),
+            }
+        };
+        (result, events.len())
+    }
+
+    #[test]
+    fn a_server_that_stops_while_a_device_registers_is_tried_again() {
+        let bot = 1 << 52;
+        let presence = json!({"event":"presence","members":[]});
+        let ok = json!({"re":1,"ok":true});
+        assert_eq!(after(bot, &[presence.clone(), ok]), (Ok(()), 1));
+        let refused = |code: &str| json!({"re":1,"ok":false,"error":code,"message":"Why."});
+        let closing = |kind: &str| json!({"event":"closing","kind":kind,"reason":"Bye."});
+        let many = Error::TooManyDevices("Why.".into());
+        for (record, error, again) in [
+            // The connection is lost.
+            (presence.clone(), Error::Transport, true),
+            (refused("busy"), Error::Unavailable, true),
+            (refused("unavailable"), Error::Unavailable, true),
+            (closing("restart"), Error::Closing("Bye.".into()), true),
+            (closing("bot_token"), Error::BotTokenOver, false),
+            (closing("bot_deleted"), Error::BotDeleted, false),
+            (refused("bad_token"), Error::BadToken, false),
+            (refused("full"), many.clone(), false),
+            (refused("too_many_devices"), many, false),
+            (refused("invalid"), Error::Registration, false),
+        ] {
+            let (result, _) = after(bot, &[presence.clone(), record.clone()]);
+            assert_eq!(result, Err(error.clone()), "{record}");
+            assert_eq!(error.retryable(), again, "{record}");
+        }
+        let native = json!({"event":"native.joined"});
+        assert_eq!(after(bot, &[native]).0, Err(Error::Invalid));
     }
 }

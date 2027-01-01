@@ -331,7 +331,9 @@ impl State {
                     && frame["channelId"] == self.channel
                     && self.room.is_none() =>
             {
-                let secret = crate::identity::signing_seed(&frame)?;
+                // Only the app has voice, and it seals with the system's own.
+                let system = crate::identity::Protection::System;
+                let secret = crate::identity::signing_seed(&system, &frame)?;
                 let roster = serde_json::from_value(frame["roster"].take())?;
                 let mut room = Room::new(
                     crate::groups::Scope::Voice,

@@ -25,6 +25,10 @@ zeroize = "1"
 ed25519-dalek = "3"
 
 [features]
+default = ["desktop"]
+# Sound devices, share video and the desktop's keyring (devices/Cargo.toml).
+# Without it everything else stays: groups, text, the QUIC connection.
+desktop = ["invid-devices/desktop"]
 # Hooks for tests/e2e_server.rs on Linux: a plain signing seed in place of the
 # Windows-protected credential, and audio blocks in place of a capture device.
 # Never enabled by the app.
@@ -50,7 +54,7 @@ name = "e2e_share"
 required-features = ["testing"]
 
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
-invid-devices = { path = "devices" }
+invid-devices = { path = "devices", default-features = false }
 getrandom = "0.4"
 x25519-dalek = "3"
 libcrux-ml-kem = "0.0.13"

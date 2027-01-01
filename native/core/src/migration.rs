@@ -1,6 +1,6 @@
 //! First native startup. Acquire the single-instance lock before importing
 //! a protected handoff or opening any account. Keep blocking work off the UI.
-use invid_devices::protection::protect;
+use crate::vault::{KeyStore, Vault};
 use invid_engine::handoff::{self, Profile};
 use std::{
     collections::HashMap,
@@ -24,6 +24,7 @@ const DEVICES: &str = "native-devices-v1.sealed";
 const DEVICES_DOMAIN: &[u8] = b"au.invid.desktop:native-devices:v1";
 const EPOCHS: &str = "native-epochs-v1.sealed";
 const EPOCHS_DOMAIN: &[u8] = b"au.invid.desktop:native-epochs:v1";
+pub(crate) const LOCK: &str = "native-profile.lock";
 const LIMIT: u64 = handoff::MAX as u64 + 65536;
 /// Marks a device or key slot forgotten here; never a real slot (those
 /// start with the server's address).
@@ -72,7 +73,7 @@ pub(crate) fn read(path: &Path) -> io::Result<Vec<u8>> {
 /// Never unlink the lock file. A second process must lock the same inode,
 /// even across an unclean shutdown.
 pub struct NativeProfile {
-    pub(crate) root: std::path::PathBuf,
+    pub(crate) root: Vault,
     pub(crate) account: tokio::sync::Mutex<crate::account::State>,
     pub(crate) imported: Option<Profile>,
     servers: std::sync::RwLock<std::sync::Arc<crate::Servers>>,
@@ -115,43 +116,56 @@ type VoiceNow = (
 );
 
 impl NativeProfile {
-    /// Call before creating a window or starting any connection attempt.
+    /// Opens the app's profile. Call before creating a window or starting any
+    /// connection attempt.
     pub fn open(app_data: &Path) -> io::Result<Self> {
-        let lock = profile_lock(app_data)?;
-        if exists(&app_data.join(FRESH))? {
-            if exists(&app_data.join(NATIVE))? || exists(&app_data.join(handoff::FILE))? {
+        Self::open_with(app_data, KeyStore::System)
+    }
+
+    /// Opens a profile sealed with `keys`, never one sealed the other way.
+    /// With `KeyStore::File`, for programs without a desktop, a folder that
+    /// is missing or has no profile yet is given one, and its key. The folder
+    /// is given in full, may be reached through a link, and is never the
+    /// app's own. Nothing is imported into such a profile.
+    pub fn open_with(folder: &Path, keys: KeyStore) -> io::Result<Self> {
+        let folder = &match keys {
+            KeyStore::System => folder.to_owned(),
+            KeyStore::File => own_folder(folder)?,
+        };
+        let lock = profile_lock(folder)?;
+        let root = match keys {
+            KeyStore::System => Vault::system(folder)?,
+            KeyStore::File => {
+                let (root, fresh) = Vault::file(folder)?;
+                if fresh {
+                    let sealed = first_run(&root)?;
+                    write_sealed(&root, FRESH, &sealed)?;
+                } else if !exists(&root.join(FRESH))? {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                root
+            }
+        };
+        if exists(&root.join(FRESH))? {
+            if exists(&root.join(NATIVE))? || exists(&root.join(handoff::FILE))? {
                 return Err(ErrorKind::InvalidData.into());
             }
-            let mut sealed = read(&app_data.join(FRESH))?;
-            validate_first_run(&mut sealed)?;
-            return Ok(Self {
-                root: app_data.to_owned(),
-                account: Default::default(),
-                imported: None,
-                servers: std::sync::Arc::new(current(app_data, None, b"[]")?).into(),
-                pins: Default::default(),
-                devices: Default::default(),
-                epochs: Default::default(),
-                invites: Default::default(),
-                passwords: Default::default(),
-                icons: Default::default(),
-                voice_now: Default::default(),
-                changing: Default::default(),
-                edits: Default::default(),
-                logins: Default::default(),
-                kept_open: Default::default(),
-                settings: Default::default(),
-                server_logs: Default::default(),
-                _lock: lock,
-            });
+            let mut sealed = read(&root.join(FRESH))?;
+            validate_first_run(&root, &mut sealed)?;
+            let servers = current(&root, None, b"[]")?;
+            return Ok(Self::new(root, None, servers, lock));
         }
-        let (profile, servers) = load_or_import(app_data)?;
+        let (profile, servers) = load_or_import(&root)?;
         let resume = profile.preferences.get("invid.voice.resume");
-        let servers = current(app_data, resume.map(String::as_bytes), &servers.to_json())?;
-        Ok(Self {
-            root: app_data.to_owned(),
+        let servers = current(&root, resume.map(String::as_bytes), &servers.to_json())?;
+        Ok(Self::new(root, Some(profile), servers, lock))
+    }
+
+    fn new(root: Vault, imported: Option<Profile>, servers: crate::Servers, lock: File) -> Self {
+        Self {
+            root,
             account: Default::default(),
-            imported: Some(profile),
+            imported,
             servers: std::sync::Arc::new(servers).into(),
             pins: Default::default(),
             devices: Default::default(),
@@ -167,7 +181,7 @@ impl NativeProfile {
             settings: Default::default(),
             server_logs: Default::default(),
             _lock: lock,
-        })
+        }
     }
 
     /// Resolve the same per-user data location as the installed bridge.
@@ -229,7 +243,7 @@ impl NativeProfile {
     /// imported profile is never rewritten, so it stays valid for recovery.
     pub(crate) fn replace_servers(&self, next: crate::Servers) -> io::Result<()> {
         let mut plain = next.to_json();
-        let sealed = protect(&mut plain, &mut SERVERS_DOMAIN.to_vec(), true)?;
+        let sealed = self.root.seal(&mut plain, SERVERS_DOMAIN)?;
         let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
         temp.write_all(&sealed)?;
         temp.as_file().sync_all()?;
@@ -288,7 +302,7 @@ impl NativeProfile {
             return Ok(HashMap::new());
         }
         let mut sealed = read(&path)?;
-        let plain = protect(&mut sealed, &mut PINS_DOMAIN.to_vec(), false)?;
+        let plain = self.root.unseal(&mut sealed, PINS_DOMAIN)?;
         serde_json::from_slice(&plain).map_err(|_| ErrorKind::InvalidData.into())
     }
 
@@ -301,7 +315,7 @@ impl NativeProfile {
         let mut all = self.pin_file()?;
         all.extend(changes);
         let mut plain = serde_json::to_vec(&all).map_err(|_| ErrorKind::InvalidData)?;
-        let sealed = protect(&mut plain, &mut PINS_DOMAIN.to_vec(), true)?;
+        let sealed = self.root.seal(&mut plain, PINS_DOMAIN)?;
         let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
         temp.write_all(&sealed)?;
         temp.as_file().sync_all()?;
@@ -319,7 +333,7 @@ impl NativeProfile {
             return Ok(HashMap::new());
         }
         let mut sealed = read(&path)?;
-        let plain = protect(&mut sealed, &mut DEVICES_DOMAIN.to_vec(), false)?;
+        let plain = self.root.unseal(&mut sealed, DEVICES_DOMAIN)?;
         serde_json::from_slice(&plain).map_err(|_| ErrorKind::InvalidData.into())
     }
 
@@ -332,7 +346,7 @@ impl NativeProfile {
         all.insert(slot, device);
         let mut plain =
             zeroize::Zeroizing::new(serde_json::to_vec(&all).map_err(|_| ErrorKind::InvalidData)?);
-        let sealed = protect(&mut plain, &mut DEVICES_DOMAIN.to_vec(), true)?;
+        let sealed = self.root.seal(&mut plain, DEVICES_DOMAIN)?;
         let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
         temp.write_all(&sealed)?;
         temp.as_file().sync_all()?;
@@ -373,7 +387,7 @@ impl NativeProfile {
             return Ok(Vec::new());
         }
         let mut sealed = read(&path)?;
-        let plain = protect(&mut sealed, &mut EPOCHS_DOMAIN.to_vec(), false)?;
+        let plain = self.root.unseal(&mut sealed, EPOCHS_DOMAIN)?;
         let all: HashMap<String, String> =
             serde_json::from_slice(&plain).map_err(|_| io::Error::from(ErrorKind::InvalidData))?;
         Ok(all
@@ -398,7 +412,7 @@ impl NativeProfile {
         let view: HashMap<&str, &str> = all.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let mut plain =
             zeroize::Zeroizing::new(serde_json::to_vec(&view).map_err(|_| ErrorKind::InvalidData)?);
-        let sealed = protect(&mut plain, &mut EPOCHS_DOMAIN.to_vec(), true)?;
+        let sealed = self.root.seal(&mut plain, EPOCHS_DOMAIN)?;
         let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
         temp.write_all(&sealed)?;
         temp.as_file().sync_all()?;
@@ -475,7 +489,7 @@ impl NativeProfile {
             let mut plain = zeroize::Zeroizing::new(
                 serde_json::to_vec(&all).map_err(|_| ErrorKind::InvalidData)?,
             );
-            let sealed = protect(&mut plain, &mut DEVICES_DOMAIN.to_vec(), true)?;
+            let sealed = self.root.seal(&mut plain, DEVICES_DOMAIN)?;
             write_sealed(&self.root, DEVICES, &sealed)?;
         }
         let _guard = self.epochs.lock().unwrap_or_else(|p| p.into_inner());
@@ -489,7 +503,7 @@ impl NativeProfile {
         let view: HashMap<&str, &str> = all.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let mut plain =
             zeroize::Zeroizing::new(serde_json::to_vec(&view).map_err(|_| ErrorKind::InvalidData)?);
-        let sealed = protect(&mut plain, &mut EPOCHS_DOMAIN.to_vec(), true)?;
+        let sealed = self.root.seal(&mut plain, EPOCHS_DOMAIN)?;
         write_sealed(&self.root, EPOCHS, &sealed)
     }
 
@@ -663,22 +677,25 @@ impl NativeProfile {
 
 /// The list a person last changed here, else the imported one. A file that
 /// cannot be opened is an error: never fall back to older trust silently.
-fn current(root: &Path, resume: Option<&[u8]>, imported: &[u8]) -> io::Result<crate::Servers> {
+fn current(root: &Vault, resume: Option<&[u8]>, imported: &[u8]) -> io::Result<crate::Servers> {
     let path = root.join(SERVERS);
     let saved = if exists(&path)? {
         let mut sealed = read(&path)?;
-        protect(&mut sealed, &mut SERVERS_DOMAIN.to_vec(), false)?.to_vec()
+        root.unseal(&mut sealed, SERVERS_DOMAIN)?.to_vec()
     } else {
         imported.to_vec()
     };
     crate::Servers::read(&saved, resume).map_err(|_| ErrorKind::InvalidData.into())
 }
 
+/// The app's folder in the user's data, configuration and cache folders.
+const APP_FOLDER: &str = "au.invid.desktop";
+
 fn application_path(base: Option<std::path::PathBuf>) -> io::Result<std::path::PathBuf> {
     let dir = base
         .filter(|p| p.is_absolute())
         .ok_or(ErrorKind::NotFound)?;
-    Ok(dir.join("au.invid.desktop"))
+    Ok(dir.join(APP_FOLDER))
 }
 
 pub(crate) fn exists(path: &Path) -> io::Result<bool> {
@@ -689,11 +706,79 @@ pub(crate) fn exists(path: &Path) -> io::Result<bool> {
     }
 }
 
-fn validate_first_run(bytes: &mut [u8]) -> io::Result<()> {
-    if protect(bytes, &mut FRESH_DOMAIN.to_vec(), false)?.as_slice() != EMPTY {
+fn validate_first_run(root: &Vault, bytes: &mut [u8]) -> io::Result<()> {
+    if root.unseal(bytes, FRESH_DOMAIN)?.as_slice() != EMPTY {
         return Err(ErrorKind::InvalidData.into());
     }
     Ok(())
+}
+
+/// What marks a profile without an identity. Use a distinct protection
+/// domain. Never synthesise a 1.0.0 handoff.
+fn first_run(root: &Vault) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    let sealed = root.seal(&mut EMPTY.to_vec(), FRESH_DOMAIN)?;
+    validate_first_run(root, &mut sealed.to_vec())?;
+    Ok(sealed)
+}
+
+/// The folder of a profile with a key file, as it is without links: systemd's
+/// `DynamicUser=` makes `/var/lib/<name>` one. Made, private to this user, if
+/// it is missing.
+fn own_folder(folder: &Path) -> io::Result<std::path::PathBuf> {
+    if !folder.is_absolute() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    // Before anything is made: the app sets itself up only where there is
+    // nothing, and doesn't open a folder with a key file.
+    if is_the_apps(&resolved(folder)?) {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "this folder is the desktop app's",
+        ));
+    }
+    make_folder(folder)?;
+    folder.canonicalize()
+}
+
+/// Whether a folder, without links, is one of the app's or in one.
+fn is_the_apps(folder: &Path) -> bool {
+    let named = |part: std::path::Component| part.as_os_str().eq_ignore_ascii_case(APP_FOLDER);
+    folder.components().any(named)
+        // One that is itself a link elsewhere.
+        || NativeProfile::install_paths().is_ok_and(|roots| {
+            let mut roots = roots.iter().filter_map(|root| resolved(root).ok());
+            roots.any(|root| folder.starts_with(root))
+        })
+}
+
+/// A path without links, as far as it exists.
+fn resolved(path: &Path) -> io::Result<std::path::PathBuf> {
+    for base in path.ancestors() {
+        match base.canonicalize() {
+            Ok(real) => {
+                let rest = path.strip_prefix(base).map_err(io::Error::other)?;
+                let plain = |part| matches!(part, std::path::Component::Normal(_));
+                if !rest.components().all(plain) {
+                    return Err(ErrorKind::InvalidInput.into());
+                }
+                return Ok(real.join(rest));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(ErrorKind::NotFound.into())
+}
+
+fn make_folder(folder: &Path) -> io::Result<()> {
+    let mut options = std::fs::DirBuilder::new();
+    options.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        options.mode(0o700);
+    }
+    options.create(folder)
 }
 
 fn empty_roots(paths: &[std::path::PathBuf]) -> io::Result<()> {
@@ -708,9 +793,7 @@ fn empty_roots(paths: &[std::path::PathBuf]) -> io::Result<()> {
 fn initialise(paths: &[std::path::PathBuf]) -> io::Result<NativeProfile> {
     let root = paths.first().ok_or(ErrorKind::InvalidInput)?;
     empty_roots(paths)?;
-    // Use a distinct protection domain. Never synthesise a 1.0.0 handoff.
-    let mut sealed = protect(&mut EMPTY.to_vec(), &mut FRESH_DOMAIN.to_vec(), true)?;
-    validate_first_run(&mut sealed)?;
+    let sealed = first_run(&Vault::system(root)?)?;
     std::fs::create_dir_all(root.parent().ok_or(ErrorKind::InvalidInput)?)?;
     #[cfg(unix)]
     {
@@ -759,7 +842,7 @@ fn profile_lock(root: &Path) -> io::Result<File> {
         }
         opts.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
     }
-    let lock = opts.open(root.join("native-profile.lock"))?;
+    let lock = opts.open(root.join(LOCK))?;
     let meta = lock.metadata()?;
     if !meta.is_file() {
         return Err(ErrorKind::InvalidInput.into());

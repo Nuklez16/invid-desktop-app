@@ -1,4 +1,4 @@
-use invid_update::{Package, verify};
+use invid_update::Kind;
 use std::{
     env, fs,
     io::{self, Read},
@@ -9,13 +9,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let [kind, version, path] = args.as_slice() else {
         return Err("Expected package kind, version and path".into());
     };
-    let package = match kind.as_str() {
-        "windows" => Package::Windows,
-        "appimage" => Package::AppImage,
-        "deb" => Package::Deb,
-        "rpm" => Package::Rpm,
-        _ => return Err("Unknown package kind".into()),
-    };
+    let kind = Kind::named(kind).ok_or("Unknown package kind")?;
     fn read(path: &str, max: u64) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
         fs::File::open(path)?
@@ -27,12 +21,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(bytes)
     }
     let sig = read(&format!("{path}.sig"), 16384)?;
-    if !verify(
-        &read(path, 512 * 1024 * 1024)?,
-        std::str::from_utf8(&sig)?,
-        version,
-        package,
-    ) {
+    let data = read(path, 512 * 1024 * 1024)?;
+    if !kind.verify(&data, std::str::from_utf8(&sig)?, version) {
         return Err("Package signature, signed version or platform mismatch".into());
     }
     Ok(())

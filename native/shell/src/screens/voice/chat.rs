@@ -172,6 +172,8 @@ pub(super) struct Pick {
     pub(super) label: String,
     pub(super) insert: String,
     pub(super) icon: PickIcon,
+    /// Whether it is a bot.
+    pub(super) kind: AuthorKind,
 }
 
 #[derive(Clone, Debug)]
@@ -189,11 +191,13 @@ impl Pick {
             label,
             insert,
             icon: PickIcon::None,
+            kind: AuthorKind::Person,
         }
     }
 }
 
 mod code;
+pub(super) mod command;
 mod embed;
 mod jump;
 pub(super) mod kept_log;
@@ -310,6 +314,14 @@ pub struct Chat {
     names: crate::formatting::Names,
     /// The `@` or `:` picker's matches and which is chosen.
     picker: Option<(Vec<Pick>, usize)>,
+    /// The commands to choose from after a `/`, and whether they were closed
+    /// for what is in the box now.
+    slash: Option<command::Slash>,
+    slash_closed: bool,
+    /// The box holds a draft just put back.
+    slash_draft: bool,
+    /// The commands being filled in, one a channel.
+    forms: command::Forms,
     /// The picker's heading: "Emoji matching :top".
     picker_heading: Option<String>,
     typing_sent: Option<Instant>,
@@ -647,6 +659,10 @@ impl Chat {
             lit_until: None,
             box_bounds: Default::default(),
             picker: None,
+            slash: None,
+            slash_closed: false,
+            slash_draft: false,
+            forms: HashMap::new(),
             picker_heading: None,
             names,
             typing_sent: None,
@@ -713,6 +729,8 @@ impl Chat {
         }
         self.asides
             .retain(|address, _| session.connection(address).is_some());
+        // What was filled in for a server that is gone goes with it.
+        (self.forms).retain(|(address, _), _| session.connection(address).is_some());
         if session.connection(&left).is_some() {
             self.asides.insert(left, aside);
         }
@@ -733,6 +751,7 @@ impl Chat {
         self.leaving = None;
         self.poll_picks.clear();
         self.picker = None;
+        self.slash = None;
         self.volume_open = None;
         // A voice message half recorded was for a channel there.
         self.taking = None;
@@ -902,6 +921,8 @@ impl Chat {
         self.sent(cx);
         self.mark_seen(cx);
         crate::formatting::rename(&self.composer, &self.names, cx);
+        // Bots and their commands come and go.
+        self.update_slash(cx);
         cx.notify();
     }
 
@@ -1071,6 +1092,9 @@ impl Chat {
     /// Escape for a reply or edit, and Up in an empty box to edit the last
     /// message. The box is busy with the key, so changes to it come after.
     fn composer_key(&mut self, key: FieldKey, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.slash_key(key, window, cx) {
+            return true;
+        }
         if let Some((found, chosen)) = &mut self.picker {
             let n = found.len();
             match key {
@@ -1175,7 +1199,8 @@ impl Chat {
             return;
         }
         let last = self.messages.iter().rev().find(|m| {
-            m.mine && matches!(&m.content, Content::Text { body, verified: true, .. } if !body.is_empty())
+            command::editable(m)
+                && matches!(&m.content, Content::Text { body, .. } if !body.is_empty())
         });
         if let Some(m) = last.cloned() {
             self.edit(&m, window, cx);
@@ -1213,6 +1238,10 @@ impl Chat {
                 let now = Instant::now();
                 let value = self.composer.read(cx).value();
                 let restored = self.restored.take().is_some_and(|r| r == value);
+                // A draft put back opens nothing until it is typed in.
+                self.slash_draft = restored;
+                self.update_slash(cx);
+                let value = self.composer.read(cx).value();
                 let typed = !value.is_empty() && !restored;
                 if typed && self.typing_sent.is_none_or(|at| now - at >= TYPING_EVERY) {
                     self.typing_sent = Some(now);
@@ -1248,7 +1277,10 @@ impl Chat {
                 .members
                 .iter()
                 .filter(|m| model::mention_matches(m, &word))
-                .map(|m| Pick::plain(model::mention_label(m), format!("<@{}> ", m.id)))
+                .map(|m| Pick {
+                    kind: m.kind,
+                    ..Pick::plain(model::mention_label(m), format!("<@{}> ", m.id))
+                })
                 .take(8)
                 .collect();
             for r in &view.community.roles {
@@ -1289,6 +1321,7 @@ impl Chat {
                         label: format!(":{name}:"),
                         insert: format!(":{name}: "),
                         icon,
+                        kind: AuthorKind::Person,
                     }
                 })
                 .collect();
@@ -1324,6 +1357,10 @@ impl Chat {
         window.focus(&self.composer.focus_handle(cx), cx);
         if let Some((_, chosen)) = self.picker {
             self.pick(chosen, cx);
+            return;
+        }
+        if let Some(chosen) = self.slash.as_ref().map(|s| s.chosen()) {
+            self.choose_command(chosen, window, cx);
             return;
         }
         let Some(channel) = self.shown.clone() else {
@@ -1413,7 +1450,7 @@ impl Chat {
         self.typing_sent = None;
         self.composer.update(cx, |f, cx| f.clear(cx));
         self.forget_unread_line(cx);
-        self.post(channel, body, reply, files, None, preview, cx);
+        self.post(channel, body, reply, files, None, preview, None, cx);
         cx.notify();
     }
 
@@ -1710,6 +1747,7 @@ impl Chat {
                         Vec::new(),
                         Some(voice),
                         Default::default(),
+                        None,
                         cx,
                     );
                     cx.notify();
@@ -1749,6 +1787,7 @@ impl Chat {
                         chat.files.push(p);
                     }
                 }
+                chat.update_slash(cx);
                 cx.notify();
             });
         })
@@ -1791,6 +1830,10 @@ impl Chat {
             );
         }
         self.files.extend(found.into_iter().take(room));
+        // A command takes no files. The box is busy with the paste.
+        if !self.files.is_empty() {
+            self.slash = None;
+        }
         cx.notify();
         true
     }
@@ -1850,7 +1893,7 @@ impl Chat {
         // From an edit: its text goes, the draft from before comes back.
         self.cancel_write(cx);
         self.write = Write::Reply(id);
-        window.focus(&self.composer.focus_handle(cx), cx);
+        self.focus_composer(window, cx);
         cx.notify();
     }
 
@@ -1889,7 +1932,7 @@ impl Chat {
             })
             .icon("reply"),
         );
-        if m.mine && matches!(m.content, Content::Text { verified: true, .. }) {
+        if command::editable(m) {
             let edit = this.clone();
             let message = m.clone();
             items.push(
@@ -1925,7 +1968,10 @@ impl Chat {
         } else if let Content::Text { body, .. } = &m.content
             && has_text(m)
         {
-            let body = body.clone();
+            let body = match &m.command {
+                Some(command) => command::words(view, command),
+                None => body.clone(),
+            };
             items.push(
                 Item::action("Copy text", move |_, cx| {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(body.clone()))
@@ -1947,7 +1993,7 @@ impl Chat {
             let thread = this.clone();
             // Named from the words as shown: no markers, no spoiler.
             let body = match &m.content {
-                Content::Text { .. } => m.plain().unwrap_or_default(),
+                Content::Text { .. } => command::plain(view, m),
                 _ => String::new(),
             };
             items.push(
@@ -2647,8 +2693,12 @@ impl Chat {
     }
 
     /// Puts the caret in the message box (after sending, as 1.0.0 did).
+    /// For a command being filled in, its first option.
     pub fn focus_composer(&self, window: &mut Window, cx: &mut App) {
-        window.focus(&self.composer.focus_handle(cx), cx);
+        match self.form() {
+            Some(form) => form.update(cx, |f, cx| f.focus_first(window, cx)),
+            None => window.focus(&self.composer.focus_handle(cx), cx),
+        }
     }
 
     /// Saves the Members grouping and whether Members or the log is open.
@@ -2794,6 +2844,8 @@ impl Chat {
                 quote: false,
                 runs: vec![(Default::default(), vec![Piece::Text(body.clone())])],
             }]
+        } else if let Some(asked) = &m.command {
+            command::parts(&view, asked, &is_custom)
         } else {
             lines::formatted_with(&body, m.kind.markup(), &is_custom)
         };
@@ -2849,10 +2901,14 @@ impl Chat {
         }
         let author_id = m.author_id;
         let author_name = m.author.clone();
-        let person = Person {
+        let mut person = Person {
             avatar: picture.clone(),
             ..super::status::person(&self.session, &view, author_id, &m.author, cx)
         };
+        if m.kind == AuthorKind::Bot && person.bot.is_none() {
+            person.bot = Some(Default::default());
+            person.status = Some("Not in this server any more".into());
+        }
         let time = invid_core::local_time::clock_time((m.created_at / 1000) as i64);
         let day = invid_core::local_time::day_label((m.created_at / 1000) as i64);
         let new_day = prev.is_none_or(|p| {
@@ -2884,7 +2940,7 @@ impl Chat {
             let body: String = match original.as_ref().map(|o| &o.content) {
                 // Shown plainly: no markers, spoilers hidden.
                 Some(Content::Text { .. } | Content::Unencrypted(_)) => {
-                    let said = original.as_ref().and_then(Message::plain);
+                    let said = original.as_ref().map(|o| command::plain(&view, o));
                     said.unwrap_or_default().chars().take(160).collect()
                 }
                 Some(Content::Deleted) => lines::DELETED_REPLY_TEXT.into(),
@@ -3222,6 +3278,7 @@ impl Chat {
                             })
                             // A poll's card says its question.
                             .when(poll.is_none(), |d| d.child(text))
+                            .children(m.command.as_ref().map(|c| command::used(&view, c)))
                             .children(poll)
                             .children(link_card)
                             .children(embeds)
@@ -4345,7 +4402,7 @@ impl Chat {
                 .icon_size(theme::sp(18.))
                 .on_click(cx.listener(move |this, _, w, cx| this.reply(reply_id, w, cx))),
         );
-        if m.mine && matches!(m.content, Content::Text { verified: true, .. }) {
+        if command::editable(m) {
             let message = m.clone();
             bar = bar.child(
                 IconButton::new(("vtool-edit", id), "edit", "Edit")
@@ -4600,7 +4657,7 @@ impl Chat {
                     div()
                         .id(("vpick", i))
                         .role(gpui::Role::ListBoxOption)
-                        .aria_label(SharedString::from(pick.label.clone()))
+                        .aria_label(crate::ui::tag::spoken(&pick.label, pick.kind))
                         .flex()
                         .items_center()
                         .gap(theme::sp(8.))
@@ -4621,6 +4678,7 @@ impl Chat {
                                 .child(i)
                         }))
                         .child(div().min_w_0().truncate().child(pick.label.clone()))
+                        .children(crate::ui::tag::Tag::for_author(pick.kind))
                         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                             if *hovered && let Some((_, chosen)) = &mut this.picker {
                                 *chosen = i;
@@ -4632,6 +4690,8 @@ impl Chat {
             }
             list
         });
+        let slash = self.slash_list(window, cx);
+        let form = self.form();
         let recording = self.taking.as_ref().map(|t| {
             crate::ui::voice_note::recording_bar(
                 t.recorder.elapsed(),
@@ -4687,6 +4747,7 @@ impl Chat {
                                     if i < this.files.len() {
                                         this.files.remove(i);
                                     }
+                                    this.update_slash(cx);
                                     cx.notify();
                                 })),
                         ),
@@ -4704,6 +4765,25 @@ impl Chat {
         };
         self.composer
             .update(cx, |f, cx| f.set_max_height(theme::sp(text), cx));
+        if let Some(form) = &form {
+            // The box is out of sight under it, as when an edit ended: the
+            // keyboard goes to the form.
+            if self.composer.focus_handle(cx).is_focused(window) {
+                let form = form.downgrade();
+                window.defer(cx, move |window, cx| {
+                    let _ = form.update(cx, |f, cx| f.focus_first(window, cx));
+                });
+            }
+            // Its options have more room than text would: the chat gives way
+            // while it is filled in, down to a few lines.
+            let strip = if mode.is_some() { 30. } else { 0. };
+            // The window less its title bar, the channel's header, the form's
+            // own lines and a message or two.
+            let window = window.viewport_size().height / theme::scaled(1., window) - 400.;
+            let free = room.map_or(window, |r| window.min(r - 230.)) - strip;
+            let options = free.clamp(60., 320.);
+            form.update(cx, |f, _| f.set_room(theme::sp(options)));
+        }
         // The message box itself keeps its height; the rest gives way.
         let live = match above {
             Some(_) => vec![
@@ -4778,9 +4858,11 @@ impl Chat {
                     }),
             )
             .children(live)
-            .child(
-                div()
+            .child({
+                let this = cx.entity().downgrade();
+                let message_box = div()
                     .debug_selector(|| "vbox".into())
+                    .capture_key_down(cx.listener(Self::slash_tab))
                     .relative()
                     .flex()
                     .flex_col()
@@ -4807,11 +4889,13 @@ impl Chat {
                     .children(picker)
                     .child(waiting)
                     .children(recording)
+                    .children(form.clone())
                     .child(
                         div()
-                            // The recording bar stands in for the box.
-                            .when(self.taking.is_some(), |d| d.hidden())
                             .flex()
+                            // The recording bar or a command stands in for
+                            // the box.
+                            .when(self.taking.is_some() || form.is_some(), |d| d.hidden())
                             .items_center()
                             .gap(theme::sp(4.))
                             .min_h(theme::sp(44.))
@@ -4873,8 +4957,19 @@ impl Chat {
                                     send
                                 }
                             }),
-                    ),
-            )
+                    );
+                let open = slash.is_some();
+                let popover = Popover::new("vslash-list", open, message_box, move |_, cx| {
+                    let _ = this.update(cx, |chat, cx| chat.close_slash(cx));
+                })
+                .block()
+                .beside_players()
+                .placement(Placement::AboveStart);
+                match slash {
+                    Some(list) => popover.content(list),
+                    None => popover,
+                }
+            })
             .into_any_element()
     }
 }

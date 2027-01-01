@@ -39,6 +39,7 @@ pub fn member(id: u64, name: &str, channel: Option<&str>) -> Member {
         caps: Vec::new(),
         recording: false,
         priority: false,
+        kind: Default::default(),
     }
 }
 
@@ -304,6 +305,7 @@ pub fn members_view() -> View {
         role_ids: roles.iter().map(|r| r.to_string()).collect(),
         last_seen: seen,
         timeout_until: None,
+        kind: Default::default(),
     };
     let now = super::session::now_ms();
     view.community.known = Some(vec![
@@ -579,7 +581,7 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
 }
 
 /// The states of the server rail and All servers.
-const RAIL_STATES: [&str; 40] = [
+const RAIL_STATES: [&str; 48] = [
     "voice-look",
     "voice-look-channel",
     "rail",
@@ -620,6 +622,14 @@ const RAIL_STATES: [&str; 40] = [
     "server-settings-webhooks-unset",
     "server-settings-webhooks-regenerate",
     "server-settings-webhooks-menu",
+    "server-settings-webhooks-bots",
+    "server-settings-bots",
+    "server-settings-bots-empty",
+    "server-settings-bots-token",
+    "server-settings-bots-token-shown",
+    "server-settings-bots-renew",
+    "server-settings-bots-rename",
+    "server-settings-bots-failed",
 ];
 
 /// A made-up server icon in RGBA: 0 is a ring, 1 a diamond, 2 has clear
@@ -1127,7 +1137,7 @@ pub(super) fn watch_view(state: &str) -> invid_core::watch::View {
 }
 
 /// The voice states the preview can show.
-pub const STATES: [&str; 72] = [
+pub const STATES: [&str; 80] = [
     "voice-watch",
     "voice-watch-queue",
     "voice-watch-viewer",
@@ -1181,6 +1191,14 @@ pub const STATES: [&str; 72] = [
     "server-settings-webhooks-unset",
     "server-settings-webhooks-regenerate",
     "server-settings-webhooks-menu",
+    "server-settings-webhooks-bots",
+    "server-settings-bots",
+    "server-settings-bots-empty",
+    "server-settings-bots-token",
+    "server-settings-bots-token-shown",
+    "server-settings-bots-renew",
+    "server-settings-bots-rename",
+    "server-settings-bots-failed",
     "voice-bookmarks-icons",
     "voice-saved",
     "voice-server",
@@ -1350,4 +1368,44 @@ pub fn log_entry(
         }),
         text: text.into(),
     }
+}
+
+/// The whole window with the voice screen on a state, for tests that use
+/// the keyboard: Tab and Escape are the window's.
+#[cfg(test)]
+pub fn window<'a>(
+    name: &str,
+    cx: &'a mut gpui::TestAppContext,
+) -> (Entity<super::VoiceScreen>, &'a mut gpui::VisualTestContext) {
+    use crate::state::{AppState, Mode, VoiceSignal};
+    cx.update(crate::ui::init);
+    let session = cx.update(|cx| self::session(name, cx));
+    let state = cx.new(|_| AppState {
+        signed_in: true,
+        mode: Mode::Voice,
+        voice: Some(VoiceSignal::Idle),
+        ..Default::default()
+    });
+    let mut screen = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let made = cx.new(|cx| super::VoiceScreen::new(session, window, cx));
+        screen = Some(made.clone());
+        let messages = cx.new(|_| gpui::EmptyView).into();
+        let mut root = crate::root::Root::new(state, messages, None, cx);
+        root.set_voice(made.into(), cx);
+        root
+    });
+    cx.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(900.)));
+    cx.run_until_parked();
+    (screen.expect("the screen"), cx)
+}
+
+/// Presses a key and lets it go, which is when a button acts.
+#[cfg(test)]
+pub fn press(key: &'static str, cx: &mut gpui::VisualTestContext) {
+    cx.simulate_keystrokes(key);
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse(key).unwrap(),
+    });
+    cx.run_until_parked();
 }

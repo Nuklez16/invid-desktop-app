@@ -596,7 +596,7 @@ fn mention(text: &str, at: usize) -> usize {
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
         }
-        None => (1..=15).contains(&token.len()) && token.bytes().all(|c| c.is_ascii_digit()),
+        None => crate::mentions::user_id(token).is_some(),
     };
     if ok { 2 + end + 1 } else { 0 }
 }

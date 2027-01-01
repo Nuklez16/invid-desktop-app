@@ -7,6 +7,7 @@ use invid_core::{
     moderation::Standing,
     session::{Member, View},
     sidebar::{Details, Row},
+    text::AuthorKind,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -1308,6 +1309,8 @@ pub fn category_menu() -> Vec<MenuEntry<CategoryAction>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemberAction {
     Info,
+    /// A bot's card, in place of a profile.
+    About,
     Profile,
     MuteForMe,
     UnmuteForMe,
@@ -1321,6 +1324,8 @@ pub enum MemberAction {
     RemoveFromChannel,
     ServerMute,
     Timeout,
+    /// Ends a bot's time-out; it can't be given one.
+    LiftTimeout,
     Roles,
     Kick,
     Ban,
@@ -1344,6 +1349,9 @@ pub struct MemberMenu<'a> {
     pub nicknames: bool,
     /// Whether one has a custom status now; None on a server without them.
     pub status: Option<bool>,
+    /// A bot, and whether its time-out may be ended: that, its roles and its
+    /// info are all there is to do to one.
+    pub bot: Option<bool>,
 }
 
 pub fn member_menu(m: &MemberMenu) -> Vec<MenuEntry<MemberAction>> {
@@ -1352,6 +1360,20 @@ pub fn member_menu(m: &MemberMenu) -> Vec<MenuEntry<MemberAction>> {
     let over = outranks(s, m.target, m.roles, m.admin);
     let role_manager = has(s, "role.manage") && (over || (me && is_admin(s)));
     let mut out = Vec::new();
+    if let Some(lift_timeout) = m.bot {
+        out.push(item(MemberAction::About, "person", "About this bot"));
+        if !m.offline {
+            out.push(item(MemberAction::Info, "info", "Client info"));
+        }
+        out.push(MenuEntry::Rule);
+        if lift_timeout {
+            out.push(item(MemberAction::LiftTimeout, "timer", "Remove time-out"));
+        }
+        if role_manager {
+            out.push(item(MemberAction::Roles, "shield", "Roles…"));
+        }
+        return tidy(out);
+    }
     if !m.offline {
         out.push(item(MemberAction::Info, "info", "Client info"));
     }
@@ -1668,6 +1690,7 @@ pub struct Entry {
     pub status: Option<invid_core::status::CustomStatus>,
     pub avatar: Option<String>,
     pub last_seen: Option<u64>,
+    pub kind: AuthorKind,
 }
 
 /// The highest role position someone holds, Admin above all.
@@ -1709,6 +1732,7 @@ pub fn group_users(
         status: m.status_at(super::session::now_ms()).cloned(),
         avatar: m.avatar.clone(),
         last_seen,
+        kind: m.kind,
     };
     for k in known.unwrap_or_default() {
         if !seen.insert(k.user_id) {
@@ -1733,6 +1757,7 @@ pub fn group_users(
                 status: None,
                 avatar: None,
                 last_seen: k.last_seen,
+                kind: k.kind,
             },
         });
     }
@@ -2168,6 +2193,7 @@ mod members_panel_tests {
             caps: Vec::new(),
             recording: false,
             priority: false,
+            kind: Default::default(),
         }
     }
 
@@ -2179,6 +2205,7 @@ mod members_panel_tests {
             role_ids: roles.iter().map(|r| r.to_string()).collect(),
             last_seen: Some(0),
             timeout_until: None,
+            kind: Default::default(),
         }
     }
 
@@ -2852,6 +2879,7 @@ mod tests {
             timed_out_until: None,
             nicknames: false,
             status: None,
+            bot: None,
         };
         assert_eq!(
             actions(&member_menu(&base(&plain))),
@@ -2909,6 +2937,22 @@ mod tests {
             ..base(&plain)
         });
         assert_eq!(actions(&menu), [Info, Profile, SetAway]);
+        // A bot: only what the server takes.
+        let bot = |lift, offline| MemberMenu {
+            bot: Some(lift),
+            offline,
+            ..base(&mods)
+        };
+        assert_eq!(
+            actions(&member_menu(&bot(true, false))),
+            [About, Info, LiftTimeout, Roles]
+        );
+        assert_eq!(actions(&member_menu(&bot(false, true))), [About, Roles]);
+        let menu = member_menu(&MemberMenu {
+            bot: Some(false),
+            ..base(&plain)
+        });
+        assert_eq!(actions(&menu), [About, Info]);
         let menu = member_menu(&MemberMenu {
             timed_out_until: Some("9:40 PM".into()),
             ..base(&mods)
@@ -2942,6 +2986,7 @@ mod tests {
             timed_out_until: None,
             nicknames: true,
             status: Some(false),
+            bot: None,
         };
         // One's own: always, with the features. Others': with the permission.
         assert!(has_nick(&base(&plain, 1)) && has_status(&base(&plain, 1)));
