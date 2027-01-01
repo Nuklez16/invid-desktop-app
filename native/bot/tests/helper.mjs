@@ -11,6 +11,7 @@ import { X509Certificate } from "node:crypto";
 import { once } from "node:events";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -52,6 +53,13 @@ function raw(method, path, headers = {}, body) {
     }).on("error", fail);
     req.end(body && JSON.stringify(body));
   });
+}
+/** A request whose client goes away as soon as it is sent. */
+async function leave(method, path, body) {
+  const text = JSON.stringify(body), socket = connect(port, "127.0.0.1");
+  socket.on("error", () => {});
+  await new Promise(done => socket.write(`${method} /v1${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${key}\r\nContent-Length: ${text.length}\r\n\r\n${text}`, done));
+  socket.destroy();
 }
 const ask = (method, path, body) => raw(method, path, { Authorization: `Bearer ${key}` }, body);
 async function good(method, path, body) {
@@ -140,7 +148,7 @@ const steps = [
     key = readFileSync(file, "utf8").trim();
     secrets.push(key);
     const health = await connected();
-    assert.deepEqual([health.messages_lost, health.clients], [0, 0]);
+    assert.deepEqual([health.messages_lost, health.lost, health.clients, health.disconnected_since], [0, { full: 0, keys: 0, late: 0 }, 0, null]);
     assert(bot.said.includes(shown));
 
     // The same folder serves one at a time.
@@ -170,6 +178,9 @@ const steps = [
     const { data } = await events.next("COMMAND");
     assert.deepEqual([data.message, data.channel, data.name, data.args, data.outdated], [Number(id), channel, "ping", {}, false]);
     assert.deepEqual(data.author.kind, "person");
+    // The first device it saw of them, just now.
+    assert(Math.abs(Date.now() - data.sent_at) < 60_000 && data.device && Date.now() - data.device_first_seen < 60_000);
+    assert.deepEqual([data.device_added, data.device_new], [false, true]);
     const content = "Pong, [as asked](https://example.com/)";
     const sent = await good("POST", `/channels/${channel}/messages`, { content, reply_to: data.message });
     assert(sent.id > data.message);
@@ -178,6 +189,11 @@ const steps = [
   ["Look-alike", async (_, id) => {
     const { data } = await events.next("MESSAGE_CREATE", m => m.id === Number(id));
     assert.deepEqual([data.content, data.command], ["/ping", null]);
+    assert.equal(events.list.filter(e => e.type === "COMMAND").length, 1);
+  }],
+  ["Reworded", async (_, id) => {
+    const { data } = await events.next("MESSAGE_UPDATE", m => m.id === Number(id) && m.edited);
+    assert.deepEqual([data.content, data.state, data.command], ["/ping again", "ok", null]);
     assert.equal(events.list.filter(e => e.type === "COMMAND").length, 1);
   }],
   ["Change", async (server, said) => {
@@ -197,7 +213,7 @@ const steps = [
     assert.deepEqual(page.map(m => m.content), ["react to this", "second"]);
     const before = await good("GET", `/channels/${channel}/messages?before=${id}&limit=100`);
     assert.deepEqual(before.map(m => [m.content, m.state]),
-      [["/ping", "ok"], ["Pong, [as asked](https://example.com/)", "ok"], ["/ping", "ok"]]);
+      [["/ping again", "ok"], ["Pong, [as asked](https://example.com/)", "ok"], ["/ping", "ok"]]);
     assert.equal((await good("GET", `/channels/${channel}/messages/${sent.id}`)).edited, true);
     assert.equal((await ask("GET", "/channels/nowhere/messages")).status, 404);
     // Everyone and roles are mentioned only when asked for, people always.
@@ -262,6 +278,19 @@ const steps = [
     await good("PUT", `/members/${user}/nickname`, { nickname: "Sammy" });
     await events.next("MEMBER_UPDATE", m => m.id === Number(user) && m.name === "Sammy");
     assert.deepEqual(await good("GET", "/bans"), []);
+    // A client that is gone before its answer: the change is made, and the
+    // answer isn't taken for the next request's.
+    await leave("PUT", `/members/${user}/nickname`, { nickname: "Sam the Second" });
+    const next = await ask("DELETE", "/bans/987654");
+    assert.notEqual(next.status, 204, JSON.stringify(next));
+    await events.next("MEMBER_UPDATE", m => m.id === Number(user) && m.name === "Sam the Second");
+    // Several at once each get their own.
+    const several = await Promise.all([
+      ask("PUT", `/members/${user}/timeout`, { minutes: 5 }), ask("DELETE", "/bans/987654"),
+      ask("POST", "/members/987654/kick"), ask("PUT", `/members/${user}/roles/nothing`),
+      ask("PUT", `/members/${user}/nickname`, { nickname: "Sammy" }), ask("GET", "/bans")]);
+    assert.deepEqual(several.map(a => a.status), [204, next.status, 404, 404, 204, 200], JSON.stringify(several));
+    await good("PUT", `/members/${user}/timeout`, { minutes: 0 });
     await good("POST", `/members/${user}/kick`, { reason: "rude" });
     await events.next("MEMBER_UPDATE", m => m.id === Number(user) && !m.online);
     assert.equal((await ask("POST", `/members/${user}/kick`)).status, 404);
@@ -269,6 +298,8 @@ const steps = [
   ["Restart the server", async server => {
     await server.restart(() => {});
     await events.next("CONNECTION", c => !c.connected);
+    const away = await ask("GET", "/health");
+    if (away.status === 503) assert(Date.now() - away.body.disconnected_since < 60_000, JSON.stringify(away.body));
     await events.next("CONNECTION", c => c.connected);
     await connected();
   }],

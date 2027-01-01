@@ -1,4 +1,5 @@
 //! What the API and its events look like in JSON (docs/bots/api.md).
+use crate::hub::now_ms;
 use invid_core::{
     command::{ArgumentValue, Invocation, OptionKind, SlashCommand},
     community::Role,
@@ -61,9 +62,18 @@ pub fn asked(view: Option<&View>, m: &Incoming, c: &Invocation, known: &[SlashCo
         "args": args,
         "outdated": !fits(c, known),
         "created_at": m.created_at,
+        "sent_at": m.sent_at,
+        "device": m.device,
+        "device_first_seen": m.device_first_seen,
+        "device_added": m.device_added,
+        "device_new": (m.device_first_seen)
+            .is_some_and(|seen| now_ms().saturating_sub(seen) < NEW),
         "reply_to": m.reply_to,
     })
 }
+
+/// How long a device counts as new: see `device_new` in `docs/bots/api.md`.
+const NEW: u64 = 24 * 60 * 60 * 1000;
 
 /// Whether a command is one the bot takes now: whoever sent it may have
 /// chosen from an older list.
@@ -311,6 +321,20 @@ pub mod tests {
         }
     }
 
+    /// A message of a channel's history, by its number.
+    pub fn said_by(id: u64, there: bool) -> Message {
+        let text = Content::Text {
+            body: "hi".into(),
+            verified: true,
+            attachments: 0,
+        };
+        Message {
+            id,
+            content: if there { text } else { Content::Deleted },
+            ..Default::default()
+        }
+    }
+
     fn roll(args: Value) -> Invocation {
         serde_json::from_value(json!({"bot":1u64 << 52,"name":"roll","args":args})).unwrap()
     }
@@ -331,8 +355,18 @@ pub mod tests {
             asked(Some(&view), &said(None), &c, &known),
             json!({"message":9,"channel":"c","author":{"id":5,"name":"Ana B","kind":"person"},
                 "name":"roll","args":{"sides":{"type":"integer","value":20},
-                "who":{"type":"user","value":5}},"outdated":false,"created_at":1000,"reply_to":3})
+                "who":{"type":"user","value":5}},"outdated":false,"created_at":1000,"sent_at":900,
+                "device":"dev","device_first_seen":500,"device_added":false,"device_new":false,
+                "reply_to":3})
         );
+        let new = |seen| {
+            let mut m = said(None);
+            m.device_first_seen = seen;
+            asked(None, &m, &c, &known)["device_new"].clone()
+        };
+        assert_eq!(new(None), false);
+        assert_eq!(new(Some(now_ms())), true);
+        assert_eq!(new(Some(now_ms() - NEW)), false);
         let old = |args| asked(None, &said(None), &roll(args), &known)["outdated"].clone();
         assert_eq!(old(json!([])), true);
         assert_eq!(

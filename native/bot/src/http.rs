@@ -37,12 +37,26 @@ const STRANGERS: usize = 32;
 const HURRY: Duration = Duration::from_secs(3);
 /// A whole list of commands is at most 32 KB.
 const BODY: usize = 64 * 1024;
+const WRITES: usize = 256;
 /// How long a client may take to send its headers, and then its body.
 const PATIENCE: Duration = Duration::from_secs(10);
 
 pub struct Api {
     pub desk: Desk,
-    pub guard: Guard,
+    guard: Guard,
+    /// Places for requests that change something, whose clients may have gone.
+    writes: Arc<Semaphore>,
+}
+
+impl Api {
+    pub fn new(desk: Desk, guard: Guard) -> Self {
+        let writes = Arc::new(Semaphore::new(WRITES));
+        Self {
+            desk,
+            guard,
+            writes,
+        }
+    }
 }
 
 type Answer = Response<Full<Bytes>>;
@@ -164,6 +178,9 @@ fn reply(status: StatusCode, body: Option<Value>) -> Answer {
 impl From<Refusal> for Answer {
     fn from(r: Refusal) -> Self {
         let mut error = json!({"code":r.code,"message":r.message});
+        if let Some(reason) = r.reason {
+            error["reason"] = reason.into();
+        }
         if let Some(wait) = r.retry_after {
             error["retry_after"] = wait.into();
         }
@@ -196,11 +213,41 @@ where
     };
     let line =
         (api.desk.hub.verbose).then(|| format!("{} {:?}", request.method(), request.uri().path()));
-    let out = route(&api, request, place).await.unwrap_or_else(Into::into);
+    let out = match *request.method() == Method::GET {
+        true => route(&api, request, place).await,
+        false => write(&api, request, place).await,
+    };
+    let out = out.unwrap_or_else(Into::into);
     if let Some(line) = line {
         say!("{line} {}", out.status().as_u16());
     }
     out
+}
+
+/// What changes something is carried through even if its client goes away.
+async fn write<B>(api: &Arc<Api>, request: Request<B>, place: ws::Place) -> Result<Answer>
+where
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let Ok(turn) = api.writes.clone().try_acquire_owned() else {
+        return Err(Refusal::busy(
+            "Too many requests are waiting. Nothing was done.",
+        ));
+    };
+    let api = api.clone();
+    let work = tokio::spawn(async move {
+        let _turn = turn;
+        route(&api, request, place).await
+    });
+    work.await.unwrap_or_else(|_| {
+        let why = "invid-bot failed at this. It may have been done.";
+        Err(Refusal::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed",
+            why,
+        ))
+    })
 }
 
 #[derive(Deserialize)]
@@ -353,7 +400,7 @@ where
             let why = "There is no such channel, or the bot can't see it.";
             ok(all.remove(*id).ok_or_else(|| Refusal::not_found(why))?)
         }
-        ["channels", id, "typing"] if is(&post) => desk.typing(id).await.map(done),
+        ["channels", id, "typing"] if is(&post) => desk.typing(id).map(done),
         ["channels", id, "messages"] if is(&get) => {
             let (before, limit) = page(request.uri().query())?;
             let (view, page) = desk.history(id, before, limit).await?;
@@ -438,8 +485,8 @@ where
                 .map(done)
         }
         ["bans"] if is(&get) => {
-            let view = desk.bans().await?;
-            let bans = view.community.bans.iter().flatten().map(|b| {
+            let bans = desk.bans().await?;
+            let bans = bans.iter().map(|b| {
                 json!({"id":b.member_id,"name":b.username,"reason":b.reason,
                     "by":b.banned_by,"created_at":b.created_at})
             });
@@ -469,10 +516,11 @@ fn members(desk: &Desk) -> Result<std::collections::BTreeMap<u64, Value>> {
 
 fn health(api: &Api) -> Answer {
     let hub = &api.desk.hub;
-    let (connected, attempt) = {
+    let (connected, attempt, away_since) = {
         let now = hub.now.borrow();
-        (now.connected, now.attempt)
+        (now.connected, now.attempt, now.away_since)
     };
+    let missed = hub.missed();
     let status = match connected {
         true => StatusCode::OK,
         false => StatusCode::SERVICE_UNAVAILABLE,
@@ -480,11 +528,13 @@ fn health(api: &Api) -> Answer {
     let body = json!({
         "connected": connected,
         "attempt": attempt,
+        "disconnected_since": away_since,
         "version": env!("CARGO_PKG_VERSION"),
         "seq": hub.seq(),
         "clients": hub.clients.load(Ordering::Relaxed),
         "clients_dropped": hub.slow.load(Ordering::Relaxed),
-        "messages_lost": hub.lost.load(Ordering::Relaxed),
+        "messages_lost": missed.total(),
+        "lost": {"full": missed.full, "keys": missed.keys, "late": missed.late},
     });
     reply(status, Some(body))
 }
@@ -501,14 +551,12 @@ pub mod tests {
     pub async fn api() -> (Arc<Api>, std::net::SocketAddr, String) {
         let key = ApiKey::make().unwrap();
         let shown = key.text().to_owned();
-        let api = Arc::new(Api {
-            desk: Desk::new(Arc::new(Hub::new(false))),
-            guard: Guard {
-                key,
-                remote: false,
-                name: None,
-            },
-        });
+        let guard = Guard {
+            key,
+            remote: false,
+            name: None,
+        };
+        let api = Arc::new(Api::new(Desk::new(Arc::new(Hub::new(false))), guard));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(serve(listener, api.clone()));
@@ -628,6 +676,86 @@ pub mod tests {
         );
         // Whole, but nothing is connected to send it.
         assert_eq!(ask(r#"{"content":"hi"}"#.into()).await, 503);
+    }
+
+    #[tokio::test]
+    async fn a_change_is_carried_through_when_its_client_goes() {
+        use invid_core::{
+            asked::{Answer, Asked, Denied, Why},
+            community::{Request, Role},
+            voice::Command,
+        };
+        let (api, address, key) = api().await;
+        let (told, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        api.desk.open(move |command| told.send(command).is_ok());
+        let roles = |ids: &[&str]| {
+            let mut ana = shape::tests::known(5, "ana");
+            ana.role_ids = ids.iter().map(|id| id.to_string()).collect();
+            let mut view = shape::tests::view(Vec::new(), Some(vec![ana]));
+            view.community.roles = ["a", "b"]
+                .map(|id| Role {
+                    id: id.into(),
+                    name: id.into(),
+                    colour: None,
+                    position: 1,
+                    permissions: Vec::new(),
+                    mentionable: false,
+                    hoist: false,
+                })
+                .into();
+            view
+        };
+        api.desk.hub.view(roles(&[]));
+        let mut next = async || -> (Request, Answer<Value>) {
+            match timeout(PATIENCE, asked.recv()).await.unwrap().unwrap() {
+                Command::Asked(Asked::Community(request, answer)) => (request, answer),
+                _ => panic!("something else"),
+            }
+        };
+        let give = async |role: &str| {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let head = format!(
+                "PUT /v1/members/5/roles/{role} HTTP/1.1\r\nHost: {address}\r\n\
+                 Authorization: Bearer {key}\r\n\r\n"
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream
+        };
+        let set = |request| match request {
+            Request::MemberRoles(5, roles) => roles,
+            _ => panic!("not roles"),
+        };
+
+        let first = give("a").await;
+        let (request, answer) = next().await;
+        assert_eq!(set(request), ["a"]);
+        drop(first);
+        // The second waits for the first, and both clients are gone.
+        let second = give("b").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(second);
+        // Somebody else's request gets its own answer, not the first's.
+        let right = format!("Authorization: Bearer {key}\r\n");
+        let unban =
+            tokio::spawn(async move { ask(address, "DELETE /v1/bans/6", &right, "").await });
+        let (request, denied) = next().await;
+        assert!(matches!(request, Request::Unban(6)));
+        api.desk.hub.view(roles(&["a"]));
+        let _ = answer.send(Ok(json!({"ok":true})));
+        // It starts from what the first one made.
+        let (request, _answer) = next().await;
+        assert_eq!(set(request), ["a", "b"]);
+        let _ = denied.send(Err(Denied {
+            why: Why::Refused {
+                code: "forbidden".into(),
+                retry_after: None,
+            },
+            message: "No.".into(),
+        }));
+        let (status, body) = unban.await.unwrap();
+        assert_eq!(status, 403);
+        let error = json!({"code":"forbidden","reason":"forbidden","message":"No."});
+        assert_eq!(body["error"], error);
     }
 
     #[test]

@@ -67,6 +67,22 @@ async fn say(peer: &mut Peer, nonce: u64, channel: &str, body: &str) -> Result<u
     send(peer, nonce, Command::Post(post(nonce, channel, body))).await
 }
 
+/// Edits a message of the open channel.
+async fn reword(peer: &mut Peer, channel: &str, id: u64, body: &str) -> Result<(), Error> {
+    let there = |v: &View| v.text.messages.iter().any(|m| m.id == id);
+    peer.until("the message", 20, there).await?;
+    let before = peer.view.text.completed;
+    let edit = Command::WriteText(channel.into(), body.into(), Write::Edit(id));
+    peer.feed.voice(edit);
+    peer.until("the edit", 60, |v| {
+        v.text.completed != before && !v.text.sending
+    })
+    .await?;
+    let t = &peer.view.text;
+    assert!(t.write_ok, "not edited: {:?}", t.notice);
+    Ok(())
+}
+
 async fn token(peer: &mut Peer, number: u64, request: Request) -> Result<Made, Error> {
     assert!(peer.ask(request).await?.ok);
     let (of, made) = peer.view.community.made_bot.clone().expect("a token");
@@ -116,6 +132,9 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     // The words of a command, and the words of its answer.
     let typed = say(&mut admin, 2, news, "/ping").await?;
     have(&format!("Look-alike {typed}")).await;
+    // Other words for the command are words, and ask for nothing.
+    reword(&mut admin, news, asked, "/ping again").await?;
+    have(&format!("Reworded {asked}")).await;
 
     let own = say(&mut admin, 3, news, "react to this").await?;
     let changed = have(&format!("Change {own} {news}")).await;
@@ -129,19 +148,10 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     // It reads of a change in a channel it hasn't open.
     open(&mut admin, talk).await?;
     let first = say(&mut admin, 4, talk, "before").await?;
-    let edit = Command::WriteText(talk.clone(), "after".into(), Write::Edit(first));
     // "Sent" may be told just before the message is there to be edited.
     let there = |v: &View| shown(v, "before").is_some();
     admin.until("the message", 20, there).await?;
-    let before = admin.view.text.completed;
-    admin.feed.voice(edit);
-    admin
-        .until("the edit", 60, |v| {
-            v.text.completed != before && !v.text.sending
-        })
-        .await?;
-    let t = &admin.view.text;
-    assert!(t.write_ok, "not edited: {:?}, {:?}", t.notice, t.messages);
+    reword(&mut admin, talk, first, "after").await?;
     have(&format!("Edited {first} {talk}")).await;
     let delete = Command::ActText(talk.clone(), first, Action::Delete);
     admin.feed.voice(delete);

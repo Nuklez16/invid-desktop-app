@@ -80,7 +80,7 @@ fn unusable(folder: &Path, e: &std::io::Error) -> End {
         }
         ErrorKind::NotFound => format!(
             "{folder} has a profile but not its key. If the key is lost, start with an empty \
-             folder and remove the bot's old device in the server's settings."
+             folder and remove the bot's old device in Server settings, Integrations, Bots."
         ),
         ErrorKind::PermissionDenied => format!(
             "{folder} can't be used: it is Invid Desktop's, belongs to another user, or it or its \
@@ -113,21 +113,20 @@ async fn serve(
         .map_err(cant)?;
     say!("listening on {}", listener.local_addr().map_err(cant)?);
     let hub = Arc::new(Hub::new(settings.verbose));
-    let api = Arc::new(Api {
-        desk: Desk::new(hub.clone()),
-        guard: Guard {
-            key,
-            remote: !settings.listen.ip().is_loopback(),
-            name: settings.host.clone(),
-        },
-    });
+    let guard = Guard {
+        key,
+        remote: !settings.listen.ip().is_loopback(),
+        name: settings.host.clone(),
+    };
+    let api = Arc::new(Api::new(Desk::new(hub.clone()), guard));
     let server = tokio::spawn(http::serve(listener, api.clone()));
 
     let mut feed = None;
     let work = async {
         trust(settings, profile, discovery).await?;
         let session = discovery.open_bot_session(settings.server.clone(), settings.token.clone());
-        api.desk.open(session.feed.remote());
+        let remote = session.feed.remote();
+        api.desk.open(move |command| remote.try_voice(command));
         let told = (session.messages, session.changes, session.missed);
         Err(follow(&hub, feed.insert(session.feed), told).await)
     };
@@ -184,6 +183,8 @@ type Told = (Receiver<Incoming>, Receiver<Changed>, Missed);
 /// Follows the session until it ends for good.
 async fn follow(hub: &Hub, feed: &mut Feed, told: Told) -> End {
     let (mut messages, mut changes, missed) = told;
+    let mut look = tokio::time::interval(Duration::from_secs(5));
+    look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         // What comes before the view of its connection waits for it: only
         // that says who the bot is, and nothing can be answered sooner.
@@ -193,6 +194,8 @@ async fn follow(hub: &Hub, feed: &mut Feed, told: Told) -> End {
             biased;
             Some(message) = messages.recv(), if on => hub.message(&message),
             Some(change) = changes.recv(), if on => hub.changed(&change),
+            // What was missed may come with nothing else.
+            _ = look.tick() => {}
             update = feed.next() => match update {
                 Some(Update::Ready(view)) => hub.view(view),
                 Some(Update::Synchronising) => {}
@@ -201,7 +204,7 @@ async fn follow(hub: &Hub, feed: &mut Feed, told: Told) -> End {
                 None => return End(Exit::Failed, "The session ended without a reason.".into()),
             },
         }
-        hub.count_lost(missed.counts().total());
+        hub.count_missed(missed.counts());
     }
 }
 
@@ -216,12 +219,12 @@ fn why(error: &Error) -> End {
         Error::BotTokenOver => end(
             Exit::Token,
             "The token stopped working: the bot got a new one, or a change to roles ended it. \
-             Get a new one in the server's settings.",
+             Get a new one in Server settings, Integrations, Bots.",
         ),
         Error::BotDeleted => end(Exit::Deleted, "The bot was deleted on the server."),
         Error::TooManyDevices(_) => end(
             Exit::Devices,
-            "The bot has two devices already. Remove one in the server's settings, or use the \
+            "The bot has two devices already. Remove one in Server settings, Integrations, Bots, or use the \
              state folder of one of them.",
         ),
         Error::Discovery(failure) => distrusted(failure),

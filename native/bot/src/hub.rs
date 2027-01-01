@@ -4,15 +4,16 @@ use crate::{say, shape};
 use invid_core::{
     command::Invocation,
     session::View,
-    text::{Changed, Content, Incoming},
+    text::{Changed, Content, Incoming, MissedCounts},
 };
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize},
     },
+    time::Duration,
 };
 use tokio::sync::{broadcast, watch};
 
@@ -29,6 +30,8 @@ pub struct Now {
     pub connected: bool,
     /// How many times it was tried again since it was last connected.
     pub attempt: u8,
+    /// Since when it isn't connected, in ms since 1970.
+    pub away_since: Option<u64>,
     /// Grows as each connection is lost, for a request that waits on one.
     pub session: u64,
     pub view: Option<Arc<View>>,
@@ -57,7 +60,7 @@ pub struct Hub {
     /// Clients let go because they were behind.
     pub slow: AtomicU64,
     /// Messages the core gave up on, by its own count.
-    pub lost: AtomicU64,
+    missed: Mutex<MissedCounts>,
     told: Mutex<Told>,
     events: broadcast::Sender<Arc<str>>,
 }
@@ -66,11 +69,15 @@ impl Hub {
     pub fn new(verbose: bool) -> Self {
         Self {
             verbose,
-            now: watch::channel(Now::default()).0,
+            now: watch::channel(Now {
+                away_since: Some(now_ms()),
+                ..Now::default()
+            })
+            .0,
             closing: watch::channel(None).0,
             clients: Default::default(),
             slow: Default::default(),
-            lost: Default::default(),
+            missed: Default::default(),
             told: Default::default(),
             events: broadcast::channel(BEHIND).0,
         }
@@ -116,7 +123,7 @@ impl Hub {
         let before = told.view.replace(view.clone());
         let was = self.now.borrow().connected;
         self.now.send_modify(|now| {
-            (now.connected, now.attempt) = (true, 0);
+            (now.connected, now.attempt, now.away_since) = (true, 0, None);
             now.view = Some(view.clone());
         });
         if !was {
@@ -190,6 +197,7 @@ impl Hub {
         self.now.send_modify(|now| {
             now.session += u64::from(now.connected);
             (now.connected, now.attempt) = (false, attempt);
+            now.away_since.get_or_insert_with(now_ms);
         });
         if was {
             say!("the connection was lost; trying again");
@@ -226,17 +234,49 @@ impl Hub {
         self.tell(&mut told, "MESSAGE_UPDATE", data);
     }
 
-    /// The core's count of what wasn't taken in time.
-    pub fn count_lost(&self, now: u64) {
-        let before = self.lost.swap(now, Ordering::Relaxed);
-        if now > before {
-            say!("{} messages came too fast and were skipped", now - before);
-            self.tell(
-                &mut self.told(),
-                "MESSAGES_LOST",
-                json!({"count":now - before,"total":now}),
-            );
+    pub fn missed(&self) -> MissedCounts {
+        *self.missed.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The core's counts of what wasn't told.
+    pub fn count_missed(&self, now: MissedCounts) {
+        let before = {
+            let mut missed = self.missed.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::replace(&mut *missed, now)
+        };
+        let count = now.total().saturating_sub(before.total());
+        if count == 0 {
+            return;
         }
+        let (full, keys, late) = (
+            now.full - before.full,
+            now.keys - before.keys,
+            now.late - before.late,
+        );
+        say!(
+            "{count} messages weren't told: {full} came too fast, {keys} had no key, \
+             {late} were commands signed more than 5 minutes ago or by a wrong clock"
+        );
+        self.tell(
+            &mut self.told(),
+            "MESSAGES_LOST",
+            json!({"count":count,"full":full,"keys":keys,"late":late,"total":now.total()}),
+        );
+    }
+
+    /// Waits for `found` in the view of one connection, and says whether it
+    /// came.
+    pub async fn until(
+        &self,
+        session: u64,
+        limit: Duration,
+        found: impl Fn(&View) -> bool,
+    ) -> bool {
+        let mut now = self.now.subscribe();
+        let wait =
+            now.wait_for(|now| now.session != session || now.view.as_deref().is_some_and(&found));
+        let came = tokio::time::timeout(limit, wait).await;
+        matches!(came, Ok(Ok(now)) if now.session == session)
     }
 
     /// The last event, after which every client is let go.
@@ -247,9 +287,15 @@ impl Hub {
         self.now.send_modify(|now| {
             now.session += 1;
             now.connected = false;
+            now.away_since.get_or_insert_with(now_ms);
         });
         self.closing.send_replace(Some(closing));
     }
+}
+
+pub fn now_ms() -> u64 {
+    (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH))
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 fn event(seq: u64, kind: &str, data: Value) -> Arc<str> {
@@ -305,10 +351,31 @@ pub mod tests {
             (ready["seq"].as_u64().unwrap() + 1, "MESSAGE_CREATE")
         );
         assert_eq!(data["content"], "/roll sides:20");
-        hub.count_lost(0);
+        let mut counts = MissedCounts::default();
+        hub.count_missed(counts);
         assert!(next(&mut events).is_none());
-        hub.count_lost(3);
-        assert_eq!(next(&mut events).unwrap().1, "MESSAGES_LOST");
+        (counts.full, counts.late) = (1, 2);
+        hub.count_missed(counts);
+        counts.keys = 4;
+        hub.count_missed(counts);
+        for data in [
+            json!({"count":3,"full":1,"keys":0,"late":2,"total":3}),
+            json!({"count":4,"full":0,"keys":4,"late":0,"total":7}),
+        ] {
+            let (_, kind, told) = next(&mut events).unwrap();
+            assert_eq!((kind.as_str(), told), ("MESSAGES_LOST", data));
+        }
+        assert_eq!(hub.missed(), counts);
+
+        // Since when it is away stays as it was through each new try.
+        let since = || hub.now.borrow().away_since;
+        assert_eq!(since(), None);
+        hub.lost_connection(1);
+        let lost = since();
+        assert!(lost.is_some());
+        hub.now.send_modify(|now| now.away_since = Some(7));
+        hub.lost_connection(2);
+        assert_eq!(since(), Some(7));
     }
 
     #[test]

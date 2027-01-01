@@ -1,18 +1,19 @@
-//! What a request asks of the session, and how it turned out. The core shows
-//! outcomes in its view, so each waits there for its own.
-use crate::hub::{Hub, Now};
+//! What a request asks of the session, and how it turned out. Each has an
+//! answer of its own (`invid_core::asked`).
+use crate::hub::Hub;
 use hyper::StatusCode;
 use invid_core::{
+    asked::{self, Answered, Asked, Denied, Why},
     command::SlashCommand,
-    community::{Kind, Request},
-    moderation::{self, Action},
-    session::{Remote, View},
+    community::{Ban, Request, bans_in},
+    moderation::Action,
+    session::View,
     sidebar::Row,
-    text::{self, AuthorKind, Content, Message, Post, Sending, Show, Write},
+    text::{self, AuthorKind, Content, Message, Post},
     voice::Command,
 };
 use std::{
-    collections::HashMap,
+    future::Future,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -20,8 +21,8 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Mutex, Semaphore},
-    time::Instant,
+    sync::{Mutex, Semaphore, SemaphorePermit, oneshot},
+    time::timeout,
 };
 
 /// A request that wasn't done, for whoever sent it.
@@ -30,6 +31,8 @@ pub struct Refusal {
     pub status: StatusCode,
     pub code: &'static str,
     pub message: String,
+    /// The server's own code for it, if it was the server's.
+    pub reason: Option<String>,
     /// Seconds to wait before trying again.
     pub retry_after: Option<u64>,
 }
@@ -42,6 +45,7 @@ impl Refusal {
             status,
             code,
             message: message.into(),
+            reason: None,
             retry_after: None,
         }
     }
@@ -64,33 +68,50 @@ impl Refusal {
         Self::new(StatusCode::GATEWAY_TIMEOUT, "unknown", why)
     }
 
-    /// A refusal the core or the server gave in words. Their codes don't come
-    /// this far, so the status is read from what is always said the same way.
-    fn said(words: &str) -> Self {
-        let words = words.trim();
-        let wait = (words
-            .rsplit_once("in ")
-            .or_else(|| words.rsplit_once("Wait ")))
-        .and_then(|(_, rest)| rest.strip_suffix(" s.")?.parse().ok());
-        let has = |parts: &[&str]| parts.iter().any(|p| words.contains(p));
-        if wait.is_some() || has(&["Too many requests", "Wait a moment", "The server is busy"]) {
-            return Self {
-                retry_after: Some(wait.unwrap_or(1)),
-                ..Self::new(StatusCode::TOO_MANY_REQUESTS, "slow_down", words)
-            };
+    /// Nothing was done, and it may be asked again in a moment.
+    pub fn busy(why: &str) -> Self {
+        Self {
+            retry_after: Some(1),
+            ..Self::new(StatusCode::TOO_MANY_REQUESTS, "slow_down", why)
         }
-        if has(&["permission", "You can't ", "You can only "]) {
-            return Self::new(StatusCode::FORBIDDEN, "forbidden", words);
-        }
-        if has(&["no longer", "doesn't exist", "not found"]) {
-            return Self::not_found(words);
-        }
-        let words = if words.is_empty() {
-            "The server refused that."
-        } else {
-            words
+    }
+}
+
+impl From<Denied> for Refusal {
+    fn from(denied: Denied) -> Self {
+        let words = match denied.message.trim() {
+            "" => "The server refused that.",
+            words => words,
         };
-        Self::new(StatusCode::UNPROCESSABLE_ENTITY, "refused", words)
+        let (reason, wait) = match denied.why {
+            Why::Unknown => return Self::unknown("No answer came. It may have been done."),
+            Why::NotYet => {
+                return Self {
+                    retry_after: Some(1),
+                    ..Self::new(StatusCode::SERVICE_UNAVAILABLE, "not_ready", words)
+                };
+            }
+            Why::Invalid => {
+                return Self::new(StatusCode::UNPROCESSABLE_ENTITY, "refused", words);
+            }
+            Why::Refused { code, retry_after } => {
+                (code, retry_after.map(|ms| ms.div_ceil(1000).max(1)))
+            }
+        };
+        let (status, code, retry_after) = match reason.as_str() {
+            "slow_down" | "slow_mode" | "busy" => {
+                let wait = wait.or(Some(1));
+                (StatusCode::TOO_MANY_REQUESTS, "slow_down", wait)
+            }
+            "forbidden" | "timed_out" => (StatusCode::FORBIDDEN, "forbidden", wait),
+            "not_found" => (StatusCode::NOT_FOUND, "not_found", None),
+            _ => (StatusCode::UNPROCESSABLE_ENTITY, "refused", wait),
+        };
+        Self {
+            reason: Some(reason).filter(|r| !r.is_empty()),
+            retry_after,
+            ..Self::new(status, code, words)
+        }
     }
 }
 
@@ -100,21 +121,23 @@ const ANSWER: Duration = Duration::from_secs(25);
 const HISTORY: Duration = Duration::from_secs(60);
 /// Sending waits for the channel's group, which the core gives 55 seconds.
 const SEND: Duration = Duration::from_secs(90);
-/// How far back history is read, as the app does.
-const REACH: usize = 5000;
+/// How long the next change of roles waits for the one before, which the
+/// server may still make.
+const LATE: Duration = Duration::from_secs(120);
 pub const PAGE: usize = 100;
+
+/// Takes a command for the session, unless too many wait.
+type Ask = Box<dyn Fn(Command) -> bool + Send + Sync>;
 
 pub struct Desk {
     pub hub: Arc<Hub>,
-    remote: OnceLock<Remote>,
+    session: OnceLock<Ask>,
     number: AtomicU64,
-    /// One at a time: what needs a channel open, and the channel each thread
-    /// was found in.
-    reading: Mutex<HashMap<String, String>>,
-    /// One at a time: what is answered in the view's one latest result.
-    asking: Mutex<()>,
-    /// The core keeps the outcome of the last 64 messages it sent.
+    /// Pages of history and messages on their way, which take memory.
+    reading: Semaphore,
     sending: Semaphore,
+    /// One change of somebody's roles at a time, as each starts from the last.
+    roles: Arc<Mutex<()>>,
 }
 
 /// What to do about one role someone has.
@@ -128,16 +151,16 @@ impl Desk {
     pub fn new(hub: Arc<Hub>) -> Self {
         Self {
             hub,
-            remote: OnceLock::new(),
+            session: OnceLock::new(),
             number: AtomicU64::new(1),
-            reading: Default::default(),
-            asking: Default::default(),
+            reading: Semaphore::new(8),
             sending: Semaphore::new(32),
+            roles: Default::default(),
         }
     }
 
-    pub fn open(&self, remote: Remote) {
-        let _ = self.remote.set(remote);
+    pub fn open(&self, session: impl Fn(Command) -> bool + Send + Sync + 'static) {
+        let _ = self.session.set(Box::new(session));
     }
 
     /// The latest view, while connected, and which connection it is of.
@@ -149,67 +172,42 @@ impl Desk {
         }
     }
 
-    async fn send(&self, command: Command) -> Result<()> {
-        let remote = self.remote.get().ok_or_else(Refusal::away)?;
-        match remote.try_voice(command) {
+    fn send(&self, command: Command) -> Result<()> {
+        match self.session.get().ok_or_else(Refusal::away)?(command) {
             true => Ok(()),
-            false => Err(Refusal {
-                retry_after: Some(1),
-                ..Refusal::new(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "slow_down",
-                    "Too many requests at once.",
-                )
-            }),
+            false => Err(Refusal::busy("Too many requests at once.")),
         }
     }
 
-    /// Waits for `found` in the view of one connection.
-    async fn until<T>(
+    /// Asks, and waits for the answer to this request.
+    async fn ask<T>(
         &self,
-        session: u64,
         limit: Duration,
-        mut found: impl FnMut(&View) -> Option<T>,
+        what: impl FnOnce(asked::Answer<T>) -> Asked,
     ) -> Result<T> {
-        let mut now = self.hub.now.subscribe();
-        let end = Instant::now() + limit;
-        loop {
-            {
-                let now: &Now = &now.borrow_and_update();
-                if now.session != session {
-                    return Err(Refusal::unknown(
-                        "The connection was lost before an answer came.",
-                    ));
-                }
-                if let Some(out) = now.view.as_deref().and_then(&mut found) {
-                    return Ok(out);
-                }
-            }
-            if !matches!(
-                tokio::time::timeout_at(end, now.changed()).await,
-                Ok(Ok(()))
-            ) {
-                return Err(Refusal::unknown("No answer came in time."));
-            }
-        }
+        self.view()?;
+        let (command, answered) = asked::ask(what);
+        self.send(command)?;
+        answer(limit, answered).await
     }
 
-    fn next(&self) -> u64 {
-        self.number.fetch_add(1, Ordering::Relaxed)
+    /// A channel's row, if it is one that can have messages. Threads have none.
+    fn check(&self, channel: &str) -> Result<()> {
+        check_id(channel)?;
+        match row(&self.view()?.1, channel) {
+            Some(Row::Category { .. }) => {
+                Err(Refusal::invalid("That is a category, not a channel."))
+            }
+            _ => Ok(()),
+        }
     }
 
     pub async fn post(&self, channel: String, body: String, reply: Option<u64>) -> Result<u64> {
-        check_id(&channel)?;
         check_body(&body)?;
-        let _turn = self.sending.acquire().await.map_err(|_| Refusal::away())?;
-        let (session, view) = self.view()?;
-        if matches!(row(&view, &channel), Some(Row::Category { .. })) {
-            return Err(Refusal::invalid("That is a category, not a channel."));
-        }
-        let nonce = self.next();
-        let at = channel.clone();
+        self.check(&channel)?;
+        let _turn = turn(&self.sending).await?;
         let post = Post {
-            nonce,
+            nonce: self.number.fetch_add(1, Ordering::Relaxed),
             channel,
             body,
             reply,
@@ -217,264 +215,109 @@ impl Desk {
             voice: None,
             preview: None,
         };
-        self.send(Command::Post(post)).await?;
-        let id = self
-            .until(session, SEND, |v| match v.text.sends.get(&nonce)? {
-                Sending::Sent(id) => Some(Ok(*id)),
-                Sending::Failed(why) => Some(Err(Refusal::said(why))),
-                _ => None,
-            })
-            .await??;
-        // The core says so a moment before an open channel has the message,
-        // which couldn't be edited until then. It is sent all the same.
-        let there = |v: &View| {
-            let t = &v.text;
-            (t.channel.as_deref() != Some(&*at) || t.messages.iter().any(|m| m.id == id))
-                .then_some(())
-        };
-        let _ = self.until(session, Duration::from_secs(2), there).await;
-        Ok(id)
+        self.ask(SEND, |a| Asked::Post(post, a)).await
     }
 
     /// Deletes, pins or reacts. A message's number is enough for the server,
     /// which checks what the bot may do in its channel.
     pub async fn act(&self, id: u64, action: text::Action) -> Result<()> {
-        self.view()?;
-        let (command, answer) = Command::act(id, action);
-        self.send(command).await?;
-        match tokio::time::timeout(ANSWER, answer).await {
-            Ok(Ok(Ok(()))) => Ok(()),
-            Ok(Ok(Err(why))) => Err(Refusal::said(&why)),
-            Ok(Err(_)) => Err(Refusal::unknown(
-                "The connection was lost before an answer came.",
-            )),
-            Err(_) => Err(Refusal::unknown("No answer came in time.")),
-        }
+        self.ask(ANSWER, |a| Asked::Act(id, action, a)).await
     }
 
     pub async fn edit(&self, channel: &str, id: u64, body: String) -> Result<()> {
         check_body(&body)?;
-        let mut found = self.reading.lock().await;
-        let (session, view) = self.show(&mut found, channel, id).await?;
-        let message = find(&view, id)?;
-        if !message.mine {
-            return Err(Refusal::new(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "You can only edit your own messages.",
-            ));
-        }
-        self.until(session, SEND, |v| (!v.text.sending).then_some(()))
-            .await?;
-        let before = self.view()?.1.text.completed;
-        self.send(Command::WriteText(channel.into(), body, Write::Edit(id)))
-            .await?;
-        self.until(session, SEND, |v| {
-            let t = &v.text;
-            if t.channel.as_deref() != Some(channel) || t.sending || t.completed == before {
-                return None;
-            }
-            Some(match t.write_ok {
-                true => Ok(()),
-                false => Err(Refusal::said(t.notice.as_deref().unwrap_or_default())),
-            })
+        self.check(channel)?;
+        let _turn = turn(&self.sending).await?;
+        let channel = channel.into();
+        self.ask(SEND, |answer| Asked::Edit {
+            channel,
+            id,
+            body,
+            answer,
         })
-        .await?
+        .await
+    }
+
+    async fn page(&self, channel: &str, before: Option<u64>, limit: usize) -> Result<asked::Page> {
+        let channel = channel.into();
+        self.ask(HISTORY, |answer| Asked::History {
+            channel,
+            before,
+            limit,
+            answer,
+        })
+        .await
     }
 
     pub async fn message(&self, channel: &str, id: u64) -> Result<(Arc<View>, Message)> {
-        let mut found = self.reading.lock().await;
-        let (_, view) = self.show(&mut found, channel, id).await?;
-        let message = find(&view, id)?.clone();
-        Ok((view, message))
+        self.check(channel)?;
+        let _turn = turn(&self.reading).await?;
+        let page = self.page(channel, Some(id.saturating_add(1)), 1).await?;
+        let message = (page.messages.into_iter())
+            .find(|m| m.id == id && m.content != Content::Deleted)
+            .ok_or_else(|| Refusal::not_found("There is no such message in this channel."))?;
+        Ok((self.view()?.1, message))
     }
 
-    /// Up to `limit` messages before one, or the latest, oldest first.
+    /// Up to `limit` messages before one, or the latest, oldest first. All of
+    /// them, or why not.
     pub async fn history(
         &self,
         channel: &str,
         before: Option<u64>,
         limit: usize,
     ) -> Result<(Arc<View>, Vec<Message>)> {
-        let mut found = self.reading.lock().await;
-        // A number past every message opens the channel at its end.
-        let (session, mut view) = self
-            .show(&mut found, channel, before.unwrap_or(u64::MAX))
-            .await?;
-        let wanted =
-            |m: &&Message| before.is_none_or(|b| m.id < b) && m.content != Content::Deleted;
-        loop {
-            let t = &view.text;
-            let enough = t.messages.iter().filter(wanted).count() >= limit;
-            if enough || !t.has_before || t.messages.len() >= REACH {
-                let mut page: Vec<_> = t
-                    .messages
-                    .iter()
-                    .rev()
-                    .filter(wanted)
-                    .take(limit)
-                    .cloned()
-                    .collect();
-                page.reverse();
-                return Ok((view, page));
-            }
-            let first = t.messages.first().map(|m| m.id);
-            self.send(Command::OlderText(channel.into())).await?;
-            self.until(session, HISTORY, |v| {
-                let t = &v.text;
-                if t.channel.as_deref() != Some(channel) || t.loading {
-                    return None;
+        self.check(channel)?;
+        let _turn = turn(&self.reading).await?;
+        let read = async {
+            // Newest first, until it is done.
+            let (mut found, mut cursor) = (Vec::new(), before);
+            loop {
+                let page = self.page(channel, cursor, limit).await?;
+                cursor = page.messages.first().map(|m| m.id);
+                let kept = page.messages.into_iter().rev();
+                found.extend(kept.filter(|m| m.content != Content::Deleted));
+                if found.len() >= limit || !page.more || cursor.is_none() {
+                    found.truncate(limit);
+                    found.reverse();
+                    return Ok::<_, Refusal>(found);
                 }
-                if t.messages.first().map(|m| m.id) != first || !t.has_before {
-                    return Some(Ok(()));
-                }
-                t.notice.as_deref().map(|why| Err(Refusal::said(why)))
-            })
-            .await??;
-            view = self.view()?.1;
-        }
-    }
-
-    /// Has the core open a channel or thread back to a message. The core
-    /// opens a thread only with the channel it is in, which a message in it
-    /// doesn't say: that is looked for the first time.
-    async fn show(
-        &self,
-        found: &mut HashMap<String, String>,
-        channel: &str,
-        message: u64,
-    ) -> Result<(u64, Arc<View>)> {
-        check_id(channel)?;
-        let (session, view) = self.view()?;
-        let parents: Vec<Option<String>> = match row(&view, channel) {
-            Some(Row::Category { .. }) => {
-                return Err(Refusal::invalid("That is a category, not a channel."));
             }
-            Some(_) => vec![None],
-            None => match found.get(channel) {
-                Some(parent) => vec![Some(parent.clone())],
-                None => (view.channels.iter())
-                    .filter_map(|row| match row {
-                        Row::Text { id, .. } | Row::Voice { id, .. } => Some(Some(id.clone())),
-                        Row::Category { .. } => None,
-                    })
-                    .collect(),
-            },
         };
-        for parent in parents {
-            let view = self
-                .open_at(session, channel, parent.clone(), message)
-                .await?;
-            if view.text.channel.as_deref() != Some(channel) {
-                continue;
-            }
-            if let Some(why) = view
-                .text
-                .notice
-                .as_deref()
-                .filter(|_| view.text.messages.is_empty())
-            {
-                let refusal = Refusal::said(why);
-                self.leave(session, &view, channel).await;
-                return Err(refusal);
-            }
-            if let Some(parent) = parent {
-                if found.len() >= 1000 {
-                    found.clear();
-                }
-                found.insert(channel.into(), parent);
-            }
-            return Ok((session, view));
-        }
-        found.remove(channel);
-        Err(Refusal::not_found(
-            "There is no such channel, or the bot can't see it.",
-        ))
+        let found = within(HISTORY, read).await??;
+        Ok((self.view()?.1, found))
     }
 
-    async fn open_at(
-        &self,
-        session: u64,
-        channel: &str,
-        parent: Option<String>,
-        message: u64,
-    ) -> Result<Arc<View>> {
-        let number = self.next();
-        let show = Show {
-            channel: channel.into(),
-            parent,
-            message,
-            number,
-        };
-        self.send(Command::ShowText(show)).await?;
-        self.until(session, HISTORY, |v| {
-            (v.text.reached == number).then_some(())
-        })
-        .await?;
-        Ok(self.view()?.1)
-    }
-
-    /// The core doesn't load an open channel again. One that couldn't be read
-    /// is left for another, so that the next request tries anew.
-    async fn leave(&self, session: u64, view: &View, channel: &str) {
-        let other = view.channels.iter().find_map(|row| match row {
-            Row::Text { id, .. } | Row::Voice { id, .. } if id != channel => Some(id.clone()),
-            _ => None,
-        });
-        if let Some(other) = other {
-            let _ = self.open_at(session, &other, None, u64::MAX).await;
-        }
-    }
-
-    async fn ask(&self, kind: Kind, request: Request) -> Result<Arc<View>> {
-        let _turn = self.asking.lock().await;
-        self.ask_now(kind, request).await
-    }
-
-    /// With `asking` held.
-    async fn ask_now(&self, kind: Kind, request: Request) -> Result<Arc<View>> {
-        let (session, view) = self.view()?;
-        let before = view.community.result.as_ref().map(|r| r.0);
-        self.send(Command::Community(request)).await?;
-        self.until(session, ANSWER, |v| {
-            let (seq, outcome) = v.community.result.as_ref()?;
-            if Some(*seq) == before || outcome.kind != kind {
-                return None;
-            }
-            Some(match outcome.ok {
-                true => Ok(Arc::new(v.clone())),
-                false => Err(Refusal::said(&outcome.message)),
-            })
-        })
-        .await?
+    async fn community(&self, request: Request) -> Result<serde_json::Value> {
+        self.ask(ANSWER, |a| Asked::Community(request, a)).await
     }
 
     pub async fn set_commands(&self, commands: Vec<SlashCommand>) -> Result<()> {
-        self.ask(Kind::SetCommands, Request::SetCommands(commands))
-            .await
-            .map(drop)
+        (self.community(Request::SetCommands(commands)).await).map(drop)
     }
 
-    pub async fn bans(&self) -> Result<Arc<View>> {
-        self.ask(Kind::ListBans, Request::ListBans).await
+    pub async fn bans(&self) -> Result<Vec<Ban>> {
+        let reply = self.community(Request::ListBans).await?;
+        Ok(bans_in(&reply))
     }
 
     pub async fn unban(&self, user: u64) -> Result<()> {
-        self.ask(Kind::Unban, Request::Unban(user)).await.map(drop)
+        self.community(Request::Unban(user)).await.map(drop)
     }
 
     pub async fn nickname(&self, user: u64, name: Option<String>) -> Result<()> {
         person(&self.view()?.1, user)?;
-        self.ask(Kind::Nickname, Request::Nickname(user, name))
-            .await
-            .map(drop)
+        (self.community(Request::Nickname(user, name)).await).map(drop)
     }
 
     /// The server takes someone's whole set of roles, so changes are made one
     /// at a time from the set as it is.
     pub async fn roles(&self, user: u64, change: Roles) -> Result<()> {
-        let _turn = self.asking.lock().await;
-        let (_, view) = self.view()?;
+        let turn = timeout(ANSWER, self.roles.clone().lock_owned()).await;
+        let turn = turn.map_err(|_| {
+            Refusal::busy("An earlier change of roles isn't answered yet. Nothing was done.")
+        })?;
+        let (session, view) = self.view()?;
         let now =
             held(&view, user).ok_or_else(|| Refusal::not_found("There is no such member."))?;
         let next = match change {
@@ -491,27 +334,38 @@ impl Desk {
                 false => return Ok(()),
             },
         };
-        self.ask_now(Kind::MemberRoles, Request::MemberRoles(user, next.clone()))
-            .await?;
+        let request = Request::MemberRoles(user, next.clone());
+        let (command, answered) = asked::ask(|a| Asked::Community(request, a));
+        self.send(command)?;
         // The next change starts from what the server tells everyone of this
-        // one.
-        let (session, _) = self.view()?;
-        let same = |v: &View| {
-            let mut now = held(v, user)?;
-            let mut next = next.clone();
-            next.retain(|r| r != "everyone");
-            now.sort();
-            next.sort();
-            next.dedup();
-            (now == next).then_some(())
-        };
-        let _ = self.until(session, Duration::from_secs(5), same).await;
-        Ok(())
+        // one, so it waits for that, whoever has stopped waiting for this.
+        let (tell, told) = oneshot::channel();
+        let hub = self.hub.clone();
+        tokio::spawn(async move {
+            let _turn = turn;
+            let result = answer(LATE, answered).await;
+            if result.is_ok() {
+                let mut next = next;
+                next.retain(|r| r != "everyone");
+                next.sort();
+                next.dedup();
+                let same = |v: &View| {
+                    let mut now = held(v, user).unwrap_or_default();
+                    now.sort();
+                    now == next
+                };
+                hub.until(session, Duration::from_secs(5), same).await;
+            }
+            let _ = tell.send(result);
+        });
+        within(ANSWER, told)
+            .await?
+            .unwrap_or_else(|_| Err(Refusal::unknown(LOST)))
+            .map(drop)
     }
 
     pub async fn moderate(&self, user: u64, action: Action) -> Result<()> {
-        let _turn = self.asking.lock().await;
-        let (session, view) = self.view()?;
+        let (_, view) = self.view()?;
         // The one thing the server does to a bot is to lift a time-out.
         if action != Action::Timeout(0) {
             person(&view, user)?;
@@ -521,26 +375,41 @@ impl Desk {
                 "They aren't connected, and the server does this only to someone who is.",
             ));
         }
-        let before = view.board.result.as_ref().map(|r| r.0);
-        self.send(Command::Moderate { user, action }).await?;
-        self.until(session, ANSWER, |v| {
-            let (seq, outcome) = v.board.result.as_ref()?;
-            (Some(*seq) != before).then(|| match outcome {
-                moderation::Outcome::Refused(why) => Err(Refusal::said(why)),
-                _ => Ok(()),
-            })
+        self.ask(ANSWER, |answer| Asked::Moderate {
+            user,
+            action,
+            answer,
         })
-        .await?
+        .await
     }
 
-    pub async fn typing(&self, channel: &str) -> Result<()> {
-        let (_, view) = self.view()?;
-        check_id(channel)?;
-        if matches!(row(&view, channel), Some(Row::Category { .. })) {
-            return Err(Refusal::invalid("That is a category, not a channel."));
-        }
+    pub fn typing(&self, channel: &str) -> Result<()> {
+        self.check(channel)?;
         self.send(Command::Community(Request::Typing(channel.into())))
-            .await
+    }
+}
+
+const LOST: &str = "The connection was lost before an answer came. It may have been done.";
+
+async fn within<T>(limit: Duration, work: impl Future<Output = T>) -> Result<T> {
+    let late = |_| Refusal::unknown("No answer came in time. It may have been done.");
+    timeout(limit, work).await.map_err(late)
+}
+
+async fn answer<T>(limit: Duration, answered: Answered<T>) -> Result<T> {
+    match within(limit, answered).await? {
+        Ok(result) => result.map_err(Refusal::from),
+        Err(_) => Err(Refusal::unknown(LOST)),
+    }
+}
+
+/// A place among those that do the same.
+async fn turn(places: &Semaphore) -> Result<SemaphorePermit<'_>> {
+    match timeout(ANSWER, places.acquire()).await {
+        Ok(Ok(place)) => Ok(place),
+        _ => Err(Refusal::busy(
+            "Too many requests are waiting. Nothing was done.",
+        )),
     }
 }
 
@@ -574,12 +443,6 @@ fn row<'a>(view: &'a View, channel: &str) -> Option<&'a Row> {
     })
 }
 
-fn find(view: &View, id: u64) -> Result<&Message> {
-    (view.text.messages.iter())
-        .find(|m| m.id == id && m.content != Content::Deleted)
-        .ok_or_else(|| Refusal::not_found("There is no such message in this channel."))
-}
-
 fn check_id(id: &str) -> Result<()> {
     match (1..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic()) {
         true => Ok(()),
@@ -600,50 +463,192 @@ fn check_body(body: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shape::tests::{said_by, view};
+    use std::sync::Mutex as Sync;
+
+    /// A session that answers when it is told to.
+    struct Bench {
+        desk: Arc<Desk>,
+        asked: Arc<Sync<Vec<Asked>>>,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            let desk = Arc::new(Desk::new(Arc::new(Hub::new(false))));
+            let asked: Arc<Sync<Vec<Asked>>> = Default::default();
+            let into = asked.clone();
+            desk.open(move |command| {
+                if let Command::Asked(asked) = command {
+                    into.lock().unwrap().push(asked);
+                }
+                true
+            });
+            desk.hub.view(view(Vec::new(), None));
+            Self { desk, asked }
+        }
+
+        /// The next request, once it is there.
+        async fn next(&self) -> Asked {
+            loop {
+                let first = || {
+                    let mut asked = self.asked.lock().unwrap();
+                    (!asked.is_empty()).then(|| asked.remove(0))
+                };
+                if let Some(asked) = first() {
+                    return asked;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+        async fn page(&self) -> (Option<u64>, asked::Answer<asked::Page>) {
+            match self.next().await {
+                Asked::History { before, answer, .. } => (before, answer),
+                _ => panic!("not history"),
+            }
+        }
+    }
+
+    fn refused(code: &str, retry_after: Option<u64>) -> Denied {
+        Denied {
+            why: Why::Refused {
+                code: code.into(),
+                retry_after,
+            },
+            message: "In words that say nothing.".into(),
+        }
+    }
 
     #[test]
-    fn refusals_in_words_get_a_status() {
-        for (words, status, wait) in [
-            ("Too many requests, try again in 4 s.", 429, Some(4)),
-            ("Slow mode is on. Try again in 12 s.", 429, Some(12)),
-            ("Wait 3 s.", 429, Some(3)),
+    fn a_status_goes_by_the_code_and_not_the_words() {
+        for (why, status, code, wait) in [
+            (refused("slow_down", Some(3200)), 429, "slow_down", Some(4)),
             (
-                "Too many requests at once. Wait for some answers.",
+                refused("slow_mode", Some(12000)),
                 429,
-                Some(1),
+                "slow_down",
+                Some(12),
             ),
-            ("You don't have permission to do that.", 403, None),
-            ("You can't send messages in Lobby.", 403, None),
-            ("They are no longer connected.", 404, None),
-            ("Two commands have the same name.", 422, None),
-            ("", 422, None),
+            (refused("busy", None), 429, "slow_down", Some(1)),
+            (refused("forbidden", None), 403, "forbidden", None),
+            (
+                refused("timed_out", Some(60000)),
+                403,
+                "forbidden",
+                Some(60),
+            ),
+            (refused("not_found", None), 404, "not_found", None),
+            (refused("limit", None), 422, "refused", None),
+            (refused("", None), 422, "refused", None),
         ] {
-            let refusal = Refusal::said(words);
+            let Why::Refused { code: reason, .. } = why.why.clone() else {
+                unreachable!()
+            };
+            let r = Refusal::from(why);
             assert_eq!(
-                (refusal.status.as_u16(), refusal.retry_after),
-                (status, wait),
-                "{words}"
+                (r.status.as_u16(), r.code, r.retry_after),
+                (status, code, wait)
             );
-            assert!(!refusal.message.is_empty());
+            assert_eq!(r.reason.unwrap_or_default(), reason);
+        }
+        for (why, status, code) in [
+            (Why::Invalid, 422, "refused"),
+            (Why::NotYet, 503, "not_ready"),
+            (Why::Unknown, 504, "unknown"),
+        ] {
+            let message = "You don't have permission to do that.".into();
+            let r = Refusal::from(Denied { why, message });
+            assert_eq!((r.status.as_u16(), r.code), (status, code));
         }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_request_ends_with_its_connection() {
-        let hub = Arc::new(Hub::new(false));
-        let desk = Desk::new(hub.clone());
-        assert_eq!(desk.view().err().unwrap().code, "not_connected");
-        hub.view(crate::shape::tests::view(Vec::new(), None));
-        let session = desk.view().unwrap().0;
-        assert_eq!(desk.typing("c").await.unwrap_err().code, "not_connected");
-        let never = desk.until(session, ANSWER, |_| None::<()>).await;
-        assert_eq!(never.unwrap_err().code, "unknown");
-        let wait = desk.until(session, ANSWER, |_| None::<()>);
-        let (lost, ()) = tokio::join!(wait, async { hub.lost_connection(1) });
-        assert_eq!(
-            lost.unwrap_err().message,
-            "The connection was lost before an answer came."
-        );
-        assert_eq!(desk.view().err().unwrap().code, "not_connected");
+    async fn a_request_ends_with_its_connection_or_its_time() {
+        let none = Desk::new(Arc::new(Hub::new(false)));
+        assert_eq!(none.typing("c").unwrap_err().code, "not_connected");
+        let b = Bench::new();
+        // The server is silent: nobody knows.
+        let silent = b.desk.act(1, text::Action::Delete).await.unwrap_err();
+        assert_eq!((silent.status.as_u16(), silent.code), (504, "unknown"));
+        let post = b.desk.post("c".into(), "hi".into(), None).await;
+        assert_eq!(post.unwrap_err().code, "unknown");
+        b.asked.lock().unwrap().clear();
+        let wait = b.desk.act(2, text::Action::Delete);
+        let (lost, ()) = tokio::join!(wait, async { drop(b.next().await) });
+        assert_eq!(lost.unwrap_err().message, LOST);
+        b.desk.hub.lost_connection(1);
+        assert_eq!(b.desk.view().err().unwrap().code, "not_connected");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_answer_is_not_the_next_ones() {
+        let b = Bench::new();
+        // Whoever asked has gone before the answer came.
+        let first = timeout(Duration::from_secs(1), b.desk.unban(5)).await;
+        assert!(first.is_err());
+        let Asked::Community(_, late) = b.next().await else {
+            panic!()
+        };
+        let (second, ()) = tokio::join!(b.desk.unban(6), async {
+            let Asked::Community(_, answer) = b.next().await else {
+                panic!()
+            };
+            let _ = late.send(Ok(serde_json::json!({"ok":true})));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let _ = answer.send(Err(refused("forbidden", None)));
+        });
+        assert_eq!(second.unwrap_err().code, "forbidden");
+
+        // Two at once, answered in the other order.
+        let (one, two, ()) = tokio::join!(b.desk.unban(7), b.desk.unban(8), async {
+            let (Asked::Community(_, one), Asked::Community(_, two)) =
+                (b.next().await, b.next().await)
+            else {
+                panic!()
+            };
+            let _ = two.send(Err(refused("not_found", None)));
+            let _ = one.send(Ok(serde_json::json!({"ok":true})));
+        });
+        assert_eq!((one, two.unwrap_err().code), (Ok(()), "not_found"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn history_is_whole_or_says_why_not() {
+        let b = Bench::new();
+        let page = |ids: &[u64], more| asked::Page {
+            messages: ids.iter().map(|id| said_by(*id, *id != 8)).collect(),
+            more,
+        };
+        // The eighth is deleted, so one more page is read.
+        let (read, ()) = tokio::join!(b.desk.history("c", None, 2), async {
+            let (before, answer) = b.page().await;
+            assert_eq!(before, None);
+            let _ = answer.send(Ok(page(&[8, 9], true)));
+            let (before, answer) = b.page().await;
+            assert_eq!(before, Some(8));
+            let _ = answer.send(Ok(page(&[6, 7], true)));
+        });
+        let ids: Vec<_> = read.unwrap().1.iter().map(|m| m.id).collect();
+        assert_eq!(ids, [7, 9]);
+
+        // A page that fails part-way isn't the start of the channel.
+        let (read, ()) = tokio::join!(b.desk.history("c", None, 2), async {
+            let _ = b.page().await.1.send(Ok(page(&[8, 9], true)));
+            let _ = b.page().await.1.send(Err(refused("busy", Some(1))));
+        });
+        assert_eq!(read.err().unwrap().code, "slow_down");
+
+        // Nor is a message missing because it couldn't be looked for, and
+        // what failed before says nothing of the next.
+        for (reply, code) in [
+            (Err(refused("slow_down", None)), "slow_down"),
+            (Ok(page(&[3], true)), "not_found"),
+        ] {
+            let (found, ()) = tokio::join!(b.desk.message("c", 4), async {
+                let (before, answer) = b.page().await;
+                assert_eq!(before, Some(5));
+                let _ = answer.send(reply);
+            });
+            assert_eq!(found.err().unwrap().code, code);
+        }
     }
 }

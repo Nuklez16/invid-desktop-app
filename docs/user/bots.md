@@ -1,6 +1,6 @@
 # Bots
 
-A bot is a program that takes part in your voice server as a member. It reads and posts in the channels its roles let it see, and people can ask it for things with commands such as `/roll`.
+A bot is a program that takes part in your voice server as a member. It reads and posts in the channels its roles let it see, and people can ask it for things with [commands](bot-commands.md) such as `/roll`.
 
 There are two sides to one. Someone who manages the server makes the bot in the app and gives it roles. Someone, perhaps the same person, runs `invid-bot`: a small program that signs in as the bot, holds its encryption keys, and lets the bot's own code read and post through it. That code can be in any language. What it can do is in [the API](../bots/api.md), with [two examples](../bots/examples/).
 
@@ -10,7 +10,7 @@ Bots need Voice Server 1.14.0 or later.
 
 You need the **Manage the server** permission.
 
-1. Open **Server settings** and choose **Bots**.
+1. Open **Server settings**, **Integrations**, **Bots**.
 2. Type a name, such as "Dice", and press **Create bot**.
 3. Press **Copy** and give the token to whoever runs the bot. It's shown only once.
 4. Give the bot the roles it needs, as you would a person.
@@ -113,7 +113,7 @@ It holds the bot's encryption keys and the API key, in files that on Linux only 
 
 - Use a folder of its own for each bot. A second `invid-bot` on the same folder is refused, and so is Invid Desktop's folder.
 - Don't copy it to another computer to run the bot twice.
-- If you lose it, the bot starts with an empty one as a new device. It can have two devices, so remove the old one in **Server settings**, **Bots**. The new device may not get the keys of older messages.
+- If you lose it, the bot starts with an empty one as a new device. It can have two devices, so remove the old one in **Server settings**, **Integrations**, **Bots**. The new device may not get the keys of older messages.
 
 ### Who can use the API
 
@@ -192,7 +192,7 @@ Crash dumps, if you have turned them on in Windows, can hold the token and the k
 
 ## When it stops
 
-It reconnects by itself when the server restarts or the network drops. It ends only when asked to, or when trying again can't help, and says why.
+It reconnects by itself when the server restarts or the network drops, and doesn't give up: after a while it tries every 5 minutes. [`GET /v1/health`](../bots/api.md#the-bot-and-its-server) says since when it hasn't been connected. It ends only when asked to, or when trying again can't help, and says why.
 
 | Exit code | |
 | --- | --- |
@@ -203,7 +203,7 @@ It reconnects by itself when the server restarts or the network drops. It ends o
 | 4 | The bot was deleted while it was connected |
 | 5 | The server's certificate or identity isn't the one that was trusted |
 | 6 | The state folder can't be used, or another `invid-bot` uses it |
-| 7 | The bot has two devices already. Remove one in **Server settings** |
+| 7 | The bot has two devices already. Remove one in **Server settings**, **Integrations**, **Bots** |
 | 8 | The local port can't be used, most likely because another program has it |
 | 9 | The server refused the bot for another reason |
 
@@ -213,5 +213,6 @@ A bot that was deleted while it was away ends with 3, as the server doesn't know
 
 - The person needs **Use bot commands** in the channel, and the bot must be able to see it.
 - The command has to be chosen as one. A message whose text happens to be `/ping` isn't a command, and `invid-bot` never takes it for one.
-- The bot's computer must have the right time, within 5 minutes.
+- The bot's computer must have the right time, within 5 minutes, and so must the person's. The log says when commands were left out for this.
+- An edited message is never a command. Send a new one.
 - What was sent while the bot was away isn't told when it returns. Your code can read it in the channel's history.

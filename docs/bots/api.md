@@ -25,10 +25,10 @@ A message's, person's or bot's id is a number below 2^53, a channel's or a role'
 ### Errors
 
 ```json
-{ "error": { "code": "slow_down", "message": "Wait 4 s.", "retry_after": 4 } }
+{ "error": { "code": "slow_down", "reason": "slow_mode", "message": "Slow mode is on. Try again in 4 s.", "retry_after": 4 } }
 ```
 
-`message` is for people and may change. Go by the status and `code`:
+`message` is for people and may change. Go by the status and `code`. `reason` is there when the voice server refused, and is its own code for it, such as `slow_mode`, `timed_out` or `limit`; it can be one that isn't listed here.
 
 | Status | Code | |
 | --- | --- | --- |
@@ -42,15 +42,16 @@ A message's, person's or bot's id is a number below 2^53, a channel's or a role'
 | 422 | `is_a_bot` | That can't be done to a bot |
 | 422 | `refused` | The server, or `invid-bot` before it, refused it for the reason in `message` |
 | 426 | `websocket` | `/v1/events` takes only a WebSocket |
-| 429 | `slow_down` | Too fast. Wait `retry_after` seconds, also in the `Retry-After` header |
+| 429 | `slow_down` | Too fast, or too many requests are waiting. Nothing was done. Wait `retry_after` seconds, also in the `Retry-After` header |
+| 500 | `failed` | A fault in `invid-bot`. It may have been done |
 | 503 | `not_connected` | The bot isn't connected to its server now |
-| 503 | `not_ready` | The list of members hasn't come yet |
+| 503 | `not_ready` | The list of members hasn't come yet, or the channel's encryption isn't ready. Nothing was done: try again in a moment |
 | 503 | `full` | There are 16 WebSockets or 128 connections already |
 | 504 | `unknown` | It was asked, but no answer came: it may have been done |
 
-`forbidden`, `not_found`, `slow_down` and `refused` are told apart by what the server's refusal says. One it words in a new way comes as `refused`.
+Each answer is for its own request, however many are made at once. A request that changes something is carried through even if your program stops waiting or disconnects.
 
-Don't repeat a request after 504 without looking. A message that was sent, for one, comes as an event.
+After 504 nobody knows whether it was done, so look before you repeat a request. Read the channel's latest messages, for one, before you send a message again. After any other error nothing was changed, except 500.
 
 ### Limits
 
@@ -65,10 +66,14 @@ Paths are under `/v1`. `{channel}` may be a text channel, a voice channel (its c
 **`GET /health`** is for a monitor. The status is 200 while the bot is connected and 503 while it isn't, with the same body:
 
 ```json
-{ "connected": true, "attempt": 0, "version": "1.20.0", "seq": 118, "clients": 1, "clients_dropped": 0, "messages_lost": 0 }
+{ "connected": true, "attempt": 0, "disconnected_since": null, "version": "1.20.0", "seq": 118, "clients": 1, "clients_dropped": 0, "messages_lost": 0, "lost": { "full": 0, "keys": 0, "late": 0 } }
 ```
 
-`attempt` counts tries to reconnect. `seq` is the number of the last event, `clients` how many WebSockets are open, and `clients_dropped` how many were let go for being too slow. `messages_lost` counts messages and changes that came too fast to be taken; it should stay 0.
+`attempt` counts tries to reconnect, and `disconnected_since` is the time the connection was lost, or `invid-bot` started. It tries for ever, in the end every 5 minutes, so have your monitor say so when that time is long ago. `seq` is the number of the last event, `clients` how many WebSockets are open, and `clients_dropped` how many were let go for being too slow. `messages_lost` counts messages that weren't told to you, and `lost` says why:
+
+- `full`: messages and changes that came faster than `invid-bot` could take them;
+- `keys`: messages whose key didn't come;
+- `late`: commands that were signed more than 5 minutes before they could be told, or by a clock that is wrong by as much. If this grows, check the time on the bot's computer first.
 
 **`GET /self`**
 
@@ -124,7 +129,7 @@ A **message**:
 - `command` is `{ "bot": …, "name": "…" }` on a message that asks a bot for something.
 - What files contain can't be read through this API, and files can't be sent. Neither can embeds.
 
-**`GET /channels/{channel}/messages?limit=50&before={id}`** gives messages, oldest first: the latest ones, or those before `before`. `limit` is 1 to 100. It reaches back 5000 messages. Deleted ones are left out.
+**`GET /channels/{channel}/messages?limit=50&before={id}`** gives messages, oldest first: the latest ones, or those before `before`. `limit` is 1 to 100. Deleted ones are left out, so fewer than `limit` means that there are no older ones. If a part can't be read, the answer is an error and not a shorter list.
 
 **`GET /channels/{channel}/messages/{id}`** gives one.
 
@@ -155,8 +160,6 @@ A **message**:
 **`POST /channels/{channel}/typing`** shows that the bot is typing, for a few seconds. 204 says only that it was asked.
 
 Deleting, reacting and pinning go by the message's id alone: the channel in the path isn't compared, and the server checks what the bot may do in the channel the message is really in.
-
-Reading history and editing are done one at a time, as `invid-bot` has one channel open at once. For bots that do much of either in many channels, that is the slow part. Sending isn't held up by it.
 
 ### Commands
 
@@ -242,6 +245,11 @@ Someone asked this bot for something:
   "args": { "sides": { "type": "integer", "value": 20 } },
   "outdated": false,
   "created_at": 1798790400000,
+  "sent_at": 1798790399820,
+  "device": "5f0c…",
+  "device_first_seen": 1798700000000,
+  "device_added": false,
+  "device_new": false,
   "reply_to": null
 }
 ```
@@ -252,7 +260,27 @@ It comes only when the person chose the command in their app, signed it, and the
 
 - `args` has only the options that were given. A `user` is a number, a `channel` or `role` its id as text, and it may not exist: look it up.
 - `outdated` is true when the command or its options aren't what the bot takes now, because the person's app had an older list. Don't rely on `args` then.
+- `created_at` is the server's time, `sent_at` the one the person's app signed.
+- Each command comes once. An edit never makes one: an edited command is plain text from then on and comes as a `MESSAGE_UPDATE`.
 - Anyone who may use commands can send it. If a command does something only some should do, check the author's roles.
+
+#### New devices
+
+A command is signed by one of the person's devices. Which person a device belongs to is something the bot hears from the server the first time, so someone who has taken over the server could add a device of their own to an Admin and send commands with it. To the bot that looks the same as an Admin with a new phone.
+
+- `device` is the device's id. Its keys can't change after the bot has seen it.
+- `device_first_seen` is when this bot first saw it, or null if that was before it kept the time.
+- `device_added` is true if the bot already knew another device of this person by then. It stays true.
+- `device_new` is true if `device_first_seen` is less than 24 hours ago.
+
+For what can't be undone, such as a ban, a deletion or a deployment, we recommend:
+
+- refuse while `device_new` is true, and say why in the answer;
+- when `device_added` is true, also have it confirmed once in a way that doesn't go through the voice server, and keep the ids you have confirmed.
+
+We chose 24 hours because the delay helps only if someone sees the new device in the meantime, and most people open the app within a day. With a few minutes, nobody would. It isn't proof: whoever controls the server can wait a day too, which is why `device_added` matters for the most dangerous commands. Everyone is new to a bot with an empty state folder, so expect this on its first day.
+
+Roles and permissions also come from the server.
 
 ### Messages
 
@@ -293,7 +321,7 @@ After the bot reconnects, these tell what changed in between. Messages from that
 
 **`CONNECTION`**: `{ "connected": false }` when the server is gone, and `true` when the bot is back. Until then requests answer 503.
 
-**`MESSAGES_LOST`**: `{ "count": 3, "total": 3 }`. More messages came at once than `invid-bot` keeps waiting, and it skipped some.
+**`MESSAGES_LOST`**: `{ "count": 3, "full": 1, "keys": 0, "late": 2, "total": 7 }`. Some messages weren't told. `count` is how many since the last of these events, `full`, `keys` and `late` are its parts as in `/health`, and `total` counts from the start. They may be in the channel's history.
 
 **`BOT_TOKEN_REPLACED`**: the token doesn't work any more. **`BOT_DELETED`**: the bot was deleted. Both have empty data, and `invid-bot` ends after them.
 
