@@ -980,7 +980,6 @@ impl Feed {
         // The Server log goes on from one session to the next.
         let mut carried = None;
         let job = runtime.spawn(async move {
-            let _listed = listed;
             let stop = stop.wait();
             tokio::pin!(stop);
             // Never overlap two live sessions on one server.
@@ -1108,6 +1107,8 @@ impl Feed {
             {
                 saver.end(log);
             }
+            // Before it is told, so that whoever hears it finds it gone.
+            drop(listed);
             let _ = tx.send(Some(Update::Ended(error)));
         });
         Self(rx, job, commands, keys, retries)
