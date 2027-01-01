@@ -279,6 +279,17 @@ impl Opened {
 /// How long a change to one server waits for its session to close.
 const CLOSING: Duration = Duration::from_secs(3);
 
+/// A bot signed in (`Discovery::open_bot_session`).
+pub struct BotSession {
+    pub feed: crate::session::Feed,
+    /// Each new message in a channel it can see, once.
+    pub messages: tokio::sync::mpsc::Receiver<crate::text::Incoming>,
+    /// Each message that was edited, deleted, pinned or reacted to there.
+    pub changes: tokio::sync::mpsc::Receiver<crate::text::Changed>,
+    /// Counts those it wasn't told of, over every reconnection.
+    pub missed: crate::text::Missed,
+}
+
 /// A single background runtime for user-initiated checks. Dropping the caller's
 /// future cancels both the request and its connection driver.
 pub struct Discovery {
@@ -396,19 +407,15 @@ impl Discovery {
         crate::session::Feed,
         tokio::sync::mpsc::Receiver<crate::text::Incoming>,
     ) {
-        let (feed, told) = self.follow_bot(address, token);
-        (feed, told.messages)
+        let BotSession { feed, messages, .. } = self.open_bot_session(address, token);
+        (feed, messages)
     }
 
-    /// As [`Self::open_bot`], told also of messages that change in any channel
-    /// the bot can see, and of how much it was too slow to take.
-    pub fn follow_bot(
-        &self,
-        address: String,
-        token: crate::bot::Token,
-    ) -> (crate::session::Feed, crate::text::Told) {
+    /// The same, with a count of the messages the bot wasn't told of.
+    pub fn open_bot_session(&self, address: String, token: crate::bot::Token) -> BotSession {
         use crate::session::{Error, Retry, Run};
-        let (listener, told) = crate::text::Listener::with_changes();
+        let (listener, messages, changes) = crate::text::Listener::with_changes();
+        let missed = listener.missed();
         let run = Run {
             place: self.connections.place(Some(&address)),
             retry: Retry::BACKGROUND,
@@ -427,7 +434,12 @@ impl Discovery {
                 Ok(peer.with_profile(profile.clone()))
             }
         });
-        (feed, told)
+        BotSession {
+            feed,
+            messages,
+            changes,
+            missed,
+        }
     }
 
     /// The servers with a feed now: connected, connecting or reconnecting.

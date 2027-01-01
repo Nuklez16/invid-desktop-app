@@ -14,7 +14,7 @@ use invid_core::{
     discovery::{Discovery, Failure},
     migration::NativeProfile,
     session::{Error, Feed, Update},
-    text::Told,
+    text::{Changed, Incoming, Missed},
     vault::KeyStore,
 };
 use serde_json::json;
@@ -24,6 +24,8 @@ use std::{
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
+
+use tokio::sync::mpsc::Receiver;
 
 /// How long the session and the clients get to end well.
 const GOODBYE: Duration = Duration::from_secs(5);
@@ -124,9 +126,10 @@ async fn serve(
     let mut feed = None;
     let work = async {
         trust(settings, profile, discovery).await?;
-        let (open, told) = discovery.follow_bot(settings.server.clone(), settings.token.clone());
-        api.desk.open(open.remote());
-        Err(follow(&hub, feed.insert(open), told).await)
+        let session = discovery.open_bot_session(settings.server.clone(), settings.token.clone());
+        api.desk.open(session.feed.remote());
+        let told = (session.messages, session.changes, session.missed);
+        Err(follow(&hub, feed.insert(session.feed), told).await)
     };
     let ended = tokio::select! {
         biased;
@@ -176,13 +179,11 @@ async fn serve(
     ended
 }
 
+type Told = (Receiver<Incoming>, Receiver<Changed>, Missed);
+
 /// Follows the session until it ends for good.
 async fn follow(hub: &Hub, feed: &mut Feed, told: Told) -> End {
-    let Told {
-        mut messages,
-        mut changes,
-        lost,
-    } = told;
+    let (mut messages, mut changes, missed) = told;
     loop {
         // What comes before the view of its connection waits for it: only
         // that says who the bot is, and nothing can be answered sooner.
@@ -200,7 +201,7 @@ async fn follow(hub: &Hub, feed: &mut Feed, told: Told) -> End {
                 None => return End(Exit::Failed, "The session ended without a reason.".into()),
             },
         }
-        hub.count_lost(lost.load(Ordering::Relaxed));
+        hub.count_lost(missed.counts().total());
     }
 }
 

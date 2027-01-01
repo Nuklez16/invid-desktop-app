@@ -459,13 +459,18 @@ impl Change {
                 (request, "Channel updated.")
             }
             Self::Permissions { id, entry } => {
-                channel(id)?;
+                let (_, details) = channel(id)?;
+                // What the entry holds from a newer server, or was set by a
+                // newer app, stays as it is: the whole entry is sent.
+                let held = (details.overrides.iter()).filter(|o| o.target == entry.target);
+                let held: Vec<_> = held.flat_map(|o| o.allow.iter().chain(&o.deny)).collect();
                 if entry.target.is_empty()
                     || entry.target == "admin"
                     || entry.allow.iter().chain(&entry.deny).any(|key| {
-                        !CHANNEL_PERMISSIONS
-                            .iter()
-                            .any(|&(known, _, _)| known == key)
+                        !held.contains(&key)
+                            && !CHANNEL_PERMISSIONS
+                                .iter()
+                                .any(|&(known, _, _)| known == key)
                     })
                     || entry.allow.iter().any(|key| entry.deny.contains(key))
                 {
@@ -627,6 +632,38 @@ pub(crate) fn refusal(reply: &Value) -> &'static str {
 mod tests {
     use super::*;
     use crate::sidebar::Details;
+
+    #[test]
+    fn permissions_this_app_does_not_know_pass_through_where_they_were() {
+        let entry = |target: &str, allow: &[&str], deny: &[&str]| Override {
+            target: target.into(),
+            allow: allow.iter().map(|s| s.to_string()).collect(),
+            deny: deny.iter().map(|s| s.to_string()).collect(),
+        };
+        let rows = [Row::Text {
+            id: "ch".into(),
+            name: "Existing".into(),
+            details: Details {
+                overrides: vec![entry("mod", &["future.use"], &["future.see"])],
+                ..Details::default()
+            },
+            can_send: true,
+        }];
+        let save = |entry| {
+            Change::Permissions {
+                id: "ch".into(),
+                entry,
+            }
+            .record(&rows)
+        };
+        let changed = entry("mod", &["future.use", "text.send"], &["future.see"]);
+        let record = save(changed).unwrap().0;
+        assert_eq!(record["allow"], json!(["future.use", "text.send"]));
+        assert_eq!(record["deny"], json!(["future.see"]));
+        // Never new, nor for another role.
+        assert!(save(entry("mod", &["future.other"], &[])).is_err());
+        assert!(save(entry("everyone", &["future.use"], &[])).is_err());
+    }
 
     #[test]
     fn requested_edits_use_only_visible_ids_and_changed_fields() {

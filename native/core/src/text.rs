@@ -22,7 +22,7 @@ use crate::{
 pub use activity::{Alert, Badge};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 pub use embed::{Embed, PictureSlot};
-pub use listen::{Changed, Incoming, Listener, Told};
+pub use listen::{Changed, Incoming, Listener, Missed, MissedCounts};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -168,10 +168,12 @@ pub enum AuthorKind {
 }
 
 impl AuthorKind {
-    /// What the server says an author or a member is. A webhook's is settled
-    /// with its message, which only the server's own device can have sealed.
+    /// What the server says an author or a member is, by its `kind` or its
+    /// number, which no person has. A webhook's is settled with its message,
+    /// which only the server's own device can have sealed.
     pub(crate) fn of(who: &Value) -> Self {
-        match who["kind"] == "bot" {
+        let id = who["id"].as_u64().or_else(|| who["userId"].as_u64());
+        match who["kind"] == "bot" || id.is_some_and(crate::bot::is_id) {
             true => Self::Bot,
             false => Self::Person,
         }
@@ -763,6 +765,24 @@ struct Access {
     roles: HashMap<String, Vec<String>>,
     overrides: HashMap<String, Vec<Override>>,
     members: HashMap<u64, Vec<String>>,
+    names: Names,
+}
+
+/// What a command's words call those in it, as far as is known here.
+#[derive(Default)]
+struct Names {
+    channels: HashMap<String, String>,
+    /// Those seen online.
+    people: HashMap<u64, String>,
+    roles: HashMap<String, String>,
+}
+
+/// The names in a list of the server's, by id.
+fn listed(list: &Value) -> impl Iterator<Item = (String, String)> + '_ {
+    (list.as_array().into_iter().flatten()).filter_map(|one| {
+        let id = one["id"].as_str()?.to_owned();
+        Some((id, crate::community::display(&one["name"], 100)))
+    })
 }
 
 #[derive(Deserialize)]
@@ -791,9 +811,26 @@ impl Access {
     fn roles(&mut self, list: &Value) {
         if let Ok(roles) = Vec::<Role>::deserialize(list) {
             self.roles = roles.into_iter().map(|r| (r.id, r.permissions)).collect();
+            self.names.roles = listed(list).collect();
+        }
+    }
+    fn channels(&mut self, list: &Value) {
+        if list.is_array() {
+            self.names.channels = listed(list).collect();
         }
     }
     fn members(&mut self, list: &Value) {
+        for one in list.as_array().into_iter().flatten() {
+            let nickname = one["nickname"].as_str().filter(|n| !n.is_empty());
+            let account = one["username"].as_str().unwrap_or_default();
+            let name = crate::session::shown_name(nickname, account);
+            if let Some(id) = crate::community::user_id(&one["id"])
+                && !name.is_empty()
+            {
+                let name = crate::community::display(&json!(name), 64);
+                self.names.people.insert(id, name);
+            }
+        }
         if let Ok(online) = Vec::<Online>::deserialize(list) {
             self.members = online.into_iter().map(|m| (m.id, m.roles)).collect();
         }
@@ -1016,7 +1053,22 @@ struct State {
     fetching: HashSet<String>,
 }
 
+/// Signed numbers of messages remembered for one session.
+const UIDS_MAX: usize = 50_000;
+
 impl State {
+    /// The first message seen with this signed number, `id` if none was. A
+    /// long session forgets those of its oldest messages.
+    fn first(&mut self, uid: &str, id: u64) -> u64 {
+        if self.uids.len() >= UIDS_MAX && !self.uids.contains_key(uid) {
+            let mut ids: Vec<_> = self.uids.values().copied().collect();
+            let (_, middle, _) = ids.select_nth_unstable(UIDS_MAX / 2);
+            let middle = *middle;
+            self.uids.retain(|_, id| *id > middle);
+        }
+        *self.uids.entry(uid.to_owned()).or_insert(id)
+    }
+
     /// Makes `channel` the open one, empty, unless a thread is already
     /// known to belong to another channel.
     fn start(
@@ -1239,6 +1291,7 @@ pub(crate) fn load(profile: &NativeProfile, address: &str, me: u64) -> std::io::
 impl Text {
     pub(crate) fn start(setup: Setup) -> (Self, watch::Receiver<TextView>) {
         let (view, view_rx) = watch::channel(TextView::default());
+        let activity = activity::Activity::heard_by(setup.listener.as_ref());
         let shared = Arc::new(Shared {
             policy: activity::Policy::for_server(setup.profile.as_deref(), &setup.server),
             media: setup.media,
@@ -1256,6 +1309,7 @@ impl Text {
             next: AtomicU64::new(IDS),
             replies: Default::default(),
             state: Mutex::new(State {
+                activity,
                 trust: Arc::new(setup.trust),
                 webhooks: webhook::Webhooks::new(setup.kept.webhooks, &setup.kept.secrets),
                 secrets: setup.kept.secrets,
@@ -1300,6 +1354,7 @@ impl Text {
         state.access.roles(&hello["roles"]);
         state.access.overrides(&hello["overrides"], None);
         state.access.members(&hello["members"]);
+        state.access.channels(&hello["channels"]);
         state.link_previews =
             (hello["features"].as_array()).is_some_and(|f| f.iter().any(|f| f == "link.preview"));
         drop(state);
@@ -1429,6 +1484,7 @@ impl Text {
             }
             "history" => self.history(&event["history"]),
             "roles" => self.shared.lock().access.roles(&event["roles"]),
+            "channels" => self.shared.lock().access.channels(&event["channels"]),
             "presence" => self.shared.lock().access.members(&event["members"]),
             "overrides" => {
                 let channel = event["channelId"].as_str();
@@ -2187,14 +2243,13 @@ impl Shared {
                 let original = raw.get(&id).unwrap_or(&message["replyTo"]);
                 let (quoted, waiting) = self.render(&channel, original, true);
                 refetch |= waiting;
-                let words = quoted.plain();
+                let words = self.quoted(&quoted);
                 line.quote = Some(match quoted.content {
                     Content::Text { verified: true, .. } => Quote {
                         author_id: quoted.author_id,
                         kind: quoted.kind,
                         author: quoted.shown_name.unwrap_or(quoted.author),
                         words: words
-                            .unwrap_or_default()
                             .chars()
                             .take(44)
                             .collect::<String>()
@@ -2276,6 +2331,18 @@ impl Shared {
             tokio::spawn(async move {
                 let _ = shared.sync(&channel, true).await;
             });
+        }
+    }
+
+    /// The words of a message for a quote. A command's have its names: a
+    /// quote is cut short, and nobody names those in it later.
+    fn quoted(&self, line: &Message) -> String {
+        let state = self.lock();
+        let names = &state.access.names;
+        let words = (line.plain_naming(|id| names.channels.get(id).cloned())).unwrap_or_default();
+        match line.command {
+            Some(_) => search::names(&words, &names.people, &names.roles),
+            None => words,
         }
     }
 
@@ -2407,7 +2474,7 @@ impl Shared {
         let first = if quote {
             state.uids.get(&opened.uid).copied().unwrap_or(id)
         } else {
-            *state.uids.entry(opened.uid.clone()).or_insert(id)
+            state.first(&opened.uid, id)
         };
         if first != id {
             return (line, false);
@@ -2477,7 +2544,7 @@ impl Shared {
         let first = if quote {
             state.uids.get(opened.uid()).copied().unwrap_or(line.id)
         } else {
-            *(state.uids.entry(opened.uid().to_owned())).or_insert(line.id)
+            state.first(opened.uid(), line.id)
         };
         if first == line.id {
             opened.show(&mut line, message);

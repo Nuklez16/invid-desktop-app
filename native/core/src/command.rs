@@ -6,7 +6,7 @@
 //! says only that the sender may use commands there.
 use crate::community::{clean_name, display, plain_id, user_id};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 
 /// The server feature for slash commands.
 pub const FEATURE: &str = "command";
@@ -136,6 +136,60 @@ impl Invocation {
         (self.args.iter()).find_map(|a| (a.name == name).then_some(&a.value))
     }
 
+    /// The record as it stands in a signed plaintext, taken only if it is
+    /// written as the format says (docs/native/slash-commands.md): objects
+    /// with each field once and no others, and whole numbers in plain digits.
+    /// Two programs that read one record differently would do different
+    /// things on one order.
+    pub(crate) fn read(raw: &str) -> Option<Self> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Record<'a> {
+            bot: u64,
+            name: String,
+            #[serde(borrow)]
+            args: Vec<&'a RawValue>,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Given<'a> {
+            name: String,
+            #[serde(borrow, rename = "type")]
+            kind: &'a RawValue,
+            #[serde(borrow)]
+            value: &'a RawValue,
+        }
+        // Serde would take an array for a struct too.
+        fn object<'a, T: Deserialize<'a>>(raw: &'a str) -> Option<T> {
+            raw.trim_start().starts_with('{').then_some(())?;
+            serde_json::from_str(raw).ok()
+        }
+        fn value<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Option<T> {
+            serde_json::from_str(raw.get()).ok()
+        }
+        let given = |raw: &&RawValue| {
+            let Given {
+                name,
+                kind,
+                value: v,
+            } = object(raw.get())?;
+            let kind: String = value(kind)?;
+            let value = match kind.as_str() {
+                "string" => ArgumentValue::String(value(v)?),
+                "integer" => ArgumentValue::Integer(value(v)?),
+                "boolean" => ArgumentValue::Boolean(value(v)?),
+                "user" => ArgumentValue::User(value(v)?),
+                "channel" => ArgumentValue::Channel(value(v)?),
+                "role" => ArgumentValue::Role(value(v)?),
+                _ => return None,
+            };
+            Some(Argument { name, value })
+        };
+        let Record { bot, name, args } = object(raw)?;
+        let args = args.iter().map(given).collect::<Option<_>>()?;
+        Some(Self { bot, name, args }).filter(|c| c.check().is_ok())
+    }
+
     /// Whether it is one this app would make.
     pub(crate) fn check(&self) -> Result<(), &'static str> {
         if user_id(&json!(self.bot)).is_none() || !is_name(&self.name) {
@@ -162,7 +216,7 @@ impl Invocation {
     }
 
     /// Checked against what the bot said the command takes.
-    pub(crate) fn fits(&self, command: &SlashCommand) -> Result<(), &'static str> {
+    pub fn fits(&self, command: &SlashCommand) -> Result<(), &'static str> {
         self.check()?;
         let known = |a: &Argument| {
             (command.options.iter()).any(|o| o.name == a.name && o.kind == a.value.kind())
@@ -180,29 +234,50 @@ impl Invocation {
     /// The message's words, which every app shows: `/roll sides:20`. People,
     /// channels and roles go by the names `view` has for them. Those mention
     /// nobody: naming someone for an option isn't talking to them.
-    pub(crate) fn words(&self, view: &crate::session::View) -> String {
+    pub fn words(&self, view: &crate::session::View) -> String {
         use crate::sidebar::Row;
+        self.spelt(|value| match value {
+            ArgumentValue::String(s) => s.clone(),
+            ArgumentValue::Integer(n) => n.to_string(),
+            ArgumentValue::Boolean(b) => b.to_string(),
+            ArgumentValue::User(id) => view
+                .name_of(*id)
+                .map_or_else(|| id.to_string(), |name| unmentioned(name, '@', *id)),
+            ArgumentValue::Channel(id) => (view.channels.iter())
+                .find_map(|row| match row {
+                    Row::Text { id: i, name, .. } | Row::Voice { id: i, name, .. } => {
+                        (i == id).then(|| unmentioned(name, '#', id))
+                    }
+                    Row::Category { .. } => None,
+                })
+                .unwrap_or_else(|| id.clone()),
+            ArgumentValue::Role(id) => (view.community.role(id))
+                .map_or_else(|| id.clone(), |role| unmentioned(&role.name, '@', id)),
+        })
+    }
+
+    /// The words to show where a message's text goes as plain words: a quote,
+    /// a notification, a search result. Whoever signed the message may have
+    /// written something else in its text. People and roles are `<@...>`
+    /// tokens as in any text, for who shows it to name; `channel` names one.
+    pub(crate) fn plain(&self, channel: impl Fn(&str) -> Option<String>) -> String {
+        self.spelt(|value| match value {
+            ArgumentValue::String(s) => crate::text::markup::plain_with(s, Default::default()),
+            ArgumentValue::Integer(n) => n.to_string(),
+            ArgumentValue::Boolean(b) => b.to_string(),
+            ArgumentValue::User(id) => format!("<@{id}>"),
+            ArgumentValue::Role(id) => format!("<@&{id}>"),
+            ArgumentValue::Channel(id) => channel(id).map_or_else(
+                || "unknown channel".into(),
+                |name| unmentioned(&name, '#', id),
+            ),
+        })
+    }
+
+    fn spelt(&self, shown: impl Fn(&ArgumentValue) -> String) -> String {
         let mut out = format!("/{}", self.name);
         for Argument { name, value } in &self.args {
-            let shown = match value {
-                ArgumentValue::String(s) => s.clone(),
-                ArgumentValue::Integer(n) => n.to_string(),
-                ArgumentValue::Boolean(b) => b.to_string(),
-                ArgumentValue::User(id) => view
-                    .name_of(*id)
-                    .map_or_else(|| id.to_string(), |name| unmentioned(name, '@', *id)),
-                ArgumentValue::Channel(id) => (view.channels.iter())
-                    .find_map(|row| match row {
-                        Row::Text { id: i, name, .. } | Row::Voice { id: i, name, .. } => {
-                            (i == id).then(|| unmentioned(name, '#', id))
-                        }
-                        Row::Category { .. } => None,
-                    })
-                    .unwrap_or_else(|| id.clone()),
-                ArgumentValue::Role(id) => (view.community.role(id))
-                    .map_or_else(|| id.clone(), |role| unmentioned(&role.name, '@', id)),
-            };
-            out.push_str(&format!(" {name}:{shown}"));
+            out.push_str(&format!(" {name}:{}", shown(value)));
         }
         out
     }

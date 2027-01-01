@@ -582,9 +582,12 @@ pub struct View {
 }
 
 pub(crate) fn members(value: &serde_json::Value) -> Result<std::sync::Arc<Vec<Member>>, Error> {
-    let list = Vec::<Member>::deserialize(value).map_err(|_| Error::Invalid)?;
+    let mut list = Vec::<Member>::deserialize(value).map_err(|_| Error::Invalid)?;
     let mut ids = std::collections::HashSet::new();
-    for member in &list {
+    for member in &mut list {
+        if crate::bot::is_id(member.id) {
+            member.kind = crate::text::AuthorKind::Bot;
+        }
         if !(1..=9_007_199_254_740_991).contains(&member.id)
             || !ids.insert(member.id)
             || member.devices == 0
@@ -1204,6 +1207,15 @@ impl Connected {
     }
 }
 
+/// Why a `closing` event ends the session.
+pub(crate) fn closing(event: &serde_json::Value) -> Error {
+    match event["kind"].as_str() {
+        Some("bot_deleted") => Error::BotDeleted,
+        Some("bot_token") => Error::BotTokenOver,
+        _ => Error::Closing(crate::community::display(&event["reason"], 300)),
+    }
+}
+
 pub(crate) fn apply_event(
     hello: &mut serde_json::Value,
     mut event: serde_json::Value,
@@ -1334,8 +1346,8 @@ mod tests {
 
     #[test]
     fn a_bot_is_a_member_with_its_kind() {
-        let member = |more: Value| {
-            let mut m = json!({"id":1u64 << 52,"username":"Dice","devices":1,"muted":false,
+        let member = |id: u64, more: Value| {
+            let mut m = json!({"id":id,"username":"Dice","devices":1,"muted":false,
                 "deafened":false,"serverMuted":false,"away":false,"admin":false});
             if !more.is_null() {
                 m["kind"] = more;
@@ -1343,9 +1355,11 @@ mod tests {
             members(&json!([m])).unwrap()[0].kind
         };
         use crate::text::AuthorKind::{Bot, Person};
-        assert_eq!(member(json!("bot")), Bot);
+        assert_eq!(member(7, json!("bot")), Bot);
+        // No person has such a number, whatever the server says.
+        assert_eq!(member(1 << 52, Value::Null), Bot);
         for other in [Value::Null, json!("robot"), json!(5)] {
-            assert_eq!(member(other), Person);
+            assert_eq!(member(7, other), Person);
         }
         let mut hello = json!({});
         let event = json!({"event":"commands","bots":[]});

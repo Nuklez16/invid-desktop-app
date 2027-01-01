@@ -869,6 +869,7 @@ mod tests {
             listed: devices.keys().cloned().collect(),
             pinned: devices.clone(),
             devices,
+            seen: Default::default(),
         };
         let secrets = ["news", "plain", "th_talk", "talk"]
             .iter()

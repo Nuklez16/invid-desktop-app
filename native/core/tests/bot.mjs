@@ -27,8 +27,9 @@ async function flags(server, which) {
 
 await run({ program, probe, permission: "server.manage", texts: ["news", "talk"], whole: true, steps: [
   ["Made", "Someone with server.manage made a bot and was told its token"],
+  ["Let everyone write fast", async server => server.set("spamMessages", 500)],
   ["Signed in", "The bot signed in with its token on a device of its own; a wrong token was refused"],
-  ["Talked", "Messages went both ways, in channels the bot had not opened"],
+  ["Talked", "Messages went both ways through the live group, in channels the bot had not opened"],
   ["No voice", "Voice was refused to the bot"],
   ["Commanded", "The bot's command arrived with its typed arguments, verified, and was answered"],
   ["Look-alikes", "The same words by hand, and an edit, asked nothing"],

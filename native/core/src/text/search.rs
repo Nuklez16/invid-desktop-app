@@ -3,7 +3,7 @@
 //! thread the person can view, opens each message here and matches it
 //! locally, newest first as results come. Opened text stays in memory only.
 use super::{Content, Fail, Result, Shared, Threads, page};
-use crate::mentions::Mentions;
+use crate::{command::ArgumentValue, mentions::Mentions};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
 
@@ -506,6 +506,31 @@ struct Source {
     done: bool,
 }
 
+/// What a message says, to look for mentions in (None when it can't be read),
+/// and as it is searched and shown. A command says what its record says.
+pub(super) fn said(line: &super::Message, scope: &Scope) -> (Option<String>, String) {
+    let raw = match (&line.content, &line.command) {
+        // Only text can mention someone in a command.
+        (Content::Text { .. }, Some(command)) => {
+            let texts = command.args.iter().filter_map(|a| match &a.value {
+                ArgumentValue::String(text) => Some(text.as_str()),
+                _ => None,
+            });
+            Some(texts.collect::<Vec<_>>().join("\n"))
+        }
+        (Content::Text { body, .. } | Content::Unencrypted(body), _) => Some(body.clone()),
+        _ => None,
+    };
+    let channel = |id: &str| {
+        let found = scope.channels.iter().find(|(i, _)| i == id);
+        found.map(|(_, name)| name.clone())
+    };
+    // Of a message with embeds alone, the first one's headline is all that is
+    // searched for now.
+    let plain = line.plain_naming(channel).unwrap_or_default();
+    (raw, named(&plain, &scope.users, &scope.roles))
+}
+
 impl Shared {
     fn search_live(&self, run: u64) -> bool {
         self.lock().search_run == run
@@ -657,18 +682,12 @@ impl Shared {
                     continue;
                 }
                 let (line, _) = self.render(&next.id, message, false);
-                let (raw, readable) = match &line.content {
-                    Content::Text { body, .. } => (body.clone(), true),
-                    Content::Unencrypted(body) => (body.clone(), true),
-                    _ => (String::new(), false),
-                };
-                // Of a message with embeds alone, the first one's headline is
-                // all that is searched for now.
-                let plain = line.plain().unwrap_or_default();
+                let (raw, body) = said(&line, scope);
+                let readable = raw.is_some();
                 let item = Item {
                     // What the chat shows: no markers, spoilers hidden,
                     // mentions as names.
-                    body: named(&plain, &scope.users, &scope.roles),
+                    body,
                     readable,
                     author: [
                         Some(&line.author),
@@ -693,7 +712,9 @@ impl Shared {
                     created_at: line.created_at,
                     pinned: line.pinned,
                     // A webhook mentions nobody, whatever its text says.
-                    mentioned: if readable && line.kind != super::AuthorKind::Webhook {
+                    mentioned: if let Some(raw) =
+                        raw.filter(|_| line.kind != super::AuthorKind::Webhook)
+                    {
                         let mut names = mentioned(&raw, &scope.users, &scope.roles);
                         names.extend(mentioned(&raw, &scope.accounts, &HashMap::new()));
                         names

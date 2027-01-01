@@ -685,36 +685,102 @@ impl NativeProfile {
             // The released server may send presence and quality before the
             // acknowledgement. Retain these in order for the session owner.
             let mut budget = 4 * 1024 * 1024usize;
-            // Up to 200 channel override records plus registration events.
-            while peer.initial_events.len() < 264 {
-                let bytes = Transport::read(&mut peer.transport.recv)
-                    .await
-                    .map_err(|_| Error::Registration)?;
-                budget = budget.checked_sub(bytes.len()).ok_or(Error::Invalid)?;
-                let value: Value = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
-                if value["re"] == 1 {
-                    if value["ok"] != true {
-                        // A bot has two devices at most, on machines that may
-                        // be long gone: someone has to take one away.
-                        if value["error"] == "full" && crate::bot::is_id(user) {
-                            let message = crate::community::display(&value["message"], 300);
-                            return Err(Error::TooManyDevices(message));
-                        }
-                        return Err(Error::Registration);
-                    }
-                    return Ok(peer);
+            loop {
+                let bytes = Transport::read(&mut peer.transport.recv).await.ok();
+                if registered(user, &mut budget, &mut peer.initial_events, bytes)? {
+                    return Ok::<_, Error>(());
                 }
-                if !value["event"]
-                    .as_str()
-                    .is_some_and(|e| !e.starts_with("native."))
-                {
-                    return Err(Error::Invalid);
-                }
-                peer.initial_events.push(value);
             }
-            Err(Error::Registration)
         })
         .await
-        .map_err(|_| Error::Timeout)?
+        .map_err(|_| Error::Timeout)??;
+        Ok(peer)
+    }
+}
+/// Takes a record that comes after `device.register`: true for the server's
+/// yes, false for an event, which is kept. `bytes` is None once the
+/// connection is lost, as when a server stops, or has no room for the answer.
+fn registered(
+    user: u64,
+    budget: &mut usize,
+    events: &mut Vec<Value>,
+    bytes: Option<Vec<u8>>,
+) -> Result<bool, Error> {
+    let bytes = bytes.ok_or(Error::Transport)?;
+    *budget = budget.checked_sub(bytes.len()).ok_or(Error::Invalid)?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+    if value["re"] == 1 {
+        if value["ok"] == true {
+            return Ok(true);
+        }
+        let message = || crate::community::display(&value["message"], 300);
+        return Err(match value["error"].as_str() {
+            Some("busy" | "unavailable") => Error::Unavailable,
+            Some("bad_token") => Error::BadToken,
+            // A bot has two devices at most, on machines that may be long
+            // gone: someone has to take one away.
+            Some("full") if crate::bot::is_id(user) => Error::TooManyDevices(message()),
+            Some("too_many_devices") => Error::TooManyDevices(message()),
+            _ => Error::Registration,
+        });
+    }
+    match value["event"].as_str() {
+        Some("closing") => return Err(crate::session::closing(&value)),
+        Some(name) if !name.starts_with("native.") => events.push(value),
+        _ => return Err(Error::Invalid),
+    }
+    // Up to 200 channel override records plus registration events.
+    match events.len() < 264 {
+        true => Ok(false),
+        false => Err(Error::Registration),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What registering gives after these records, and then nothing more.
+    fn after(user: u64, records: &[Value]) -> (Result<(), Error>, usize) {
+        let mut left = records.iter();
+        let (mut budget, mut events) = (1 << 20, Vec::new());
+        let result = loop {
+            let next = left.next().map(|r| serde_json::to_vec(r).unwrap());
+            match registered(user, &mut budget, &mut events, next) {
+                Ok(false) => {}
+                done => break done.map(drop),
+            }
+        };
+        (result, events.len())
+    }
+
+    #[test]
+    fn a_server_that_stops_while_a_device_registers_is_tried_again() {
+        let bot = 1 << 52;
+        let presence = json!({"event":"presence","members":[]});
+        let ok = json!({"re":1,"ok":true});
+        assert_eq!(after(bot, &[presence.clone(), ok]), (Ok(()), 1));
+        let refused = |code: &str| json!({"re":1,"ok":false,"error":code,"message":"Why."});
+        let closing = |kind: &str| json!({"event":"closing","kind":kind,"reason":"Bye."});
+        let many = Error::TooManyDevices("Why.".into());
+        for (record, error, again) in [
+            // The connection is lost.
+            (presence.clone(), Error::Transport, true),
+            (refused("busy"), Error::Unavailable, true),
+            (refused("unavailable"), Error::Unavailable, true),
+            (closing("restart"), Error::Closing("Bye.".into()), true),
+            (closing("bot_token"), Error::BotTokenOver, false),
+            (closing("bot_deleted"), Error::BotDeleted, false),
+            (refused("bad_token"), Error::BadToken, false),
+            (refused("full"), many.clone(), false),
+            (refused("too_many_devices"), many, false),
+            (refused("invalid"), Error::Registration, false),
+        ] {
+            let (result, _) = after(bot, &[presence.clone(), record.clone()]);
+            assert_eq!(result, Err(error.clone()), "{record}");
+            assert_eq!(error.retryable(), again, "{record}");
+        }
+        let native = json!({"event":"native.joined"});
+        assert_eq!(after(bot, &[native]).0, Err(Error::Invalid));
     }
 }

@@ -2,7 +2,7 @@
 //! is approved only when every member's signing key is one pinned here.
 use crate::{device::Bundle, migration::NativeProfile, session::Error, text::webhook};
 use aws_lc_rs::digest;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -26,6 +26,22 @@ pub(crate) struct Pins {
     directory: HashMap<String, Bundle>,
     /// The webhook device as first seen here, by the server's id.
     webhooks: HashMap<String, Bundle>,
+    /// This is a bot's session. It acts on what people sign with nobody
+    /// watching, so it keeps when each device came, and never takes other
+    /// keys for one it knows.
+    bot: bool,
+    seen: HashMap<String, Seen>,
+    /// Devices whose changed keys were refused, each told once.
+    refused: HashSet<String>,
+}
+
+/// When a bot first saw a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Seen {
+    /// In ms since the epoch, by this computer's clock.
+    pub(crate) at: u64,
+    /// Its person had another device here by then.
+    pub(crate) added: bool,
 }
 
 /// The server's webhook device, as it stands against the one pinned here.
@@ -49,6 +65,8 @@ pub(crate) struct Change {
     pub writes: Vec<(String, Value)>,
     /// Other people whose devices changed since they were first pinned.
     pub changed: Vec<u64>,
+    /// Devices, with their person, whose other keys a bot now refuses.
+    pub refused: Vec<(u64, String)>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -110,6 +128,7 @@ impl Pins {
         let mut pinned = HashMap::new();
         let mut codes = HashMap::new();
         let mut webhooks = HashMap::new();
+        let mut seen = HashMap::new();
         for (slot, value) in profile.pin_slots(&prefix)? {
             let rest = &slot[prefix.len()..];
             if rest == format!("{me}\0verified") {
@@ -117,6 +136,8 @@ impl Pins {
                 for (user, code) in saved {
                     codes.insert(user.parse().map_err(|_| invalid())?, code);
                 }
+            } else if rest == format!("{me}\0seen") {
+                seen = HashMap::deserialize(value).map_err(|_| invalid())?;
             } else if let Some(id) = rest.strip_prefix(WEBHOOK_SLOT) {
                 let bundle = Bundle::deserialize(value).map_err(|_| invalid())?;
                 webhooks.insert(id.to_owned(), bundle);
@@ -127,6 +148,7 @@ impl Pins {
         }
         Ok(Self {
             webhooks,
+            seen,
             ..Self::new(server, me, own, pinned, codes)
         })
     }
@@ -149,12 +171,16 @@ impl Pins {
             codes,
             devices,
             webhooks: HashMap::new(),
+            bot: crate::bot::is_id(me),
+            seen: HashMap::new(),
+            refused: HashSet::new(),
         }
     }
 
     /// Take the server's device list. A device seen for the first time is
     /// pinned, and a known device with different keys is pinned again with
-    /// them; either is reported as a change of that person's keys.
+    /// them; either is reported as a change of that person's keys. A bot
+    /// refuses the second: the device then counts as not listed.
     pub(crate) fn set(&mut self, list: &Value) -> Result<Change, Error> {
         let Some(list) = list.as_array() else {
             return Ok(Change::default());
@@ -176,11 +202,29 @@ impl Pins {
         self.apply(directory)
     }
 
-    fn apply(&mut self, directory: HashMap<String, Bundle>) -> Result<Change, Error> {
+    fn apply(&mut self, mut directory: HashMap<String, Bundle>) -> Result<Change, Error> {
+        let mut change = Change::default();
+        if self.bot {
+            let known: HashMap<&str, &Bundle> = (self.pinned.values().flatten())
+                .map(|p| (p.device_id.as_str(), p))
+                .collect();
+            directory.retain(|id, bundle| {
+                // An honest server never lets a device's keys or owner change.
+                let kept = (known.get(id.as_str()))
+                    .is_none_or(|pin| pin.user_id == bundle.user_id && same(pin, bundle));
+                if !kept && self.refused.insert(id.clone()) {
+                    change.refused.push((bundle.user_id, id.clone()));
+                }
+                kept
+            });
+            // Its own is never the server's to say.
+            directory.insert(self.own.device_id.clone(), self.own.clone());
+        }
+        let now = crate::text::now_ms();
         let of = |user: u64| -> Vec<&Bundle> {
             directory.values().filter(|b| b.user_id == user).collect()
         };
-        let mut change = Change::default();
+        let mut noted = false;
         let users: HashSet<u64> = directory.values().map(|b| b.user_id).collect();
         for user in users {
             let pins = self.pinned.entry(user).or_default();
@@ -191,6 +235,14 @@ impl Pins {
                     None => {
                         pins.push(bundle.clone());
                         moved = true;
+                        if self.bot {
+                            let at = Seen {
+                                at: now,
+                                added: !first,
+                            };
+                            self.seen.insert(bundle.device_id.clone(), at);
+                            noted = true;
+                        }
                     }
                     // New keys for a known device are trusted as they come:
                     // people aren't asked to compare security codes.
@@ -210,6 +262,11 @@ impl Pins {
             if !first && moved && user != self.me {
                 change.changed.push(user);
             }
+        }
+        if noted {
+            let value = serde_json::to_value(&self.seen).map_err(|_| Error::Invalid)?;
+            let slot = format!("{}\0{}\0seen", self.server, self.me);
+            change.writes.push((slot, value));
         }
         change.changed.sort_unstable();
         self.listed = directory.keys().cloned().collect();
@@ -355,6 +412,7 @@ impl Pins {
             listed: self.listed.clone(),
             devices: self.devices.clone(),
             pinned,
+            seen: self.seen.clone(),
         }
     }
 }
@@ -369,6 +427,8 @@ pub(crate) struct Trust {
     /// The last pinned bundle of every device seen here, listed now or
     /// not: what an archived message's signature is checked against.
     pub(crate) pinned: HashMap<String, Bundle>,
+    /// When a bot first saw each device. Empty in a person's app.
+    pub(crate) seen: HashMap<String, Seen>,
 }
 
 impl Trust {
@@ -496,6 +556,52 @@ mod tests {
             Verdict::Waiting
         );
         assert!(pins.set(&json!([eve, eve])).is_err());
+    }
+
+    #[test]
+    fn a_bot_refuses_other_keys_and_keeps_when_a_device_came() {
+        const BOT: u64 = 1 << 52;
+        let (me, sam, eve) = (device(BOT, 1), device(2, 2), device(3, 3));
+        let mut pins = Pins::new("host:1", BOT, me.clone(), HashMap::new(), HashMap::new());
+        let change = pins.set(&json!([me, sam])).unwrap();
+        assert_eq!(change.refused, []);
+        let slot = format!("host:1\0{BOT}\0seen");
+        assert!(change.writes.iter().any(|(s, _)| *s == slot));
+        let first = pins.trust().seen[&sam.device_id];
+        assert!(!first.added && first.at.abs_diff(crate::text::now_ms()) < 60_000);
+
+        // Other keys for Sam's device, or the same device as Eve's.
+        let mut swapped = device(2, 2);
+        swapped.device_id = sam.device_id.clone();
+        let mut taken = device(3, 2);
+        taken.device_id = sam.device_id.clone();
+        for other in [resign(swapped), resign(taken)] {
+            let user = other.user_id;
+            pins.refused.clear();
+            let change = pins.set(&json!([me, other])).unwrap();
+            assert_eq!(change.refused, [(user, sam.device_id.clone())]);
+            assert!(change.changed.is_empty() && change.writes.is_empty());
+            let trust = pins.trust();
+            // What Sam signed before is still Sam's; nothing new is taken.
+            assert_eq!(trust.pinned[&sam.device_id].ed25519, sam.ed25519);
+            assert!(!trust.devices.contains_key(&sam.device_id));
+            assert_ne!(
+                pins.approves(&json!([seat(&me), seat(&other)])),
+                Verdict::Approved
+            );
+            // Told once.
+            let again = pins.set(&json!([me, other])).unwrap();
+            assert_eq!(again.refused, []);
+        }
+        // The right keys again, and a second device.
+        let second = device(2, 4);
+        let change = pins.set(&json!([me, sam, second, eve])).unwrap();
+        assert_eq!(change.changed, [2]);
+        let trust = pins.trust();
+        assert!(trust.devices.contains_key(&sam.device_id));
+        assert_eq!(trust.seen[&sam.device_id], first);
+        assert!(trust.seen[&second.device_id].added);
+        assert!(!trust.seen[&eve.device_id].added);
     }
 
     fn resign(bundle: Bundle) -> Bundle {

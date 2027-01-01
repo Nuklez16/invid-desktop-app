@@ -15,7 +15,7 @@ use invid_core::{
     voice::Command,
 };
 use kit::{Bot, Fixture, Peer, member, please};
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 async fn person(fixture: &Fixture, index: usize) -> Result<Peer, Error> {
     #[cfg(feature = "desktop")]
@@ -75,6 +75,9 @@ async fn tell(peer: &mut Peer, bot: &mut Bot, post: Post) -> Result<Incoming, Er
     let told = bot.told().await;
     assert_eq!((told.id, told.author_id), (id, peer.me));
     assert_eq!((&told.channel, &told.body), (&channel, &body));
+    // Opened in the MLS group, not only from the archive beside it.
+    assert!(told.live, "it came from the archive alone");
+    assert!(told.device_first_seen.is_some() && !told.device_is_new(DAY));
     Ok(told)
 }
 
@@ -90,6 +93,9 @@ async fn answer(bot: &mut Bot, peer: &mut Peer, post: Post) -> Result<Message, E
     assert_eq!((m.kind, m.author.as_str()), (AuthorKind::Bot, "Dice"));
     Ok(m)
 }
+
+/// Longer than this check takes.
+const DAY: Duration = Duration::from_secs(86_400);
 
 fn roll() -> SlashCommand {
     let option = |name: &str, kind, required| CommandOption {
@@ -191,6 +197,8 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     let id = made.bot.id;
     assert_eq!(made.bot.token_by.id, maker.me);
     println!("Made");
+    // This goes faster than people write.
+    please("Let everyone write fast").await;
 
     let folder = tempfile::tempdir().expect("a folder");
     let wrong = Token::new(&"A".repeat(43)).unwrap();
@@ -219,9 +227,11 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     println!("Signed in");
 
     // It opened no channel, and is told what is said in each.
+    let mut known = None;
     for (n, channel) in [(2, news), (3, talk)] {
         let told = tell(&mut admin, &mut bot, post(n, channel, "hello bot")).await?;
         assert_eq!((told.kind, told.mentioned), (AuthorKind::Person, false));
+        known = told.device_first_seen;
     }
     let mention = format!("<@{id}> are you there?");
     assert!(
@@ -229,9 +239,25 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
             .await?
             .mentioned
     );
+    // What it says goes through the live group too: another bot tells.
+    let request = Request::CreateBot {
+        number: 9,
+        name: "Ears".into(),
+    };
+    let ears = token(&mut maker, 9, request).await?;
+    let its = tempfile::tempdir().expect("a folder");
+    let mut listening = Bot::sign_in(&fixture, its.path(), &ears.token).await?;
+    listening.until("both", |v| v.online(id)).await?;
     let said = "see [the rules](https://example.com/rules)";
     let m = answer(&mut bot, &mut admin, post(1, news, said)).await?;
     assert!(m.kind.markup().masked_links);
+    let heard = listening.told().await;
+    assert_eq!((heard.id, heard.author_id), (m.id, id));
+    assert_eq!((heard.kind, heard.live), (AuthorKind::Bot, true));
+    listening.quit().await?;
+    // It isn't deleted: that makes new text keys, and a message sent just
+    // then is refused.
+    assert_eq!(bot.missed.counts().total(), 0);
     println!("Talked");
 
     bot.feed
@@ -271,8 +297,12 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     let invocation = asked(id, &maker, talk, &fixture.role);
     let command = Command::Invoke(post(6, news, "ignored"), invocation.clone());
     admin.feed.voice(command);
+    admin
+        .until("the sent command", 60, |v| sent(v, 6).is_some())
+        .await?;
     let told = bot.told().await;
     assert_eq!(told.command, Some(invocation.clone()));
+    assert!(told.live);
     assert!(told.body.starts_with("/roll sides:20"), "{}", told.body);
     let ask = told.id;
     admin
@@ -291,7 +321,7 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     // The same words, written by hand.
     let told = tell(&mut admin, &mut bot, post(7, news, &told.body)).await?;
     assert_eq!(told.command, None);
-    // An edit asks nothing again, and what was asked stays.
+    // An edit asks nothing again, and is only words from then on.
     admin.feed.voice(Command::WriteText(
         news.clone(),
         "/roll sides:2".into(),
@@ -302,13 +332,25 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
             (v.text.messages.iter()).any(|m| m.id == ask && says(m, "/roll sides:2"))
         })
         .await?;
-    let kept = (admin.view.text.messages.iter()).find(|m| m.id == ask);
-    assert_eq!(kept.unwrap().command, Some(invocation.clone()));
+    let edited = (admin.view.text.messages.iter()).find(|m| m.id == ask);
+    assert_eq!(edited.unwrap().command, None);
     // Whatever the bot is told next is this, so not the edit.
     tell(&mut admin, &mut bot, post(8, news, "next")).await?;
-    let second = Command::Invoke(post(9, news, ""), invocation.clone());
-    admin.feed.voice(second);
-    let changed = bot.told().await.id;
+    let mut next = 20..;
+    let mut ask_again = async || {
+        let nonce = next.next().unwrap();
+        let command = Command::Invoke(post(nonce, news, ""), invocation.clone());
+        admin.feed.voice(command);
+        // Refused, it would never come.
+        (admin
+            .until("the command", 30, |v| sent(v, nonce).is_some())
+            .await)
+            .expect("sent");
+        let told = bot.told().await;
+        assert_eq!(told.command, Some(invocation.clone()));
+        told.id
+    };
+    let (kept, changed) = (ask_again().await, ask_again().await);
     println!("Look-alikes");
 
     please(&format!("Change the flags {} {changed}", told.id)).await;
@@ -323,7 +365,9 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
         let m = (maker.view.text.messages.iter()).find(|m| m.id == id);
         m.expect("a message").command.clone()
     };
-    assert_eq!(command(ask), Some(invocation.clone()));
+    assert_eq!(command(kept), Some(invocation.clone()));
+    // The server kept its mark on the one that was edited.
+    assert_eq!(command(ask), None);
     // Marked by the server alone, and as another command than was signed.
     assert_eq!((command(told.id), command(changed)), (None, None));
     // The bot is told nothing twice, and what is said now.
@@ -354,7 +398,9 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     let mut bot = Bot::sign_in(&fixture, folder.path(), &made.token).await?;
     let bots = listed(&mut admin, |l| l[0].devices.iter().any(|d| d.connected)).await?;
     assert_eq!((bots[0].devices.len(), bots[0].token_by.id), (1, admin.me));
-    tell(&mut admin, &mut bot, post(11, news, "welcome back")).await?;
+    let told = tell(&mut admin, &mut bot, post(11, news, "welcome back")).await?;
+    // It remembers since when it knows the Admin's device.
+    assert_eq!(told.device_first_seen, known);
     let made = token(&mut admin, 3, renew(3, id)).await?;
     assert_eq!(bot.ended().await, Error::BotTokenOver);
     bot.quit().await?;

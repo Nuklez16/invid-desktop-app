@@ -7,10 +7,10 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use invid_core::{
     bot::Token,
     community::{Outcome, Request},
-    discovery::Discovery,
+    discovery::{BotSession, Discovery},
     migration::NativeProfile,
     session::{Error, Feed, Member, Update, View},
-    text::Incoming,
+    text::{Incoming, Missed},
     vault::KeyStore,
     voice::Command,
 };
@@ -201,6 +201,7 @@ pub struct Bot {
     pub feed: Feed,
     pub view: View,
     pub messages: tokio::sync::mpsc::Receiver<Incoming>,
+    pub missed: Missed,
     /// Where a check fails, it is left for the end of the process: dropping
     /// it there would panic in place of the reason.
     discovery: std::mem::ManuallyDrop<Discovery>,
@@ -213,7 +214,12 @@ impl Bot {
         let discovery = profile.discovery().expect("discovery");
         drop(profile);
         let address = format!("127.0.0.1:{}", fixture.port);
-        let (mut feed, messages) = discovery.open_bot(address, token.clone());
+        let BotSession {
+            mut feed,
+            messages,
+            missed,
+            ..
+        } = discovery.open_bot_session(address, token.clone());
         let view = tokio::time::timeout(Duration::from_secs(40), async {
             loop {
                 match feed.next().await {
@@ -229,6 +235,7 @@ impl Bot {
                 feed,
                 view,
                 messages,
+                missed,
                 discovery: std::mem::ManuallyDrop::new(discovery),
             }),
             Err(error) => {
@@ -253,7 +260,10 @@ impl Bot {
     /// The next message it is told of.
     pub async fn told(&mut self) -> Incoming {
         let next = tokio::time::timeout(Duration::from_secs(60), self.messages.recv());
-        next.await.expect("a message in time").expect("a message")
+        match next.await {
+            Ok(message) => message.expect("a message"),
+            Err(_) => panic!("nothing was told: {:?}", self.missed.counts()),
+        }
     }
 
     /// How the feed ended by itself, which has to be soon.

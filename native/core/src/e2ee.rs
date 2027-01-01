@@ -648,9 +648,10 @@ pub(crate) enum Source<'a> {
 }
 
 /// An edit keeps the original UID and the sealed attachment descriptors.
-/// A preview goes in signed, trimmed to fit the archive's limit. A new
-/// message may ask a bot for something; an edit keeps what the message asked
-/// for, as it was, and never asks for anything else.
+/// A preview goes in signed, trimmed to fit the archive's limit. Only a new
+/// message may ask a bot for something. An edit drops what the message asked
+/// for: nothing signed says that it is an edit, so a server could serve it as
+/// a new message, and have an old command followed again.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_draft(
     keys: &dyn DeviceKeys,
@@ -676,11 +677,7 @@ pub(crate) fn write_draft(
         .transpose()
         .map_err(|_| Invalid)?;
     let (uid, descriptors, command) = match source {
-        Source::Edit(old) if old.signed => (
-            old.uid.clone(),
-            old.descriptors.as_str(),
-            old.command.as_ref(),
-        ),
+        Source::Edit(old) if old.signed => (old.uid.clone(), old.descriptors.as_str(), None),
         Source::Edit(_) => return Err(Invalid),
         Source::Fresh(files) => (B64.encode(random::<UID_BYTES>()?), files, command),
     };
@@ -874,9 +871,8 @@ pub(crate) fn open(
         (Some(bundle), Some(sig), Some(raw), Some(command_sig)) if signed => {
             let input = command_input((channel, sealed.epoch, author), &m.uid, sig, raw);
             verify(bundle, &input, command_sig)
-                .then(|| serde_json::from_str::<Invocation>(raw.get()).ok())
+                .then(|| Invocation::read(raw.get()))
                 .flatten()
-                .filter(|c| c.check().is_ok())
         }
         _ => None,
     };
@@ -1035,6 +1031,7 @@ pub(crate) mod tests {
     use serde_json::Value;
 
     /// Raw device keys, standing in for the protected identity in tests.
+    #[derive(Clone)]
     pub(crate) struct Raw {
         pub(crate) device: String,
         pub(crate) ed25519: [u8; 32],
@@ -1623,6 +1620,54 @@ pub(crate) mod tests {
         assert!(moved.signed && moved.command.is_none());
         // From a device nobody pinned here.
         assert_eq!(open_plain(&d.plaintext, None).command, None);
+        // Signed by the sender, but not written as the format says.
+        let signed = |text: &str| {
+            let mut v = plain.clone();
+            v["command"] = serde_json::Value::Null;
+            let raw = RawValue::from_string(text.to_owned()).unwrap();
+            let words = |name: &str| v[name].as_str().unwrap();
+            let input = command_input(("ch_1", 1, 1), words("uid"), words("sig"), &raw);
+            let sig = alice.sign(&input).unwrap();
+            v["commandSig"] = sig.into();
+            // `Value` would lose what this is about.
+            let whole = v.to_string();
+            let whole = whole.replace("\"command\":null", &format!("\"command\":{text}"));
+            open_plain(whole.as_bytes(), Some(&alice_bundle)).command
+        };
+        let bot = 1u64 << 52;
+        let of = |args: &str| format!(r#"{{"bot":{bot},"name":"roll","args":[{args}]}}"#);
+        let arg = r#"{"name":"sides","type":"integer","value":20}"#;
+        assert_eq!(signed(&of(arg)).as_ref(), Some(&roll));
+        // In another order, and spaced out.
+        let odd = r#" { "value" : 20 , "type":"integer","name":"sides" } "#;
+        assert_eq!(signed(&of(odd)).as_ref(), Some(&roll));
+        for args in [
+            r#"["sides","integer",20]"#,
+            r#"{"name":"sides","type":"integer","value":20.0}"#,
+            r#"{"name":"sides","type":"integer","value":2e1}"#,
+            r#"{"name":"sides","type":"integer","value":-0}"#,
+            r#"{"name":"sides","type":"integer","value":"20"}"#,
+            r#"{"name":"sides","type":"integer","value":6,"value":20}"#,
+            r#"{"name":"sides","type":"string","type":"integer","value":20}"#,
+            r#"{"name":"why","name":"sides","type":"integer","value":20}"#,
+            r#"{"name":"sides","type":"integer","value":20,"unit":"mm"}"#,
+            r#"{"name":"sides","type":"integer"}"#,
+            r#"{"name":"sides","type":"number","value":20}"#,
+            r#"{"name":"sides","type":{"integer":null},"value":20}"#,
+        ] {
+            assert_eq!(signed(&of(args)), None, "{args}");
+        }
+        for text in [
+            format!(r#"[{bot},"roll",[{arg}]]"#),
+            format!(r#"{{"bot":{bot}.0,"name":"roll","args":[]}}"#),
+            format!(r#"{{"bot":7,"bot":{bot},"name":"roll","args":[]}}"#),
+            format!(r#"{{"bot":{bot},"name":"roll","args":[],"args":[{arg}]}}"#),
+            format!(r#"{{"bot":{bot},"name":"roll","args":[{arg}],"dry":true}}"#),
+            format!(r#"{{"bot":{bot},"name":"roll"}}"#),
+            "null".into(),
+        ] {
+            assert_eq!(signed(&text), None, "{text}");
+        }
         // Signed, but past the limits.
         let mut wide = roll.clone();
         wide.args = vec![wide.args[0].clone(); 2];
@@ -1638,10 +1683,11 @@ pub(crate) mod tests {
             })
             .collect();
         assert!(write("/roll", Source::Fresh("[]"), Some(&long)).is_err());
-        // An edit keeps what was asked, whatever it is given.
+        // An edit asks for nothing, whatever it is given: nothing in it says
+        // that it is one, so it could be served as a new message.
         let again = write("/roll it", Source::Edit(&first), Some(&ask("ban"))).unwrap();
         let again = open_plain(&again.plaintext, Some(&alice_bundle));
-        assert_eq!((again.uid, again.command), (first.uid.clone(), Some(roll)));
+        assert_eq!((again.uid, again.command), (first.uid.clone(), None));
         let words = open_plain(&other.plaintext, Some(&alice_bundle));
         let still = write("/ban", Source::Edit(&words), Some(&ask("ban"))).unwrap();
         assert_eq!(
