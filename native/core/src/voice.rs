@@ -108,12 +108,8 @@ pub enum Command {
         tokio::sync::oneshot::Sender<Result<crate::text::Media, String>>,
     ),
     ActText(String, u64, crate::text::Action),
-    /// See `Command::act`.
-    ActOn(
-        u64,
-        crate::text::Action,
-        tokio::sync::oneshot::Sender<Result<(), String>>,
-    ),
+    /// See `asked::ask`.
+    Asked(crate::asked::Asked),
     /// Post a poll in a text channel.
     Poll(String, crate::text::NewPoll),
     /// Ask something of Watch together in this device's voice channel.
@@ -211,16 +207,6 @@ impl Command {
     ) {
         let (reply, result) = tokio::sync::oneshot::channel();
         (Self::Media(channel, id, index, reply), result)
-    }
-
-    /// Delete, pin or react to a message, whichever channel is open. The
-    /// error is for the person; none comes when the connection ends first.
-    pub fn act(
-        id: u64,
-        action: crate::text::Action,
-    ) -> (Self, tokio::sync::oneshot::Receiver<Result<(), String>>) {
-        let (reply, result) = tokio::sync::oneshot::channel();
-        (Self::ActOn(id, action, reply), result)
     }
 
     /// Fetch a custom emoji or category picture over the session.
@@ -656,6 +642,8 @@ struct Session<'a> {
     declared: bool,
     /// Watch together requests waiting for an answer.
     together: std::collections::HashMap<u64, crate::watch::Op>,
+    /// Requests whose answer somebody waits for, by number.
+    answers: std::collections::HashMap<u64, Waiting>,
     /// Viewer lists that came while a join was being answered, applied
     /// once it is (the server may send them before its answer).
     early_viewers: Vec<(u64, Vec<u64>)>,
@@ -690,6 +678,37 @@ struct Session<'a> {
     counters: Option<(std::time::Instant, Value)>,
     /// What passed over the last ten seconds, by those counters.
     losses: crate::loss::Window,
+}
+
+/// Who waits for the answer to a request (`asked::Asked`).
+enum Waiting {
+    Moderation(crate::moderation::Action, crate::asked::Answer<()>),
+    Community(crate::asked::Answer<Value>),
+}
+
+impl Waiting {
+    /// Nobody may be there any more.
+    fn answer(self, reply: &Value) {
+        use crate::asked::Denied;
+        let ok = reply["ok"] == true;
+        match self {
+            Self::Moderation(action, to) => drop(to.send(match ok {
+                true => Ok(()),
+                false => Err(Denied::refused(
+                    reply,
+                    crate::moderation::refusal(
+                        reply["error"].as_str().unwrap_or(""),
+                        reply["retryAfter"].as_u64(),
+                        &action,
+                    ),
+                )),
+            })),
+            Self::Community(to) => drop(to.send(match ok {
+                true => Ok(reply.clone()),
+                false => Err(Denied::refused(reply, crate::community::refusal(reply))),
+            })),
+        }
+    }
 }
 
 impl Session<'_> {
@@ -1799,15 +1818,7 @@ impl Session<'_> {
                 }
                 return Ok(());
             }
-            Command::ActOn(id, action, answer) => {
-                match self.text.as_mut() {
-                    Some(text) => text.request(crate::text::Request::ActOn(id, action, answer)),
-                    None => {
-                        let _ = answer.send(Err("The connection was lost.".into()));
-                    }
-                }
-                return Ok(());
-            }
+            Command::Asked(asked) => return self.asked(asked),
             Command::SendVoice(channel, mode, voice) => {
                 if let Some(text) = self.text.as_mut()
                     && self.view.text.channel.as_ref() == Some(&channel)
@@ -1916,7 +1927,10 @@ impl Session<'_> {
                 }
                 return Ok(());
             }
-            Command::Moderate { user, action } => return self.moderate(user, action),
+            Command::Moderate { user, action } => {
+                self.moderate(user, action)?;
+                return self.publish();
+            }
             Command::Community(crate::community::Request::SecurityCode(user)) => {
                 self.security(Some(user));
             }
@@ -2095,7 +2109,12 @@ impl Session<'_> {
         }
     }
 
-    fn moderate(&mut self, user: u64, action: crate::moderation::Action) -> Result<(), Error> {
+    /// The number of the request, or None for one refused here.
+    fn moderate(
+        &mut self,
+        user: u64,
+        action: crate::moderation::Action,
+    ) -> Result<Option<u64>, Error> {
         use crate::e2ee::seal_poke;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2116,6 +2135,62 @@ impl Session<'_> {
         {
             let id = self.request(record)?;
             self.moderation.sent(id, name, action);
+            return Ok(Some(id));
+        }
+        Ok(None)
+    }
+
+    fn asked(&mut self, asked: crate::asked::Asked) -> Result<(), Error> {
+        use crate::asked::{Asked, Denied};
+        match asked {
+            Asked::Moderate {
+                user,
+                action,
+                answer,
+            } => {
+                let done = action.clone();
+                match self.moderate(user, action)? {
+                    Some(id) => {
+                        self.answers.insert(id, Waiting::Moderation(done, answer));
+                    }
+                    None => {
+                        let _ = answer.send(Err(self.moderation.denied(&self.view)));
+                    }
+                }
+            }
+            Asked::Community(request, answer) => {
+                let last = |view: &View| view.community.result.as_ref().map(|r| r.0);
+                let before = last(&self.view);
+                let prepared = self.community.prepare(&mut self.view.community, request);
+                match prepared {
+                    Some((record, pending)) => {
+                        let id = self.request(record)?;
+                        self.community.sent(id, pending);
+                        self.answers.insert(id, Waiting::Community(answer));
+                    }
+                    None => {
+                        let words = (self.view.community.result.as_ref())
+                            .filter(|_| last(&self.view) != before)
+                            .map_or("That can't be asked for.", |(_, o)| &o.message);
+                        let _ = answer.send(Err(words.into()));
+                    }
+                }
+            }
+            written => match self.text.as_mut() {
+                Some(text) => text.request(crate::text::Request::Asked(written)),
+                None => {
+                    let why = "Encrypted text is unavailable on this device.";
+                    let denied = Denied::not_yet(why);
+                    match written {
+                        Asked::Post(_, answer) => drop(answer.send(Err(denied))),
+                        Asked::Act(_, _, answer) | Asked::Edit { answer, .. } => {
+                            drop(answer.send(Err(denied)));
+                        }
+                        Asked::History { answer, .. } => drop(answer.send(Err(denied))),
+                        Asked::Moderate { .. } | Asked::Community(..) => {}
+                    }
+                }
+            },
         }
         self.publish()
     }
@@ -2632,6 +2707,9 @@ impl Session<'_> {
                     self.carry(acts)?;
                     return self.publish();
                 }
+            }
+            if let Some(waiting) = (event["re"].as_u64()).and_then(|id| self.answers.remove(&id)) {
+                waiting.answer(&event);
             }
             let names = |id| self.view.name_of(id).map(str::to_owned);
             match self.recorder.answered(&event, names) {
@@ -3360,6 +3438,7 @@ impl Connected {
             watch_requests: Default::default(),
             declared: false,
             together: Default::default(),
+            answers: Default::default(),
             early_viewers: Vec::new(),
             rejoin: self.rejoin.take().map(|channel| Rejoin {
                 channel,
@@ -3644,6 +3723,38 @@ mod tests {
             text: Default::default(),
             board: Default::default(),
             community,
+        }
+    }
+
+    #[test]
+    fn the_answer_to_a_request_has_the_servers_code() {
+        use crate::asked::Why;
+        let answer = |reply: Value| {
+            let (to, mut answered) = tokio::sync::oneshot::channel();
+            let kick = crate::moderation::Action::Kick(String::new());
+            Waiting::Moderation(kick, to).answer(&reply);
+            let moderated = answered.try_recv().unwrap();
+            let (to, mut answered) = tokio::sync::oneshot::channel();
+            Waiting::Community(to).answer(&reply);
+            let asked = answered.try_recv().unwrap().map(drop);
+            assert_eq!(
+                moderated.as_ref().map_err(|d| &d.why),
+                asked.as_ref().map_err(|d| &d.why)
+            );
+            moderated.map_err(|d| d.why)
+        };
+        assert_eq!(answer(json!({"re":1,"ok":true})), Ok(()));
+        for (code, kept, retry_after) in [
+            ("forbidden", "forbidden", None),
+            ("slow_down", "slow_down", Some(1500)),
+            ("Not a <code>", "", None),
+        ] {
+            let mut reply = json!({"re":1,"ok":false,"error":code,"message":"No."});
+            if let Some(ms) = retry_after {
+                reply["retryAfter"] = json!(ms);
+            }
+            let code = kept.to_owned();
+            assert_eq!(answer(reply), Err(Why::Refused { code, retry_after }));
         }
     }
 

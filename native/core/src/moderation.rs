@@ -17,6 +17,8 @@ use crate::{
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
+const FORBIDDEN: &str = "You don't have permission to do that.";
+const GONE: &str = "They are no longer connected.";
 /// Longest reason for a kick or ban, in characters (as the 1.0.0 prompt).
 pub const NOTE_MAX: usize = POKE_TEXT_MAX;
 pub const REASON_MAX: usize = 200;
@@ -267,7 +269,7 @@ impl Standing {
 pub fn refusal(code: &str, retry: Option<u64>, action: &Action) -> String {
     let wait = |ms: u64| ms.div_ceil(1000).max(1);
     match code {
-        "forbidden" => "You don't have permission to do that.".into(),
+        "forbidden" => FORBIDDEN.into(),
         "slow_down" => match retry {
             Some(ms) => format!("Wait {} s.", wait(ms)),
             None => "Wait a moment.".into(),
@@ -280,7 +282,7 @@ pub fn refusal(code: &str, retry: Option<u64>, action: &Action) -> String {
             Some(ms) => format!("You're timed out. Wait {} s.", wait(ms)),
             None => "You're timed out.".into(),
         },
-        "not_found" => "They are no longer connected.".into(),
+        "not_found" => GONE.into(),
         "too_large" => "That note is too long.".into(),
         "invalid" => match action {
             Action::Poke(_) => "You can't poke them.".into(),
@@ -345,7 +347,7 @@ impl Moderation {
             None
         };
         let Some(target) = view.members.iter().find(|m| m.id == user).cloned() else {
-            return refuse(self, view, "They are no longer connected.");
+            return refuse(self, view, GONE);
         };
         let here = view.voice.channel.clone();
         let allowed = view
@@ -364,7 +366,7 @@ impl Moderation {
             Action::Info => allowed.info,
         };
         if !permitted {
-            return refuse(self, view, "You don't have permission to do that.");
+            return refuse(self, view, FORBIDDEN);
         }
         let record = match &action {
             Action::Poke(note) => {
@@ -413,6 +415,17 @@ impl Moderation {
             Action::Info => json!({"op":"member.info","userId":user}),
         };
         Some((record, target.shown().to_owned(), action))
+    }
+
+    /// Why [`Self::prepare`] refused the last request.
+    pub(crate) fn denied(&self, view: &View) -> crate::asked::Denied {
+        use crate::asked::Denied;
+        match view.board.result.as_ref().map(|(_, outcome)| outcome) {
+            Some(Outcome::Refused(why)) if why == FORBIDDEN => Denied::as_server("forbidden", why),
+            Some(Outcome::Refused(why)) if why == GONE => Denied::as_server("not_found", why),
+            Some(Outcome::Refused(why)) => why.as_str().into(),
+            _ => "That can't be done.".into(),
+        }
     }
 
     pub(crate) fn sent(&mut self, id: u64, name: String, action: Action) {

@@ -194,6 +194,11 @@ pub struct Ban {
     pub created_at: u64,
 }
 
+/// Those in the server's reply to `Request::ListBans`.
+pub fn bans_in(reply: &Value) -> Vec<Ban> {
+    bans(&reply["bans"])
+}
+
 fn bans(value: &Value) -> Vec<Ban> {
     value
         .as_array()
@@ -922,7 +927,7 @@ pub(crate) fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-fn refusal(reply: &Value) -> String {
+pub(crate) fn refusal(reply: &Value) -> String {
     let message = display(&reply["message"], 300);
     if !message.trim().is_empty() {
         // How long to wait, when it says (ms).

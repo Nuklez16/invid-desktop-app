@@ -557,6 +557,138 @@ mod tests {
         );
     }
 
+    /// What was sent, by operation, each answered by `reply` if it does.
+    async fn serve(b: &mut Bench, reply: impl Fn(&Value) -> Option<Value>) -> Vec<Value> {
+        let mut asked = Vec::new();
+        // Longer than any wait for an answer.
+        let limit = Duration::from_secs(60);
+        loop {
+            let sent = tokio::select! {
+                Some(sent) = b._ends.0.recv() => sent,
+                Some(sent) = b._ends.1.recv() => sent,
+                _ = tokio::time::sleep(limit) => return asked,
+            };
+            let sent: Value = serde_json::from_str(&sent).unwrap();
+            if let Some(mut answer) = reply(&sent) {
+                answer["re"] = sent["id"].clone();
+                assert!(b.text.reply(&answer));
+            }
+            asked.push(sent);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_request_has_its_own_answer() {
+        use super::super::{Action, Request, Write};
+        use crate::asked::{Asked, Why};
+        let mut b = bench();
+        let act = |b: &mut Bench, id| {
+            let (to, answer) = tokio::sync::oneshot::channel();
+            b.text
+                .request(Request::Asked(Asked::Act(id, Action::Delete, to)));
+            answer
+        };
+        let (done, refused, silent) = (act(&mut b, 1), act(&mut b, 2), act(&mut b, 3));
+        serve(&mut b, |sent| match sent["messageId"].as_u64() {
+            Some(1) => Some(json!({"ok":true})),
+            Some(2) => {
+                Some(json!({"ok":false,"error":"slow_down","message":"x","retryAfter":1500}))
+            }
+            _ => None,
+        })
+        .await;
+        assert_eq!(done.await.unwrap(), Ok(()));
+        let why = refused.await.unwrap().unwrap_err().why;
+        let (code, retry_after) = ("slow_down".into(), Some(1500));
+        assert_eq!(why, Why::Refused { code, retry_after });
+        assert_eq!(silent.await.unwrap().unwrap_err().why, Why::Unknown);
+
+        // What was never sent may be asked again: here the channel's group.
+        let (to, posted) = tokio::sync::oneshot::channel();
+        b.hold().await;
+        let post = super::super::Post {
+            nonce: 1,
+            channel: "c".into(),
+            body: "hi".into(),
+            reply: None,
+            paths: Vec::new(),
+            voice: None,
+            preview: None,
+        };
+        b.text.request(Request::Asked(Asked::Post(post, to)));
+        let asked = serve(&mut b, |_| None).await;
+        assert!(asked.iter().all(|a| a["op"] != "text.send"));
+        assert_eq!(posted.await.unwrap().unwrap_err().why, Why::NotYet);
+        let none = b.text.shared.original("c", Write::New, None).unwrap();
+        assert!(none.is_none());
+        // Nobody reads what is sent any more.
+        b._ends = (mpsc::channel(1).1, mpsc::channel(1).1);
+        let lost = act(&mut b, 4).await.unwrap().unwrap_err();
+        assert_eq!(lost.why, Why::NotYet);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn history_is_read_whichever_channel_is_open() {
+        use super::super::Request;
+        use crate::asked::{Asked, Why};
+        let mut b = bench();
+        b.hold().await;
+        let first = b.seal(Source::Fresh("[]"), now_ms(), None);
+        let second = b.seal(Source::Fresh("[]"), now_ms(), None);
+        let all = [
+            message(4, &first, Value::Null),
+            message(5, &second, Value::Null),
+        ];
+        let read = |b: &mut Bench, before| {
+            let (answer, page) = tokio::sync::oneshot::channel();
+            b.text.request(Request::Asked(Asked::History {
+                channel: "c".into(),
+                before,
+                limit: 2,
+                answer,
+            }));
+            page
+        };
+        let (latest, older) = (read(&mut b, None), read(&mut b, Some(4)));
+        serve(&mut b, |sent| {
+            match (sent["op"].as_str(), &sent["before"]) {
+                (Some("text.history"), Value::Null) => {
+                    Some(json!({"ok":true,"messages":all,"hasBefore":true}))
+                }
+                (Some("text.history"), _) => {
+                    Some(json!({"ok":false,"error":"not_found","message":"No such channel."}))
+                }
+                _ => Some(json!({"ok":true,"latest":1,"epochs":[]})),
+            }
+        })
+        .await;
+        let page = latest.await.unwrap().unwrap();
+        assert!(page.more);
+        let shown: Vec<_> = page.messages.iter().map(|m| (m.id, m.plain())).collect();
+        let words = || Some("/roll sides:20".to_owned());
+        assert_eq!(shown, [(4, words()), (5, words())]);
+        // The later page that fails says so, and isn't an end.
+        let denied = older.await.unwrap().unwrap_err();
+        assert!(matches!(denied.why, Why::Refused { code, .. } if code == "not_found"));
+        assert!(b.text.shared.lock().open.is_none());
+
+        // Somebody else's message isn't changed.
+        let (answer, edited) = tokio::sync::oneshot::channel();
+        b.text.request(Request::Asked(Asked::Edit {
+            channel: "c".into(),
+            id: 5,
+            body: "other".into(),
+            answer,
+        }));
+        let asked = serve(&mut b, |_| {
+            Some(json!({"ok":true,"messages":all,"hasBefore":false}))
+        })
+        .await;
+        assert_eq!(asked[0]["before"], 6);
+        let denied = edited.await.unwrap().unwrap_err();
+        assert!(matches!(denied.why, Why::Refused { code, .. } if code == "forbidden"));
+    }
+
     #[tokio::test]
     async fn an_edit_or_a_changed_flag_shows_words() {
         let b = bench();
