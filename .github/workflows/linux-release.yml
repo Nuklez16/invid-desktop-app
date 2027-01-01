@@ -90,6 +90,7 @@ jobs:
             debian:12-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c \
             "/release/invid-bot_${version}_linux-x64" --version)
           test "$found" = "invid-bot $version"
+          docker run --rm --network none debian:12-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c cat /etc/debian_version | grep -q '^12\.'
       - name: Record unsigned candidate provenance
         run: python scripts/release/provenance.py create linux
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

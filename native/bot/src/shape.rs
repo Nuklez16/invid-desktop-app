@@ -66,8 +66,9 @@ pub fn asked(view: Option<&View>, m: &Incoming, c: &Invocation, known: &[SlashCo
         "device": m.device,
         "device_first_seen": m.device_first_seen,
         "device_added": m.device_added,
+        // Unknown counts as new: the careful answer for whoever acts on it.
         "device_new": (m.device_first_seen)
-            .is_some_and(|seen| now_ms().saturating_sub(seen) < NEW),
+            .is_none_or(|seen| now_ms().saturating_sub(seen) < NEW),
         "reply_to": m.reply_to,
     })
 }
@@ -364,7 +365,7 @@ pub mod tests {
             m.device_first_seen = seen;
             asked(None, &m, &c, &known)["device_new"].clone()
         };
-        assert_eq!(new(None), false);
+        assert_eq!(new(None), true);
         assert_eq!(new(Some(now_ms())), true);
         assert_eq!(new(Some(now_ms() - NEW)), false);
         let old = |args| asked(None, &said(None), &roll(args), &known)["outdated"].clone();

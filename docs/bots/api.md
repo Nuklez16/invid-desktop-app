@@ -261,7 +261,7 @@ It comes only when the person chose the command in their app, signed it, and the
 - `args` has only the options that were given. A `user` is a number, a `channel` or `role` its id as text, and it may not exist: look it up.
 - `outdated` is true when the command or its options aren't what the bot takes now, because the person's app had an older list. Don't rely on `args` then.
 - `created_at` is the server's time, `sent_at` the one the person's app signed.
-- Each command comes once. An edit never makes one: an edited command is plain text from then on and comes as a `MESSAGE_UPDATE`.
+- Each command comes once while `invid-bot` runs. It doesn't remember commands over a restart, so a server that isn't honest could send one again within its 5 minutes: for what can't be undone, keep the `id` of each message you acted on and refuse one you have seen. An edit never makes one: an edited command is plain text from then on and comes as a `MESSAGE_UPDATE`.
 - Anyone who may use commands can send it. If a command does something only some should do, check the author's roles.
 
 #### New devices
@@ -271,7 +271,7 @@ A command is signed by one of the person's devices. Which person a device belong
 - `device` is the device's id. Its keys can't change after the bot has seen it.
 - `device_first_seen` is when this bot first saw it, or null if that was before it kept the time.
 - `device_added` is true if the bot already knew another device of this person by then. It stays true.
-- `device_new` is true if `device_first_seen` is less than 24 hours ago.
+- `device_new` is true if `device_first_seen` is less than 24 hours ago, or isn't known.
 
 For what can't be undone, such as a ban, a deletion or a deployment, we recommend:
 
