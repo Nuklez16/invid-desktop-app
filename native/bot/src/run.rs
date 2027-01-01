@@ -224,8 +224,8 @@ fn why(error: &Error) -> End {
         Error::BotDeleted => end(Exit::Deleted, "The bot was deleted on the server."),
         Error::TooManyDevices(_) => end(
             Exit::Devices,
-            "The bot has two devices already. Remove one in Server settings, Integrations, Bots, or use the \
-             state folder of one of them.",
+            "The bot has two devices already. Remove one in Server settings, Integrations, \
+             Bots, or use the state folder of one of them.",
         ),
         Error::Discovery(failure) => distrusted(failure),
         Error::Identity => end(
