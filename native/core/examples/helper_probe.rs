@@ -55,7 +55,7 @@ async fn send(peer: &mut Peer, nonce: u64, command: Command) -> Result<u64, Erro
     peer.feed.voice(command);
     let sent = |v: &View| match v.text.sends.get(&nonce) {
         Some(Sending::Sent(id)) => Some(*id),
-        Some(Sending::Failed(why)) => panic!("not sent: {why}"),
+        Some(Sending::Failed(why)) => panic!("not sent: {}", why.message),
         _ => None,
     };
     peer.until("the sent message", 60, |v| sent(v).is_some())

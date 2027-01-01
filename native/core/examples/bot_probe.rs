@@ -55,7 +55,7 @@ fn post(nonce: u64, channel: &str, body: &str) -> Post {
 fn sent(view: &View, nonce: u64) -> Option<u64> {
     match view.text.sends.get(&nonce) {
         Some(Sending::Sent(id)) => Some(*id),
-        Some(Sending::Failed(why)) => panic!("not sent: {why}"),
+        Some(Sending::Failed(why)) => panic!("not sent: {}", why.message),
         _ => None,
     }
 }

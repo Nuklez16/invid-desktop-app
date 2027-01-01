@@ -1882,7 +1882,10 @@ mod tests {
     #[gpui::test]
     fn a_command_that_may_have_arrived_says_so_before_it_goes_again(cx: &mut TestAppContext) {
         use crate::outbox::Stage;
-        use invid_core::text::Sending;
+        use invid_core::{
+            asked::{Denied, Why},
+            text::Sending,
+        };
         let (chat, cx) = open(cx);
         let coin = |cx: &mut VisualTestContext| {
             cx.simulate_input("/coin");
@@ -1908,18 +1911,31 @@ mod tests {
             row(&chat, cx),
             Some((Stage::Failed(Some("Slow down.".into())), false))
         );
-        // Lost: the bot may have it.
-        let retry = cx.debug_bounds("pending-retry").expect("Retry");
-        cx.simulate_click(retry.center(), gpui::Modifiers::none());
-        cx.run_until_parked();
-        let nonce = invoked(&chat, cx)[1].0.nonce;
-        heard(&chat, nonce, Sending::Failed(pending::LOST.into()), cx);
+        let again = |cx: &mut VisualTestContext| {
+            let retry = cx.debug_bounds("pending-retry").expect("Retry");
+            cx.simulate_click(retry.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            invoked(&chat, cx).last().unwrap().0.nonce
+        };
+        let failed = |why| {
+            Sending::Failed(Denied {
+                why,
+                message: "The connection was lost.".into(),
+            })
+        };
+        // Never sent: the same, whatever the words.
+        let nonce = again(cx);
+        heard(&chat, nonce, failed(Why::NotYet), cx);
+        assert!(matches!(row(&chat, cx), Some((Stage::Failed(_), false))));
+        // No answer: the bot may have it.
+        let nonce = again(cx);
+        heard(&chat, nonce, failed(Why::Unknown), cx);
         let (stage, unsure) = row(&chat, cx).unwrap();
         assert!(matches!(stage, Stage::Failed(Some(_))) && unsure);
         // And it had: the late answer settles it, and nothing goes twice.
         heard(&chat, nonce, Sending::Sent(900), cx);
         assert!(matches!(row(&chat, cx), None | Some((Stage::Sent, _))));
-        assert_eq!(invoked(&chat, cx).len(), 2);
+        assert_eq!(invoked(&chat, cx).len(), 3);
     }
 
     #[gpui::test]

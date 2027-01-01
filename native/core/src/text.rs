@@ -263,7 +263,7 @@ pub struct Message {
     /// The pictures that came with it, for `embeds` and `shown_picture`.
     pub pictures: Vec<PictureSlot>,
     /// What it asked a bot for, where the server's word and its sender's
-    /// signature agree. An edit doesn't change it.
+    /// signature agree. A message that was edited has none: it is plain text.
     pub command: Option<Invocation>,
 }
 
@@ -566,8 +566,9 @@ pub enum Sending {
     Confirming,
     /// The server took it as this message.
     Sent(u64),
-    /// Refused or lost, in words for the person.
-    Failed(String),
+    /// Why it wasn't sent, in words for the person; or, as `Why::Unknown`,
+    /// that it may have been all the same.
+    Failed(Denied),
 }
 
 impl Sending {
@@ -2063,9 +2064,7 @@ impl Text {
                         .await;
                     match result {
                         Ok(id) => shared.lock().taken(nonce, &channel, id),
-                        Err(Fail(why)) => {
-                            shared.lock().sending(nonce, Sending::Failed(why.message))
-                        }
+                        Err(Fail(why)) => shared.lock().sending(nonce, Sending::Failed(why)),
                     }
                     shared.publish();
                 });
@@ -2135,7 +2134,6 @@ impl Shared {
         self.revision.send_modify(|n| *n += 1);
     }
 
-    /// Send a request on its stream and wait for the answer.
     /// Asks something that changes nothing by itself: whatever became of it,
     /// it can be asked again.
     async fn ask(&self, record: Value) -> Result<Value> {
@@ -2145,7 +2143,8 @@ impl Shared {
         })
     }
 
-    /// Asks for a change. With no answer, it may have been made.
+    /// Sends a request on its stream and waits for the answer. With none, what
+    /// it asked for may have been done.
     async fn put(&self, mut record: Value) -> Result<Value> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         record["id"] = json!(id);
@@ -2737,7 +2736,7 @@ impl Shared {
         match &sent {
             Ok(id) => self.lock().taken(post.nonce, &post.channel, *id),
             Err(Fail(denied)) => {
-                let failed = Sending::Failed(denied.message.clone());
+                let failed = Sending::Failed(denied.clone());
                 self.lock().sending(post.nonce, failed);
             }
         }

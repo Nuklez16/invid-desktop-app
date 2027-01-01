@@ -7,6 +7,7 @@
 use super::*;
 use crate::outbox::{Outbox, Stage};
 use crate::ui::pending_media::{PendingStatus, PendingTile, Tile};
+use invid_core::asked::Why;
 use invid_core::command::Invocation;
 use invid_core::text::{Post, Sending, VoiceUpload};
 use std::hash::{Hash, Hasher};
@@ -86,8 +87,6 @@ fn kind_of(path: &std::path::Path) -> (Option<MediaKind>, &'static str) {
 /// refused by the core anyway.
 const READ_LIMIT: u64 = 64 * 1024 * 1024;
 
-/// The core's word for a request that got no answer.
-pub(super) const LOST: &str = "The connection was lost.";
 /// A command that may have reached its bot, though nobody said so.
 const UNSURE: &str = "The connection dropped before the server confirmed this.";
 
@@ -138,9 +137,11 @@ fn follow(
                 p.draft.sent_as = Some(*id);
             }
         }
-        Some(Sending::Failed(why)) if why == LOST => unsure(out, key, why),
-        Some(Sending::Failed(why)) => {
-            out.failed(&key, Some(why.clone()));
+        Some(Sending::Failed(denied)) if denied.why == Why::Unknown => {
+            unsure(out, key, &denied.message);
+        }
+        Some(Sending::Failed(denied)) => {
+            out.failed(&key, Some(denied.message.clone()));
         }
         // Not heard of on this connection: it went on one that dropped.
         None if on != connection => {
