@@ -13,6 +13,7 @@ use gpui::{
 use invid_core::community::Request;
 use invid_core::session::View;
 use invid_core::status::{ClearAfter, CustomStatus};
+use invid_core::text::AuthorKind;
 
 /// A menu's row for one's own status.
 pub fn menu_label(set: bool) -> &'static str {
@@ -55,13 +56,44 @@ pub fn person(
         .and_then(|m| m.status_at(now_ms()))
         .map(|s| line(session, view, s, cx))
         .filter(|s| !s.words.is_empty());
+    let bot = (view.kind_of(id) == AuthorKind::Bot).then(|| bot(view, id));
+    let status = match (&bot, member) {
+        (Some(_), Some(_)) => Some("Online".into()),
+        (Some(_), None) => Some("Offline".into()),
+        _ => member.map(super::sidebar::member_profile_status),
+    };
     Person {
         id,
         name: account.to_owned(),
         nickname: (view.account_behind(id)).and_then(|_| view.name_of(id).map(str::to_owned)),
-        status: member.map(super::sidebar::member_profile_status),
+        status,
         custom,
         avatar: None,
+        bot,
+    }
+}
+
+/// What a bot's card says of it.
+fn bot(view: &View, id: u64) -> crate::ui::profile_card::Bot {
+    let live = view.members.iter().find(|m| m.id == id);
+    let known = (view.community.known.iter().flatten()).find(|k| k.user_id == id);
+    let (held, admin): (&[String], bool) = match (live, known) {
+        (Some(m), _) => (&m.roles, m.admin),
+        (None, Some(k)) => (&k.role_ids, false),
+        (None, None) => (&[], false),
+    };
+    let made_by = (view.community.bots.iter().flatten())
+        .find(|b| b.id == id)
+        .map(|b| (view.author_name(b.creator.id, &b.creator.name)).to_owned());
+    crate::ui::profile_card::Bot {
+        roles: (super::model::roles_held(&view.community.roles, held, admin).iter())
+            .map(|r| r.name.clone())
+            .collect(),
+        made_by,
+        commands: (view.community.commands.iter())
+            .find(|b| b.id == id)
+            .map(|b| b.commands.iter().map(|c| c.name.clone()).collect())
+            .unwrap_or_default(),
     }
 }
 

@@ -18,6 +18,7 @@ use gpui::{
 use invid_core::{
     moderation::{LogEntry, LogKind},
     session::View,
+    text::AuthorKind,
     text::{Content, Message},
     voice::Command,
 };
@@ -252,6 +253,7 @@ fn card(
     let channel = channel.to_owned();
     let id = m.id;
     let body = match &m.content {
+        Content::Text { .. } if m.command.is_some() => super::chat::command::plain(view, m),
         Content::Text {
             body, attachments, ..
         } if body.is_empty() && *attachments > 0 => {
@@ -1013,6 +1015,8 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
                         Some("volume_up"),
                         theme::ONLINE,
                     ),
+                    // A bot is never in one.
+                    None if e.kind == AuthorKind::Bot => ("Online".into(), None, theme::TEXT_3),
                     None => ("Online, not in a channel".into(), None, theme::TEXT_3),
                 },
             };
@@ -1030,7 +1034,7 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
             let whispering = super::whisper::from(view, id);
             let you = if id == me { " (you)" } else { "" };
             let label = [
-                Some(format!("{}{you}", e.name)),
+                Some(crate::ui::tag::spoken(&format!("{}{you}", e.name), e.kind)),
                 (e.account != e.name).then(|| format!("account name {}", e.account)),
                 e.admin.then(|| "Admin".to_string()),
                 Some(match e.presence {
@@ -1064,6 +1068,7 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
                 presence,
                 label: label.into(),
                 colour,
+                kind: e.kind,
                 admin: e.admin,
                 recording,
                 priority,
@@ -1147,6 +1152,7 @@ struct MemberRow {
     presence: Presence,
     label: SharedString,
     colour: Option<gpui::Rgba>,
+    kind: AuthorKind,
     admin: bool,
     recording: bool,
     priority: bool,
@@ -1275,6 +1281,7 @@ fn member_item(
                                         .text_color(r.colour.unwrap_or(theme::TEXT_2))
                                         .child(r.name.clone()),
                                 )
+                                .children(crate::ui::Tag::for_author(r.kind))
                                 .when(r.recording, |d| d.child(super::recording::mark(14.)))
                                 .when(r.whispering, |d| d.child(super::whisper::mark(14.)))
                                 .when(r.priority, |d| {

@@ -11,6 +11,7 @@ use invid_core::{
     audio_profile::AudioPrefs,
     bookmark_layout::Spot,
     moderation::Action,
+    text::AuthorKind,
     voice::Command,
     voice_settings::{NotifyLevel, ServerNotify},
 };
@@ -697,6 +698,13 @@ pub fn member_items(
     let until = timeout
         .filter(|_| session::timed_out(timeout))
         .map(until_label);
+    let bot = (view.kind_of(id) == AuthorKind::Bot).then(|| {
+        (online.as_ref()).is_some_and(|m| {
+            let here = view.voice.channel.as_deref();
+            let standing = &view.board.standing;
+            standing.allowed(m, here, session::now_ms()).lift_timeout
+        })
+    });
     let entries = model::member_menu(&model::MemberMenu {
         standing: &view.board.standing,
         target: id,
@@ -712,6 +720,7 @@ pub fn member_items(
         nicknames: view.community.server.has("member.nickname"),
         status: (view.community.server.has("member.status"))
             .then_some(view.community.status.is_some()),
+        bot,
     });
     let _ = me;
     let my_channel = view.voice.channel.clone();
@@ -751,6 +760,8 @@ pub fn member_items(
                         });
                         screen.open_ask(Ask::Info(id), window, cx);
                     }
+                    MemberAction::About => screen.about_bot(id, window, cx),
+                    MemberAction::LiftTimeout => send(screen, cx, Action::Timeout(0)),
                     MemberAction::Profile => {
                         cx.open_url(&format!("https://invid.au/profile/{id}"));
                     }
@@ -819,6 +830,16 @@ pub fn member_items(
             });
         }),
     )
+}
+
+impl VoiceScreen {
+    /// Opens a bot's card where the pointer is.
+    pub(super) fn about_bot(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let card = self.chat.update(cx, |chat, cx| chat.mentioned(id, cx));
+        if let Some(items) = card.and_then(|c| c.bot_items()) {
+            crate::ui::context_menu::open_card(at_pointer(window), items, window, cx);
+        }
+    }
 }
 
 fn this_entity(cx: &mut Context<VoiceScreen>) -> Entity<VoiceScreen> {

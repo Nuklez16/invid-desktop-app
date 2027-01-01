@@ -44,6 +44,7 @@ pub struct IconButton {
     disabled: bool,
     pressed: Option<bool>,
     title: Option<SharedString>,
+    why: Option<SharedString>,
     focus: Option<FocusHandle>,
     on_click: Option<Handler>,
     children: Vec<AnyElement>,
@@ -75,6 +76,7 @@ impl IconButton {
             disabled: false,
             pressed: None,
             title: None,
+            why: None,
             focus: None,
             on_click: None,
             children: Vec::new(),
@@ -164,6 +166,13 @@ impl IconButton {
         self
     }
 
+    /// Why it is disabled, in its tooltip and to a screen reader beside its
+    /// name, as [`crate::ui::Button::why`].
+    pub fn why(mut self, why: impl Into<SharedString>) -> Self {
+        self.why = Some(why.into());
+        self
+    }
+
     /// Overrides the resting background (transparent), as the lightbox's close does.
     pub fn background(mut self, colour: impl Into<Hsla>) -> Self {
         self.background = Some(colour.into());
@@ -230,7 +239,7 @@ impl RenderOnce for IconButton {
         };
         let on_click = self.on_click.clone().filter(|_| !disabled);
         let label = self.label.clone();
-        let tip = self.title.clone().unwrap_or_else(|| label.clone());
+        let tip = (self.why.clone().or(self.title.clone())).unwrap_or_else(|| label.clone());
         // What shows behind the icon: the button's own background, else
         // what it sits on; hovered or active, `--ui-raised`.
         let raised = theme::colour(theme::RAISED);
@@ -255,6 +264,7 @@ impl RenderOnce for IconButton {
             .track_focus(&handle)
             .role(gpui::Role::Button)
             .aria_label(label.clone())
+            .when_some(self.why, |d, why| d.aria_description(why))
             .when_some(self.expanded, |d, e| d.aria_expanded(e))
             .when_some(self.pressed, |d, p| d.aria_toggled(gpui::Toggled::from(p)))
             .relative()

@@ -18,6 +18,7 @@ Further reading:
 - [Your devices](docs/user/devices.md): naming the computers and phones on your account, and signing one out.
 - [Server settings](docs/user/server-settings.md): managing a server from the app, and what is in its web panel.
 - [Webhooks](docs/user/webhooks.md): letting other programs post in a channel, and what the server can then read.
+- [Bots and their commands](docs/user/bot-commands.md): asking a bot for something, telling bots from people, and managing them.
 - [Server icons](docs/user/server-icon.md): changing a server's icon, and which pictures work best.
 - [Decision records](docs/adr/) and the [glossary](GLOSSARY.md).
 

@@ -7,6 +7,7 @@
 use super::*;
 use crate::outbox::{Outbox, Stage};
 use crate::ui::pending_media::{PendingStatus, PendingTile, Tile};
+use invid_core::command::Invocation;
 use invid_core::text::{Post, Sending, VoiceUpload};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,6 +32,8 @@ pub(super) struct PendingFile {
 #[derive(Clone)]
 pub(super) struct ChannelDraft {
     body: String,
+    /// What it asks a bot for, which `body` is the words of.
+    command: Option<Invocation>,
     reply: Option<u64>,
     pub(super) files: Vec<PendingFile>,
     voice: Option<VoiceUpload>,
@@ -40,8 +43,17 @@ pub(super) struct ChannelDraft {
     attempt: Option<(u64, u64)>,
     /// The message the server made of it, once Sent.
     sent_as: Option<u64>,
+    /// A command that failed and may have arrived all the same.
+    unsure: bool,
     /// Its link preview, ready or awaited.
     pub(super) preview: super::preview::DraftPreview,
+}
+
+#[cfg(test)]
+impl ChannelDraft {
+    pub(super) fn unsure(&self) -> bool {
+        self.unsure
+    }
 }
 
 /// Pending messages by server address and channel.
@@ -74,6 +86,23 @@ fn kind_of(path: &std::path::Path) -> (Option<MediaKind>, &'static str) {
 /// refused by the core anyway.
 const READ_LIMIT: u64 = 64 * 1024 * 1024;
 
+/// The core's word for a request that got no answer.
+pub(super) const LOST: &str = "The connection was lost.";
+/// A command that may have reached its bot, though nobody said so.
+const UNSURE: &str = "The connection dropped before the server confirmed this.";
+
+/// Why a row failed that may have been sent all the same. A message sent
+/// twice is only said twice; a command is done twice, and says so.
+fn unsure(out: &mut Outbox<u64, ChannelDraft>, key: u64, why: &str) {
+    let command = out.get(&key).is_some_and(|p| p.draft.command.is_some());
+    let why = if command { UNSURE } else { why };
+    if out.failed(&key, Some(why.into()))
+        && let Some(p) = out.get_mut(&key)
+    {
+        p.draft.unsure = command;
+    }
+}
+
 /// Moves one pending row by the core's word on its attempt: `server` is
 /// the connection now up to the server it was written for and what is sent
 /// on it, None without one.
@@ -88,9 +117,10 @@ fn follow(
         return;
     };
     let Some((connection, sends)) = server else {
-        out.failed(
-            &key,
-            Some("The connection to the server ended before it was sent.".into()),
+        unsure(
+            out,
+            key,
+            "The connection to the server ended before it was sent.",
         );
         return;
     };
@@ -108,15 +138,13 @@ fn follow(
                 p.draft.sent_as = Some(*id);
             }
         }
+        Some(Sending::Failed(why)) if why == LOST => unsure(out, key, why),
         Some(Sending::Failed(why)) => {
             out.failed(&key, Some(why.clone()));
         }
         // Not heard of on this connection: it went on one that dropped.
         None if on != connection => {
-            out.failed(
-                &key,
-                Some("The connection dropped before it was sent.".into()),
-            );
+            unsure(out, key, "The connection dropped before it was sent.");
         }
         None => {}
     }
@@ -162,6 +190,7 @@ impl Chat {
         paths: Vec<PathBuf>,
         voice: Option<VoiceUpload>,
         preview: super::preview::DraftPreview,
+        command: Option<Invocation>,
         cx: &mut Context<Self>,
     ) {
         let Some(server) = self.server.clone() else {
@@ -219,17 +248,41 @@ impl Chat {
             key,
             ChannelDraft {
                 body,
+                command,
                 reply,
                 files,
                 voice,
                 created_at: super::super::session::now_ms(),
                 attempt: None,
                 sent_as: None,
+                unsure: false,
                 preview,
             },
         );
         self.list.set_follow_mode(gpui::FollowMode::Tail);
         self.sync(cx);
+    }
+
+    /// A command, as a message of its words on its way.
+    pub(super) fn ask_bot(
+        &mut self,
+        channel: String,
+        body: String,
+        command: Invocation,
+        reply: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let (files, preview) = (Vec::new(), Default::default());
+        self.post(
+            channel,
+            body,
+            reply,
+            files,
+            None,
+            preview,
+            Some(command),
+            cx,
+        );
     }
 
     /// Retry on a pending message that couldn't be sent.
@@ -339,8 +392,9 @@ impl Chat {
             };
             let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
             next.draft.attempt = Some((nonce, connection));
+            next.draft.unsure = false;
             let (key, draft) = (next.key, &next.draft);
-            let post = Command::Post(Post {
+            let post = Post {
                 nonce,
                 channel: place.1.clone(),
                 body: draft.body.clone(),
@@ -348,8 +402,12 @@ impl Chat {
                 paths: draft.files.iter().map(|f| f.path.clone()).collect(),
                 voice: draft.voice.clone(),
                 preview: draft.preview.card(),
-            });
-            session.send_to(&place.0, post);
+            };
+            let send = match draft.command.clone() {
+                Some(command) => Command::Invoke(post, command),
+                None => Command::Post(post),
+            };
+            session.send_to(&place.0, send);
             // Nothing to count up: a spinner until the server has it.
             if draft.files.is_empty() {
                 out.uploaded(&key);
@@ -434,7 +492,11 @@ impl Chat {
             .map(|e| e.name.clone())
             .collect();
         let text = (!draft.body.is_empty()).then(|| {
-            let parts = lines::formatted(&draft.body, &|n: &str| custom.iter().any(|c| c == n));
+            let is_custom = |n: &str| custom.iter().any(|c| c == n);
+            let parts = match &draft.command {
+                Some(command) => super::command::parts(&view, command, &is_custom),
+                None => lines::formatted(&draft.body, &is_custom),
+            };
             let pieces: Vec<Piece> = lines::read_pieces(&parts).cloned().collect();
             let emoji_pictures = self.emoji_pictures(&pieces, &view, cx);
             let rich = self.rich(
@@ -445,7 +507,8 @@ impl Chat {
                 emoji_pictures,
                 cx.entity().downgrade(),
             );
-            div().opacity(0.6).child(rich)
+            let used = (draft.command.as_ref()).map(|c| super::command::used(&view, c));
+            div().opacity(0.6).child(rich).children(used)
         });
         let card = self.pending_card(id, &draft.preview);
         // The pictures at the size the sent message gives them.
@@ -510,6 +573,7 @@ impl Chat {
             ));
         }
         let status = PendingStatus::new(("vpending-status", id as usize), &stage)
+            .when(draft.unsure, |s| s.twice("The bot may get this twice."))
             .on_retry({
                 let this = cx.entity().downgrade();
                 move |_, cx| {
@@ -525,7 +589,7 @@ impl Chat {
         let replying = draft.reply.and_then(|rid| {
             let original = self.messages.iter().find(|m| m.id == rid)?;
             let words: String = match &original.content {
-                Content::Text { .. } => original.plain().unwrap_or_default(),
+                Content::Text { .. } => super::command::plain(&view, original),
                 _ => String::new(),
             };
             let words: String = words.chars().take(160).collect();
@@ -545,7 +609,10 @@ impl Chat {
             .role(gpui::Role::ListItem)
             .aria_label(SharedString::from(format!(
                 "{author}: {}. {}",
-                draft.body,
+                match &draft.command {
+                    Some(command) => super::command::words(&view, command),
+                    None => draft.body.clone(),
+                },
                 crate::ui::pending_media::spoken(&stage)
             )))
             .relative()
@@ -660,6 +727,24 @@ impl Chat {
             .into_any_element()
     }
 
+    /// A command whose connection dropped before the server had it
+    /// (previews).
+    #[cfg(any(test, feature = "preview"))]
+    pub fn fixture_unsure(&mut self, cx: &mut Context<Self>) {
+        self.fixture_pending("/coin", None, Stage::Failed(Some(UNSURE.into())), cx);
+        let Some(place) = self.place() else { return };
+        let out = self.outbox.get_mut(&place);
+        for p in out.into_iter().flat_map(|out| out.items_mut()) {
+            p.draft.unsure = true;
+            p.draft.command = Some(Invocation {
+                bot: (1 << 52) + 20,
+                name: "coin".into(),
+                args: Vec::new(),
+            });
+        }
+        cx.notify();
+    }
+
     /// The preview's states: a pending message with a picture, at `stage`.
     pub fn fixture_pending(
         &mut self,
@@ -690,6 +775,7 @@ impl Chat {
             key,
             ChannelDraft {
                 body: body.to_owned(),
+                command: None,
                 reply: None,
                 files,
                 voice: None,
@@ -699,6 +785,7 @@ impl Chat {
                     .map_or_else(super::super::session::now_ms, |m| m.created_at + 60_000),
                 attempt: None,
                 sent_as: None,
+                unsure: false,
                 preview: Default::default(),
             },
         );
@@ -718,12 +805,14 @@ mod tests {
     fn draft(attempt: Option<(u64, u64)>) -> ChannelDraft {
         ChannelDraft {
             body: "hi".into(),
+            command: None,
             reply: None,
             files: Vec::new(),
             voice: None,
             created_at: 0,
             attempt,
             sent_as: None,
+            unsure: false,
             preview: Default::default(),
         }
     }

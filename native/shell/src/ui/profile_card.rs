@@ -4,12 +4,13 @@
 use crate::{
     theme::{self, sp},
     ui::{
-        Avatar, StatusLine,
+        Avatar, StatusLine, Tag,
         context_menu::{self, Item},
+        tag,
     },
 };
 use gpui::{App, FontWeight, Global, ObjectFit, RenderImage, Window, div, img, prelude::*};
-use invid_core::{discovery::Discovery, profile_preview::Preview};
+use invid_core::{discovery::Discovery, profile_preview::Preview, text::AuthorKind};
 use std::{rc::Rc, sync::Arc};
 
 /// Opens a person's profile page in the browser.
@@ -37,11 +38,15 @@ struct Resting(Option<gpui::Task<()>>);
 
 impl Global for Resting {}
 
+/// A voice server numbers its bots and webhooks from here, above accounts.
+const NOT_AN_ACCOUNT: u64 = 1 << 52;
+
 /// The pointer entered (or left) a name that opens a card: after a short
 /// rest its card is read, so a click opens it at once. Passing over a list
 /// reads nothing.
 pub fn hover(id: u64, name: &str, hovered: bool, cx: &mut App) {
-    if !hovered || id == 0 {
+    // Nobody at Invid.au has a bot's or a webhook's number.
+    if !hovered || id == 0 || id >= NOT_AN_ACCOUNT {
         cx.default_global::<Resting>().0 = None;
         return;
     }
@@ -72,6 +77,19 @@ pub struct Person {
     /// Their custom status there.
     pub custom: Option<StatusLine>,
     pub avatar: Option<Arc<RenderImage>>,
+    /// Set for a bot, which has a card of its own.
+    pub bot: Option<Bot>,
+}
+
+/// What a bot's card says besides its name and whether it is online.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Bot {
+    /// Its roles' names, highest first.
+    pub roles: Vec<String>,
+    /// Who made it, when this person may know.
+    pub made_by: Option<String>,
+    /// Its commands' names, without the slash.
+    pub commands: Vec<String>,
 }
 
 /// Opens a person's card where `click` was, or closes it when a click on
@@ -90,6 +108,11 @@ pub fn show(
         return;
     }
     let at = click.position();
+    if let Some(items) = person.bot_items() {
+        context_menu::open_card(at, items, window, cx);
+        context_menu::opened_by(opener, cx);
+        return;
+    }
     let card = Arc::new(person);
     let lookup = cx.try_global::<Directory>().map(|dir| {
         let job = dir.discovery.profile_preview(card.id, card.name.clone());
@@ -112,7 +135,108 @@ pub fn show(
     }
 }
 
+/// The most of a bot's commands its card lists.
+const COMMANDS_SHOWN: usize = 12;
+
 impl Person {
+    /// A bot's card. Nothing of it is looked up: it has no profile.
+    pub fn bot_items(&self) -> Option<Vec<Item>> {
+        let bot = self.bot.clone()?;
+        let name = self.nickname.as_ref().unwrap_or(&self.name).clone();
+        let (status, picture) = (self.status.clone(), self.avatar.clone());
+        let mut commands = (bot.commands.iter().take(COMMANDS_SHOWN))
+            .map(|c| format!("/{c}"))
+            .collect::<Vec<_>>()
+            .join("  ");
+        if let more @ 1.. = bot.commands.len().saturating_sub(COMMANDS_SHOWN) {
+            commands.push_str(&format!("  and {more} more"));
+        }
+        let facts: Vec<(&str, String)> = [
+            ("Roles", bot.roles.join(", ")),
+            ("Made by", bot.made_by.unwrap_or_default()),
+            ("Commands", commands),
+        ]
+        .into_iter()
+        .filter(|(_, words)| !words.is_empty())
+        .collect();
+        let label = [
+            tag::spoken(&name, AuthorKind::Bot),
+            status.clone().unwrap_or_default(),
+        ]
+        .into_iter()
+        .chain(facts.iter().map(|(what, words)| format!("{what}: {words}")))
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+        Some(vec![Item::custom(move |_, _| {
+            let mut avatar = Avatar::new(name.clone()).size(sp(48.)).round(true);
+            if let Some(picture) = &picture {
+                avatar = avatar.picture(picture.clone());
+            }
+            div()
+                .id("bot-card")
+                .debug_selector(|| "bot-card".into())
+                .role(gpui::Role::Group)
+                .aria_label(label.clone())
+                .w(sp(252.))
+                .flex()
+                .flex_col()
+                .gap(sp(10.))
+                .p(sp(12.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(sp(12.))
+                        .child(avatar)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(sp(6.))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .text_size(sp(18.))
+                                                .font_weight(FontWeight::BOLD)
+                                                .truncate()
+                                                .child(name.clone()),
+                                        )
+                                        .children(Tag::for_author(AuthorKind::Bot)),
+                                )
+                                .when_some(status.clone(), |d, status| {
+                                    d.child(
+                                        div()
+                                            .text_size(theme::TEXT_META)
+                                            .text_color(theme::TEXT_3)
+                                            .child(status),
+                                    )
+                                }),
+                        ),
+                )
+                .children(facts.iter().map(|(what, words)| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .text_size(theme::TEXT_CONTROL)
+                        .child(
+                            div()
+                                .text_size(theme::TEXT_META)
+                                .text_color(theme::TEXT_3)
+                                .child(what.to_string()),
+                        )
+                        .child(div().text_color(theme::TEXT_2).child(words.clone()))
+                }))
+                .into_any_element()
+        })])
+    }
+
     fn items(&self, preview: Option<Preview>, mutual: Option<Vec<String>>, cx: &App) -> Vec<Item> {
         let cover = preview
             .as_ref()
